@@ -1,0 +1,732 @@
+//! Persistent loose voxel bodies (prototype `createBody` … `updateBodies`). Unsupported pieces keep their own small
+//! grid and shape forever (never re-voxelised), move as rigid bodies with sample-point contacts against the world
+//! and each other, sleep when calm, wake on contact or edits, and split when carved apart.
+
+use std::collections::HashMap;
+
+use crate::fx::{mat_rgb, Filter};
+use crate::game::Game;
+use crate::material::{class, color_of, material};
+use crate::math::{v3, Quat, V3};
+use crate::world::{xyz, VS};
+
+/// One voxel handed to a new body (grid coords in the source frame).
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub i: i32,
+    pub j: i32,
+    pub k: i32,
+    pub m: u8,
+    pub s: u8,
+    pub cr: u8,
+    pub bu: u8,
+}
+
+/// Where cells come from: the world (identity) or another body.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub pos: V3,
+    pub q: Quat,
+    pub c: V3,
+}
+pub const WORLD_FRAME: Frame = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO };
+
+pub struct Body {
+    pub id: u32,
+    pub w: i32,
+    pub h: i32,
+    pub d: i32,
+    /// Material, shade, crack, burn per local cell, index `x + W*(z + D*y)`.
+    pub gm: Vec<u8>,
+    pub gs: Vec<u8>,
+    pub gc: Vec<u8>,
+    pub gb: Vec<u8>,
+    /// Centre of mass in grid space (metres), position of that centre in the world, orientation.
+    pub c: V3,
+    pub pos: V3,
+    pub q: Quat,
+    pub v: V3,
+    pub wv: V3,
+    pub sleep: bool,
+    pub rest: i32,
+    pub age: f32,
+    pub snd: f32,
+    /// Mass in voxels.
+    pub m: f32,
+    pub rad: f32,
+    pub inv: [f32; 3],
+    pub samp: Vec<V3>,
+    pub heat: HashMap<usize, f32>,
+    /// Bumped whenever the voxels change, so the app knows to remesh.
+    pub rev: u32,
+    pub hits: i32,
+}
+
+impl Body {
+    #[inline]
+    pub fn idx(&self, x: i32, y: i32, z: i32) -> usize {
+        (x + self.w * (z + self.d * y)) as usize
+    }
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
+        if x < 0 || y < 0 || z < 0 || x >= self.w || y >= self.h || z >= self.d {
+            0
+        } else {
+            self.gm[self.idx(x, y, z)]
+        }
+    }
+    #[inline]
+    pub fn cell_of(&self, k: usize) -> (i32, i32, i32) {
+        let k = k as i32;
+        (k % self.w, k / (self.w * self.d), (k / self.w) % self.d)
+    }
+    /// World point to grid space (metres).
+    #[inline]
+    pub fn to_grid(&self, p: V3) -> V3 {
+        self.q.conj().rot(p - self.pos) + self.c
+    }
+    /// Grid space (metres) to world.
+    #[inline]
+    pub fn to_world(&self, g: V3) -> V3 {
+        self.q.rot(g - self.c) + self.pos
+    }
+    /// Is the world point inside a solid voxel of this body?
+    #[inline]
+    pub fn contains(&self, p: V3) -> bool {
+        let l = self.to_grid(p);
+        self.get((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32) != 0
+    }
+    /// Inverse inertia applied in world space.
+    #[inline]
+    fn iw(&self, v: V3) -> V3 {
+        let mut l = self.q.conj().rot(v);
+        l.x *= self.inv[0];
+        l.y *= self.inv[1];
+        l.z *= self.inv[2];
+        self.q.rot(l)
+    }
+    #[inline]
+    pub fn impulse(&mut self, dir: V3, j: f32, r: V3) {
+        self.v += dir * (j / self.m);
+        let a = r.cross(dir) * j;
+        self.wv += self.iw(a);
+    }
+    #[inline]
+    pub fn wake(&mut self) {
+        self.sleep = false;
+        self.rest = 0;
+    }
+    /// sRGB colour of a local cell.
+    pub fn color(&self, k: usize) -> [f32; 3] {
+        color_of(self.gm[k], self.gs[k], self.gc[k], self.gb[k])
+    }
+}
+
+/// Depth and exit normal of a point inside solid cell (cx,cy,cz): the nearest open face, favouring up.
+#[allow(clippy::too_many_arguments)]
+pub fn exit_normal(sol: &dyn Fn(i32, i32, i32) -> bool, cx: i32, cy: i32, cz: i32, fx: f32, fy: f32, fz: f32) -> (f32, V3) {
+    let mut dep = 9.0;
+    let mut out = V3::Y;
+    if !sol(cx, cy + 1, cz) && 1.0 - fy < dep {
+        dep = 1.0 - fy;
+        out = v3(0.0, 1.0, 0.0);
+    }
+    if !sol(cx + 1, cy, cz) && 1.0 - fx < dep {
+        dep = 1.0 - fx;
+        out = v3(1.0, 0.0, 0.0);
+    }
+    if !sol(cx - 1, cy, cz) && fx < dep {
+        dep = fx;
+        out = v3(-1.0, 0.0, 0.0);
+    }
+    if !sol(cx, cy, cz + 1) && 1.0 - fz < dep {
+        dep = 1.0 - fz;
+        out = v3(0.0, 0.0, 1.0);
+    }
+    if !sol(cx, cy, cz - 1) && fz < dep {
+        dep = fz;
+        out = v3(0.0, 0.0, -1.0);
+    }
+    if !sol(cx, cy - 1, cz) && fy < dep {
+        dep = fy;
+        out = v3(0.0, -1.0, 0.0);
+    }
+    if dep == 9.0 {
+        dep = 1.0 - fy;
+        out = V3::Y;
+    }
+    (dep * VS, out)
+}
+
+const NB6: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
+const FACES: [(i32, i32, i32); 6] = NB6;
+pub const MAX_BODIES: usize = 150;
+pub const GRAB_MAX: f32 = 2800.0;
+pub const GRAB_F: f32 = GRAB_MAX * 9.8 * 1.7;
+
+fn nb18() -> impl Iterator<Item = (i32, i32, i32)> {
+    let mut v: Vec<(i32, i32, i32)> = NB6.to_vec();
+    for a in -1..=1i32 {
+        for b in -1..=1i32 {
+            for c in -1..=1i32 {
+                if a.abs() + b.abs() + c.abs() == 2 {
+                    v.push((a, b, c));
+                }
+            }
+        }
+    }
+    v.into_iter()
+}
+
+impl Game {
+    pub fn body(&self, id: u32) -> Option<&Body> {
+        self.bodies.iter().find(|b| b.id == id)
+    }
+    pub fn body_mut(&mut self, id: u32) -> Option<&mut Body> {
+        self.bodies.iter_mut().find(|b| b.id == id)
+    }
+    pub fn body_index(&self, id: u32) -> Option<usize> {
+        self.bodies.iter().position(|b| b.id == id)
+    }
+    pub fn wake_near(&mut self, p: V3, r: f32) {
+        for b in &mut self.bodies {
+            if b.sleep && b.pos.dist(p) < b.rad + r {
+                b.wake();
+            }
+        }
+    }
+
+    /// Turn cells into a new body. Tiny pieces (< 20 voxels) just burst into particles.
+    pub fn create_body(&mut self, cells: &[Cell], f: Frame, v: Option<V3>, w: Option<V3>) -> Option<u32> {
+        let n = cells.len();
+        if n == 0 {
+            return None;
+        }
+        if n < 20 {
+            for c in cells {
+                if self.fx.rng.f() < 0.5 {
+                    let p = f.q.rot(v3((c.i as f32 + 0.5) * VS, (c.j as f32 + 0.5) * VS, (c.k as f32 + 0.5) * VS) - f.c) + f.pos;
+                    let col = color_of(c.m, c.s, c.cr, c.bu);
+                    let (a, b) = (self.fx.rng.r(1.0), self.fx.rng.r(1.0));
+                    self.fx.chunk(p, col, a, 0.3, b, 0.6);
+                }
+            }
+            return None;
+        }
+        let (mut i0, mut j0, mut k0, mut i1, mut j1, mut k1) = (i32::MAX, i32::MAX, i32::MAX, i32::MIN, i32::MIN, i32::MIN);
+        let (mut sx, mut sy, mut sz) = (0f64, 0f64, 0f64);
+        for c in cells {
+            i0 = i0.min(c.i);
+            j0 = j0.min(c.j);
+            k0 = k0.min(c.k);
+            i1 = i1.max(c.i);
+            j1 = j1.max(c.j);
+            k1 = k1.max(c.k);
+            sx += c.i as f64;
+            sy += c.j as f64;
+            sz += c.k as f64;
+        }
+        let (bw, bh, bd) = (i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1);
+        let sz3 = (bw * bh * bd) as usize;
+        let wv = match w {
+            Some(w) => w,
+            None => {
+                let r = &mut self.fx.rng;
+                v3(r.r(0.4), r.r(0.4), r.r(0.4))
+            }
+        };
+        let id = self.next_body;
+        self.next_body += 1;
+        let mut b = Body {
+            id,
+            w: bw,
+            h: bh,
+            d: bd,
+            gm: vec![0; sz3],
+            gs: vec![0; sz3],
+            gc: vec![0; sz3],
+            gb: vec![0; sz3],
+            c: V3::ZERO,
+            pos: V3::ZERO,
+            q: f.q,
+            v: v.unwrap_or(V3::ZERO),
+            wv,
+            sleep: false,
+            rest: 0,
+            age: 0.0,
+            snd: -1.0,
+            m: 0.0,
+            rad: 0.0,
+            inv: [1.0; 3],
+            samp: Vec::new(),
+            heat: HashMap::new(),
+            rev: 0,
+            hits: 0,
+        };
+        for c in cells {
+            let k = ((c.i - i0) + bw * ((c.k - k0) + bd * (c.j - j0))) as usize;
+            b.gm[k] = c.m;
+            b.gs[k] = c.s;
+            b.gc[k] = c.cr;
+            b.gb[k] = c.bu;
+        }
+        let nf = n as f64;
+        let cf = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
+        b.c = v3(cf.x - i0 as f32 * VS, cf.y - j0 as f32 * VS, cf.z - k0 as f32 * VS);
+        b.pos = f.q.rot(cf - f.c) + f.pos;
+        self.bodies.push(b);
+        let idx = self.bodies.len() - 1;
+        self.refresh_body(idx);
+        while self.bodies.len() > MAX_BODIES {
+            let held = self.held.as_ref().map(|h| h.body);
+            let s = self.bodies.iter().filter(|o| o.sleep && Some(o.id) != held).min_by(|a, b| a.m.partial_cmp(&b.m).unwrap()).map(|b| b.id);
+            match s {
+                Some(s) => self.dissolve(s),
+                None => break,
+            }
+        }
+        self.body(id).map(|b| b.id)
+    }
+
+    /// Recompute mass, centre, inertia and contact samples after the voxels changed. Removes empty bodies.
+    pub fn refresh_body(&mut self, idx: usize) {
+        let b = &mut self.bodies[idx];
+        let (w, h, d) = (b.w, b.h, b.d);
+        let (mut n, mut sx, mut sy, mut sz) = (0usize, 0f64, 0f64, 0f64);
+        for y in 0..h {
+            for z in 0..d {
+                for x in 0..w {
+                    if b.gm[(x + w * (z + d * y)) as usize] != 0 {
+                        n += 1;
+                        sx += x as f64;
+                        sy += y as f64;
+                        sz += z as f64;
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            let id = b.id;
+            self.remove_body(id);
+            return;
+        }
+        let nf = n as f64;
+        let cn = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
+        b.pos += b.q.rot(cn - b.c);
+        b.c = cn;
+        b.m = n as f32;
+        let (mut ix, mut iy, mut iz, mut rad) = (0f32, 0f32, 0f32, 0f32);
+        let mut smp = Vec::new();
+        for y in 0..h {
+            for z in 0..d {
+                for x in 0..w {
+                    if b.gm[(x + w * (z + d * y)) as usize] == 0 {
+                        continue;
+                    }
+                    let (lx, ly, lz) = ((x as f32 + 0.5) * VS - cn.x, (y as f32 + 0.5) * VS - cn.y, (z as f32 + 0.5) * VS - cn.z);
+                    ix += ly * ly + lz * lz;
+                    iy += lx * lx + lz * lz;
+                    iz += lx * lx + ly * ly;
+                    rad = rad.max(lx * lx + ly * ly + lz * lz);
+                    for (fx, fy, fz) in FACES {
+                        if b.get(x + fx, y + fy, z + fz) == 0 {
+                            smp.push(v3(lx + fx as f32 * 0.45 * VS, ly + fy as f32 * 0.45 * VS, lz + fz as f32 * 0.45 * VS));
+                        }
+                    }
+                }
+            }
+        }
+        let e = n as f32 * VS * VS / 6.0;
+        b.inv = [1.0 / (ix + e), 1.0 / (iy + e), 1.0 / (iz + e)];
+        b.rad = rad.sqrt() + VS;
+        let cnt = smp.len();
+        let step = (cnt.div_ceil(380)).max(1);
+        b.samp = smp.into_iter().step_by(step).collect();
+        b.rev += 1;
+    }
+
+    pub fn remove_body(&mut self, id: u32) {
+        if let Some(i) = self.body_index(id) {
+            self.bodies.remove(i);
+        }
+        if self.held.as_ref().is_some_and(|h| h.body == id) {
+            self.release();
+        }
+    }
+
+    fn dissolve(&mut self, id: u32) {
+        if let Some(b) = self.body(id) {
+            let pts: Vec<V3> = b.samp.iter().take(30).map(|s| b.q.rot(*s) + b.pos).collect();
+            for p in pts {
+                self.fx.dust(p, [0.6, 0.6, 0.6], 1, 0.05, 0.0);
+            }
+        }
+        self.remove_body(id);
+    }
+
+    /// Split a carved body into its connected pieces (metal also connects across edges).
+    pub fn split_body(&mut self, id: u32) {
+        let Some(idx) = self.body_index(id) else { return };
+        let comps = {
+            let b = &self.bodies[idx];
+            let mut seen = vec![false; b.gm.len()];
+            let mut comps: Vec<Vec<usize>> = Vec::new();
+            let n18: Vec<_> = nb18().collect();
+            for s in 0..b.gm.len() {
+                if b.gm[s] == 0 || seen[s] {
+                    continue;
+                }
+                let mut c = vec![s];
+                let mut st = vec![s];
+                seen[s] = true;
+                while let Some(k) = st.pop() {
+                    let (x, y, z) = b.cell_of(k);
+                    let met = material(b.gm[k]).class & class::METAL != 0;
+                    let nbs: &[(i32, i32, i32)] = if met { &n18 } else { &NB6 };
+                    for &(dx, dy, dz) in nbs {
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        if nx < 0 || ny < 0 || nz < 0 || nx >= b.w || ny >= b.h || nz >= b.d {
+                            continue;
+                        }
+                        let j = b.idx(nx, ny, nz);
+                        let face = dx.abs() + dy.abs() + dz.abs() == 1;
+                        if b.gm[j] != 0 && !seen[j] && (face || material(b.gm[j]).class & class::METAL != 0) {
+                            seen[j] = true;
+                            st.push(j);
+                            c.push(j);
+                        }
+                    }
+                }
+                comps.push(c);
+            }
+            comps
+        };
+        if comps.len() > 1 {
+            let mut comps = comps;
+            comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
+            let (f, bv, bw, bpos) = {
+                let b = &self.bodies[idx];
+                (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.pos)
+            };
+            for c in comps.iter().skip(1) {
+                let cells: Vec<Cell> = {
+                    let b = &mut self.bodies[idx];
+                    let cells = c
+                        .iter()
+                        .map(|&k| {
+                            let (i, j, kk) = b.cell_of(k);
+                            Cell { i, j, k: kk, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k] }
+                        })
+                        .collect();
+                    for &k in c {
+                        b.gm[k] = 0;
+                    }
+                    cells
+                };
+                if let Some(nid) = self.create_body(&cells, f, Some(bv), Some(bw)) {
+                    if let Some(nb) = self.body_mut(nid) {
+                        let r = nb.pos - bpos;
+                        nb.v += bw.cross(r);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = self.body_index(id) {
+            self.refresh_body(idx);
+        }
+    }
+
+    fn impact_fx(&mut self, bi: usize, p: V3, speed: f32) {
+        let now = self.now;
+        if speed < 2.2 || now - self.bodies[bi].snd < 0.12 || self.snd_budget <= 0.0 {
+            return;
+        }
+        self.bodies[bi].snd = now;
+        self.snd_budget -= 1.0;
+        let b = &self.bodies[bi];
+        let st = self.fx.rng.below(b.gm.len());
+        let vol = (speed / 9.0).min(1.0) * (0.35 + b.m / 2400.0).min(1.0);
+        let mut m = 0;
+        for t in 0..b.gm.len() {
+            m = b.gm[(st + t) % b.gm.len()];
+            if m != 0 {
+                break;
+            }
+        }
+        let mass = b.m;
+        self.fx.mat_sound(m, vol);
+        if mass > 300.0 {
+            self.fx.noise(0.3, Filter::Low, 200.0, vol * 0.5);
+        }
+        self.fx.dust(p, mat_rgb(m), ((2.0 + speed * mass / 1600.0) as usize).min(12), 0.1, 0.4);
+        if speed > 5.0 && mass > 500.0 {
+            self.trauma = (self.trauma + 0.12 * (mass / 3000.0).min(1.0) * (1.0 - p.dist(self.cam_pos) / 8.0).max(0.0)).min(1.0);
+        }
+    }
+
+    fn world_contacts(&mut self, bi: usize) -> i32 {
+        let mut best = 0.0;
+        let mut best_n = V3::ZERO;
+        let mut hits = 0;
+        let mut impacts = Vec::new();
+        {
+            let w = &self.world;
+            let sol = |x: i32, y: i32, z: i32| w.solid(x, y, z);
+            let b = &mut self.bodies[bi];
+            for k in 0..b.samp.len() {
+                let p = b.q.rot(b.samp[k]) + b.pos;
+                let (cx, cy, cz) = p.cell();
+                if !w.solid(cx, cy, cz) {
+                    continue;
+                }
+                hits += 1;
+                let (dep, n) = exit_normal(&sol, cx, cy, cz, p.x / VS - cx as f32, p.y / VS - cy as f32, p.z / VS - cz as f32);
+                let r = p - b.pos;
+                if dep > best {
+                    best = dep;
+                    best_n = n;
+                }
+                let vp = b.wv.cross(r) + b.v;
+                let vn = vp.dot(n);
+                if vn >= 0.0 {
+                    continue;
+                }
+                if vn < -2.2 {
+                    impacts.push((p, -vn));
+                }
+                let a = b.iw(r.cross(n));
+                let kn = 1.0 / b.m + a.cross(r).dot(n);
+                let jn = -(if vn < -1.5 { 1.2 } else { 1.0 }) * vn / kn;
+                b.impulse(n, jn, r);
+                let mut t = b.wv.cross(r) + b.v;
+                t = t - n * t.dot(n);
+                let vt = t.len();
+                if vt > 1e-4 {
+                    let t = t / vt;
+                    let a = b.iw(r.cross(t));
+                    let kt = 1.0 / b.m + a.cross(r).dot(t);
+                    b.impulse(t, (-vt / kt).max(-0.6 * jn), r);
+                }
+            }
+            if best > 0.0 {
+                b.pos += best_n * (best * 0.6);
+            }
+        }
+        for (p, s) in impacts {
+            self.impact_fx(bi, p, s);
+        }
+        hits
+    }
+
+    fn body_contacts(&mut self, ai: usize, bi: usize) -> i32 {
+        let mut best = 0.0;
+        let mut best_n = V3::ZERO;
+        let mut hits = 0;
+        let mut impacts = Vec::new();
+        {
+            let (a, b) = if ai < bi {
+                let (l, r) = self.bodies.split_at_mut(bi);
+                (&mut l[ai], &mut r[0])
+            } else {
+                let (l, r) = self.bodies.split_at_mut(ai);
+                (&mut r[0], &mut l[bi])
+            };
+            for k in 0..a.samp.len() {
+                let p = a.q.rot(a.samp[k]) + a.pos;
+                let l = b.to_grid(p);
+                let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                if b.get(cx, cy, cz) == 0 {
+                    continue;
+                }
+                hits += 1;
+                let (dep, nl) = {
+                    let bb = &*b;
+                    let sol = |x: i32, y: i32, z: i32| bb.get(x, y, z) != 0;
+                    exit_normal(&sol, cx, cy, cz, l.x / VS - cx as f32, l.y / VS - cy as f32, l.z / VS - cz as f32)
+                };
+                let nw = b.q.rot(nl);
+                let r = p - a.pos;
+                let rb = p - b.pos;
+                let rel = (a.wv.cross(r) + a.v) - (b.wv.cross(rb) + b.v);
+                let vn = rel.dot(nw);
+                let stat = b.sleep && vn > -1.8;
+                if b.sleep && !stat {
+                    b.wake();
+                }
+                if dep > best {
+                    best = dep;
+                    best_n = nw;
+                }
+                if vn >= 0.0 {
+                    continue;
+                }
+                if vn < -2.2 {
+                    impacts.push((p, -vn));
+                }
+                let aa = a.iw(r.cross(nw));
+                let mut kn = 1.0 / a.m + aa.cross(r).dot(nw);
+                if !stat {
+                    let ab = b.iw(rb.cross(nw));
+                    kn += 1.0 / b.m + ab.cross(rb).dot(nw);
+                }
+                let jn = -(if vn < -1.5 { 1.15 } else { 1.0 }) * vn / kn;
+                a.impulse(nw, jn, r);
+                if !stat {
+                    b.impulse(-nw, jn, rb);
+                }
+                let t = rel - nw * vn;
+                let vt = t.len();
+                if vt > 1e-4 {
+                    let t = t * (-1.0 / vt);
+                    let jt = (vt / kn).min(0.6 * jn);
+                    a.impulse(t, jt, r);
+                    if !stat {
+                        b.impulse(-t, jt, rb);
+                    }
+                }
+            }
+            if best > 0.0 {
+                let fa = if b.sleep { 0.5 } else { 0.5 * b.m / (a.m + b.m) };
+                a.pos += best_n * (best * fa);
+                if !b.sleep {
+                    b.pos -= best_n * (best * (0.5 - fa));
+                }
+            }
+        }
+        for (p, s) in impacts {
+            self.impact_fx(ai, p, s);
+        }
+        hits
+    }
+
+    pub fn update_bodies(&mut self, dt: f32) {
+        self.snd_budget = (self.snd_budget + dt * 20.0).min(6.0);
+        const SUB: usize = 2;
+        let h = dt / SUB as f32;
+        for _ in 0..SUB {
+            for b in &mut self.bodies {
+                if b.sleep {
+                    continue;
+                }
+                b.age += h;
+                b.v.y -= 9.8 * h;
+                b.pos += b.v * h;
+                let w = Quat { x: b.wv.x * h * 0.5, y: b.wv.y * h * 0.5, z: b.wv.z * h * 0.5, w: 0.0 }.mul(b.q);
+                b.q = Quat { x: b.q.x + w.x, y: b.q.y + w.y, z: b.q.z + w.z, w: b.q.w + w.w }.normalize();
+                b.hits = 0;
+            }
+            if self.held.is_some() {
+                self.update_held(h);
+            }
+            for i in 0..self.bodies.len() {
+                if !self.bodies[i].sleep {
+                    let n = self.world_contacts(i);
+                    self.bodies[i].hits += n;
+                }
+            }
+            let n = self.bodies.len();
+            for i in 0..n {
+                for j in i + 1..n {
+                    let (a, b) = (&self.bodies[i], &self.bodies[j]);
+                    if a.sleep && b.sleep {
+                        continue;
+                    }
+                    let rr = a.rad + b.rad;
+                    if a.pos.dist_sq(b.pos) > rr * rr {
+                        continue;
+                    }
+                    if !self.bodies[i].sleep {
+                        let k = self.body_contacts(i, j);
+                        self.bodies[i].hits += k;
+                    }
+                    if !self.bodies[j].sleep {
+                        let k = self.body_contacts(j, i);
+                        self.bodies[j].hits += k;
+                    }
+                }
+            }
+        }
+        let held = self.held.as_ref().map(|h| h.body);
+        let mut gone = Vec::new();
+        for b in &mut self.bodies {
+            if b.sleep {
+                continue;
+            }
+            if b.hits > 0 {
+                let slow = b.v.len_sq() < 0.25;
+                b.wv *= if slow { 0.88 } else { 0.97 };
+                b.v *= if slow { 0.95 } else { 0.995 };
+            }
+            if b.pos.y < -3.0 {
+                gone.push(b.id);
+                continue;
+            }
+            let calm = b.v.len_sq() < 0.04 && b.wv.len_sq() < 0.12;
+            if b.hits > 0 && calm && Some(b.id) != held {
+                b.rest += 1;
+            } else {
+                b.rest = (b.rest - 2).max(0);
+            }
+            if b.rest > 24 {
+                b.sleep = true;
+                b.v = V3::ZERO;
+                b.wv = V3::ZERO;
+            }
+        }
+        for id in gone {
+            self.remove_body(id);
+        }
+    }
+
+    /// Is a world point inside the world grid or any loose body?
+    pub fn solid_any(&self, p: V3) -> bool {
+        let (x, y, z) = p.cell();
+        if self.world.solid(x, y, z) {
+            return true;
+        }
+        self.bodies.iter().any(|b| b.pos.dist_sq(p) < b.rad * b.rad && b.contains(p))
+    }
+
+    /// Unsupported world component -> loose body (thrown outward by a recent blast).
+    pub fn detach_component(&mut self, c: Vec<u32>) {
+        let mut cells = Vec::with_capacity(c.len());
+        for &i in &c {
+            let i = i as usize;
+            let (x, y, z) = xyz(i);
+            let w = &self.world;
+            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i] });
+            self.sheet_loss(i);
+            self.world.mat[i] = 0;
+            self.world.crack[i] = 0;
+            self.world.burn[i] = 0;
+            self.heat.remove(&i);
+            self.world.mark_dirty(x, y, z);
+        }
+        let (mut v, mut w) = (None, None);
+        if let Some((bp, bt, br)) = self.last_boom {
+            if self.now - bt < 0.5 {
+                let n = cells.len() as f32;
+                let (sx, sy, sz) = cells.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.i as f32, a.1 + r.j as f32, a.2 + r.k as f32));
+                let p = v3((sx / n + 0.5) * VS, (sy / n + 0.5) * VS, (sz / n + 0.5) * VS) - bp;
+                let d = p.len();
+                if d < br * 2.5 {
+                    v = Some(p.norm() * (5.5 * (1.0 - d / (br * 2.5)) / (n / 8.0).powf(0.18)));
+                    let r = &mut self.fx.rng;
+                    w = Some(v3(r.r(3.0), r.r(3.0), r.r(3.0)));
+                }
+            }
+        }
+        let m0 = cells[0].m;
+        if let Some(id) = self.create_body(&cells, WORLD_FRAME, v, w) {
+            let (pos, rad, m) = {
+                let b = self.body(id).unwrap();
+                (b.pos, b.rad, b.m)
+            };
+            self.wake_near(pos, rad + 0.2);
+            if m > 300.0 {
+                self.fx.crumble((m / 4000.0).min(1.0));
+                self.fx.dust(pos, mat_rgb(m0), ((m / 240.0) as usize).min(30), rad, 0.3);
+            }
+        }
+    }
+}

@@ -1,0 +1,162 @@
+//! A tiny persistent worker pool (std only). Spawning threads per parallel loop costs more than the loop itself for
+//! the fluid solver, so workers stay alive, spin briefly between jobs and then sleep.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type Job = *const (dyn Fn(usize) + Sync);
+
+struct Shared {
+    /// (generation << 32) | next chunk to claim
+    ctr: AtomicU64,
+    total: AtomicUsize,
+    done: AtomicUsize,
+    job: UnsafeCell<Option<Job>>,
+    m: Mutex<()>,
+    cv: Condvar,
+}
+// SAFETY: `job` is written only by the caller of `run` while no worker can read it (between generations), and read
+// only by a worker holding a claimed chunk of the live generation.
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+pub struct Pool {
+    sh: &'static Shared,
+    workers: usize,
+    busy: Mutex<()>,
+}
+
+fn worker(sh: &'static Shared) {
+    let mut seen = sh.ctr.load(Ordering::Acquire) >> 32;
+    loop {
+        // wait for a new generation: spin a little, then sleep
+        // three phases: hot spin (~50 µs), then yield-spin up to 8 ms so the next parallel loop (same or next frame)
+        // finds the workers awake (an OS wake-up from the condvar costs 0.1-1+ ms on Windows), then sleep
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        let mut yielding = false;
+        let g = loop {
+            let g = sh.ctr.load(Ordering::Acquire) >> 32;
+            if g != seen {
+                break g;
+            }
+            spins += 1;
+            if yielding || spins % 64 == 0 {
+                let el = t0.elapsed();
+                if el > Duration::from_millis(8) {
+                    let guard = sh.m.lock().unwrap();
+                    let g = sh.ctr.load(Ordering::Acquire) >> 32;
+                    if g != seen {
+                        break g;
+                    }
+                    drop(sh.cv.wait_timeout(guard, Duration::from_millis(50)).unwrap());
+                    continue;
+                }
+                if el > Duration::from_micros(50) {
+                    yielding = true;
+                    std::thread::yield_now();
+                    continue;
+                }
+            }
+            std::hint::spin_loop();
+        };
+        seen = g;
+        claim(sh, g);
+    }
+}
+
+/// Run chunks of generation `g` until none are left.
+fn claim(sh: &Shared, g: u64) {
+    loop {
+        let c = sh.ctr.load(Ordering::Acquire);
+        if c >> 32 != g {
+            return;
+        }
+        let k = (c & 0xffff_ffff) as usize;
+        if k >= sh.total.load(Ordering::Acquire) {
+            return;
+        }
+        if sh.ctr.compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
+        }
+        // SAFETY: a claimed chunk of the live generation keeps the job alive until `done` counts it
+        let f = unsafe { (*sh.job.get()).unwrap() };
+        unsafe { (*f)(k) };
+        sh.done.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Pool {
+    pub fn get() -> &'static Pool {
+        static P: OnceLock<Pool> = OnceLock::new();
+        P.get_or_init(|| {
+            let workers = std::thread::available_parallelism().map_or(4, |t| t.get()).saturating_sub(2).clamp(0, 7);
+            let sh: &'static Shared = Box::leak(Box::new(Shared {
+                ctr: AtomicU64::new(0),
+                total: AtomicUsize::new(0),
+                done: AtomicUsize::new(0),
+                job: UnsafeCell::new(None),
+                m: Mutex::new(()),
+                cv: Condvar::new(),
+            }));
+            for _ in 0..workers {
+                std::thread::Builder::new().name("smokesteel-pool".into()).spawn(move || worker(sh)).expect("spawn pool worker");
+            }
+            Pool { sh, workers, busy: Mutex::new(()) }
+        })
+    }
+
+    /// Call `f(chunk)` for every chunk in `0..chunks` on all workers plus the calling thread; returns when all are done.
+    pub fn run(&self, chunks: usize, f: &(dyn Fn(usize) + Sync)) {
+        if chunks == 0 {
+            return;
+        }
+        let busy = self.busy.try_lock();
+        if self.workers == 0 || chunks == 1 || busy.is_err() {
+            (0..chunks).for_each(f);
+            return;
+        }
+        let sh = self.sh;
+        // SAFETY: the previous generation is finished (done == total), so no worker reads `job` now; the lifetime is
+        // erased but the pointer is only used until this call returns.
+        unsafe {
+            let p: Job = std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f as *const _);
+            *sh.job.get() = Some(p);
+        }
+        sh.total.store(chunks, Ordering::Release);
+        sh.done.store(0, Ordering::Release);
+        let g = (sh.ctr.load(Ordering::Acquire) >> 32) + 1;
+        sh.ctr.store(g << 32, Ordering::Release);
+        {
+            let _l = sh.m.lock().unwrap();
+            sh.cv.notify_all();
+        }
+        claim(sh, g);
+        while sh.done.load(Ordering::Acquire) < chunks {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Run `f(i, &mut out[i])` over every item on the pool (serial for small counts).
+pub fn par_for<T: Send>(out: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    let n = out.len();
+    if n < 512 {
+        for (i, o) in out.iter_mut().enumerate() {
+            f(i, o);
+        }
+        return;
+    }
+    let per = 128;
+    let chunks = n.div_ceil(per);
+    let base = out.as_mut_ptr() as usize;
+    Pool::get().run(chunks, &|c| {
+        let p = base as *mut T;
+        for i in c * per..((c + 1) * per).min(n) {
+            // SAFETY: chunks are disjoint ranges of `out`, which outlives the run
+            f(i, unsafe { &mut *p.add(i) });
+        }
+    });
+}

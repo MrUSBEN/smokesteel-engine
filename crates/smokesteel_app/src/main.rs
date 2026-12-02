@@ -1,0 +1,453 @@
+//! Smokesteel desktop app: the Vault Toy prototype as a native game (winit + wgpu + egui + cpal).
+//! `smokesteel --shot out.png [--size WxH] [--script "..."]` renders headless instead (no window; see headless.rs).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod debug;
+mod headless;
+mod hud;
+mod mesh;
+mod render;
+mod smoke_vol;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use smokesteel_core::{Game, Key};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+fn map_key(c: KeyCode) -> Option<Key> {
+    Some(match c {
+        KeyCode::KeyW => Key::W,
+        KeyCode::KeyA => Key::A,
+        KeyCode::KeyS => Key::S,
+        KeyCode::KeyD => Key::D,
+        KeyCode::Space => Key::Space,
+        KeyCode::KeyC => Key::C,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => Key::Shift,
+        KeyCode::KeyV => Key::V,
+        KeyCode::KeyE => Key::E,
+        KeyCode::KeyF => Key::F,
+        KeyCode::KeyR => Key::R,
+        KeyCode::KeyB => Key::B,
+        KeyCode::Escape => Key::Esc,
+        KeyCode::ArrowLeft => Key::Left,
+        KeyCode::ArrowRight => Key::Right,
+        KeyCode::ArrowUp => Key::Up,
+        KeyCode::ArrowDown => Key::Down,
+        KeyCode::Digit1 => Key::Digit(1),
+        KeyCode::Digit2 => Key::Digit(2),
+        KeyCode::Digit3 => Key::Digit(3),
+        KeyCode::Digit4 => Key::Digit(4),
+        KeyCode::Digit5 => Key::Digit(5),
+        KeyCode::Digit6 => Key::Digit(6),
+        KeyCode::Digit7 => Key::Digit(7),
+        KeyCode::Digit8 => Key::Digit(8),
+        _ => return None,
+    })
+}
+
+struct State {
+    renderer: render::Renderer,
+    window: Arc<Window>,
+    game: Game,
+    hud: hud::Hud,
+    egui_state: egui_winit::State,
+    egui: hud::EguiPainter,
+    audio: audio::Audio,
+    grabbed: bool,
+    /// Never touch the cursor (self-test runs in a hidden window).
+    no_grab: bool,
+    last: Instant,
+    debug: debug::Debug,
+    fps_cap: Option<f32>,
+    timescale: f32,
+    quit: bool,
+    fps_t: f32,
+    fps_n: u32,
+}
+
+impl State {
+    fn set_grab(&mut self, on: bool) {
+        if self.no_grab {
+            return;
+        }
+        let w = &self.window;
+        if on {
+            let ok = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined)).is_ok();
+            w.set_cursor_visible(!ok);
+            self.grabbed = ok;
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+            self.grabbed = false;
+        }
+    }
+
+    /// Keep mouse capture in step with the game's menus.
+    fn sync_grab(&mut self) {
+        let want = self.game.playing && !self.debug.console;
+        if want != self.grabbed {
+            self.set_grab(want);
+        }
+    }
+
+    fn frame(&mut self) {
+        if self.window.is_minimized() == Some(true) {
+            // nothing to present: don't spin the sim at full rate behind the taskbar
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        if let Some(cap) = self.fps_cap {
+            let target = std::time::Duration::from_secs_f32(1.0 / cap.max(5.0));
+            while self.last.elapsed() < target {
+                let left = target - self.last.elapsed();
+                if left > std::time::Duration::from_millis(2) {
+                    std::thread::sleep(left - std::time::Duration::from_millis(1));
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        let now = Instant::now();
+        let real = (now - self.last).as_secs_f32();
+        let raw = real.min(0.05);
+        self.last = now;
+        self.game.step(raw * self.timescale);
+        self.audio.feed(&mut self.game.fx.sounds, self.game.hiss);
+        self.renderer.sync(&mut self.game);
+        let size = (self.renderer.width, self.renderer.height);
+        let vp = self.renderer.view_proj(&self.game);
+        let input = self.egui_state.take_egui_input(&self.window);
+        let counts = debug::Counts {
+            water: self.game.water.n,
+            smoke: self.game.smoke.live(),
+            plumes: self.game.smoke.plumes.iter().filter(|p| p.alive).count(),
+            bodies: self.game.bodies.len(),
+            tris: self.renderer.triangle_count(),
+            size,
+            vsync: self.renderer.vsync,
+            fps_cap: self.fps_cap,
+            timescale: self.timescale,
+            gpu: self.renderer.adapter_name.clone(),
+        };
+        let dbg = &mut self.debug;
+        let mut cmd = None;
+        let (out, actions) = self.hud.run(input, &mut self.game, vp, size, true, &mut |ctx| cmd = dbg.ui(ctx, &counts));
+        if let Some(line) = cmd {
+            self.exec(&line, &counts);
+        }
+        for a in actions {
+            match a {
+                hud::Action::Start { sandbox } => self.game.start(sandbox),
+                hud::Action::CloseShop => self.game.close_shop(),
+            }
+        }
+        self.sync_grab();
+        self.egui_state.handle_platform_output(&self.window, out.platform_output.clone());
+        let ctx = self.hud.ctx.clone();
+        let egui = &mut self.egui;
+        self.renderer.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, size));
+        self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work: now.elapsed().as_secs_f32() * 1000.0 });
+        self.fps_t += raw;
+        self.fps_n += 1;
+        if self.fps_t >= 1.0 {
+            self.window.set_title(&format!("Smokesteel — Vault Toy — {:.0} fps", self.fps_n as f32 / self.fps_t));
+            self.fps_t = 0.0;
+            self.fps_n = 0;
+        }
+    }
+}
+
+impl State {
+    /// Run a console command.
+    fn exec(&mut self, line: &str, counts: &debug::Counts) {
+        let a: Vec<&str> = line.split_whitespace().collect();
+        let num = |i: usize| a.get(i).and_then(|s| s.parse::<f32>().ok());
+        let on = |i: usize| a.get(i).map(|s| matches!(*s, "on" | "1" | "true"));
+        let g = &mut self.game;
+        let aim = {
+            let h = g.raycast(g.cam_pos, g.cam_dir, 40.0, None);
+            h.map(|h| g.cam_pos + g.cam_dir * h.t + h.n * 0.05)
+        };
+        let d = &mut self.debug;
+        match a[0] {
+            "help" => debug::HELP.iter().for_each(|l| d.print(*l)),
+            "clear" if a.len() == 1 => d.clear(),
+            "clear" => match a[1] {
+                "water" => g.water.n = 0,
+                "smoke" => g.smoke.clear(),
+                _ => d.error("clear water|smoke"),
+            },
+            "perf" => match a.get(1).copied() {
+                Some("dump") => d.report(counts).into_iter().for_each(|l| d.print(l)),
+                Some(_) => d.perf = on(1).unwrap_or(false),
+                None => d.perf = !d.perf,
+            },
+            "vsync" => {
+                let v = on(1).unwrap_or(!self.renderer.vsync);
+                self.renderer.set_vsync(v);
+                d.print(format!("vsync {}", if v { "on" } else { "off" }));
+            }
+            "fpscap" => {
+                self.fps_cap = num(1);
+                d.print(self.fps_cap.map_or("no frame cap".into(), |c| format!("capped at {c} fps")));
+            }
+            "timescale" => self.timescale = num(1).unwrap_or(1.0).clamp(0.05, 4.0),
+            "shadows" => self.renderer.shadows = on(1).unwrap_or(!self.renderer.shadows),
+            "smokeres" => {
+                self.renderer.smoke_half = match a.get(1).copied() {
+                    Some("half") => true,
+                    Some("full") => false,
+                    _ => !self.renderer.smoke_half,
+                };
+                d.print(format!("smoke raymarch: {} res", if self.renderer.smoke_half { "half" } else { "full" }));
+            }
+            "sandbox" => g.start(true),
+            "money" => g.money = num(1).unwrap_or(0.0) as i64,
+            "tool" => g.select((num(1).unwrap_or(1.0) as usize).clamp(1, 8) - 1),
+            "boom" => match aim {
+                Some(p) => g.explode(p, smokesteel_core::tools::BOMB, None),
+                None => d.error("look at something"),
+            },
+            "fire" => match aim {
+                Some(p) => g.debug_fires.push((p, num(1).unwrap_or(15.0))),
+                None => d.error("look at something"),
+            },
+            "water" => match aim {
+                Some(p) => {
+                    let n = num(1).unwrap_or(500.0) as usize;
+                    for k in 0..n {
+                        let q = smokesteel_core::math::v3(((k % 10) as f32 - 4.5) * 0.05, 0.3 + (k / 100) as f32 * 0.05, (((k / 10) % 10) as f32 - 4.5) * 0.05);
+                        g.water.add(p + q, smokesteel_core::math::V3::ZERO);
+                    }
+                }
+                None => d.error("look at something"),
+            },
+            "pos" => d.print(format!("player {:.2} {:.2} {:.2}", g.pl.p.x, g.pl.p.y, g.pl.p.z)),
+            "tp" => match (num(1), num(2), num(3)) {
+                (Some(x), Some(y), Some(z)) => {
+                    g.pl.p = smokesteel_core::math::v3(x, y, z);
+                    g.pl.v = smokesteel_core::math::V3::ZERO;
+                }
+                _ => d.error("tp X Y Z"),
+            },
+            "quit" | "exit" => self.quit = true,
+            other => d.error(format!("unknown command: {other} (try help)")),
+        }
+    }
+}
+
+#[derive(Default)]
+struct App {
+    state: Option<State>,
+    /// `--selftest`: run this many frames in a hidden, never-focused window, print timing and exit.
+    selftest: Option<u32>,
+    selftest_t0: Option<Instant>,
+}
+
+impl App {
+    fn tick(&mut self, el: &ActiveEventLoop) {
+        let Some(st) = self.state.as_mut() else { return };
+        st.frame();
+        if st.quit {
+            el.exit();
+        }
+        if let Some(n) = self.selftest.as_mut() {
+            let t0 = *self.selftest_t0.get_or_insert_with(Instant::now);
+            if st.game.now > 0.5 && !st.game.started {
+                st.game.start(true);
+            }
+            *n -= 1;
+            if *n == 0 {
+                let s = t0.elapsed().as_secs_f32();
+                let msg = format!("selftest ok: GPU {}, surface {:?}, 300 frames in {:.2}s", st.renderer.adapter_name, st.renderer.format, s);
+                println!("{msg}");
+                let _ = std::fs::write("selftest.log", msg + "
+");
+                el.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            el.create_window(
+                Window::default_attributes()
+                    .with_title("Smokesteel — Vault Toy")
+                    .with_inner_size(LogicalSize::new(1280.0, 720.0))
+                    .with_visible(self.selftest.is_none())
+                    .with_active(self.selftest.is_none()),
+            )
+                .expect("create window"),
+        );
+        let mut game = Game::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1));
+        let mut renderer = render::Renderer::new_window(window.clone());
+        renderer.load_world(&mut game);
+        println!("smokesteel: GPU {} | {} triangles", renderer.adapter_name, renderer.triangle_count());
+        let hud = hud::Hud::new();
+        let egui_state = egui_winit::State::new(hud.ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
+        let egui = hud::EguiPainter::new(&renderer.device, renderer.format);
+        self.state = Some(State {
+            renderer,
+            window,
+            game,
+            hud,
+            egui_state,
+            egui,
+            audio: audio::Audio::new(),
+            grabbed: false,
+            no_grab: self.selftest.is_some(),
+            last: Instant::now(),
+            debug: debug::Debug::new(),
+            fps_cap: None,
+            timescale: 1.0,
+            quit: false,
+            fps_t: 0.0,
+            fps_n: 0,
+        });
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(st) = self.state.as_mut() else { return };
+        // menus get mouse/keyboard only while the mouse is free
+        if !st.grabbed {
+            let _ = st.egui_state.on_window_event(&st.window, &event);
+        }
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(s) => st.renderer.resize(s.width, s.height),
+            WindowEvent::Focused(false) => {
+                st.game.focus_lost();
+                st.game.pause();
+                st.set_grab(false);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let b = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 2,
+                    _ => return,
+                };
+                if st.debug.console {
+                    return;
+                }
+                if st.game.playing && !st.grabbed && state == ElementState::Pressed {
+                    st.set_grab(true);
+                    return;
+                }
+                if st.grabbed {
+                    match state {
+                        ElementState::Pressed => st.game.mouse_down(b),
+                        ElementState::Released => st.game.mouse_up(b),
+                    }
+                } else if state == ElementState::Released {
+                    st.game.mouse_up(b);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if st.grabbed {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                    };
+                    if y != 0.0 {
+                        st.game.wheel(if y < 0.0 { 1 } else { -1 });
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed && !event.repeat {
+                    match code {
+                        KeyCode::F3 => {
+                            st.debug.perf = !st.debug.perf;
+                            return;
+                        }
+                        KeyCode::Backquote | KeyCode::F1 => {
+                            st.debug.toggle_console();
+                            st.game.keys.clear();
+                            st.game.mouse_up(0);
+                            st.game.mouse_up(2);
+                            if st.debug.console {
+                                st.set_grab(false);
+                            }
+                            st.sync_grab();
+                            return;
+                        }
+                        KeyCode::Escape if st.debug.console => {
+                            st.debug.toggle_console();
+                            st.sync_grab();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if st.debug.console {
+                    return;
+                }
+                let Some(k) = map_key(code) else { return };
+                match event.state {
+                    ElementState::Pressed => {
+                        if event.repeat {
+                            return;
+                        }
+                        if k == Key::Esc {
+                            if st.game.shop_open {
+                                st.game.close_shop();
+                            } else if st.game.playing {
+                                st.game.pause();
+                            }
+                        } else {
+                            st.game.key_down(k);
+                        }
+                        st.sync_grab();
+                    }
+                    ElementState::Released => st.game.key_up(k),
+                }
+            }
+            // frames are driven from about_to_wait: on Windows WM_PAINT (RedrawRequested) has the lowest message
+            // priority and high-rate mouse input starves it, which showed up as long gaps between frames
+            WindowEvent::RedrawRequested => {}
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        let Some(st) = self.state.as_mut() else { return };
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if st.grabbed {
+                st.game.mouse_move(dx as f32, dy as f32);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // render once per drained batch of OS events (also covers the hidden selftest window)
+        self.tick(el);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--shot") {
+        headless::main(&args);
+        return;
+    }
+    let el = EventLoop::new().expect("event loop");
+    el.set_control_flow(ControlFlow::Poll);
+    let mut app = App::default();
+    if args.iter().any(|a| a == "--selftest") {
+        app.selftest = Some(300);
+    }
+    el.run_app(&mut app).expect("run app");
+}

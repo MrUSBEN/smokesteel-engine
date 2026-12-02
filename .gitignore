@@ -1,0 +1,23 @@
+# Default-deny: only the folders listed below are tracked.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/Cargo.toml
+!/Cargo.lock
+!/crates/
+!/docs/
+!/prototype/
+!/tools/
+!/assets/
+
+# Always private
+/HANDOFF.md
+/LOG-archive.md
+/personal/
+
+# Generated
+/target/
+**/target/
+.env
+*.log

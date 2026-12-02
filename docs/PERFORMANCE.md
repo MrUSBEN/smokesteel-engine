@@ -1,0 +1,83 @@
+# Smokesteel performance
+
+Performance is a feature: the test room is tiny next to the levels it has to grow into. This file holds how to measure, the
+current budget, what was fixed and why, what other voxel engines do, and the ordered plan. Tags: grep `## [tag]`.
+
+## [measure] How to measure
+- **F3** in game: fps, frame min/max, 1% low, spike count (frames over max(2× median, median + 8 ms)), a 300-frame graph with 60/30 fps lines,
+  CPU time per system this frame, GPU time per pass (timestamp queries, a few frames late), the worst frame of the last 5 s broken
+  down by system, and "outside frame" = wall time the game loop did not spend in its own work (OS, input, driver, presentation).
+- **Console** (`` ` `` or F1): `perf dump` prints the report; `vsync`, `fpscap N`, `timescale X`, `shadows off`, `smokeres half|full`,
+  `fire`, `boom`, `water N` make repeatable load. `help` lists everything.
+- **Headless**: `smokesteel --shot out.png --size 2560x1369 --script "sandbox; ...; bench 300; dump; perf on; shot"`.
+  `bench N` reports CPU avg/worst and GPU per pass; `dump` writes the same report as the console; `perf on` / `console on` draw them
+  into the screenshot. Use a fixed scene script so numbers compare between builds (see [budget]).
+
+## [budget] Current budget (RTX 4070, 2560×1369, vsync off)
+Scene: `sandbox; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30; burn 4.4 0.2 2.6 30; wait 2` + a water drum
+(~2 600 water particles, ~600 smoke puffs).
+
+| Part | ms | Note |
+|---|---|---|
+| sim (all systems) | ~1.0 | tools, bodies, heat, stability, fx |
+| water (PBF) | ~1.6 | worker pool; scales with particles |
+| smoke volume (CPU splat + sun march + upload) | ~1.2 | scales with puffs × puff volume |
+| render record | ~1.6 | ~1 600 draws; instance + sprite upload |
+| HUD | ~0.1 | was 2.6 ms while moving past labels |
+| GPU total | ~2.1 | shadow .17, opaque .47, water+zres .6, main+smoke .9 |
+| **frame** | **~5.9 (170 fps)** | 1% low limited by first-frame font atlas only |
+
+Target: 144 fps (6.9 ms) on this machine, 60 fps on a mid GPU at 1080p — keep each new system's steady cost visible in F3.
+
+## [fixed] Fixed in the perf round (2026-12-02)
+| Problem (from the user's F3 screenshot) | Cause | Fix | Result |
+|---|---|---|---|
+| Spikes to 30–40 ms while turning fast, 27.7 ms "outside frame" | Frames were driven by `RedrawRequested` = Windows WM_PAINT, the lowest-priority message; high-rate raw mouse input starved it | Render from `about_to_wait` after each drained batch of OS events; sleep when minimised | gaps gone in hidden-window test; check with F3 in play |
+| Water step spikes (4.9 ms) | Pool workers fell asleep after 300 µs; a condvar wake costs 0.1–1+ ms on Windows, and the last-woken worker holds the frame | Workers spin 50 µs, then `yield_now` up to 8 ms (covers a whole frame), then sleep | steady ~1.6 ms |
+| HUD 2.6 ms when moving near exhibit labels | Label text scaled continuously → egui re-laid out text and rasterised new glyph sizes into the atlas every frame; a shrink loop measured the subtitle several times; titles drawn twice for "bold" | Font sizes snap to a 7% ladder, fog tint quantised (colour is part of egui's layout cache key), one cached measurement, single draw | ~0.1 ms |
+| Dense smoke costs GPU | Full-res raymarch, ≤110 steps × 3 noise octaves per pixel | Half-res march (one ray per 2×2, farthest depth) into RGBA16F + depth, depth-aware bilinear upsample | smoke pass 1.89 → 0.64 ms at 1440p, no visible halos |
+| Every chunk drawn every frame | No culling | Camera frustum culling for chunk draws, sun-box culling for shadow draws | scales with level size; F3 shows "chunks culled" |
+| Per-frame allocation in smoke splat | `Vec` built each frame | Kept as a field | — |
+
+## [teardown] What Teardown does (Dennis Gustafsson / Tuxedo Labs)
+From two reverse-engineered frame breakdowns ([acko.net](https://acko.net/blog/teardown-frame-teardown/),
+[juandiegomontoya](https://juandiegomontoya.github.io/teardown_breakdown.html)) and interviews
+([80.lv](https://80.lv/articles/teardown-developer-breaks-down-multiplayer-and-voxel-destruction-tech),
+[SE Daily](https://softwareengineeringdaily.com/2025/01/02/teardown-and-voxel-based-rendering-with-dennis-gustafsson/)):
+- **No triangles for voxels.** Each object is a 3D texture, 1 byte per voxel (palette index). The renderer rasterises the object's
+  bounding box and ray-marches the volume in the fragment shader (DDA), writing depth itself. Destruction = texture edits, no remesh.
+- **Mips of occupancy** (½ and ¼ size) let rays skip 2³/4³ empty blocks.
+- **One coarse world volume** (1 bit per 2×2×2 voxels + mips) for shadows, AO and reflections; updated with small sparse uploads.
+- **Few rays, then reuse:** AO 2 rays/pixel, sun 1 ray/pixel with blue noise; volumetrics at quarter resolution; separate buffers
+  per effect, each denoised (depth/normal-aware spatial blur) and **temporally accumulated** (reprojection + neighbourhood clamp, 50/50).
+- **TAA everywhere:** jittered projection; transparency by blue-noise dithering resolved by TAA instead of sorted blending.
+- **Cheap where it doesn't show:** smoke = CPU particles drawn as tiny meshes, water = flat quads with up to 64 shader ripples,
+  bloom/DOF at low resolution, front-to-back draw with manual occlusion checks.
+- **Physics:** Gustafsson's newer engine work moves to sub-stepping instead of solver iterations and a parallel solver for big piles.
+
+## [general] General rules we follow
+1. **Measure first, keep it visible** — every system has a timer in F3; no optimisation without a before/after number.
+2. **Frame pacing beats average fps** — 1% lows and spikes are what players feel. Never block the main thread on the OS, files,
+   shader compiles or GPU readbacks (timestamps are read back from a ring, a few frames late).
+3. **No per-frame allocation in hot paths** — reuse `Vec`s, keep scratch buffers in structs.
+4. **Data-oriented** — flat arrays (the voxel grid, particle SoA), index not pointers, work on dirty regions only (remesh touched
+   chunks, regional stability, upload only the occupied smoke box).
+5. **Parallel by default for big loops** — persistent pool, chunked `par_for`; keep the main thread for orchestration.
+6. **Do less work per pixel** — lower resolution for soft effects, temporal reuse, early-outs (smoke skipped when empty).
+7. **Cull before you draw** — frustum now; occlusion and distance LOD later.
+8. **Amortise** — spread non-urgent work over frames (smoke lighting, far chunks, stability), budget per frame.
+
+## [plan] Ordered plan as the game grows
+| # | Work | Why | When |
+|---|---|---|---|
+| 1 | Fixed-rate sim tick (60 Hz) decoupled from render + interpolation | stable physics; lets sim and render overlap | M4 |
+| 2 | Pipeline frames: smoke splat and instance building on the pool while the main thread records | ~2–3 ms off the main thread | M4 |
+| 3 | Merge chunk meshes into a few big buffers + `multi_draw_indexed_indirect` (or region batches) | draw count ~1 600 → tens; record time | M5 |
+| 4 | Sparse world storage: 8³ bricks with occupancy bits, empty/solid bricks not stored | memory and meshing for big levels | M5 |
+| 5 | Coarse occupancy volume (Teardown-style, 1 bit per 2³ + mips) on the GPU | cheap AO, soft shadows, smoke/water collision, far raymarch | M5 |
+| 6 | Distance LOD: far chunks meshed at 2×/4× voxel size, or ray-marched bricks | levels larger than the fog range | M6 |
+| 7 | Temporal reuse for smoke (quarter res + reprojection) and the sun transmittance every other frame | heavier smoke at the same cost | when smoke grows |
+| 8 | Water on the GPU (compute PBF, counting-sort grid) beyond ~10 k particles | CPU PBF scales ~linearly per core | when needed |
+| 9 | Shadow caching: re-render the static shadow map only when the world changes; cascades for big levels | shadow pass scales with level | M5 |
+| 10 | Background meshing threads and async GPU uploads (staging belt) | no hitch when a blast remeshes 100+ chunks | M5 |
+| 11 | Profiler integration (Tracy or puffin) behind a feature flag | per-thread timelines beyond F3 | M4 |

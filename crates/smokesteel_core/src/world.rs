@@ -1,0 +1,259 @@
+//! The voxel world: a dense grid of 5 cm cells with per-voxel material, shade, crack, burn and sheet owner.
+//! Dense grids are fine for the 16 m test room (8.2 M cells, ~41 MB). Larger levels move to sparse chunks
+//! (see docs/ENGINE-SPEC.md, `[voxel]`).
+
+use crate::material::{self, id, class};
+
+/// Voxel edge in metres.
+pub const VS: f32 = 0.05;
+pub const NX: i32 = 320;
+pub const NY: i32 = 80;
+pub const NZ: i32 = 320;
+pub const N: usize = (NX * NY * NZ) as usize;
+/// Floor thickness in cells (bedrock), top of floor at y = 0.2 m.
+pub const FLOOR: i32 = 4;
+/// Height of the bedrock perimeter wall in cells.
+pub const WALL_H: i32 = 60;
+/// Render chunk edge in cells; edits mark chunks dirty so the app remeshes only those.
+pub const CS: i32 = 16;
+pub const CX: i32 = NX / CS;
+pub const CY: i32 = NY / CS;
+pub const CZ: i32 = NZ / CS;
+pub const CHUNKS: usize = (CX * CY * CZ) as usize;
+#[inline]
+pub fn chunk_index(cx: i32, cy: i32, cz: i32) -> usize {
+    (cx + CX * (cz + CZ * cy)) as usize
+}
+
+#[inline]
+pub fn idx(x: i32, y: i32, z: i32) -> usize {
+    (x + NX * (z + NZ * y)) as usize
+}
+#[inline]
+pub fn in_bounds(x: i32, y: i32, z: i32) -> bool {
+    x >= 0 && y >= 0 && z >= 0 && x < NX && y < NY && z < NZ
+}
+#[inline]
+pub fn xyz(i: usize) -> (i32, i32, i32) {
+    let i = i as i32;
+    let y = i / (NX * NZ);
+    let r = i - y * NX * NZ;
+    let z = r / NX;
+    (r - z * NX, y, z)
+}
+
+/// Deterministic per-cell hash in 0..1 (bit-identical to the prototype's `hash`).
+pub fn hash(x: i32, y: i32, z: i32) -> f32 {
+    let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(z.wrapping_mul(1440662683));
+    h = (h ^ ((h as u32) >> 13) as i32).wrapping_mul(1274126177);
+    let u = h as u32;
+    (u ^ (u >> 16)) as f32 / 4294967296.0
+}
+
+/// Per-voxel colour variation: brick courses and mortar, wood planks, vault panel lines, metal mottling.
+pub fn shade_for(m: u8, x: i32, y: i32, z: i32) -> u8 {
+    let r = hash(x, y, z);
+    let v = if m == id::BRICK {
+        let c = y.div_euclid(3);
+        let u = x + z + (c & 1) * 3;
+        if y.rem_euclid(3) == 2 || u.rem_euclid(6) == 5 {
+            10.0 + r * 20.0
+        } else {
+            70.0 + hash(u.div_euclid(6), c, 5) * 120.0 + r * 35.0
+        }
+    } else if m == id::WOOD {
+        60.0 + hash(y.div_euclid(3), (x + z).div_euclid(18), 3) * 130.0 + r * 35.0
+    } else if m == id::VAULT_STEEL {
+        if x % 20 == 0 || y % 20 == 0 || z % 20 == 0 { 60.0 } else { 150.0 + r * 45.0 }
+    } else if m == id::GLASS {
+        200.0
+    } else if material::material(m).class & class::LOOT != 0 {
+        110.0 + r * 130.0
+    } else if material::material(m).class & class::METAL != 0 {
+        120.0 + hash(x >> 2, y >> 2, z >> 2) * 60.0 + r * 45.0
+    } else {
+        80.0 + r * 110.0
+    };
+    v as u8
+}
+
+pub struct World {
+    pub mat: Vec<u8>,
+    pub shade: Vec<u8>,
+    /// Crack level 0..3 (visual damage, see docs `[wear]`).
+    pub crack: Vec<u8>,
+    /// Burn/soot level 0..15.
+    pub burn: Vec<u8>,
+    /// Owning sheet id (0 = none), see `sheet`.
+    pub owner: Vec<u8>,
+    /// Chunks whose mesh is stale (flag per chunk plus a list without duplicates).
+    dirty_flag: Vec<bool>,
+    dirty: Vec<usize>,
+    /// Box (x0, x1, z0, z1) of cells edited since the last stability run.
+    pub stab_box: Option<[i32; 4]>,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl World {
+    pub fn new() -> Self {
+        World {
+            mat: vec![0; N],
+            shade: vec![0; N],
+            crack: vec![0; N],
+            burn: vec![0; N],
+            owner: vec![0; N],
+            dirty_flag: vec![false; CHUNKS],
+            dirty: Vec::new(),
+            stab_box: None,
+        }
+    }
+    /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
+    pub fn mark_dirty(&mut self, x: i32, y: i32, z: i32) {
+        let axis = |v: i32, n: i32| -> [i32; 2] {
+            let a = v.div_euclid(CS);
+            if v % CS == 0 && v > 0 {
+                [a, a - 1]
+            } else if v % CS == CS - 1 && v < n - 1 {
+                [a, a + 1]
+            } else {
+                [a, a]
+            }
+        };
+        let (xs, ys, zs) = (axis(x, NX), axis(y, NY), axis(z, NZ));
+        for &a in &xs {
+            for &b in &ys {
+                for &c in &zs {
+                    if a < 0 || b < 0 || c < 0 || a >= CX || b >= CY || c >= CZ {
+                        continue;
+                    }
+                    let ci = chunk_index(a, b, c);
+                    if !self.dirty_flag[ci] {
+                        self.dirty_flag[ci] = true;
+                        self.dirty.push(ci);
+                    }
+                }
+            }
+        }
+    }
+    /// Grow the box that the next stability run must cover.
+    pub fn mark_stab(&mut self, x: i32, z: i32) {
+        match &mut self.stab_box {
+            None => self.stab_box = Some([x, x, z, z]),
+            Some(b) => {
+                b[0] = b[0].min(x);
+                b[1] = b[1].max(x);
+                b[2] = b[2].min(z);
+                b[3] = b[3].max(z);
+            }
+        }
+    }
+    /// Take the list of chunks to remesh.
+    pub fn take_dirty(&mut self) -> Vec<usize> {
+        for &c in &self.dirty {
+            self.dirty_flag[c] = false;
+        }
+        std::mem::take(&mut self.dirty)
+    }
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+    /// Remove a voxel completely (material, crack, burn, owner) and mark it for remesh and stability.
+    #[inline]
+    pub fn clear_cell(&mut self, i: usize) {
+        self.mat[i] = 0;
+        self.crack[i] = 0;
+        self.burn[i] = 0;
+        self.owner[i] = 0;
+        let (x, y, z) = xyz(i);
+        self.mark_dirty(x, y, z);
+        self.mark_stab(x, z);
+    }
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y < 0 {
+            id::BEDROCK
+        } else if in_bounds(x, y, z) {
+            self.mat[idx(x, y, z)]
+        } else {
+            0
+        }
+    }
+    #[inline]
+    pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get(x, y, z) != 0
+    }
+    /// Place a voxel (material 0 clears it) with its patterned shade.
+    pub fn set(&mut self, x: i32, y: i32, z: i32, m: u8) {
+        let i = idx(x, y, z);
+        self.mat[i] = m;
+        self.shade[i] = if m != 0 { shade_for(m, x, y, z) } else { 0 };
+        self.owner[i] = 0;
+        self.crack[i] = 0;
+        self.burn[i] = 0;
+    }
+    /// Fill an axis-aligned box `[x0,x1) x [y0,y1) x [z0,z1)`. `f` may pick the material per cell (0 = skip).
+    pub fn fill(&mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, m: u8, f: Option<&dyn Fn(i32, i32, i32) -> u8>) {
+        for y in y0..y1 {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let v = match f {
+                        Some(f) => f(x, y, z),
+                        None => m,
+                    };
+                    if v != 0 {
+                        self.set(x, y, z, v);
+                    }
+                }
+            }
+        }
+    }
+    pub fn clear_box(&mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+        for y in y0..y1 {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let i = idx(x, y, z);
+                    self.mat[i] = 0;
+                    self.owner[i] = 0;
+                }
+            }
+        }
+    }
+    /// Hollow building: walls `t` cells thick (no floor), roof `rt` cells thick of material `rm`.
+    /// `f(x,y,z,layer,along_wall)` may override the wall material per cell (0 = leave empty).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shell(&mut self, x0: i32, z0: i32, x1: i32, z1: i32, y0: i32, y1: i32, t: i32, m: u8, rm: u8, rt: i32, f: Option<&dyn Fn(i32, i32, i32, i32, i32) -> u8>) {
+        let g = |x: i32, y: i32, z: i32| -> u8 {
+            let lx = (x - x0).min(x1 - 1 - x);
+            let lz = (z - z0).min(z1 - 1 - z);
+            let l = lx.min(lz);
+            if y >= y1 - rt {
+                return rm;
+            }
+            if l >= t {
+                return 0;
+            }
+            match f {
+                Some(f) => f(x, y, z, l, if lx <= lz { z } else { x }),
+                None => m,
+            }
+        };
+        self.fill(x0, y0, z0, x1, y1, z1, 0, Some(&g));
+    }
+    /// Total loot value inside a footprint (all heights).
+    pub fn loot_value(&self, x0: i32, x1: i32, z0: i32, z1: i32) -> f32 {
+        let mut v = 0.0;
+        for y in 0..NY {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    v += material::material(self.mat[idx(x, y, z)]).value;
+                }
+            }
+        }
+        v
+    }
+}

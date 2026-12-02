@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/smokesteel_core", "crates/smokesteel_app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Debug builds stay quick to compile but the simulation and dependencies run fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.smokesteel_core]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

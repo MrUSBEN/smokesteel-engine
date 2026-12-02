@@ -1,0 +1,801 @@
+//! Destruction: sheet-metal dents/fatigue/tears (`deformSheet`, `rasterSheet`, `sheetLoss`), surface wear and chipping,
+//! carving the world and loose bodies, glass shattering, metal impacts and explosions. Ported 1:1 from the prototype.
+
+use std::collections::HashSet;
+
+use crate::bodies::Body;
+use crate::fx::{mat_rgb, DUSTC};
+use crate::game::Game;
+use crate::material::{class, color_of, id, material};
+use crate::math::{v3, V3};
+use crate::raycast::Hit;
+use crate::tools::{can_break, chip_at, TOOLS};
+use crate::world::{hash, idx, in_bounds, shade_for, xyz, NX, NY, NZ, VS};
+
+/// Options for a metal impact (prototype `o`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalOpts {
+    pub cap: f32,
+    pub r: f32,
+    pub pc: u8,
+    pub bullet: bool,
+    pub no_tear: bool,
+    pub step: f32,
+    pub fat: f32,
+    pub wear: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeformResult {
+    pub scratch: bool,
+    pub tore: bool,
+    pub holes: u32,
+    pub inc: i32,
+    pub at_cap: bool,
+    pub fat: f32,
+    pub chips: u32,
+}
+
+/// Options for carving (prototype `o`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CarveOpts {
+    pub shell: f32,
+    pub chunks: f32,
+    pub expl: bool,
+    pub burn: f32,
+    pub push: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CarveResult {
+    pub n: u32,
+    pub blocked: u8,
+    pub last_m: u8,
+}
+
+const CHP: f32 = 0.18;
+
+fn is_metal(m: u8) -> bool {
+    m != 0 && material(m).class & class::METAL != 0
+}
+
+impl Game {
+    /// Forget a sheet voxel that something else removed so redraws never bring it back.
+    pub fn sheet_loss(&mut self, i: usize) {
+        let sid = self.world.owner[i];
+        if sid == 0 {
+            return;
+        }
+        self.world.owner[i] = 0;
+        let (x, y, z) = xyz(i);
+        let p = [x, y, z];
+        let s = &mut self.sheets.list[sid as usize - 1];
+        let (u, v, k) = (p[s.ua] - s.u0, p[s.va] - s.v0, p[s.ax] - s.b0);
+        if u < 0 || v < 0 || u >= s.u_len || v >= s.v_len {
+            return;
+        }
+        let c = s.col(u, v);
+        let a = s.d[c].round() as i32;
+        if k >= a && k < a + s.t {
+            s.mask[c] |= 1 << (k - a);
+        } else {
+            s.mask[c] |= 128;
+        }
+    }
+
+    /// Redraw a sheet's voxels from its height field over a column range.
+    pub fn raster_sheet(&mut self, sid: u8, u0: i32, u1: i32, v0: i32, v1: i32) {
+        let si = sid as usize - 1;
+        let (u0, v0) = (u0.max(0), v0.max(0));
+        let (u1, v1) = {
+            let s = &self.sheets.list[si];
+            (u1.min(s.u_len - 1), v1.min(s.v_len - 1))
+        };
+        // clear what this sheet drew
+        for v in v0..=v1 {
+            for u in u0..=u1 {
+                let (lo, hi, c) = {
+                    let s = &self.sheets.list[si];
+                    let c = s.col(u, v);
+                    (s.lo[c], s.hi[c], c)
+                };
+                let _ = c;
+                for k in lo as i32..=hi as i32 {
+                    if let Some(i) = self.sheets.list[si].cell(u, v, k) {
+                        if self.world.owner[i] == sid {
+                            self.world.mat[i] = 0;
+                            self.world.owner[i] = 0;
+                            self.world.crack[i] = 0;
+                            self.world.burn[i] = 0;
+                            self.heat.remove(&i);
+                            let (x, y, z) = xyz(i);
+                            self.world.mark_dirty(x, y, z);
+                        }
+                    }
+                }
+            }
+        }
+        let s = &mut self.sheets.list[si];
+        let full = |s: &crate::sheet::Sheet, c: usize| (s.mask[c] & s.core) == s.core;
+        let w = &mut self.world;
+        for v in v0..=v1 {
+            for u in u0..=u1 {
+                let c = s.col(u, v);
+                let m = s.mask[c];
+                if full(s, c) {
+                    s.lo[c] = 1;
+                    s.hi[c] = 0;
+                    continue;
+                }
+                let a = s.d[c].round() as i32;
+                let b = a + s.t - 1;
+                let mut a2 = a;
+                if m & 128 == 0 {
+                    for (du, dv) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let (nu, nv) = (u + du, v + dv);
+                        if nu < 0 || nv < 0 || nu >= s.u_len || nv >= s.v_len {
+                            continue;
+                        }
+                        let nc = s.col(nu, nv);
+                        if full(s, nc) {
+                            continue;
+                        }
+                        let nb = s.d[nc].round() as i32 + s.t - 1;
+                        if a2 > nb + 1 {
+                            a2 = nb + 1;
+                        }
+                    }
+                }
+                for k in a2..=b {
+                    if k >= a && m & (1 << (k - a)) != 0 {
+                        continue;
+                    }
+                    let mut p = [0i32; 3];
+                    p[s.ax] = s.b0 + k;
+                    p[s.ua] = s.u0 + u;
+                    p[s.va] = s.v0 + v;
+                    if !in_bounds(p[0], p[1], p[2]) {
+                        continue;
+                    }
+                    let i = idx(p[0], p[1], p[2]);
+                    if w.mat[i] != 0 && w.owner[i] != s.id {
+                        continue;
+                    }
+                    w.mat[i] = s.mat;
+                    w.shade[i] = shade_for(s.mat, p[0], p[1], p[2]);
+                    w.crack[i] = s.crack[c];
+                    w.owner[i] = s.id;
+                    w.mark_dirty(p[0], p[1], p[2]);
+                }
+                s.lo[c] = a2 as i16;
+                s.hi[c] = b as i16;
+            }
+        }
+        let mut q = [0i32; 3];
+        q[s.ua] = s.u0 + u0;
+        q[s.va] = s.v0 + v0;
+        q[s.ax] = s.b0;
+        w.mark_stab(q[0], q[2]);
+        q[s.ua] = s.u0 + u1;
+        q[s.va] = s.v0 + v1;
+        w.mark_stab(q[0], q[2]);
+    }
+
+    /// Push a sheet at `cell` from side `sg` (see docs `[sheets]`).
+    pub fn deform_sheet(&mut self, sid: u8, cell: usize, sg: f32, o: &MetalOpts) -> DeformResult {
+        let si = sid as usize - 1;
+        let (x, y, z) = xyz(cell);
+        let p = [x, y, z];
+        let (uc, vc, smat) = {
+            let s = &self.sheets.list[si];
+            (p[s.ua] - s.u0, p[s.va] - s.v0, s.mat)
+        };
+        let mt = material(smat);
+        let sp = mt.sheet.unwrap_or(crate::material::SheetProps { k: 1.0, tear: 99.0, pierce: 9 });
+        let dmax = o.cap * sp.k;
+        let rr = o.r;
+        let rc = rr.ceil() as i32;
+        let pc = o.pc;
+        let step = if o.step > 0.0 { o.step } else { 1.0 };
+        if dmax < 0.95 && !(o.bullet && pc >= sp.pierce) {
+            return DeformResult { scratch: true, at_cap: true, ..Default::default() };
+        }
+        let tough = if mt.tough > 0.0 { mt.tough } else { 1.0 };
+        let (mut tore, mut holes, mut inc, mut at_cap, mut any, mut fat, mut fat_changed) = (false, 0u32, 0i32, true, false, 0f32, false);
+        for dv in -rc..=rc {
+            for du in -rc..=rc {
+                let r = (du as f32).hypot(dv as f32);
+                if r > rr {
+                    continue;
+                }
+                let (u, v) = (uc + du, vc + dv);
+                let s = &mut self.sheets.list[si];
+                if u < 0 || v < 0 || u >= s.u_len || v >= s.v_len {
+                    continue;
+                }
+                let c = s.col(u, v);
+                if s.mask[c] & s.core == s.core {
+                    continue;
+                }
+                any = true;
+                let want = dmax * (1.0 - (r / rr).powi(2)).powi(2);
+                let pierce = o.bullet && pc >= sp.pierce && r < 0.8;
+                let rip = !o.no_tear && want > sp.tear * (0.92 + 0.16 * hash(u, v, s.id as i32));
+                let mut hole = |s: &mut crate::sheet::Sheet, c: usize| {
+                    if s.mask[c] & s.core != s.core {
+                        s.mask[c] |= s.core | 128;
+                        tore = true;
+                        holes += 1;
+                    }
+                };
+                if pierce || rip {
+                    hole(s, c);
+                    continue;
+                }
+                let cur = s.d[c] * sg;
+                if want <= cur + 0.05 {
+                    if o.fat > 0.0 && want > 0.5 {
+                        let fr = (1.0 - (r / 2.2).powi(2)).max(0.0);
+                        if fr > 0.0 {
+                            s.fatigue[c] += o.fat / tough * fr;
+                            fat = fat.max(s.fatigue[c]);
+                            fat_changed = true;
+                            let cr = (1 + (s.fatigue[c] * 3.0) as i32).min(3) as u8;
+                            if cr > s.crack[c] {
+                                s.crack[c] = cr;
+                            }
+                            if s.fatigue[c] >= 1.0 + 0.15 * hash(u, v, s.id as i32 + 7) {
+                                hole(s, c);
+                                for (a, b) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                    let (nu, nv) = (u + a, v + b);
+                                    if nu >= 0 && nv >= 0 && nu < s.u_len && nv < s.v_len {
+                                        let nc = s.col(nu, nv);
+                                        s.fatigue[nc] += 0.3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                at_cap = false;
+                let mut nd = want.min(cur + (want * step).max(0.5));
+                let (from, to) = (cur.round() as i32, nd.round() as i32);
+                for st in from + 1..=to {
+                    let k = if sg > 0.0 { st + s.t - 1 } else { -st };
+                    match s.cell(u, v, k) {
+                        None => {
+                            nd = (st - 1) as f32;
+                            break;
+                        }
+                        Some(i) => {
+                            if self.world.mat[i] != 0 && self.world.owner[i] != s.id {
+                                nd = (st - 1) as f32;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if nd > cur {
+                    inc = inc.max(nd.round() as i32 - from);
+                    s.d[c] = nd * sg;
+                    if r < rr * 0.6 && s.crack[c] < 3 && want > 0.6 {
+                        s.crack[c] += 1;
+                    }
+                }
+            }
+        }
+        if holes > 0 {
+            let mut fxs = Vec::new();
+            {
+                let s = &self.sheets.list[si];
+                for dv in -rc..=rc {
+                    for du in -rc..=rc {
+                        let (u, v) = (uc + du, vc + dv);
+                        if u < 0 || v < 0 || u >= s.u_len || v >= s.v_len {
+                            continue;
+                        }
+                        let c = s.col(u, v);
+                        if s.mask[c] & s.core != s.core {
+                            continue;
+                        }
+                        for k in s.lo[c] as i32..=s.hi[c] as i32 {
+                            if let Some(i) = s.cell(u, v, k) {
+                                if self.world.owner[i] == s.id && self.fx.rng.f() < 0.4 {
+                                    fxs.push(i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in fxs {
+                let (x, y, z) = xyz(i);
+                let col = color_of(smat, self.world.shade[i], 2, 0);
+                self.fx.chunk(cell_center(x, y, z), col, 0.0, 0.0, 0.0, 1.5);
+            }
+        }
+        if inc > 0 || holes > 0 || fat_changed {
+            self.raster_sheet(sid, uc - rc - 1, uc + rc + 1, vc - rc - 1, vc + rc + 1);
+        }
+        DeformResult { scratch: false, tore, holes, inc, at_cap: any && at_cap && holes == 0, fat, chips: 0 }
+    }
+
+    /// Weak blows crack the skin at once and slowly chip single voxels off (never breaking through).
+    pub fn surface_wear(&mut self, h: &Hit, gain: f32, rad: f32) -> u32 {
+        if h.body.is_some() || gain <= 0.0 {
+            return 0;
+        }
+        let n = h.ln;
+        let ax = if n[0] != 0 { 0 } else if n[1] != 0 { 1 } else { 2 };
+        let sg = n[ax];
+        let rr = rad.ceil() as i32;
+        let mut chips = 0;
+        for a in -rr..=rr {
+            for b in -rr..=rr {
+                for c in -rr..=rr {
+                    let d = ((a * a + b * b + c * c) as f32).sqrt();
+                    if d > rad {
+                        continue;
+                    }
+                    let (x, y, z) = (h.x + a, h.y + b, h.z + c);
+                    if !in_bounds(x, y, z) {
+                        continue;
+                    }
+                    let i = idx(x, y, z);
+                    let m = self.world.mat[i];
+                    if m == 0 || m == id::BEDROCK || material(m).class & class::LOOT != 0 {
+                        continue;
+                    }
+                    let mut q = [x, y, z];
+                    q[ax] += sg;
+                    if self.world.solid(q[0], q[1], q[2]) {
+                        continue;
+                    }
+                    let f = 1.0 - d / (rad + 0.6);
+                    if self.world.crack[i] < 3 {
+                        self.world.crack[i] += 1;
+                        self.world.mark_dirty(x, y, z);
+                    }
+                    let w = self.wear.get(&i).copied().unwrap_or(0.0) + gain * f;
+                    let (mut b1, mut b2) = ([x, y, z], [x, y, z]);
+                    b1[ax] -= sg;
+                    b2[ax] -= 2 * sg;
+                    if w >= chip_at(m) && self.world.solid(b1[0], b1[1], b1[2]) && self.world.solid(b2[0], b2[1], b2[2]) {
+                        let p = cell_center(x, y, z);
+                        let col = color_of(m, self.world.shade[i], 3, self.world.burn[i]);
+                        self.fx.chunk(p, col, n[0] as f32, n[1] as f32, n[2] as f32, 1.2);
+                        self.fx.dust(p, mat_rgb(m), 2, 0.03, 0.3);
+                        self.sheet_loss(i);
+                        self.world.clear_cell(i);
+                        self.wear.remove(&i);
+                        chips += 1;
+                    } else {
+                        self.wear.insert(i, w.min(chip_at(m)));
+                    }
+                }
+            }
+        }
+        chips
+    }
+
+    /// Every metal impact goes through here: sheets dent/tear, loose or solid metal is punched only when the hit can.
+    pub fn metal_hit(&mut self, h: &Hit, hp: V3, dir: V3, o: &MetalOpts) -> DeformResult {
+        let m = self.cell_mat(h);
+        let mt = material(m);
+        let mut res;
+        let sheet_id = if h.body.is_none() { self.world.owner[idx(h.x, h.y, h.z)] } else { 0 };
+        if sheet_id != 0 {
+            let ax = self.sheets.list[sheet_id as usize - 1].ax;
+            let mut sg = -h.n.get(ax).signum();
+            if h.n.get(ax) == 0.0 {
+                sg = if dir.get(ax) != 0.0 { dir.get(ax).signum() } else { 1.0 };
+            }
+            res = self.deform_sheet(sheet_id, idx(h.x, h.y, h.z), sg, o);
+            if res.scratch {
+                res.chips = self.surface_wear(h, o.wear, if o.bullet { 0.8 } else { 1.5 });
+            }
+        } else {
+            let sp = mt.sheet;
+            let pierce = o.bullet && o.pc >= sp.map_or(9, |s| s.pierce);
+            let rip = !o.no_tear && sp.is_some_and(|s| o.cap * s.k > s.tear);
+            res = DeformResult { at_cap: true, ..Default::default() };
+            if pierce || rip {
+                let c = hp + dir * 0.03;
+                let r = if pierce { 0.035 } else { (0.03 + o.cap * sp.map_or(0.0, |s| s.k) * 0.02).min(0.2) };
+                let q = self.carve_at(h, c, r, 5, 5, &CarveOpts { shell: 0.05, chunks: 0.5, ..Default::default() });
+                res.tore = q.n > 0;
+                res.holes = q.n;
+            } else {
+                res.scratch = true;
+                res.chips = self.surface_wear(h, o.wear, if o.bullet { 0.8 } else { 1.5 });
+            }
+        }
+        let n = h.n;
+        if res.tore {
+            self.fx.tear();
+            self.fx.sparks(hp, 16, 0xffe6b0, 5.0, -dir);
+            self.fx.sparks(hp + dir * 0.1, 8, 0xffc070, 4.0, dir);
+        } else if res.inc > 0 {
+            self.fx.dent(res.inc as f32);
+            self.fx.sparks(hp, 5 + res.inc as usize * 3, 0xffd890, 3.0, n);
+        } else {
+            if !o.bullet {
+                self.fx.clang();
+            }
+            self.fx.sparks(hp, if res.chips > 0 { 14 } else { 8 }, 0xfff0c0, 3.5, n);
+        }
+        if let Some(bid) = h.body {
+            if let Some(b) = self.body_mut(bid) {
+                b.wake();
+                let r = hp - b.pos;
+                let j = (b.m * 2.0).min((if o.cap > 0.0 { o.cap } else { 1.0 }) * 60.0);
+                b.impulse(dir, j, r);
+            }
+        }
+        res
+    }
+
+    /// Carve a sphere out of the world: breakable cells go, the rest crack (and burn for explosions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn carve_world(&mut self, c: V3, r: f32, t: usize, p: u8, o: &CarveOpts) -> CarveResult {
+        let sh = if o.shell > 0.0 { o.shell } else { 0.08 };
+        let rr = r + sh;
+        let (r2_out, r2) = (rr * rr, r * r);
+        let x0 = ((c.x - rr) / VS).floor().max(0.0) as i32;
+        let x1 = (((c.x + rr) / VS).floor() as i32).min(NX - 1);
+        let y0 = ((c.y - rr) / VS).floor().max(0.0) as i32;
+        let y1 = (((c.y + rr) / VS).floor() as i32).min(NY - 1);
+        let z0 = ((c.z - rr) / VS).floor().max(0.0) as i32;
+        let z1 = (((c.z + rr) / VS).floor() as i32).min(NZ - 1);
+        let mut res = CarveResult::default();
+        let mut glass = Vec::new();
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let (dx, dy, dz) = ((x as f32 + 0.5) * VS - c.x, (y as f32 + 0.5) * VS - c.y, (z as f32 + 0.5) * VS - c.z);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > r2_out {
+                        continue;
+                    }
+                    let i = idx(x, y, z);
+                    let m = self.world.mat[i];
+                    if m == 0 || m == id::BEDROCK {
+                        continue;
+                    }
+                    let pw = if o.expl && d2 > r2 * 0.3 { p.saturating_sub(1) } else { p };
+                    if d2 <= r2 && can_break(t, m, pw) {
+                        if material(m).glass {
+                            glass.push(i);
+                        } else if self.fx.rng.f() < (if o.chunks > 0.0 { o.chunks } else { 0.5 }) * CHP {
+                            let l = d2.sqrt().max(1e-6);
+                            let w = &self.world;
+                            let col = color_of(m, w.shade[i], w.crack[i], w.burn[i]);
+                            self.fx.chunk(cell_center(x, y, z), col, dx / l, dy / l, dz / l, if o.expl { 5.0 } else { 1.2 + o.push });
+                        }
+                        self.sheet_loss(i);
+                        self.world.clear_cell(i);
+                        res.n += 1;
+                        res.last_m = m;
+                    } else if material(m).class & class::LOOT == 0 && self.world.owner[i] == 0 {
+                        let k = 1.0 - d2.sqrt() / rr;
+                        if d2 <= r2 {
+                            res.blocked = m;
+                        }
+                        let bump = d2 <= r2 || self.fx.rng.f() < k * 1.6;
+                        let nc = (self.world.crack[i] + bump as u8).min(3);
+                        if nc != self.world.crack[i] {
+                            self.world.crack[i] = nc;
+                            self.world.mark_dirty(x, y, z);
+                        }
+                        if o.burn > 0.0 {
+                            let nb = (self.world.burn[i] as f32 + (o.burn * k).ceil()).min(15.0) as u8;
+                            if nb != self.world.burn[i] {
+                                self.world.burn[i] = nb;
+                                self.world.mark_dirty(x, y, z);
+                            }
+                        }
+                    } else if self.world.owner[i] != 0 && d2 <= r2 {
+                        res.blocked = m;
+                    }
+                }
+            }
+        }
+        if !glass.is_empty() {
+            self.shatter(&glass);
+        }
+        if res.n > 0 {
+            self.wake_near(c, rr + 0.3);
+        }
+        res
+    }
+
+    /// Carve a sphere out of a loose body (it may split).
+    pub fn carve_body(&mut self, bid: u32, c: V3, r: f32, t: usize, p: u8, o: &CarveOpts) -> CarveResult {
+        let Some(bi) = self.body_index(bid) else { return CarveResult::default() };
+        let sh = if o.shell > 0.0 { o.shell } else { 0.08 };
+        let rr = r + sh;
+        let (r2_out, r2) = (rr * rr, r * r);
+        let mut res = CarveResult::default();
+        let mut dmg = false;
+        let mut fxs: Vec<(V3, [f32; 3], V3)> = Vec::new();
+        {
+            let b: &mut Body = &mut self.bodies[bi];
+            let l = b.to_grid(c);
+            let x0 = ((l.x - rr) / VS).floor().max(0.0) as i32;
+            let x1 = (((l.x + rr) / VS).floor() as i32).min(b.w - 1);
+            let y0 = ((l.y - rr) / VS).floor().max(0.0) as i32;
+            let y1 = (((l.y + rr) / VS).floor() as i32).min(b.h - 1);
+            let z0 = ((l.z - rr) / VS).floor().max(0.0) as i32;
+            let z1 = (((l.z + rr) / VS).floor() as i32).min(b.d - 1);
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        let (dx, dy, dz) = ((x as f32 + 0.5) * VS - l.x, (y as f32 + 0.5) * VS - l.y, (z as f32 + 0.5) * VS - l.z);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 > r2_out {
+                            continue;
+                        }
+                        let k = b.idx(x, y, z);
+                        let m = b.gm[k];
+                        if m == 0 {
+                            continue;
+                        }
+                        let pw = if o.expl && d2 > r2 * 0.3 { p.saturating_sub(1) } else { p };
+                        if d2 <= r2 && can_break(t, m, pw) {
+                            let odds = if material(m).glass { 0.4 } else if o.chunks > 0.0 { o.chunks } else { 0.5 };
+                            if self.fx.rng.f() < odds * CHP {
+                                let wp = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
+                                let ln = d2.sqrt().max(1e-6);
+                                let dirw = b.q.rot(v3(dx / ln, dy / ln, dz / ln));
+                                fxs.push((wp, b.color(k), dirw));
+                            }
+                            b.gm[k] = 0;
+                            res.n += 1;
+                            res.last_m = m;
+                        } else if material(m).class & class::LOOT == 0 {
+                            let f = 1.0 - d2.sqrt() / rr;
+                            if d2 <= r2 {
+                                res.blocked = m;
+                            }
+                            let bump = d2 <= r2 || self.fx.rng.f() < f * 1.6;
+                            let nc = (b.gc[k] + bump as u8).min(3);
+                            if nc != b.gc[k] {
+                                b.gc[k] = nc;
+                                dmg = true;
+                            }
+                            if o.burn > 0.0 {
+                                let nb = (b.gb[k] as f32 + (o.burn * f).ceil()).min(15.0) as u8;
+                                if nb != b.gb[k] {
+                                    b.gb[k] = nb;
+                                    dmg = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (p, col, d) in fxs {
+            self.fx.chunk(p, col, d.x, d.y, d.z, if o.expl { 5.0 } else { 1.2 });
+        }
+        if res.n > 0 {
+            let (pos, rad) = (self.bodies[bi].pos, self.bodies[bi].rad);
+            self.wake_near(pos, rad + 0.3);
+            self.bodies[bi].wake();
+            self.split_body(bid);
+        } else if dmg {
+            self.bodies[bi].rev += 1;
+        }
+        res
+    }
+
+    pub fn carve_at(&mut self, h: &Hit, c: V3, r: f32, t: usize, p: u8, o: &CarveOpts) -> CarveResult {
+        match h.body {
+            Some(b) => self.carve_body(b, c, r, t, p, o),
+            None => self.carve_world(c, r, t, p, o),
+        }
+    }
+
+    /// Flood-fill cells of the world from `i0` matching `pred`, up to `cap` cells.
+    pub fn flood(&self, i0: usize, pred: impl Fn(usize) -> bool, cap: usize) -> Vec<usize> {
+        let mut out = vec![i0];
+        let mut seen = HashSet::new();
+        seen.insert(i0);
+        let mut k = 0;
+        while k < out.len() && out.len() < cap {
+            let (x, y, z) = xyz(out[k]);
+            k += 1;
+            for (a, b, c) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                let (nx, ny, nz) = (x + a, y + b, z + c);
+                if !in_bounds(nx, ny, nz) {
+                    continue;
+                }
+                let j = idx(nx, ny, nz);
+                if !seen.contains(&j) && pred(j) {
+                    seen.insert(j);
+                    out.push(j);
+                }
+            }
+        }
+        out
+    }
+
+    /// Breaking any glass shatters the whole connected pane.
+    pub fn shatter(&mut self, seed: &[usize]) {
+        let mut all = HashSet::new();
+        for &s in seed {
+            all.insert(s);
+            let (x, y, z) = xyz(s);
+            for (a, b, c) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                let (nx, ny, nz) = (x + a, y + b, z + c);
+                if !in_bounds(nx, ny, nz) {
+                    continue;
+                }
+                let j = idx(nx, ny, nz);
+                if self.world.mat[j] == id::GLASS && !all.contains(&j) {
+                    let w = &self.world;
+                    for k in self.flood(j, |q| w.mat[q] == id::GLASS, 8000) {
+                        all.insert(k);
+                    }
+                }
+            }
+        }
+        let a = self.cam_dir;
+        for k in all {
+            let (x, y, z) = xyz(k);
+            self.world.clear_cell(k);
+            let p = cell_center(x, y, z);
+            let r = &mut self.fx.rng;
+            if r.f() < 0.1 {
+                let v = v3(r.r(1.5) + a.x * 2.0, r.f() * 1.2, r.r(1.5) + a.z * 2.0);
+                let s = 0.015 + r.f() * 0.025;
+                let l = 1.5 + r.f();
+                let sr = r.r(25.0);
+                self.fx.chunks.spawn(r, p, v, crate::fx::hex(0xd6f2ff), s, l, crate::fx::POpt { dr: 0.2, sr: Some(sr), ..Default::default() });
+            }
+            let r = &mut self.fx.rng;
+            if r.f() < 0.02 {
+                let v = v3(r.r(1.0), r.f(), r.r(1.0));
+                let l = 0.3 + r.f() * 0.4;
+                self.fx.glow.spawn(r, p, v, crate::fx::hex(0x99ccff), 0.012, l, crate::fx::POpt { g: 6.0, sr: Some(0.0), ..Default::default() });
+            }
+        }
+        self.fx.mat_sound(id::GLASS, 1.0);
+        self.fx.mat_sound_at(id::GLASS, 0.5, 0.09);
+    }
+
+    /// Blasts push the nearest metal of every sheet around them (rays would slip through mesh gaps).
+    pub fn blast_metal(&mut self, p: V3, t: usize, primary: Option<Hit>) {
+        let tl = TOOLS[t];
+        let rs = tl.cap * 0.06 + 0.3;
+        let mut done = HashSet::new();
+        if let Some(pr) = primary {
+            let sid = self.world.owner[idx(pr.x, pr.y, pr.z)];
+            if sid != 0 {
+                done.insert(sid);
+            }
+            self.metal_hit(&pr, p, -pr.n, &MetalOpts { cap: tl.cap, r: tl.dr, ..Default::default() });
+        }
+        let (cx, cy, cz, rc) = (p.x / VS, p.y / VS, p.z / VS, rs / VS);
+        let mut near: std::collections::BTreeMap<u8, (f32, i32, i32, i32)> = Default::default();
+        for y in ((cy - rc).floor().max(0.0) as i32)..=(((cy + rc).floor() as i32).min(NY - 1)) {
+            for z in ((cz - rc).floor().max(0.0) as i32)..=(((cz + rc).floor() as i32).min(NZ - 1)) {
+                for x in ((cx - rc).floor().max(0.0) as i32)..=(((cx + rc).floor() as i32).min(NX - 1)) {
+                    let sid = self.world.owner[idx(x, y, z)];
+                    if sid == 0 || done.contains(&sid) {
+                        continue;
+                    }
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2) + (z as f32 + 0.5 - cz).powi(2)).sqrt();
+                    let e = near.entry(sid).or_insert((f32::MAX, 0, 0, 0));
+                    if d < e.0 {
+                        *e = (d, x, y, z);
+                    }
+                }
+            }
+        }
+        for (sid, (d, x, y, z)) in near {
+            let ax = self.sheets.list[sid as usize - 1].ax;
+            let e = 1.0 - d / rc;
+            if e < 0.12 {
+                continue;
+            }
+            let c = [x, y, z];
+            let sgn = {
+                let s = ([cx, cy, cz][ax] - (c[ax] as f32 + 0.5)).signum();
+                if s == 0.0 { 1.0 } else { s }
+            };
+            let mut n = V3::ZERO;
+            n.set(ax, sgn);
+            let mut ln = [0; 3];
+            ln[ax] = sgn as i32;
+            let h = Hit { body: None, x, y, z, t: d * VS, n, ln };
+            let cap = tl.cap * e * if primary.is_some() { 0.6 } else { 1.0 };
+            self.metal_hit(&h, cell_center(x, y, z), -n, &MetalOpts { cap, r: (tl.dr * e.sqrt()).max(4.0), ..Default::default() });
+        }
+        let mut hit_b = HashSet::new();
+        for d in blast_dirs() {
+            let Some(h) = self.raycast(p, d, rs, None) else { continue };
+            let Some(bid) = h.body else { continue };
+            if hit_b.contains(&bid) || !is_metal(self.cell_mat(&h)) {
+                continue;
+            }
+            hit_b.insert(bid);
+            let e = 1.0 - h.t / rs;
+            if e < 0.12 {
+                continue;
+            }
+            self.metal_hit(&h, p + d * h.t, d, &MetalOpts { cap: tl.cap * e, r: (tl.dr * e.sqrt()).max(4.0), ..Default::default() });
+        }
+    }
+
+    /// Detonate tool `t` (pipe bomb or charge) at `p`.
+    pub fn explode(&mut self, p: V3, t: usize, primary: Option<Hit>) {
+        let tl = TOOLS[t];
+        let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0 };
+        self.carve_world(p, tl.r, t, tl.p, &o);
+        let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
+        for (id, pos, rad) in ids {
+            if pos.dist(p) < rad + tl.r + 0.4 {
+                self.carve_body(id, p, tl.r, t, tl.p, &o);
+            }
+        }
+        self.blast_metal(p, t, primary);
+        self.last_boom = Some((p, self.now, tl.r));
+        self.stab_t = 1.0;
+        self.fx.fire(p, 45, 4.0, true);
+        self.fx.sparks(p, 40, 0xffe2a0, 8.0, V3::ZERO);
+        self.smoke.blast(p, tl.r / 0.85, &mut self.fx.rng);
+        self.push_fluids(p, tl.r * 3.0, 7.0);
+        for i in 0..36 {
+            let a = i as f32 / 36.0 * std::f32::consts::TAU;
+            let r = &mut self.fx.rng;
+            let sr = r.r(2.0);
+            let col = [DUSTC[0] * 0.8, DUSTC[1] * 0.8, DUSTC[2] * 0.8];
+            self.fx.chunks.spawn(r, p - v3(0.0, 0.2, 0.0), v3(a.cos() * 5.0, 0.3, a.sin() * 5.0), col, 0.12, 0.7, crate::fx::POpt { g: 0.0, dr: 3.5, gr: true, bo: false, sr: Some(sr) });
+        }
+        self.flash.pos = p;
+        self.flash.intensity = 9.0;
+        let d = self.cam_pos.dist(p);
+        let fall = (1.0 - d / 10.0).max(0.0);
+        self.trauma = (self.trauma + 0.9 * fall).min(1.0);
+        self.fov_k += 10.0 * fall;
+        self.stop_t = self.stop_t.max(0.06 * fall);
+        self.fx.boom();
+        for i in 0..self.bodies.len() {
+            let dp = self.bodies[i].pos - p;
+            let dd = dp.len();
+            if dd < tl.r * 3.0 {
+                let r = &mut self.fx.rng;
+                let spin = v3(r.r(4.0), r.r(4.0), r.r(4.0));
+                let b = &mut self.bodies[i];
+                b.wake();
+                b.v += dp.norm() * (7.0 * (1.0 - dd / (tl.r * 3.0)) / (b.m / 8.0).powf(0.2));
+                b.wv += spin;
+            }
+        }
+        let pp = v3(self.pl.p.x, self.pl.p.y + 1.0, self.pl.p.z) - p;
+        if pp.len() < tl.r * 2.5 {
+            self.pl.v += pp.norm() * 4.0;
+            self.pl.v.y += 2.0;
+        }
+    }
+}
+
+pub fn cell_center(x: i32, y: i32, z: i32) -> V3 {
+    v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)
+}
+
+fn blast_dirs() -> Vec<V3> {
+    let mut v = Vec::with_capacity(26);
+    for x in -1..=1 {
+        for y in -1..=1 {
+            for z in -1..=1 {
+                if x != 0 || y != 0 || z != 0 {
+                    v.push(v3(x as f32, y as f32, z as f32).norm());
+                }
+            }
+        }
+    }
+    v
+}

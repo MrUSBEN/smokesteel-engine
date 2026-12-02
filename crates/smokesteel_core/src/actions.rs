@@ -1,0 +1,685 @@
+//! Tool use: melee swings, beams, the rifle, explosives, grab & flick, looting and the crosshair text.
+//! Prototype `startSwing` … `updLook`.
+
+use crate::bodies::{GRAB_F, GRAB_MAX};
+use crate::damage::{CarveOpts, MetalOpts};
+use crate::fluids::SmokeKind;
+use crate::fx::{hex, mat_rgb, POpt, DUSTC};
+use crate::game::{fmt_money, Bomb, Charge, Cross, Game, Held, HintKind, Pop, Swing, Tracer};
+use crate::material::{class, id, material};
+use crate::math::{v3, V3};
+use crate::raycast::Hit;
+use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS, TORCH};
+use crate::world::{idx, xyz, VS};
+
+fn is_metal(m: u8) -> bool {
+    m != 0 && material(m).class & class::METAL != 0
+}
+fn low(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// View-model points (relative to the tool) used for effects.
+pub const MUZZLE: V3 = v3(0.0, 0.015, -0.72);
+pub const LANCE_TIP: V3 = v3(0.0, 0.0, -0.88);
+pub const HAND: V3 = v3(0.22, -0.2, -0.4);
+
+impl Game {
+    fn blocked_hint(&mut self, m: u8) {
+        let t = format!("{} is too tough for the {} — {}", material(m).name, low(TOOLS[self.cur].name), low(material(m).how));
+        self.set_hint(t, HintKind::Bad);
+    }
+
+    pub(crate) fn start_swing(&mut self) {
+        let k = TOOLS[self.cur].kind;
+        self.swing = Some(Swing { t: 0.0, tool: self.cur, kind: k, done: false, hit: false });
+        if k == Kind::Melee {
+            let w = timing(self.cur).w * 0.9;
+            self.fx.whoosh_at(if self.cur == 1 { 1.3 } else { 0.8 }, w);
+        }
+    }
+
+    pub(crate) fn swing_impact(&mut self) {
+        let Some(sw) = self.swing else { return };
+        let tl = TOOLS[sw.tool];
+        let tim = timing(sw.tool);
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        match sw.kind {
+            Kind::Melee => {
+                let Some(h) = self.raycast(cp, cd, tl.range, None) else { return };
+                let hp = cp + cd * h.t;
+                let m0 = self.cell_mat(&h);
+                let c = hp + cd * (tl.r * 0.55);
+                if is_metal(m0) {
+                    let res = self.metal_hit(&h, hp, cd, &MetalOpts { cap: tl.cap, r: tl.dr, no_tear: true, step: 0.55, fat: tl.fat, wear: tl.wear, ..Default::default() });
+                    self.set_swing_hit(true);
+                    self.kick_p += tim.kick * 0.7;
+                    self.kick_y += self.fx.rng.r(tim.kick);
+                    if res.tore {
+                        self.stop_t = tim.stop * 1.2;
+                        self.trauma = (self.trauma + 0.3).min(1.0);
+                        self.hit_feedback(Cross::Hit);
+                    } else if res.inc > 0 {
+                        self.stop_t = tim.stop;
+                        self.trauma = (self.trauma + 0.22).min(1.0);
+                        self.hit_feedback(Cross::Hit);
+                        self.recoil = 0.6;
+                    } else {
+                        self.stop_t = tim.stop * 0.6;
+                        self.trauma = (self.trauma + 0.12).min(1.0);
+                        self.hit_feedback(Cross::Bad);
+                        self.recoil = 1.0;
+                        self.set_swing_hit(false);
+                        let mt = material(m0);
+                        if res.fat > 0.0 {
+                            let t = format!("Dented as deep as the {} can go — metal fatigue {}%", low(tl.name), ((res.fat * 100.0).round() as i32).min(99));
+                            self.set_hint(t, if res.fat > 0.6 { HintKind::Good } else { HintKind::Bad });
+                        } else if res.chips > 0 {
+                            self.set_hint(format!("Chipped the surface — {}", low(mt.how)), HintKind::Bad);
+                        } else {
+                            self.set_hint(format!("{} only scratches — {}", mt.name, low(mt.how)), HintKind::Bad);
+                        }
+                    }
+                    return;
+                }
+                let res = self.carve_at(&h, c, tl.r, sw.tool, tl.p, &CarveOpts { shell: if sw.tool == 1 { 0.16 } else { 0.1 }, chunks: 0.6, push: sw.tool as f32, ..Default::default() });
+                self.set_swing_hit(true);
+                self.stop_t = tim.stop;
+                self.kick_p += tim.kick * 0.6;
+                self.kick_y += self.fx.rng.r(tim.kick);
+                if let Some(bid) = h.body {
+                    if let Some(b) = self.body_mut(bid) {
+                        b.wake();
+                        let r = hp - b.pos;
+                        let j = (b.m * 3.0).min(if sw.tool == 1 { 440.0 } else { 200.0 });
+                        b.impulse(cd, j, r);
+                    }
+                }
+                if res.n > 0 {
+                    self.fx.mat_sound(res.last_m, 1.0);
+                    if sw.tool == 1 {
+                        self.fx.tone(90.0, 45.0, 0.18, 0.35, crate::fx::Wave::Sine);
+                    }
+                    self.trauma = (self.trauma + if sw.tool == 1 { 0.32 } else { 0.16 }).min(1.0);
+                    self.hit_feedback(Cross::Hit);
+                    self.fx.dust(hp, mat_rgb(res.last_m), if sw.tool == 1 { 10 } else { 5 }, 0.12, 0.6);
+                    if material(res.last_m).class & class::SOFT == 0 {
+                        self.fx.sparks(hp, 4, 0xffe0a0, 2.0, h.n);
+                    }
+                } else {
+                    let mt = material(m0);
+                    self.fx.mat_sound(m0, 0.7);
+                    self.trauma = (self.trauma + 0.1).min(1.0);
+                    self.hit_feedback(Cross::Bad);
+                    if m0 != 0 && m0 != id::BEDROCK && mt.class & class::LOOT == 0 && h.body.is_none() {
+                        self.surface_wear(&h, tl.wear, 1.5);
+                    }
+                    self.fx.sparks(hp, 12, 0xffd27a, 3.0, h.n);
+                    self.set_swing_hit(false);
+                    self.recoil = 1.0;
+                    if mt.class & class::LOOT != 0 {
+                        self.set_hint("Loot — press E to grab it", HintKind::Good);
+                    } else if m0 != 0 && m0 != id::BEDROCK {
+                        self.blocked_hint(m0);
+                    } else {
+                        self.set_hint("Bedrock — the test room walls are indestructible", HintKind::Plain);
+                    }
+                }
+            }
+            Kind::Throw => {
+                let r = &mut self.fx.rng;
+                let spin = v3(r.r(20.0), r.r(20.0), r.r(20.0));
+                self.bombs.push(Bomb { p: cp + cd * 0.4, v: cd * 8.5 + v3(self.pl.v.x, 1.6, self.pl.v.z), fuse: tl.fuse, beep: 0.0, spin, rot: V3::ZERO });
+                self.fx.whoosh(1.2);
+                self.kick_p += 0.015;
+            }
+            Kind::Place => {
+                let Some(h) = self.raycast(cp, cd, tl.range, None) else {
+                    self.set_hint("Aim at a wall to plant the charge", HintKind::Plain);
+                    return;
+                };
+                let hp = cp + cd * h.t;
+                let mut ch = Charge { body: h.body, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: h.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true };
+                if let Some(bid) = h.body {
+                    if let Some(b) = self.body(bid) {
+                        ch.lp = b.to_grid(hp) - b.c;
+                        ch.ln = b.q.conj().rot(h.n);
+                    }
+                } else if is_metal(self.cell_mat(&h)) {
+                    ch.metal = Some(h);
+                }
+                self.charges.push(ch);
+                self.fx.beep();
+                self.fx.tone(300.0, 200.0, 0.08, 0.15, crate::fx::Wave::Square);
+                self.trauma = (self.trauma + 0.05).min(1.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_swing_hit(&mut self, hit: bool) {
+        if let Some(s) = &mut self.swing {
+            s.hit = hit;
+        }
+    }
+
+    /// Where a charge currently sits (it rides on a loose body).
+    pub fn charge_pose(&self, c: &Charge) -> (V3, V3) {
+        if let Some(bid) = c.body {
+            if let Some(b) = self.body(bid) {
+                return (b.q.rot(c.lp) + b.pos, b.q.rot(c.ln));
+            }
+        }
+        (c.wp, c.wn)
+    }
+
+    /// Water gun: a steady jet from the nozzle (inherits the player's motion) that shoves light loose pieces.
+    pub(crate) fn spray_tick(&mut self, dt: f32) {
+        if self.water.full() {
+            if self.now - self.beam_hint_t > 2.0 {
+                self.beam_hint_t = self.now;
+                self.set_hint("The room holds all the water it can — puddles evaporate slowly", HintKind::Plain);
+            }
+            return;
+        }
+        let d = self.cam_dir;
+        let nozzle = self.vm_to_world(v3(0.0, 0.02, -0.62));
+        let pv = self.pl.v;
+        self.spray_acc += dt * 450.0;
+        while self.spray_acc >= 1.0 {
+            self.spray_acc -= 1.0;
+            let r = &mut self.fx.rng;
+            let v = d * (10.0 + r.f() * 1.5) + v3(r.r(0.45), r.r(0.45), r.r(0.45)) + pv;
+            let lead = r.f() * dt;
+            self.water.add(nozzle + v * lead, v);
+        }
+        if let Some(h) = self.raycast(self.cam_pos, d, TOOLS[self.cur].range, None) {
+            if let Some(bid) = h.body {
+                let hp = self.cam_pos + d * h.t;
+                if let Some(b) = self.body_mut(bid) {
+                    b.wake();
+                    let r = hp - b.pos;
+                    let j = b.m.min(4.0) * 2.2 * dt;
+                    b.impulse(d, j, r);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn beam_tick(&mut self, el: f32) {
+        let tl = TOOLS[self.cur];
+        let lance = self.cur == LANCE;
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let h = self.raycast(cp, cd, tl.range, None);
+        self.torch.intensity = 0.0;
+        self.beam_end = cp + cd * h.map_or(tl.range, |h| h.t);
+        if lance && self.lance_spool < 0.35 {
+            if self.fx.rng.f() < 0.5 {
+                self.fx.sparks(self.beam_end, 1, 0xffe0a0, 1.0, V3::ZERO);
+            }
+            return;
+        }
+        let Some(h) = h else { return };
+        let hp = self.beam_end;
+        let c = hp + cd * 0.02;
+        let n = h.n;
+        let res = self.heat_at(&h, c, tl.r, self.cur, el);
+        self.torch.pos = hp + n * 0.15;
+        self.torch.color = if lance { hex(0xffc070) } else { hex(0xff8a30) };
+        let fl = 0.7 + self.fx.rng.f() * 0.6;
+        self.torch.intensity = (if lance { 4.5 } else { 2.0 }) * fl * if lance { self.lance_spool } else { 1.0 };
+        if lance {
+            self.fx.sparks(hp, 9, 0xfff3c0, 7.0, n);
+            self.fx.sparks(hp, 5, 0xff9a40, 4.0, n);
+            for _ in 0..2 {
+                let r = &mut self.fx.rng;
+                let v = v3(n.x * 2.0 + r.r(3.0), n.y * 2.0 + r.f() * 2.0, n.z * 2.0 + r.r(3.0));
+                let s = 0.018 + r.f() * 0.018;
+                let l = 0.5 + r.f() * 0.7;
+                self.fx.glow.spawn(r, hp, v, [1.0, 0.5, 0.1], s, l, POpt { g: 9.8, sr: Some(0.0), ..Default::default() });
+            }
+            if self.fx.rng.f() < 0.6 {
+                let k = if self.fx.rng.f() < 0.5 { SmokeKind::Soot } else { SmokeKind::Grey };
+                self.fx_smoke(hp + n * 0.08, 1, 0.04, k);
+            }
+            self.trauma = self.trauma.max(0.32);
+        } else {
+            self.fx.fire(hp + n * 0.03, 3, 1.2, false);
+            // burning wood pours out a steady soot column; hot metal only wisps
+            if self.cell_mat(&h) == id::WOOD {
+                self.fx_smoke(hp + n * 0.06, 1, 0.03, SmokeKind::Soot);
+            } else if self.fx.rng.f() < 0.15 {
+                self.fx_smoke(hp + n * 0.06, 1, 0.03, SmokeKind::Grey);
+            }
+        }
+        if res.melted > 0 {
+            self.fx.sparks(hp, if lance { 4 } else { 3 }, if lance { 0xfff1b0 } else { 0xffb060 }, 3.0, n);
+            if self.fx.rng.f() < 0.25 {
+                self.fx.noise(0.08, crate::fx::Filter::High, 3000.0, 0.12);
+            }
+        }
+        let m0 = self.cell_mat(&h);
+        if res.melted == 0 && res.cold > 0 && self.now - self.beam_hint_t > 1.4 {
+            self.beam_hint_t = self.now;
+            let t = if self.cur == TORCH { format!("The torch can't cut {} — {}", low(material(res.cold_m).name), low(material(res.cold_m).how)) } else { "Nothing to melt here".to_string() };
+            self.set_hint(t, HintKind::Plain);
+            self.hit_feedback(Cross::Bad);
+        } else if res.melted == 0 && is_metal(m0) && material(m0).melt > tl.max_t && res.max_r >= tl.max_t / material(m0).melt * 0.98 && self.now - self.beam_hint_t > 1.6 {
+            self.beam_hint_t = self.now;
+            self.set_hint(format!("The torch tops out at red heat — {} needs the thermal lance", low(material(m0).name)), HintKind::Bad);
+        }
+    }
+
+    pub(crate) fn update_explosives(&mut self, dt: f32) {
+        let mut i = 0;
+        while i < self.bombs.len() {
+            let mut b = std::mem::replace(&mut self.bombs[i], Bomb { p: V3::ZERO, v: V3::ZERO, fuse: 0.0, beep: 0.0, spin: V3::ZERO, rot: V3::ZERO });
+            b.fuse -= dt;
+            b.v.y -= 9.8 * dt;
+            for ax in 0..3 {
+                let o = b.p.get(ax);
+                b.p.set(ax, o + b.v.get(ax) * dt);
+                if self.solid_any(b.p) {
+                    b.p.set(ax, o);
+                    b.v.set(ax, b.v.get(ax) * -0.3);
+                    b.v *= 0.7;
+                    b.spin *= 0.6;
+                    if b.v.get(ax).abs() > 1.0 {
+                        self.fx.tone(700.0, 500.0, 0.05, 0.06, crate::fx::Wave::Triangle);
+                    }
+                }
+            }
+            b.rot.x += b.spin.x * dt;
+            b.rot.z += b.spin.z * dt;
+            b.beep -= dt;
+            if b.beep <= 0.0 {
+                b.beep = if b.fuse < 0.8 { 0.12 } else { 0.4 };
+                self.fx.beep();
+            }
+            if self.fx.rng.f() < 0.5 {
+                let r = &mut self.fx.rng;
+                let v = v3(r.r(0.3), 0.4, r.r(0.3));
+                self.fx.glow.spawn(r, b.p + v3(0.0, 0.09, 0.0), v, hex(0xffaa44), 0.012, 0.2, POpt { g: -1.0, sr: Some(0.0), ..Default::default() });
+            }
+            if self.fx.rng.f() < 0.25 {
+                self.smoke.spawn(b.p + v3(0.0, 0.09, 0.0), v3(0.0, 0.2, 0.0), [0.55, 0.55, 0.56], 0.3, 0.03, 0.2, 1.2, 0.4);
+            }
+            if b.fuse <= 0.0 {
+                self.bombs.remove(i);
+                self.explode(b.p, 3, None);
+                continue;
+            }
+            self.bombs[i] = b;
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.charges.len() {
+            self.charges[i].fuse -= dt;
+            self.charges[i].beep -= dt;
+            let (wp, wn) = self.charge_pose(&self.charges[i]);
+            let c = &mut self.charges[i];
+            c.wp = wp;
+            c.wn = wn;
+            c.led_on = ((c.fuse * if c.fuse < 1.0 { 10.0 } else { 4.0 }) as i32) % 2 == 0;
+            if c.beep <= 0.0 {
+                c.beep = if c.fuse < 1.0 { 0.12 } else { 0.5 };
+                self.fx.beep();
+            }
+            if self.charges[i].fuse <= 0.0 {
+                let c = self.charges.remove(i);
+                match c.metal {
+                    Some(m) if self.world.owner[idx(m.x, m.y, m.z)] != 0 => self.explode(c.wp + c.wn * 0.06, 4, Some(m)),
+                    _ => self.explode(c.wp - c.wn * 0.12, 4, None),
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn fire_bullet(&mut self) {
+        let a = if self.ammo_ap { AP } else { FMJ };
+        let mz = self.vm_to_world(MUZZLE);
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let mut o = cp;
+        let mut d = {
+            let r = &mut self.fx.rng;
+            (cd + v3(r.r(0.006), r.r(0.006), r.r(0.006))).norm()
+        };
+        let mut pc = a.pc as i32;
+        let mut from = mz;
+        let mut ric = 0;
+        let mut e = 1.0f32;
+        self.fx.gun(self.ammo_ap);
+        self.muzzle.pos = mz;
+        self.muzzle.intensity = 4.0;
+        self.recoil = 1.0;
+        self.kick_p += 0.022;
+        self.kick_y += self.fx.rng.r(0.01);
+        self.trauma = (self.trauma + 0.08).min(1.0);
+        self.fx.fire(mz, 5, 1.5, false);
+        self.smoke.spawn(mz, v3(cd.x * 0.8, 0.2, cd.z * 0.8), [0.6, 0.6, 0.6], 0.25, 0.03, 0.18, 0.8, 0.3);
+        let side = self.cam_q.rot(v3(0.08, 0.02, 0.0));
+        {
+            let r = &mut self.fx.rng;
+            let v = v3(side.x * 25.0 + r.r(0.5), 1.5 + r.f(), side.z * 25.0 + r.r(0.5));
+            let sr = r.r(30.0);
+            self.fx.chunks.spawn(r, v3(mz.x - cd.x * 0.4, mz.y - 0.05, mz.z - cd.z * 0.4), v, hex(0xc9a24a), 0.018, 1.5, POpt { dr: 0.2, sr: Some(sr), ..Default::default() });
+        }
+        let ap = self.ammo_ap;
+        for seg in 0..6 {
+            let Some(h) = self.raycast(o, d, 60.0, None) else {
+                self.tracers.push(Tracer { a: from, b: o + d * 60.0, t: 0.07, ap });
+                break;
+            };
+            let hp = o + d * h.t;
+            let m = self.cell_mat(&h);
+            let mt = material(m);
+            self.tracers.push(Tracer { a: from, b: hp, t: 0.07, ap });
+            from = hp;
+            if let Some(bid) = h.body {
+                if let Some(b) = self.body_mut(bid) {
+                    b.wake();
+                    let r = hp - b.pos;
+                    let j = b.m.min(60.0 * e);
+                    b.impulse(d, j, r);
+                }
+            }
+            if is_metal(m) {
+                let res = self.metal_hit(&h, hp, d, &MetalOpts { cap: a.cap, r: 2.5, pc: pc.max(0) as u8, bullet: true, step: 0.4, fat: a.fat, wear: a.wear, no_tear: false });
+                if res.tore {
+                    e *= 0.75;
+                    pc -= 1;
+                    o = hp + d * 0.04;
+                    continue;
+                }
+                if res.fat > 0.0 && seg == 0 {
+                    let t = format!("{} is holding — metal fatigue {}% at that spot", mt.name, ((res.fat * 100.0).round() as i32).min(99));
+                    self.set_hint(t, if res.fat > 0.6 { HintKind::Good } else { HintKind::Bad });
+                } else if res.scratch && seg == 0 && !ap {
+                    self.set_hint(format!("{} only scratches — try AP rounds", mt.name), HintKind::Bad);
+                }
+                if res.inc == 0 && ric < 1 && d.dot(h.n).abs() < 0.55 {
+                    ric += 1;
+                    d = (d - h.n * (2.0 * d.dot(h.n))).norm();
+                    o = hp + h.n * 0.02;
+                    pc = 0;
+                    e *= 0.5;
+                    self.fx.ric();
+                    continue;
+                }
+                if res.inc == 0 {
+                    self.fx.ric();
+                }
+                break;
+            }
+            if m == id::GLASS || mt.class & class::SOFT != 0 {
+                self.carve_at(&h, hp + d * 0.03, 0.04, 0, 1, &CarveOpts { shell: 0.03, chunks: 2.0, ..Default::default() });
+                self.fx.mat_sound(m, 0.5);
+                self.fx.dust(hp, mat_rgb(m), 3, 0.03, 0.4);
+                e *= 0.75;
+                o = hp + d * 0.05;
+                continue;
+            }
+            if mt.class & class::MASONRY != 0 {
+                if mt.tier <= if ap { 3 } else { 2 } {
+                    self.carve_at(&h, hp + d * 0.03, 0.035, if ap { 3 } else { 1 }, mt.tier, &CarveOpts { shell: 0.04, chunks: 3.0, ..Default::default() });
+                } else {
+                    self.surface_wear(&h, a.wear, 0.8);
+                }
+                self.fx.mat_sound(m, 0.45);
+                self.fx.dust(hp, mat_rgb(m), 6, 0.04, 0.5);
+                self.fx.sparks(hp, 3, 0xffe0a0, 2.0, h.n);
+                break;
+            }
+            self.fx.dust(hp, if m == 0 { DUSTC } else { mat_rgb(m) }, 4, 0.03, 0.4);
+            if mt.class & class::LOOT != 0 {
+                self.fx.sparks(hp, 6, 0xfff0a0, 2.0, h.n);
+            }
+            break;
+        }
+    }
+
+    pub(crate) fn update_tracers(&mut self, dt: f32) {
+        for t in &mut self.tracers {
+            t.t -= dt;
+        }
+        self.tracers.retain(|t| t.t > 0.0);
+        self.muzzle.intensity *= 0.0001f32.powf(dt);
+    }
+
+    // ---------- grab & flick ----------
+    pub fn try_grab(&mut self) {
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let h = self.raycast(cp, cd, 3.2, None);
+        let Some(h) = h.filter(|h| h.body.is_some()) else {
+            self.set_hint(if h.is_some() { "Only loose pieces can be grabbed — break something first" } else { "Nothing in reach" }, HintKind::Plain);
+            self.hit_feedback(Cross::Bad);
+            return;
+        };
+        let bid = h.body.unwrap();
+        let hp = cp + cd * h.t;
+        let Some(b) = self.body_mut(bid) else { return };
+        let lp = b.q.conj().rot(hp - b.pos);
+        let heavy = b.m > GRAB_MAX;
+        let kg = (b.m / 8.0).round();
+        b.wake();
+        self.held = Some(Held { body: bid, lp, dist: h.t.max(1.0), heavy, far: 0.0 });
+        self.fx.grab();
+        self.cross = Cross::Grab;
+        if heavy {
+            self.set_hint(format!("Too heavy to lift ({kg} kg-ish) — you can still drag it"), HintKind::Bad);
+        }
+    }
+    pub fn release(&mut self) {
+        if self.held.take().is_none() {
+            return;
+        }
+        self.cross = Cross::Normal;
+        self.fx.drop();
+    }
+    pub(crate) fn throw_held(&mut self) {
+        let Some(h) = &self.held else { return };
+        let bid = h.body;
+        let cd = self.cam_dir;
+        let spin = {
+            let r = &mut self.fx.rng;
+            v3(r.r(6.0), r.r(6.0), r.r(6.0))
+        };
+        if let Some(b) = self.body_mut(bid) {
+            let sp = (7200.0 / b.m).clamp(1.5, 15.0);
+            b.v += cd * sp;
+            b.wv += spin;
+        }
+        self.release();
+        self.fx.whoosh(1.4);
+        self.swing = Some(Swing { t: 0.0, tool: self.cur, kind: Kind::Throw, done: true, hit: false });
+        self.kick_p += 0.02;
+        self.fov_k += 1.5;
+    }
+    pub(crate) fn update_held(&mut self, dt: f32) {
+        let Some(h) = &self.held else { return };
+        let (bid, lp, dist, heavy) = (h.body, h.lp, h.dist, h.heavy);
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let Some(b) = self.body_mut(bid) else {
+            self.release();
+            return;
+        };
+        let target = cp + cd * dist;
+        let p = b.q.rot(lp) + b.pos;
+        let r = p - b.pos;
+        let vp = b.wv.cross(r) + b.v;
+        let mut des = (target - p) * 14.0;
+        if des.len() > 11.0 {
+            des = des.with_len(11.0);
+        }
+        let dv = des - vp;
+        let l = dv.len();
+        if l > 1e-4 {
+            let n = dv / l;
+            let bb = {
+                let mut x = b.q.conj().rot(r.cross(n));
+                x.x *= b.inv[0];
+                x.y *= b.inv[1];
+                x.z *= b.inv[2];
+                b.q.rot(x)
+            };
+            let k = 1.0 / b.m + bb.cross(r).dot(n);
+            let j = (l / k).min(if heavy { 0.45 } else { 1.0 } * GRAB_F * dt);
+            b.impulse(n, j, r);
+        }
+        b.wv *= 0.94;
+        b.rest = 0;
+        b.sleep = false;
+        let far = p.dist(target);
+        let hd = self.held.as_mut().unwrap();
+        hd.far = if far > 2.4 { hd.far + dt } else { 0.0 };
+        if hd.far > 0.8 || far > 5.0 {
+            self.set_hint("Lost grip", HintKind::Plain);
+            self.release();
+        }
+    }
+    /// Grab tether endpoints (hand, grab point) for drawing.
+    pub fn held_line(&self) -> Option<(V3, V3)> {
+        let h = self.held.as_ref()?;
+        let b = self.body(h.body)?;
+        Some((self.cam_to_world(HAND), b.q.rot(h.lp) + b.pos))
+    }
+
+    // ---------- loot ----------
+    fn reach_clear(&self, h: &Hit) -> bool {
+        let t = h.t;
+        let right = self.cam_q.rot(v3(1.0, 0.0, 0.0));
+        let up = self.cam_q.rot(v3(0.0, 1.0, 0.0));
+        for (a, b) in [(0.09, 0.0), (-0.09, 0.0), (0.0, 0.09), (0.0, -0.09)] {
+            let o = self.cam_pos + right * a + up * b;
+            if let Some(h2) = self.raycast(o, self.cam_dir, t + 0.25, None) {
+                if h2.t < t - 0.04 && material(self.cell_mat(&h2)).class & class::LOOT == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn grab_loot(&mut self) {
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let Some(h) = self.raycast(cp, cd, 2.6, None) else { return };
+        let m = self.cell_mat(&h);
+        if m == 0 || material(m).class & class::LOOT == 0 {
+            return;
+        }
+        if !self.reach_clear(&h) {
+            self.set_hint("The opening is too small to reach through — make it wider", HintKind::Bad);
+            self.hit_feedback(Cross::Bad);
+            self.fx.deny();
+            return;
+        }
+        let mut pts = Vec::new();
+        let count;
+        if let Some(bid) = h.body {
+            let Some(bi) = self.body_index(bid) else { return };
+            let b = &mut self.bodies[bi];
+            let start = b.idx(h.x, h.y, h.z);
+            let mut st = vec![start];
+            let mut seen = std::collections::HashSet::from([start]);
+            let mut cells = Vec::new();
+            while let Some(k) = st.pop() {
+                if cells.len() >= 3200 {
+                    break;
+                }
+                cells.push(k);
+                let (x, y, z) = b.cell_of(k);
+                for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                    if b.get(x + dx, y + dy, z + dz) != m {
+                        continue;
+                    }
+                    let j = b.idx(x + dx, y + dy, z + dz);
+                    if seen.insert(j) {
+                        st.push(j);
+                    }
+                }
+            }
+            for &k in &cells {
+                let (x, y, z) = b.cell_of(k);
+                pts.push(b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)));
+                b.gm[k] = 0;
+            }
+            count = cells.len();
+            self.split_body(bid);
+        } else {
+            let w = &self.world;
+            let cells = self.flood(idx(h.x, h.y, h.z), |j| w.mat[j] == m, 3200);
+            for &j in &cells {
+                let (x, y, z) = xyz(j);
+                pts.push(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
+                self.world.clear_cell(j);
+            }
+            count = cells.len();
+        }
+        for p in pts {
+            self.loot_fly(p, m);
+        }
+        let v = (count as f32 * material(m).value).round() as i64;
+        self.money += v;
+        for i in 0..((1 + v / 150).min(6)) {
+            self.fx.coin(i as f32 * 0.055);
+        }
+        self.pops.push(Pop { text: format!("+${} {}", fmt_money(v), low(material(m).name)), t: 0.0 });
+    }
+
+    fn loot_fly(&mut self, p: V3, m: u8) {
+        if self.fx.rng.f() > 0.08 {
+            return;
+        }
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let (tx, ty, tz) = (cp.x + cd.x * 0.3 - p.x, cp.y - 0.15 - p.y, cp.z + cd.z * 0.3 - p.z);
+        let c = mat_rgb(m);
+        let r = &mut self.fx.rng;
+        let v = v3(tx * 2.6 + r.r(0.6), ty * 2.6 + 1.2, tz * 2.6 + r.r(0.6));
+        self.fx.glow.spawn(r, p, v, [c[0] * 1.3, c[1] * 1.3, c[2] * 1.3], 0.025, 0.4, POpt { g: 2.5, sr: Some(0.0), ..Default::default() });
+    }
+
+    /// Crosshair text: what you are looking at and what it needs.
+    pub(crate) fn update_look(&mut self) {
+        if self.held.is_some() {
+            self.look_text = "Swing the mouse and let go to flick · left click to throw · wheel to adjust reach".into();
+            return;
+        }
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let Some(h) = self.raycast(cp, cd, 4.0, None) else {
+            self.look_key_mut().clear();
+            self.look_text.clear();
+            return;
+        };
+        let m = self.cell_mat(&h);
+        let mt = material(m);
+        let key = format!("{}:{},{},{}:{}", h.body.map_or("w".to_string(), |b| format!("b{b}:{}", self.body(b).map_or(0.0, |b| b.m))), h.x, h.y, h.z, m);
+        if *self.look_key_mut() == key {
+            return;
+        }
+        let t = if mt.class & class::LOOT != 0 {
+            if h.body.is_none() {
+                let w = &self.world;
+                let n = self.flood(idx(h.x, h.y, h.z), |j| w.mat[j] == m, 3200).len();
+                format!("{} · ${} — press E", mt.name, fmt_money((n as f32 * mt.value).round() as i64))
+            } else {
+                format!("{} — press E", mt.name)
+            }
+        } else if m == id::BEDROCK {
+            "Bedrock · indestructible".into()
+        } else if let Some(bid) = h.body {
+            let heavy = self.body(bid).is_some_and(|b| b.m > GRAB_MAX);
+            format!("Loose {} · {}", low(mt.name), if heavy { "too heavy to lift" } else { "right mouse to grab" })
+        } else {
+            let mut t = format!("{} · {}", mt.name, mt.how);
+            let hv = self.heat.get(&idx(h.x, h.y, h.z)).copied().unwrap_or(0.0);
+            if hv > 0.5 && mt.melt > 0.0 {
+                t += &format!(" · {}% to melting", (hv / mt.melt * 100.0).min(100.0).round() as i32);
+            }
+            t
+        };
+        *self.look_key_mut() = key;
+        self.look_text = t;
+    }
+}

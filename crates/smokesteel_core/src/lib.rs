@@ -1,0 +1,32 @@
+//! Smokesteel simulation core.
+//!
+//! Pure Rust, no dependencies and no graphics, so every rule can be unit-tested headless.
+//! Holds the whole Vault Toy game: voxel world, materials, sheet metal, structural support, loose rigid bodies,
+//! destruction, heat, water, smoke, effects, the player and the tools. The app crate only feeds input in and draws.
+//! Behaviour reference: `prototype/vault-toy.html`; numbers and rules: `docs/ENGINE-SPEC.md`.
+
+pub mod actions;
+pub mod bodies;
+pub mod damage;
+pub mod fluids;
+pub mod fx;
+pub mod game;
+pub mod heat;
+pub mod level;
+pub mod material;
+pub mod math;
+pub mod player;
+pub mod pool;
+pub mod raycast;
+pub mod sheet;
+pub mod stability;
+pub mod tools;
+pub mod world;
+
+pub use game::{Game, Key};
+pub use level::{test_room, Exhibit};
+pub use material::{color_of, hex_linear, material, srgb_to_linear, Material, MATERIALS};
+pub use math::{v3, Quat, V3};
+pub use sheet::{Sheet, Sheets};
+pub use stability::{Region, Stability};
+pub use world::{World, VS};

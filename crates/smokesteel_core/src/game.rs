@@ -1,0 +1,774 @@
+//! The whole Vault Toy game state and its frame step: world, loose bodies, heat, fluids, player, tools,
+//! economy and the feel ("juice") values the renderer reads. A 1:1 port of the prototype's frame loop.
+//! Everything is headless: the app feeds input in and draws what is here.
+
+use std::collections::HashMap;
+
+use crate::bodies::Body;
+use crate::fluids::{Smoke, Water};
+use crate::fx::Fx;
+use crate::level::{test_room, Exhibit};
+use crate::math::{v3, Quat, V3};
+use crate::player::Player;
+use crate::sheet::Sheets;
+use crate::stability::{Region, Stability};
+use crate::tools::{timing, Kind, TOOLS};
+use crate::world::World;
+
+/// Keys the game reacts to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    W,
+    A,
+    S,
+    D,
+    Space,
+    C,
+    Shift,
+    V,
+    E,
+    F,
+    R,
+    B,
+    Esc,
+    Digit(u8),
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintKind {
+    Plain,
+    Bad,
+    Good,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cross {
+    Normal,
+    Hit,
+    Bad,
+    Grab,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Swing {
+    pub t: f32,
+    pub tool: usize,
+    pub kind: Kind,
+    pub done: bool,
+    pub hit: bool,
+}
+
+pub struct Bomb {
+    pub p: V3,
+    pub v: V3,
+    pub fuse: f32,
+    pub beep: f32,
+    pub spin: V3,
+    pub rot: V3,
+}
+
+pub struct Charge {
+    pub body: Option<u32>,
+    pub lp: V3,
+    pub ln: V3,
+    pub wp: V3,
+    pub wn: V3,
+    pub fuse: f32,
+    pub beep: f32,
+    /// Planted on a sheet: (cell, normal) so the blast pushes that sheet directly.
+    pub metal: Option<crate::raycast::Hit>,
+    pub led_on: bool,
+}
+
+pub struct Tracer {
+    pub a: V3,
+    pub b: V3,
+    pub t: f32,
+    pub ap: bool,
+}
+
+pub struct Held {
+    pub body: u32,
+    /// Grab point in body space.
+    pub lp: V3,
+    pub dist: f32,
+    pub heavy: bool,
+    pub far: f32,
+}
+
+/// A point light (prototype flash, torch and muzzle lights).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Light {
+    pub pos: V3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+/// "+$120 gold" pop-ups.
+pub struct Pop {
+    pub text: String,
+    pub t: f32,
+}
+
+/// Per-system timings of the last `Game::step` in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prof {
+    pub total: f32,
+    /// Player movement and the held tool (beams, sprays, swings, shots).
+    pub tools: f32,
+    pub explosives: f32,
+    pub bodies: f32,
+    pub heat: f32,
+    pub water: f32,
+    pub smoke: f32,
+    pub stability: f32,
+    pub fx: f32,
+}
+
+pub struct Game {
+    pub world: World,
+    pub sheets: Sheets,
+    pub stab: Stability,
+    pub exhibits: Vec<Exhibit>,
+    pub bodies: Vec<Body>,
+    pub next_body: u32,
+    pub heat: HashMap<usize, f32>,
+    pub wear: HashMap<usize, f32>,
+    pub fx: Fx,
+    pub smoke: Smoke,
+    pub water: Water,
+    pub pl: Player,
+    pub keys: std::collections::HashSet<Key>,
+
+    pub now: f32,
+    pub stab_t: f32,
+    pub last_boom: Option<(V3, f32, f32)>,
+    pub snd_budget: f32,
+    pub held: Option<Held>,
+
+    pub cur: usize,
+    pub cd: f32,
+    pub firing: bool,
+    pub beam_on: bool,
+    /// Water gun: spraying this frame, and the fractional particle carry.
+    pub spray_on: bool,
+    /// Debug fires (position, seconds left): flames and a soot column, from the console or test scripts.
+    pub debug_fires: Vec<(V3, f32)>,
+    /// How long each part of the last `step` took (ms), for the performance overlay.
+    pub prof: Prof,
+    pub(crate) spray_acc: f32,
+    pub money: i64,
+    pub shown_money: f32,
+    pub money_bump: f32,
+    pub sandbox: bool,
+    pub ap_owned: bool,
+    pub ammo_ap: bool,
+    pub owned: [bool; 8],
+    pub bombs: Vec<Bomb>,
+    pub charges: Vec<Charge>,
+    pub tracers: Vec<Tracer>,
+
+    pub hint: String,
+    pub hint_kind: HintKind,
+    pub hint_t: f32,
+    pub look_text: String,
+    look_key: String,
+    pub cross: Cross,
+    pub cross_t: f32,
+    pub pops: Vec<Pop>,
+
+    pub trauma: f32,
+    pub kick_p: f32,
+    pub kick_y: f32,
+    pub fov_k: f32,
+    pub stop_t: f32,
+    pub recoil: f32,
+    pub sway_x: f32,
+    pub sway_y: f32,
+    pub pose: [f32; 6],
+    pub swing: Option<Swing>,
+    pub lance_spool: f32,
+    pub beam_end: V3,
+    pub beam_hint_t: f32,
+    pub flash: Light,
+    pub torch: Light,
+    pub muzzle: Light,
+    /// Water-on-hot-metal sizzle limiter and the beam hiss level/frequency for the app's audio.
+    pub sizzle_t: f32,
+    pub hiss: (f32, f32),
+
+    pub cam_pos: V3,
+    pub cam_dir: V3,
+    pub cam_q: Quat,
+    pub fov: f32,
+    /// View-model transform relative to the camera (position, rotation).
+    pub vm_pos: V3,
+    pub vm_q: Quat,
+
+    pub playing: bool,
+    pub started: bool,
+    pub shop_open: bool,
+    pub paused_title: Option<String>,
+}
+
+pub const FOV: f32 = 72.0;
+pub const REST: [f32; 6] = [0.3, -0.26, -0.45, 0.0, 0.0, 0.0];
+
+impl Game {
+    /// Build the test room, settle support, fill the water exhibits.
+    pub fn new(seed: u64) -> Self {
+        let mut world = World::new();
+        let (sheets, exhibits) = test_room(&mut world);
+        let mut stab = Stability::new();
+        let loose = stab.run(&world, Region::whole());
+        debug_assert!(loose.is_empty());
+        world.take_dirty();
+        world.stab_box = None;
+        let mut g = Game {
+            world,
+            sheets,
+            stab,
+            exhibits,
+            bodies: Vec::new(),
+            next_body: 1,
+            heat: HashMap::new(),
+            wear: HashMap::new(),
+            fx: Fx::new(seed),
+            smoke: Smoke::new(),
+            water: Water::new(),
+            pl: Player::new(),
+            keys: Default::default(),
+            now: 0.0,
+            stab_t: 0.0,
+            last_boom: None,
+            snd_budget: 0.0,
+            held: None,
+            cur: 0,
+            cd: 0.0,
+            firing: false,
+            beam_on: false,
+            spray_on: false,
+            debug_fires: Vec::new(),
+            prof: Prof::default(),
+            spray_acc: 0.0,
+            money: 0,
+            shown_money: 0.0,
+            money_bump: 0.0,
+            sandbox: false,
+            ap_owned: false,
+            ammo_ap: false,
+            owned: [true, false, false, false, false, false, false, false],
+            bombs: Vec::new(),
+            charges: Vec::new(),
+            tracers: Vec::new(),
+            hint: String::new(),
+            hint_kind: HintKind::Plain,
+            hint_t: 0.0,
+            look_text: String::new(),
+            look_key: String::new(),
+            cross: Cross::Normal,
+            cross_t: 0.0,
+            pops: Vec::new(),
+            trauma: 0.0,
+            kick_p: 0.0,
+            kick_y: 0.0,
+            fov_k: 0.0,
+            stop_t: 0.0,
+            recoil: 0.0,
+            sway_x: 0.0,
+            sway_y: 0.0,
+            pose: REST,
+            swing: None,
+            lance_spool: 0.0,
+            beam_end: V3::ZERO,
+            beam_hint_t: -10.0,
+            flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
+            torch: Light { color: [1.0, 0.541, 0.188], range: 3.5, ..Default::default() },
+            muzzle: Light { color: [1.0, 0.753, 0.439], range: 4.0, ..Default::default() },
+            sizzle_t: -10.0,
+            hiss: (0.0, 2500.0),
+            cam_pos: V3::ZERO,
+            cam_dir: v3(0.0, 0.0, -1.0),
+            cam_q: Quat::IDENTITY,
+            fov: FOV,
+            vm_pos: v3(REST[0], REST[1], REST[2]),
+            vm_q: Quat::IDENTITY,
+            playing: false,
+            started: false,
+            shop_open: false,
+            paused_title: None,
+        };
+        g.water.fill(&g.world, 21, 4, 31, 31, 16, 41, &mut g.fx.rng);
+        g.water.fill(&g.world, 41, 4, 31, 51, 20, 41, &mut g.fx.rng);
+        g.update_camera(0.0);
+        g
+    }
+
+    /// Start (or resume) play. `sandbox` unlocks every tool.
+    pub fn start(&mut self, sandbox: bool) {
+        if sandbox {
+            self.sandbox = true;
+            self.owned = [true; 8];
+            self.ap_owned = true;
+        }
+        self.started = true;
+        self.playing = true;
+        self.shop_open = false;
+        self.paused_title = None;
+    }
+    pub fn pause(&mut self) {
+        if !self.playing {
+            return;
+        }
+        self.playing = false;
+        self.firing = false;
+        self.release();
+        self.keys.clear();
+        self.paused_title = Some("Paused".into());
+    }
+    pub fn open_shop(&mut self) {
+        self.shop_open = true;
+        self.playing = false;
+        self.firing = false;
+        self.keys.clear();
+        self.release();
+    }
+    pub fn close_shop(&mut self) {
+        self.shop_open = false;
+        self.playing = true;
+    }
+    /// Buy tool `i` (or AP rounds when `i == AP_SHOP`). Returns whether it was bought.
+    pub fn buy(&mut self, i: usize) -> bool {
+        if i == crate::tools::AP_SHOP {
+            if self.ap_owned || self.money < crate::tools::AP_PRICE {
+                self.fx.deny();
+                return false;
+            }
+            self.money -= crate::tools::AP_PRICE;
+            self.ap_owned = true;
+            self.ammo_ap = true;
+            self.fx.buy();
+            return true;
+        }
+        if self.owned[i] || self.money < TOOLS[i].price {
+            self.fx.deny();
+            return false;
+        }
+        self.money -= TOOLS[i].price;
+        self.owned[i] = true;
+        self.fx.buy();
+        self.select(i);
+        true
+    }
+
+    pub fn set_hint(&mut self, t: impl Into<String>, k: HintKind) {
+        self.hint = t.into();
+        self.hint_kind = k;
+        self.hint_t = 2.2;
+    }
+    pub fn hit_feedback(&mut self, c: Cross) {
+        self.cross = c;
+        self.cross_t = if c == Cross::Bad { 0.22 } else { 0.11 };
+    }
+
+    // ---------------- input ----------------
+    pub fn key_down(&mut self, k: Key) {
+        if k == Key::B && self.started {
+            if self.shop_open {
+                self.close_shop();
+            } else {
+                self.open_shop();
+            }
+            return;
+        }
+        if !self.playing {
+            return;
+        }
+        self.keys.insert(k);
+        match k {
+            Key::Digit(n) if (1..=8).contains(&n) => self.select(n as usize - 1),
+            Key::E => self.grab_loot(),
+            Key::F => {
+                if self.held.is_some() {
+                    self.release()
+                } else {
+                    self.try_grab()
+                }
+            }
+            Key::R if self.cur == crate::tools::RIFLE => {
+                if self.ap_owned {
+                    self.ammo_ap = !self.ammo_ap;
+                    self.fx.tone(600.0, 900.0, 0.06, 0.06, crate::fx::Wave::Square);
+                    let n = if self.ammo_ap { "AP" } else { "FMJ" };
+                    self.set_hint(format!("{n} rounds loaded"), HintKind::Good);
+                } else {
+                    self.set_hint("Buy AP rounds in the shop (B) to switch ammo", HintKind::Bad);
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn key_up(&mut self, k: Key) {
+        self.keys.remove(&k);
+    }
+    /// Mouse buttons: 0 left, 2 right.
+    pub fn mouse_down(&mut self, b: u8) {
+        if !self.playing {
+            return;
+        }
+        if b == 0 {
+            if self.held.is_some() {
+                self.throw_held();
+            } else {
+                self.firing = true;
+            }
+        }
+        if b == 2 && self.held.is_none() {
+            self.try_grab();
+        }
+    }
+    pub fn mouse_up(&mut self, b: u8) {
+        if b == 0 {
+            self.firing = false;
+        }
+        if b == 2 {
+            self.release();
+        }
+    }
+    pub fn mouse_move(&mut self, dx: f32, dy: f32) {
+        if !self.playing {
+            return;
+        }
+        let lance = self.cur == crate::tools::LANCE;
+        let k = 0.0022 * if lance && self.beam_on { 0.33 } else { 1.0 };
+        let sw = if lance { 0.0009 } else { 0.0004 };
+        self.pl.yaw -= dx * k;
+        self.pl.pitch = (self.pl.pitch - dy * k).clamp(-1.5, 1.5);
+        self.sway_x += dx * sw;
+        self.sway_y += dy * sw;
+    }
+    pub fn wheel(&mut self, d: i32) {
+        if !self.playing {
+            return;
+        }
+        let d = d.signum();
+        if let Some(h) = &mut self.held {
+            h.dist = (h.dist - d as f32 * 0.2).clamp(0.8, 3.0);
+            return;
+        }
+        let n = TOOLS.len() as i32;
+        for k in 1..=n {
+            let i = ((self.cur as i32 + d * k + n * 2) % n) as usize;
+            if self.owned[i] {
+                self.select(i);
+                break;
+            }
+        }
+    }
+    pub fn focus_lost(&mut self) {
+        self.keys.clear();
+        self.firing = false;
+        self.release();
+    }
+
+    pub fn select(&mut self, i: usize) {
+        if i >= TOOLS.len() {
+            return;
+        }
+        if !self.owned[i] {
+            self.set_hint(format!("{} is locked — buy it in the shop (B) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad);
+            return;
+        }
+        if i != self.cur {
+            self.cur = i;
+            self.swing = None;
+            self.recoil = 0.0;
+            self.pose[1] -= 0.25;
+            self.fx.tone(500.0, 700.0, 0.05, 0.04, crate::fx::Wave::Triangle);
+        }
+    }
+
+    // ---------------- frame ----------------
+    /// Advance one frame of `raw` seconds (clamped to 50 ms like the prototype).
+    pub fn step(&mut self, raw: f32) {
+        let t_step = std::time::Instant::now();
+        let raw = raw.min(0.05);
+        self.now += raw;
+        let mut dt = raw;
+        if self.stop_t > 0.0 {
+            self.stop_t -= raw;
+            dt = raw * 0.04;
+        }
+        let mut t = std::time::Instant::now();
+        let lap = |t: &mut std::time::Instant| {
+            let e = t.elapsed().as_secs_f32() * 1000.0;
+            *t = std::time::Instant::now();
+            e
+        };
+        if self.playing {
+            self.move_player(dt);
+            self.cd -= dt;
+            self.beam_on = false;
+            self.spray_on = false;
+            let t = TOOLS[self.cur];
+            if self.firing && self.held.is_none() {
+                match t.kind {
+                    Kind::Beam => {
+                        self.beam_on = true;
+                        if self.cd <= 0.0 {
+                            let el = (t.cd - self.cd).min(0.12);
+                            self.beam_tick(el);
+                            self.cd = t.cd;
+                        }
+                    }
+                    Kind::Spray => {
+                        self.spray_on = true;
+                        self.spray_tick(dt);
+                    }
+                    Kind::Gun => {
+                        if self.cd <= 0.0 {
+                            self.fire_bullet();
+                            self.cd = t.cd;
+                        }
+                    }
+                    _ => {
+                        if self.swing.is_none() && self.cd <= 0.0 {
+                            self.start_swing();
+                        }
+                    }
+                }
+            }
+        }
+        let lance_on = self.cur == crate::tools::LANCE && self.beam_on;
+        self.lance_spool = if lance_on { (self.lance_spool + raw * 1.6).min(1.0) } else { (self.lance_spool - raw * 3.0).max(0.0) };
+        if !self.beam_on {
+            self.torch.intensity = 0.0;
+        }
+        if let Some(mut s) = self.swing {
+            let tim = timing(s.tool);
+            s.t += dt;
+            self.swing = Some(s);
+            if !s.done && s.t >= tim.w + tim.s {
+                s.done = true;
+                self.swing = Some(s);
+                self.swing_impact();
+                if let Some(sw) = self.swing {
+                    if sw.kind != Kind::Melee {
+                        self.cd = TOOLS[sw.tool].cd;
+                    }
+                }
+            }
+            if let Some(sw) = self.swing {
+                if sw.t > tim.w + tim.s + tim.r {
+                    self.swing = None;
+                }
+            }
+        }
+        self.prof.tools = lap(&mut t);
+        self.update_explosives(dt);
+        self.prof.explosives = lap(&mut t);
+        self.update_bodies(dt);
+        self.prof.bodies = lap(&mut t);
+        self.update_heat(dt);
+        self.prof.heat = lap(&mut t);
+        self.update_tracers(raw);
+        self.update_water(dt);
+        self.prof.water = lap(&mut t);
+        if !self.debug_fires.is_empty() {
+            let fires = std::mem::take(&mut self.debug_fires);
+            for &(p, _) in &fires {
+                self.fx.fire(p, 2, 1.0, false);
+                self.fx_smoke(p + v3(0.0, 0.08, 0.0), 1, 0.06, crate::fluids::SmokeKind::Soot);
+            }
+            self.debug_fires = fires.into_iter().map(|(p, t)| (p, t - dt)).filter(|f| f.1 > 0.0).collect();
+        }
+        self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
+        self.prof.smoke = lap(&mut t);
+        if self.playing && self.keys.contains(&Key::V) {
+            let (p, d) = (self.cam_pos, self.cam_dir);
+            for _ in 0..5 {
+                let r = &mut self.fx.rng;
+                let q = v3(p.x + d.x * 0.5 + r.r(0.04), p.y + d.y * 0.5 - 0.1 + r.r(0.04), p.z + d.z * 0.5 + r.r(0.04));
+                let vel = v3(d.x * 3.5 + r.r(0.3), d.y * 3.5 + r.r(0.3), d.z * 3.5 + r.r(0.3));
+                self.water.add(q, vel);
+            }
+        }
+        self.stab_t += dt;
+        if self.world.stab_box.is_some() && self.stab_t > 0.09 {
+            self.stab_t = 0.0;
+            self.run_stability();
+        }
+        self.prof.stability = lap(&mut t);
+        self.fx.update(dt, &self.world);
+        self.prof.fx = lap(&mut t);
+        // beam hiss for the audio thread
+        self.hiss = if self.beam_on && self.firing {
+            let lance = self.cur == crate::tools::LANCE;
+            (if lance { 0.08 + 0.22 * self.lance_spool } else { 0.14 }, (if lance { 900.0 + 900.0 * self.lance_spool } else { 2500.0 }) + self.fx.rng.f() * 300.0)
+        } else if self.spray_on {
+            (0.07, 1300.0 + self.fx.rng.f() * 250.0)
+        } else {
+            (0.0, self.hiss.1)
+        };
+        self.update_pose(raw);
+        self.flash.intensity *= 0.003f32.powf(raw);
+        self.trauma = (self.trauma - raw * 1.6).max(0.0);
+        self.kick_p *= 0.0004f32.powf(raw);
+        self.kick_y *= 0.0004f32.powf(raw);
+        self.fov_k *= 0.01f32.powf(raw);
+        self.update_camera(raw);
+        if self.playing {
+            self.update_look();
+        }
+        if (self.shown_money - self.money as f32).abs() >= 1.0 {
+            let was = self.shown_money.floor();
+            self.shown_money += (self.money as f32 - self.shown_money) * (raw * 7.0).min(1.0);
+            if (self.shown_money - self.money as f32).abs() < 1.0 {
+                self.shown_money = self.money as f32;
+            }
+            if self.money as f32 > was && self.money_bump <= 0.0 {
+                self.money_bump = 0.3;
+            }
+        }
+        self.money_bump = (self.money_bump - raw).max(0.0);
+        self.hint_t -= raw;
+        if self.cross_t > 0.0 {
+            self.cross_t -= raw;
+            if self.cross_t <= 0.0 {
+                self.cross = if self.held.is_some() { Cross::Grab } else { Cross::Normal };
+            }
+        }
+        for p in &mut self.pops {
+            p.t += raw;
+        }
+        self.pops.retain(|p| p.t < 1.3);
+        self.prof.total = t_step.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn update_pose(&mut self, raw: f32) {
+        let mut target = REST;
+        if let Some(s) = self.swing {
+            let tim = timing(s.tool);
+            let k = swing_keys(s.kind);
+            let t2 = s.t;
+            let lerp = |a: &[f32; 6], b: &[f32; 6], k: f32| -> [f32; 6] {
+                let mut o = [0.0; 6];
+                for i in 0..6 {
+                    o[i] = a[i] + (b[i] - a[i]) * k;
+                }
+                o
+            };
+            let ease_o = |k: f32| 1.0 - (1.0 - k) * (1.0 - k);
+            let ease_i = |k: f32| k * k * k;
+            let ease_io = |k: f32| if k < 0.5 { 2.0 * k * k } else { 1.0 - 2.0 * (1.0 - k) * (1.0 - k) };
+            target = if t2 < tim.w {
+                lerp(&REST, &k.0, ease_o(t2 / tim.w))
+            } else if t2 < tim.w + tim.s {
+                lerp(&k.0, &k.1, ease_i((t2 - tim.w) / tim.s))
+            } else {
+                lerp(if s.hit { &k.2 } else { &k.1 }, &REST, ease_io(((t2 - tim.w - tim.s) / tim.r).min(1.0)))
+            };
+            if self.cur == 1 && s.kind == Kind::Melee {
+                target[3] *= 1.15;
+            }
+            self.pose = target;
+        } else {
+            for i in 0..6 {
+                self.pose[i] += (target[i] - self.pose[i]) * (raw * 14.0).min(1.0);
+            }
+        }
+        let rifle = self.cur == crate::tools::RIFLE;
+        let lance = self.cur == crate::tools::LANCE;
+        self.recoil *= (if rifle { 1e-5f32 } else { 0.001 }).powf(raw);
+        let sd: f32 = if lance { 0.05 } else { 0.002 };
+        self.sway_x *= sd.powf(raw);
+        self.sway_y *= sd.powf(raw);
+        let bob_a = if self.pl.ground { (self.pl.v.x.hypot(self.pl.v.z) / 4.0).min(1.0) } else { 0.0 };
+        let bx = self.pl.bob.sin() * 0.012 * bob_a;
+        let by = -self.pl.bob.cos().abs() * 0.014 * bob_a;
+        let p = &self.pose;
+        let mut pos = v3(p[0] - self.sway_x * 0.6 + bx, p[1] + self.sway_y * 0.6 + by + if self.held.is_some() { -0.12 } else { 0.0 }, p[2]);
+        if self.beam_on {
+            let j = if lance { 0.012 * self.lance_spool } else { 0.006 };
+            pos.x += self.fx.rng.r(j);
+            pos.y += self.fx.rng.r(j);
+            if lance {
+                pos.z += 0.03 * self.lance_spool;
+            }
+        }
+        if rifle {
+            pos.z += self.recoil * 0.06;
+        }
+        self.vm_pos = pos;
+        self.vm_q = Quat::from_euler_xyz(p[3] + self.recoil * 0.35, p[4] - self.sway_x, p[5]);
+    }
+
+    fn update_camera(&mut self, raw: f32) {
+        let bob_a = if self.pl.ground { (self.pl.v.x.hypot(self.pl.v.z) / 4.0).min(1.0) } else { 0.0 };
+        self.pl.eye = if self.pl.ground { self.pl.eye + (self.pl.p.y - self.pl.eye) * (raw * 16.0).min(1.0) } else { self.pl.p.y };
+        let sh = self.trauma * self.trauma * 0.06;
+        let n = self.now;
+        self.cam_pos = v3(self.pl.p.x, self.pl.eye + self.pl.h - 0.1 + self.pl.bob.sin().abs() * 0.025 * bob_a, self.pl.p.z);
+        self.cam_q = Quat::from_euler_yxz(
+            self.pl.pitch + self.kick_p + sh * (n * 47.0).sin(),
+            self.pl.yaw + self.kick_y + sh * (n * 39.0 + 1.0).sin(),
+            sh * 0.6 * (n * 31.0 + 2.0).sin(),
+        );
+        self.cam_dir = self.cam_q.rot(v3(0.0, 0.0, -1.0));
+        self.fov = FOV + self.fov_k;
+    }
+
+    /// A point given in view-model space (relative to the held tool) in world space.
+    pub fn vm_to_world(&self, local: V3) -> V3 {
+        self.cam_pos + self.cam_q.rot(self.vm_pos + self.vm_q.rot(local))
+    }
+    /// A point given in camera space in world space.
+    pub fn cam_to_world(&self, local: V3) -> V3 {
+        self.cam_pos + self.cam_q.rot(local)
+    }
+
+    fn run_stability(&mut self) {
+        let Some(b) = self.world.stab_box.take() else { return };
+        let comps = self.stab.run(&self.world, Region::around(b[0], b[1], b[2], b[3]));
+        for c in comps {
+            self.detach_component(c);
+        }
+    }
+}
+
+/// Keyframes (wind, strike, hit pose) per swing kind.
+fn swing_keys(k: Kind) -> ([f32; 6], [f32; 6], [f32; 6]) {
+    match k {
+        Kind::Throw => ([0.38, -0.08, -0.18, 0.9, 0.1, -0.1], [0.2, -0.18, -0.8, -0.6, 0.0, 0.1], [0.2, -0.18, -0.8, -0.6, 0.0, 0.1]),
+        Kind::Place => ([0.28, -0.2, -0.38, 0.2, 0.0, 0.0], [0.12, -0.16, -0.7, -0.1, 0.0, 0.0], [0.12, -0.16, -0.68, -0.1, 0.0, 0.0]),
+        _ => ([0.36, -0.1, -0.32, 1.05, 0.3, -0.25], [0.1, -0.3, -0.78, -1.2, -0.12, 0.3], [0.16, -0.27, -0.62, -0.75, -0.05, 0.2]),
+    }
+}
+
+/// 12345 -> "12,345".
+pub fn fmt_money(v: i64) -> String {
+    let s = v.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if v < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+impl Game {
+    pub(crate) fn look_key_mut(&mut self) -> &mut String {
+        &mut self.look_key
+    }
+}

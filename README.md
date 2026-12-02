@@ -1,0 +1,32 @@
+# Smokesteel
+
+A custom Rust voxel sandbox engine and editor for fully destructible worlds, where metal dents, fatigues and tears,
+heat melts, and loose pieces keep their shape. The heist game is built in it.
+
+## Build and run
+Requires Rust (stable, 1.80+).
+
+```
+cargo run -p smokesteel_app --release     # the game (Vault Toy test room)
+cargo test -p smokesteel_core             # simulation tests
+target/release/smokesteel --shot out.png --script "sandbox; tool 2; fire 1"   # headless screenshot, no window
+target/release/smokesteel --selftest      # 300 frames in a hidden window, writes selftest.log
+```
+
+Controls (same as the prototype): WASD move, Shift sprint, Space jump, hold C crouch, mouse aim, left click/hold use the tool,
+right mouse grab and flick (left click throws), E grab loot, B tool shop, 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
+hold V pour water, Esc pause. Clicking Start captures the mouse.
+Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
+
+## Layout
+- `crates/smokesteel_core`: the simulation (no dependencies, unit tested)
+- `crates/smokesteel_app`: the desktop app (winit + wgpu + egui + cpal)
+- `docs/`: engine spec, roadmap, performance notes and plan (`PERFORMANCE.md`)
+- `prototype/vault-toy.html`: the browser prototype and reference for behaviour (open it in a browser)
+- `tools/`: scrub check and git hooks
+
+## Git hook (once per clone)
+```
+git config core.hooksPath tools/hooks
+```
+The pre-commit hook runs `node tools/scrub-check.mjs` to keep personal paths and names out of commits.

@@ -1,0 +1,383 @@
+//! Headless mode: run the game with scripted input at a fixed 60 Hz and save PNG screenshots, with no window,
+//! no focus change and no audio device. Used to check visuals without touching the user's desktop.
+//!
+//! `smokesteel --shot out.png [--size 1280x720] [--script "start; eye 4.85 1.8 1.4; look 3.14 -0.1; wait 0.5"]`
+//! or `--script-file path`. Commands (separated by `;` or new lines):
+//!   start | sandbox            start heist mode / sandbox (all tools)
+//!   pos X Z                    stand on the floor at (X, Z) metres
+//!   eye X Y Z                  put the camera (eye) at a point
+//!   look YAW PITCH             set view angles (radians; yaw π looks down +z)
+//!   aim X Y Z                  look at a point
+//!   tool N                     select tool 1–8
+//!   fire S | alt S             hold left / right mouse for S seconds
+//!   down B | up B              press / release mouse button B (0 left, 2 right) and keep it
+//!   key K S | tap K            hold a key (W A S D Space C Shift V E F R B) for S seconds / press it once
+//!   wheel N                    mouse wheel steps (+ down)
+//!   wait S                     simulate S seconds
+//!   money N | ap               set money / load AP rounds
+//!   burn X Y Z S               a fire with a smoke column at a point for S seconds
+//!   drop X Y Z                 add one water particle
+//!   boom X Y Z                 pipe-bomb explosion at a point
+//!   shop | close | pause       open the shop / close it / pause
+//!   ui on|off                  draw the HUD or not
+//!   shadows on|off             toggle sun shadows
+//!   shot FILE                  save a screenshot now
+
+use std::path::{Path, PathBuf};
+
+use smokesteel_core::math::v3;
+use smokesteel_core::{Game, Key};
+
+use crate::hud::{EguiPainter, Hud};
+use crate::render::Renderer;
+
+const DT: f32 = 1.0 / 60.0;
+
+pub fn parse_key(s: &str) -> Option<Key> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "w" => Key::W,
+        "a" => Key::A,
+        "s" => Key::S,
+        "d" => Key::D,
+        "space" => Key::Space,
+        "c" => Key::C,
+        "shift" => Key::Shift,
+        "v" => Key::V,
+        "e" => Key::E,
+        "f" => Key::F,
+        "r" => Key::R,
+        "b" => Key::B,
+        "esc" => Key::Esc,
+        d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Key::Digit(d.as_bytes()[0] - b'0'),
+        _ => return None,
+    })
+}
+
+struct Ctx {
+    game: Game,
+    r: Renderer,
+    hud: Hud,
+    egui: EguiPainter,
+    ui: bool,
+    t: f64,
+    log: Vec<String>,
+    shots: usize,
+    debug: crate::debug::Debug,
+}
+
+impl Ctx {
+    fn counts(&self) -> crate::debug::Counts {
+        crate::debug::Counts {
+            water: self.game.water.n,
+            smoke: self.game.smoke.live(),
+            plumes: self.game.smoke.plumes.iter().filter(|p| p.alive).count(),
+            bodies: self.game.bodies.len(),
+            tris: self.r.triangle_count(),
+            size: (self.r.width, self.r.height),
+            vsync: false,
+            fps_cap: None,
+            timescale: 1.0,
+            gpu: self.r.adapter_name.clone(),
+        }
+    }
+
+    fn step(&mut self, secs: f32) {
+        let n = (secs / DT).round().max(1.0) as i32;
+        for _ in 0..n {
+            self.game.step(DT);
+            self.t += DT as f64;
+        }
+        self.game.fx.sounds.clear();
+    }
+
+    fn shot(&mut self, path: &Path) {
+        let (w, h) = (self.r.width, self.r.height);
+        self.r.sync(&mut self.game);
+        let vp = self.r.view_proj(&self.game);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+            time: Some(self.t),
+            ..Default::default()
+        };
+        // run egui twice so first-frame layout (areas measure themselves) settles
+        let counts = self.counts();
+        let dbg = &mut self.debug;
+        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
+        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
+        first.textures_delta.append(o2.textures_delta);
+        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
+        // keep texture uploads (the font atlas) from the settling pass
+        first.textures_delta.append(std::mem::take(&mut out.textures_delta));
+        out.textures_delta = first.textures_delta;
+        let ctx = self.hud.ctx.clone();
+        let egui = &mut self.egui;
+        let game = &self.game;
+        self.r.render(game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
+        let px = self.r.read_pixels();
+        match write_png(path, w, h, &px) {
+            Ok(()) => self.log.push(format!("shot {} ({w}x{h})", path.display())),
+            Err(e) => self.log.push(format!("shot {} failed: {e}", path.display())),
+        }
+        self.shots += 1;
+    }
+
+    fn run(&mut self, cmd: &str, default_shot: &Path) -> Result<(), String> {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let f = |i: usize| -> Result<f32, String> { parts.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| format!("bad number in `{cmd}`")) };
+        let g = &mut self.game;
+        match parts[0] {
+            "start" => g.start(false),
+            "sandbox" => g.start(true),
+            "pos" => {
+                g.pl.p = v3(f(1)?, 0.2, f(2)?);
+                g.pl.v = v3(0.0, 0.0, 0.0);
+                g.pl.eye = 0.2;
+                g.pl.ground = true;
+                self.step(DT);
+            }
+            "eye" => {
+                let y = f(2)? - (g.pl.h - 0.1);
+                g.pl.p = v3(f(1)?, y, f(3)?);
+                g.pl.v = v3(0.0, 0.0, 0.0);
+                g.pl.eye = y;
+                self.step(DT);
+            }
+            "look" => {
+                g.pl.yaw = f(1)?;
+                g.pl.pitch = f(2)?;
+                self.step(DT);
+            }
+            "aim" => {
+                let t = v3(f(1)?, f(2)?, f(3)?);
+                for _ in 0..3 {
+                    let e = self.game.cam_pos;
+                    let d = (t - e).norm();
+                    self.game.pl.yaw = (-d.x).atan2(-d.z);
+                    self.game.pl.pitch = d.y.asin();
+                    self.step(DT);
+                }
+            }
+            "tool" => {
+                let n = f(1)? as usize;
+                g.select(n.saturating_sub(1));
+            }
+            "fire" | "alt" => {
+                let b = if parts[0] == "fire" { 0 } else { 2 };
+                let s = f(1)?;
+                g.mouse_down(b);
+                self.step(s);
+                self.game.mouse_up(b);
+            }
+            "down" => g.mouse_down(f(1)? as u8),
+            "up" => g.mouse_up(f(1)? as u8),
+            "key" => {
+                let k = parts.get(1).and_then(|s| parse_key(s)).ok_or("bad key")?;
+                let s = f(2)?;
+                g.key_down(k);
+                self.step(s);
+                self.game.key_up(k);
+            }
+            "tap" => {
+                let k = parts.get(1).and_then(|s| parse_key(s)).ok_or("bad key")?;
+                g.key_down(k);
+                g.key_up(k);
+                self.step(DT);
+            }
+            "wheel" => {
+                let n = f(1)? as i32;
+                for _ in 0..n.abs() {
+                    g.wheel(n.signum());
+                }
+            }
+            "wait" => self.step(f(1)?),
+            "money" => g.money = f(1)? as i64,
+            "burn" => g.debug_fires.push((v3(f(1)?, f(2)?, f(3)?), f(4)?)),
+            "drop" => g.water.add(v3(f(1)?, f(2)?, f(3)?), v3(0.0, 0.0, 0.0)),
+            "boom" => g.explode(v3(f(1)?, f(2)?, f(3)?), smokesteel_core::tools::BOMB, None),
+            "ap" => {
+                g.ap_owned = true;
+                g.ammo_ap = true;
+            }
+            "shop" => g.open_shop(),
+            "close" => g.close_shop(),
+            "pause" => g.pause(),
+            "ui" => self.ui = parts.get(1) != Some(&"off"),
+            "shadows" => self.r.shadows = parts.get(1) != Some(&"off"),
+            "smokeres" => self.r.smoke_half = parts.get(1) != Some(&"full"),
+            "perf" => self.debug.perf = parts.get(1) != Some(&"off"),
+            "console" => self.debug.console = parts.get(1) != Some(&"off"),
+            "dump" => {
+                let c = self.counts();
+                let lines = self.debug.report(&c);
+                self.log.extend(lines);
+            }
+            "say" => self.debug.print(parts[1..].join(" ")),
+            "clearsmoke" => self.game.smoke.clear(),
+            "bench" => {
+                // simulate + render N frames (with HUD), report CPU+GPU frame time
+                let n = f(1)? as usize;
+                let (w, h) = (self.r.width, self.r.height);
+                let t0 = std::time::Instant::now();
+                let mut worst = 0f64;
+                let (mut gsum, mut gn) = ([0f32; 6], 0);
+                for _ in 0..n {
+                    let ft = std::time::Instant::now();
+                    self.game.step(DT);
+                    self.game.fx.sounds.clear();
+                    self.t += DT as f64;
+                    self.r.sync(&mut self.game);
+                    let vp = self.r.view_proj(&self.game);
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                        time: Some(self.t),
+                        ..Default::default()
+                    };
+                    let (out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |_| {});
+                    let ctx = self.hud.ctx.clone();
+                    let egui = &mut self.egui;
+                    self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
+                    self.r.device.poll(wgpu::Maintain::Wait);
+                    let el = ft.elapsed().as_secs_f64();
+                    worst = worst.max(el);
+                    if let Some(gp) = self.r.stats.gpu {
+                        (0..6).for_each(|k| gsum[k] += gp[k]);
+                        gn += 1;
+                    }
+                    self.debug.push(crate::debug::FrameStat { dt: el as f32 * 1000.0, sim: self.game.prof, r: self.r.stats, work: el as f32 * 1000.0 });
+                }
+                let avg = t0.elapsed().as_secs_f64() / n.max(1) as f64;
+                let gpu = if gn > 0 {
+                    let g: Vec<String> = crate::render::GPU_SEGMENTS.iter().enumerate().map(|(k, s)| format!("{s} {:.2}", gsum[k] / gn as f32)).collect();
+                    format!(" · GPU {:.2} ms ({})", gsum[5] / gn as f32, g.join(", "))
+                } else {
+                    String::new()
+                };
+                self.log.push(format!("bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms{gpu}", avg * 1e3, 1.0 / avg, worst * 1e3));
+            }
+            "shot" => {
+                let p = parts.get(1).map(PathBuf::from).unwrap_or_else(|| default_shot.to_path_buf());
+                self.shot(&p);
+            }
+            other => return Err(format!("unknown command `{other}`")),
+        }
+        Ok(())
+    }
+}
+
+pub fn main(args: &[String]) {
+    let mut shot = PathBuf::from("shot.png");
+    let (mut w, mut h) = (1280u32, 720u32);
+    let mut script = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--shot" => {
+                shot = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--size" => {
+                if let Some((a, b)) = args[i + 1].split_once('x') {
+                    w = a.parse().unwrap_or(w);
+                    h = b.parse().unwrap_or(h);
+                }
+                i += 1;
+            }
+            "--script" => {
+                script = args[i + 1].clone();
+                i += 1;
+            }
+            "--script-file" => {
+                script = std::fs::read_to_string(&args[i + 1]).unwrap_or_default();
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let t0 = std::time::Instant::now();
+    let mut game = Game::new(1);
+    let mut r = Renderer::new_headless(w, h);
+    r.load_world(&mut game);
+    let egui = EguiPainter::new(&r.device, r.format);
+    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new() };
+    c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));
+    for cmd in script.split([';', '\n']) {
+        if let Err(e) = c.run(cmd.trim(), &shot) {
+            c.log.push(format!("error: {e}"));
+        }
+    }
+    if c.shots == 0 {
+        c.shot(&shot.clone());
+    }
+    c.log.push(format!("done in {:?}", t0.elapsed()));
+    let text = c.log.join("\n");
+    println!("{text}");
+    let _ = std::fs::write(shot.with_extension("log"), text + "\n");
+}
+
+// ---------------- minimal PNG writer (stored deflate) ----------------
+fn crc32(data: &[u8], mut c: u32) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (n, e) in t.iter_mut().enumerate() {
+            let mut c = n as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    });
+    c = !c;
+    for &b in data {
+        c = t[((c ^ b as u32) & 255) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity(((w * 4 + 1) * h) as usize);
+    for y in 0..h as usize {
+        raw.push(0u8);
+        let row = &rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
+        // force opaque alpha
+        for px in row.chunks(4) {
+            raw.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (k, b) in blocks.iter().enumerate() {
+        z.push(if k + 1 == blocks.len() { 1 } else { 0 });
+        let n = b.len() as u16;
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut bb) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        bb = (bb + a) % 65521;
+    }
+    z.extend_from_slice(&((bb << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut chunk = |ty: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(data);
+        let c = crc32(data, crc32(ty, 0));
+        out.extend_from_slice(&c.to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, out)
+}
