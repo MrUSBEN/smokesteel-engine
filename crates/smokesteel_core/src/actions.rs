@@ -204,7 +204,7 @@ impl Game {
             let hp = cp + cd * ch.t;
             self.beam_end = hp;
             let spool = if lance { self.lance_spool } else { 1.0 };
-            self.heat_char(ch.c, hp + cd * 0.02, tl.r, tl.rate * el * spool, tl.max_t);
+            self.heat_char(ch.c, hp + cd * 0.02, tl.r, tl.rate * el * spool / crate::heat::CHAR_RATE_K, tl.max_t / crate::heat::CHAR_TEMP_K);
             self.torch.pos = hp + ch.n * 0.15;
             self.torch.color = if lance { hex(0xffc070) } else { hex(0xff8a30) };
             self.torch.intensity = (if lance { 4.5 * self.lance_spool } else { 2.0 }) * (0.7 + self.fx.rng.f() * 0.6);
@@ -264,7 +264,7 @@ impl Game {
             self.hit_feedback(Cross::Bad);
         } else if res.melted == 0 && is_metal(m0) && material(m0).melt > tl.max_t && res.max_r >= tl.max_t / material(m0).melt * 0.98 && self.now - self.beam_hint_t > 1.6 {
             self.beam_hint_t = self.now;
-            self.set_hint(format!("The torch tops out at red heat — {} needs the thermal lance", low(material(m0).name)), HintKind::Bad);
+            self.set_hint(format!("The torch tops out at {:.0} °C — {} melts at {:.0} °C: it needs the thermal lance", tl.max_t, low(material(m0).name), material(m0).melt), HintKind::Bad);
         }
     }
 
@@ -703,9 +703,16 @@ impl Game {
             format!("Loose {} · {}", low(mt.name), if heavy { "too heavy to lift" } else { "right mouse to grab" })
         } else {
             let mut t = format!("{} · {}", mt.name, mt.how);
-            let hv = self.heat.get(&idx(h.x, h.y, h.z)).copied().unwrap_or(0.0);
-            if hv > 0.5 && mt.melt > 0.0 {
-                t += &format!(" · {}% to melting", (hv / mt.melt * 100.0).min(100.0).round() as i32);
+            let k = idx(h.x, h.y, h.z);
+            if self.heat.contains_key(&k) {
+                let tc = self.cell_temp(k);
+                t += &format!(" · {:.0} °C", tc);
+                if mt.melts() && tc >= mt.melt {
+                    let e = self.cell_e(k);
+                    t += &format!(" · {}% melted", (((e - mt.melt) / mt.therm.lk().max(1e-3)) * 100.0).clamp(0.0, 100.0).round() as i32);
+                } else if mt.melts() {
+                    t += &format!(" (melts at {:.0} °C)", mt.melt);
+                }
             }
             t
         };

@@ -47,7 +47,9 @@ fn vis_between(a: vec3<f32>, b: vec3<f32>) -> f32 {
     var tmax = (select(vec3<f32>(cell) - o, vec3<f32>(cell) + 1.0 - o, d > vec3<f32>(0.0))) * sign(d) * inv;
     tmax = select(vec3<f32>(1e30), max(tmax, vec3<f32>(0.0)), d != vec3<f32>(0.0));
     var t = 1.0;
-    let n = min(i32(len) + 2, 240);
+    // a grid walk crosses one cell face per step: |dx| + |dy| + |dz| steps, not the straight length
+    let span = abs(end - cell);
+    let n = min(span.x + span.y + span.z + 2, 480);
     for (var k = 0; k < n; k++) {
         if (tmax.x < tmax.y && tmax.x < tmax.z) {
             cell.x += stp.x;

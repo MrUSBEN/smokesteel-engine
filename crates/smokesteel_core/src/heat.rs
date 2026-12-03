@@ -1,5 +1,6 @@
-//! Heat and melting (prototype `heatAt`, `updateHeat`): beam tools add heat around the aim point up to their
-//! maximum; a voxel melts when its heat reaches its material's `melt`. Heat cools at 2.2/s and glows.
+//! Heat sources and melting: beam tools add heat around the aim point up to their flame temperature; a voxel
+//! catches fire at its `ignite` temperature and melts once its heat content passes `melt` plus its latent heat
+//! (see `thermal`, which also cools and spreads the heat). Hot voxels glow by their temperature, as anything does.
 
 use crate::fx::POpt;
 use crate::game::Game;
@@ -7,7 +8,22 @@ use crate::material::{class, id, material, Phase};
 use crate::math::{v3, Quat, V3};
 use crate::raycast::Hit;
 use crate::tools::{LANCE, TOOLS};
+use crate::thermal::{liquid_e, temp, REF_CAP};
 use crate::world::{in_bounds, idx, xyz, VS};
+
+/// People take heat in their own units (see `gore`): beam kelvin per second and flame °C per unit.
+pub const CHAR_RATE_K: f32 = 375.0;
+pub const CHAR_TEMP_K: f32 = 125.0;
+
+/// How far past its melting point (K) a voxel's melt runs off.
+const MELT_SUPERHEAT: f32 = 40.0;
+
+/// The temperature a beam works toward on material `m`: its melting point, or its ignition point if it burns first.
+fn goal_t(m: u8) -> f32 {
+    let mt = material(m);
+    let g = if mt.ignite > 0.0 { mt.ignite } else { mt.melt };
+    if g.is_finite() { g.max(1.0) } else { 1.0 }
+}
 
 pub struct HeatResult {
     pub melted: u32,
@@ -26,12 +42,8 @@ fn heatable(t: usize, m: u8) -> bool {
         return true;
     }
     let mt = material(m);
-    mt.class & class::METAL != 0 || mt.ignite > 0.0 || (mt.phase != Phase::Gone && mt.melt > 0.0 && mt.melt <= TOOLS[t].max_t)
+    mt.class & class::METAL != 0 || mt.ignite > 0.0 || (mt.phase != Phase::Gone && mt.melts() && mt.melt <= TOOLS[t].max_t)
 }
-
-/// Heat lost per second: `COOL_K + COOL_P * heat` (about the old flat 2.2/s at torch heats).
-pub const COOL_K: f32 = 0.8;
-pub const COOL_P: f32 = 0.35;
 
 /// What heating one voxel did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +55,13 @@ pub enum Heated {
     Changed,
 }
 
-/// Glow colour for heat fraction t (0..1) of the melting point.
+/// How brightly something glows at temperature `t` (°C): dull red from about 500 °C, white past 1500 °C, whatever
+/// it is made of.
+pub fn glow_of_temp(t: f32) -> f32 {
+    ((t - 480.0) / 1000.0).clamp(0.0, 1.0)
+}
+
+/// Glow colour for glow level t (0..1).
 pub fn glow_color(t: f32) -> [f32; 3] {
     let t = t.min(1.0);
     if t < 0.5 {
@@ -88,8 +106,8 @@ impl Game {
                             let f = 1.0 - d / rr * 0.75;
                             if self.heat_world(k, tl.rate * dt * f * spool, tl.max_t) == Heated::Changed {
                                 res.melted += 1;
-                            } else if let Some(&v) = self.heat.get(&k) {
-                                res.max_r = res.max_r.max(v / material(m).melt.max(material(m).ignite).max(1e-3));
+                            } else {
+                                res.max_r = res.max_r.max(self.cell_temp(k) / goal_t(m));
                             }
                         }
                     }
@@ -133,8 +151,8 @@ impl Game {
                     let m = self.bodies[bi].gm[k];
                     if self.heat_body(bi, k, tl.rate * dt * f * spool, tl.max_t) == Heated::Changed {
                         res.melted += 1;
-                    } else if let Some(&v) = self.bodies[bi].heat.get(&k) {
-                        res.max_r = res.max_r.max(v / material(m).melt.max(material(m).ignite).max(1e-3));
+                    } else if self.bodies[bi].gm[k] == m {
+                        res.max_r = res.max_r.max(self.body_temp(bi, k) / goal_t(m));
                     }
                 }
                 if res.melted > 0 {
@@ -148,34 +166,55 @@ impl Game {
         res
     }
 
-    /// Add heat to world cell `k` (never past `max`, never lowering it) and apply its material's heat rules: it
-    /// catches fire at `ignite`, and at `melt` it becomes its `phase`. Every heat source goes through here: beam
-    /// tools, fire, hot fluids, lasers, blasts.
-    /// (see `scorch_of`)
+    /// Heat world cell `k` by `add` kelvin-on-steel (see `thermal::REF_CAP`), never past temperature `max` and never
+    /// cooling it, and apply its material's heat rules: it catches fire at `ignite`, and once its heat content is past
+    /// `melt` plus its latent heat it becomes its `phase`. Every heat source goes through here: beam tools, fire,
+    /// lasers, blasts. (Fluids trade heat both ways through `add_heat_world`.)
     pub fn heat_world(&mut self, k: usize, add: f32, max: f32) -> Heated {
         let m = self.world.mat[k];
         let mt = material(m);
-        if m == 0 || (mt.melt <= 0.0 && mt.ignite <= 0.0) || mt.class & (class::LOOT | class::FIXED) != 0 {
+        if m == 0 || (!mt.melts() && mt.ignite <= 0.0) || mt.class & (class::LOOT | class::FIXED) != 0 {
             return Heated::Nothing;
         }
-        let was = self.heat.get(&k).copied().unwrap_or(0.0);
-        if was >= max {
+        let lk = mt.therm.lk();
+        let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
+        let was = self.cell_e(k);
+        if was >= e_max {
             return Heated::Nothing;
         }
-        let v = (was + add).min(max);
-        self.heat.insert(k, v);
-        let sc = scorch_of(mt.ignite, v);
+        let e = (was + add * REF_CAP / mt.therm.cap.max(0.05)).min(e_max);
+        self.set_cell_e(k, e)
+    }
+
+    /// Give world cell `k` `j` joules (negative takes them away): a hot fluid warming what it lies on, a cold one
+    /// chilling it. Same fire and melting rules as `heat_world`.
+    pub fn add_heat_world(&mut self, k: usize, j: f32) -> Heated {
+        let m = self.world.mat[k];
+        let mt = material(m);
+        if m == 0 || mt.class & (class::LOOT | class::FIXED) != 0 {
+            return Heated::Nothing;
+        }
+        let e = self.cell_e(k) + j / mt.therm.c().max(1.0);
+        self.set_cell_e(k, e)
+    }
+
+    fn set_cell_e(&mut self, k: usize, e: f32) -> Heated {
+        let m = self.world.mat[k];
+        let mt = material(m);
+        self.heat.insert(k, e);
+        let t = temp(e, mt.melt, mt.therm.lk());
+        let sc = scorch_of(mt.ignite, t);
         if sc > self.world.burn[k] {
             self.world.burn[k] = sc;
             let (x, y, z) = xyz(k);
             self.world.mark_dirty(x, y, z);
         }
         let mut out = Heated::Nothing;
-        if mt.ignite > 0.0 && v >= mt.ignite && !self.fires.contains_key(&k) {
+        if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) {
             self.fires.insert(k, mt.fuel);
             out = Heated::Ignited;
         }
-        if mt.melt > 0.0 && v >= mt.melt {
+        if mt.melts() && e >= mt.melt + mt.therm.lk() {
             let (x, y, z) = xyz(k);
             let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
             self.melt_cell(k, p, m);
@@ -185,38 +224,61 @@ impl Game {
         out
     }
 
-    /// The same rules for cell `k` of body `bi` (the caller splits the body if cells went).
+    /// `heat_world` for cell `k` of body `bi` (the caller splits the body if cells went).
     pub fn heat_body(&mut self, bi: usize, k: usize, add: f32, max: f32) -> Heated {
+        let amb = self.ambient;
+        let b = &self.bodies[bi];
+        let m = b.gm[k];
+        let mt = material(m);
+        if m == 0 || (!mt.melts() && mt.ignite <= 0.0) || mt.class & class::LOOT != 0 {
+            return Heated::Nothing;
+        }
+        let lk = mt.therm.lk();
+        let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
+        let was = b.heat.get(&k).copied().unwrap_or(amb);
+        if was >= e_max {
+            return Heated::Nothing;
+        }
+        let e = (was + add * REF_CAP / mt.therm.cap.max(0.05)).min(e_max);
+        self.set_body_e(bi, k, e)
+    }
+
+    /// `add_heat_world` for cell `k` of body `bi`.
+    pub fn add_heat_body(&mut self, bi: usize, k: usize, j: f32) -> Heated {
+        let b = &self.bodies[bi];
+        let m = b.gm[k];
+        let mt = material(m);
+        if m == 0 || mt.class & class::LOOT != 0 {
+            return Heated::Nothing;
+        }
+        let e = b.heat.get(&k).copied().unwrap_or(self.ambient) + j / mt.therm.c().max(1.0);
+        self.set_body_e(bi, k, e)
+    }
+
+    fn set_body_e(&mut self, bi: usize, k: usize, e: f32) -> Heated {
         let b = &mut self.bodies[bi];
         let m = b.gm[k];
         let mt = material(m);
-        if m == 0 || (mt.melt <= 0.0 && mt.ignite <= 0.0) || mt.class & class::LOOT != 0 {
-            return Heated::Nothing;
-        }
-        let was = b.heat.get(&k).copied().unwrap_or(0.0);
-        if was >= max {
-            return Heated::Nothing;
-        }
-        let v = (was + add).min(max);
-        b.heat.insert(k, v);
-        let sc = scorch_of(mt.ignite, v);
+        b.heat.insert(k, e);
+        let t = temp(e, mt.melt, mt.therm.lk());
+        let sc = scorch_of(mt.ignite, t);
         if sc > b.gb[k] {
             b.gb[k] = sc;
             b.rev = b.rev.wrapping_add(1);
         }
         let mut out = Heated::Nothing;
-        if mt.ignite > 0.0 && v >= mt.ignite && !b.fire.contains_key(&k) {
+        if mt.ignite > 0.0 && t >= mt.ignite && !b.fire.contains_key(&k) {
             b.fire.insert(k, mt.fuel);
             out = Heated::Ignited;
         }
-        if mt.melt > 0.0 && v >= mt.melt {
+        if mt.melts() && e >= mt.melt + mt.therm.lk() {
             let (x, y, z) = b.cell_of(k);
             let p = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
             b.fire.remove(&k);
             match mt.phase {
                 Phase::Solid(to) => {
                     b.gm[k] = to;
-                    b.heat.insert(k, v.min(material(to).melt * 0.9));
+                    b.heat.insert(k, t.min(material(to).melt - 1.0));
                     b.rev = b.rev.wrapping_add(1);
                 }
                 _ => {
@@ -243,8 +305,8 @@ impl Game {
             self.world.set(x, y, z, to);
             self.world.mark_dirty(x, y, z);
             self.world.mark_stab(x, z);
-            let v = self.heat.get(&k).copied().unwrap_or(0.0);
-            self.heat.insert(k, v.min(material(to).melt * 0.9));
+            let t = temp(self.cell_e(k), material(m).melt, material(m).therm.lk());
+            self.heat.insert(k, t.min(material(to).melt - 1.0));
             self.mark_cast(k);
             return;
         }
@@ -255,18 +317,18 @@ impl Game {
     }
 
     /// What melts into a fluid does not vanish: one voxel becomes one particle of its phase's fluid (metal → molten
-    /// metal, glass → molten glass, rock → lava), which runs, piles and sets again by the fluid rules.
+    /// metal, glass → molten glass, rock → lava, ice → water), which runs, piles and sets again by the fluid rules.
+    /// It leaves fully liquid, a little past its melting point, carrying the latent heat it took to melt.
     pub fn pour_melt(&mut self, p: V3, m: u8) {
         let Phase::Fluid(kind) = material(m).phase else { return };
         let r = &mut self.fx.rng;
         let v = v3(r.r(0.25), -0.3 - r.f() * 0.3, r.r(0.25));
         let n = self.water.n;
         self.water.add_kind(p, v, kind, V3::ZERO);
-        // it runs off at its own melting heat, not hotter: melt from a steel plate can't melt more of that plate
-        // (no chain reaction), though it still melts anything that melts lower
         let fd = &crate::fluids::FLUIDS[kind as usize];
-        if self.water.n > n && fd.hot > 0.0 {
-            self.water.temp[n] = (material(m).melt / fd.hot * 0.97).min(fd.heat0);
+        if self.water.n > n {
+            let t = material(m).melt.max(fd.melt) + MELT_SUPERHEAT;
+            self.water.temp[n] = liquid_e(t, fd.melt, fd.therm.lk());
         }
     }
 
@@ -290,32 +352,6 @@ impl Game {
         }
     }
 
-    /// Heat leaks away: a little at any heat, more the hotter it is (so a glowing voxel cools fast at first, and a
-    /// fire's steady push can warm its neighbours to ignition). Burning voxels stay at least at their ignition heat.
-    pub fn update_heat(&mut self, dt: f32) {
-        let (w, fires) = (&self.world, &self.fires);
-        self.heat.retain(|&k, v| {
-            *v -= dt * (COOL_K + COOL_P * *v);
-            if fires.contains_key(&k) {
-                *v = v.max(material(w.mat[k]).ignite);
-            }
-            *v > 0.02 && w.mat[k] != 0
-        });
-        for b in &mut self.bodies {
-            if b.heat.is_empty() {
-                continue;
-            }
-            let (gm, fire) = (&b.gm, &b.fire);
-            b.heat.retain(|&k, v| {
-                *v -= dt * (COOL_K + COOL_P * *v);
-                if fire.contains_key(&k) {
-                    *v = v.max(material(gm[k]).ignite);
-                }
-                *v > 0.02 && gm[k] != 0
-            });
-        }
-    }
-
     /// Glowing hot voxels as (model matrix, colour) for additive drawing (max 3000).
     pub fn hot_instances(&self, out: &mut Vec<([[f32; 4]; 4], [f32; 3])>) {
         let s = VS * 1.08;
@@ -334,9 +370,10 @@ impl Game {
             if m == 0 {
                 continue;
             }
-            // burning voxels glow as embers, dimmer than metal at the same fraction of its melting heat
-            let k = if material(m).ignite > 0.0 { 0.35 } else { 1.0 };
-            emit(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS), Quat::IDENTITY, v / material(m).melt * k, out);
+            let mt = material(m);
+            // burning voxels glow as embers, dimmer than metal at the same temperature
+            let k = if mt.ignite > 0.0 { 0.35 } else { 1.0 };
+            emit(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS), Quat::IDENTITY, glow_of_temp(temp(v, mt.melt, mt.therm.lk())) * k, out);
         }
         for b in &self.bodies {
             for (&k, &v) in &b.heat {
@@ -346,14 +383,15 @@ impl Game {
                 }
                 let (x, y, z) = b.cell_of(k);
                 let p = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
-                let k = if material(m).ignite > 0.0 { 0.35 } else { 1.0 };
-                emit(p, b.q, v / material(m).melt * k, out);
+                let mt = material(m);
+                let k = if mt.ignite > 0.0 { 0.35 } else { 1.0 };
+                emit(p, b.q, glow_of_temp(temp(v, mt.melt, mt.therm.lk())) * k, out);
             }
         }
     }
 }
 
-/// Flammable things brown and blacken as they heat toward their ignition point (burn channel 0..9): a torch
+/// Flammable things brown and blacken as they heat toward their ignition temperature (burn channel 0..9): a torch
 /// swept over wood leaves a scorch mark even when it never catches.
 pub fn scorch_of(ignite: f32, heat: f32) -> u8 {
     if ignite <= 0.0 {

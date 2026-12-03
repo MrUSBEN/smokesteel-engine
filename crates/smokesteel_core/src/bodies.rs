@@ -20,7 +20,7 @@ pub struct Cell {
     pub s: u8,
     pub cr: u8,
     pub bu: u8,
-    /// Heat and fire (fuel left, 0 = not burning) it carries into its new body: a burning plank that breaks
+    /// Heat content (NaN = at the world temperature) and fire (fuel left, 0 = not burning) it carries into its new
     /// off keeps burning.
     pub heat: f32,
     pub fire: f32,
@@ -288,7 +288,7 @@ impl Game {
             b.gs[k] = c.s;
             b.gc[k] = c.cr;
             b.gb[k] = c.bu;
-            if c.heat > 0.0 {
+            if !c.heat.is_nan() {
                 b.heat.insert(k, c.heat);
             }
             if c.fire > 0.0 {
@@ -447,7 +447,7 @@ impl Game {
                         .iter()
                         .map(|&k| {
                             let (i, j, kk) = b.cell_of(k);
-                            let heat = b.heat.remove(&k).unwrap_or(0.0);
+                            let heat = b.heat.remove(&k).unwrap_or(f32::NAN);
                             let fire = b.fire.remove(&k).unwrap_or(0.0);
                             Cell { i, j, k: kk, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k], heat, fire }
                         })
@@ -734,7 +734,7 @@ impl Game {
             }
             let (x, y, z) = xyz(i);
             let w = &self.world;
-            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(0.0), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
+            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(f32::NAN), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
             self.sheet_loss(i);
             self.world.mat[i] = 0;
             self.world.crack[i] = 0;

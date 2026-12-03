@@ -53,9 +53,11 @@ Dependency-light by rule: the simulation core has **no** dependencies so it buil
 ## [materials] Material table (Built)
 Ids 0-27, see `material.rs` (single source; behaviour comes only from these numbers: `burns`, `glass`, `sheet`, `melt`...).
 Each row also carries a `Pattern` (how `shade` varies over the block: Noise, Courses/mortar, Planks, Panels, Mottle, Blocks/grout)
-and a `Surface` (rough 0 mirror..1 chalk, metal 0..1, emit ×colour, grain strength + texels per voxel, vein colour/strength/frequency)
+and a `Surface` (rough 0 mirror..1 chalk, metal 0..1, emit ×colour, grain strength + texels per voxel, vein colour/strength/frequency;
+glass: haze (milky scatter), wave + wave_f (uneven surface that bends what is behind); metal: scuff (roughness patches, scratches,
+pits, wavy normal) and brush (rolling/grinding streaks along the face))
 that the shaders read from a storage buffer (`mats`, one row per id; mesh vertices carry the id, 0 = plain for tools/props/people). Key columns: tier (tool power needed), class (SOFT/MASONRY/METAL/LOOT/FIXED),
-span (support, cells), melt (heat to melt), sheet props (k stiffness, tear, pierce), tough (fatigue absorbed), value ($/voxel).
+span (support, cells), melt (°C), therm (heat capacity, conductivity, latent heat, emissivity: see [thermo]), sheet props (k stiffness, tear, pierce), tough (fatigue absorbed), value ($/voxel).
 
 | Material | Tier | Span | Melt | Sheet k / tear / pierce / tough |
 |---|---|---|---|---|
@@ -291,6 +293,10 @@ of the same range (±30 %), cone and kind (direction only for spots/areas); re-t
 frames apart) or a voxel edit touched its box (≥ 10 frames apart); new lights first, ≤ 4 traces a frame of which ≤ 1 refresh;
 more lights than grids stay unshadowed rather than evicting each other. Setting "Lamp shadows" (off on Low). Fog keeps its own
 per-cell DDA (sharper shafts).
+Every opaque material blocks lamp light; only `glass` rows pass it (×0.7). Loose bodies are stamped into the occupancy
+(`fog.sync_bodies`: cells by pose, re-stamped when a body moves or changes; the dirty boxes re-trace the grids they touch), so a
+lamp inside a crate or safe stays inside. DDA step count is |Δx|+|Δy|+|Δz| cells (counting by distance skipped diagonal cells and
+leaked through armor).
 
 ## [post] HDR, metering, bloom, tone (Built, headless shots)
 `post.rs` + `post.wgsl` + `meter.wgsl`. Every scene pass renders into `Rgba16Float` (`post::HDR`); values above 1 survive.
@@ -304,12 +310,15 @@ far-over-white washes toward white, vignette, brightness. Headless shots settle 
 `reflect_trace` in voxel.wgsl: a 5 cm DDA over the fog occupancy texture (16 or 48 steps by quality), then a 20 cm march over the
 GI occupancy/emission grids, composited by coverage, then sky. Hits are shaded with GI + shadow-mapped sun + glow (`rfl_hit`).
 Rough surfaces blend toward the GI probe reflection (split-sum style), Fresnel × (1 − rough); glass (`fs_glass`) gets Fresnel
-reflection, a sun glint and alpha 0.18 + 0.75·F. Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
+reflection and a sun glint. Glass is drawn after the opaque resolve and samples the scene behind it: clear glass refracts slightly,
+frosted (`rough`) blurs it with a 12-tap disc, opal (`haze` 0.96) scatters light (lambert on both faces), rolled glass (`wave`)
+bends it by a noise normal with a depth guard (nothing in front is pulled in). Glass behind glass and water behind glass see the
+opaque scene only. Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
 
 ## [settings] Settings (Built)
 `settings.rs`, pause menu card in `hud.rs`. Presets Low/Medium/High/Ultra set shadows, shadow size (1–4K), GI (off/low/high:
 rays 24/16 vs full), reflections (0–2), fog steps, smoke res, bloom; then per option. Image: bloom, eye adaptation, view metering,
-vignette, brightness, FOV. Sound: master/effects/tools (`Audio::set_volumes`). Controls: mouse. Saved to `settings.txt` beside
+vignette, brightness, FOV. Sound: master/effects/tools (`Audio::set_volumes`). Controls: mouse. World: world temperature −40..60 °C (`Game::ambient`). Saved to `settings.txt` beside
 the exe; `apply` pushes to renderer, audio and `Game` (`base_fov`, `mouse_k`).
 
 ## [gi] Global illumination (Built, headless shots)
@@ -348,7 +357,7 @@ opens outward). Guard room (north-west) behind 5 cm steel bars every 15 cm with 
 on its desk. Display chest: dark wood + brass, locked lid (lock 1) on its back edge, lamp strips inside, gold on velvet.
 
 ## [sandbox] Sandbox tools (Built, Tested)
-`sandbox.rs`, all table rows. Hold Q for a radial menu of the selected tool's options (release Q or left click to pick).
+`sandbox.rs`, all table rows. Hold right mouse (or Q) for a radial menu of the selected tool's options (release, or left click, to pick); tools without options still grab with right mouse.
 - Particle gun (tool 8, was the water gun): `EMITTERS` rows — water, honey, tar, ice cream, lava, molten metal, radioactive goo,
   sand, smoke. Each row names a fluid kind (or grain/smoke) and a rate.
 - Object gun (9): `OBJECTS` rows (shape Ball/Block/Crate/Taper, size, material, fill) — rubber/steel balls, wood block, crate,
@@ -372,11 +381,11 @@ slump. Detached components skip grain cells (they fall as grains, not as a rigid
 
 ## [melt] Melting into mixed metal (Built, Tested)
 Metal the torch/lance melts (`heat::melt_cell`, also on bodies) no longer vanishes: each cell pours one MOLTEN fluid particle
-(`pour_melt`). Hot fluids carry `temp`: they cool (`FluidDef.cool`, twice as fast touching a surface), get stiffer as they cool
-(`damp + stiff·(1 − temp/heat0)`), glow (`FluidLook.emit/glow`, also a dynamic light per hot cluster), heat and ignite what they
-touch (`hot`), and quench water into steam. Once at rest and below `FREEZE_T` they set into their `freeze` material: molten →
-MIXED_METAL, lava → BASALT, radioactive goo → RADIOACTIVE_WASTE crust. Mixed metal is collectable (E floods up to 64 connected
-cells into the inventory as item MIXED_METAL, stack 999) and has `pass` so the player walks through small lumps.
+(`pour_melt`) carrying the cell's heat (fully liquid, `MELT_SUPERHEAT` 40 K above the higher of the material's and the fluid's
+melting point). The particle trades heat by the [thermo] rules, gets stiffer as it nears its setting point (`fluidity`), glows by
+temperature, and sets into its `freeze` material once at rest and its latent heat is given back: molten → MIXED_METAL, lava →
+BASALT, molten glass → GLASS, slag → SLAG. Mixed metal is collectable (E floods up to 64 connected cells into the inventory as item
+MIXED_METAL, stack 999) and has `pass` so the player walks through small lumps.
 
 ## [vitals] Wound stages (Built, Tested)
 `RoleDef.vitals` (fractions of blood): below `limp` (guard .82) they limp (`LIMP` clip, 45 % speed); below `down` (.52) or with a
@@ -391,37 +400,48 @@ chars toward soot, past `burn_at` the cell burns away (wound cauterised: rate ×
 hair) ignites and fire creeps to nearby flammable cells (upward bias) for 7 s; water within 0.25 m puts it out with steam; pain
 reactions every 0.35 s. Hot fluids (lava, molten metal) burn people through the same function.
 
-## [thermo] Heat rules: one path for every heat source (Built, Tested)
-`heat.rs` + `fire.rs`. Every source — beam tools, flames, hot fluids, blasts, debug fires — calls `heat_world(k, add, max)` or
-`heat_body(bi, k, add, max)`. The material row decides: heat ≥ `ignite` → it catches fire (`fuel` seconds); heat ≥ `melt` → it
-becomes its `phase`: `Gone`, `Fluid(kind)` (metal → molten metal, glass → molten glass, stone/basalt → lava) or `Solid(mat)`
-(sand → glass, keeping 90 % of its new melting heat, so more heat runs it as molten glass). Melt enters the fluid at its own
-melting heat (`melt / hot`), so it can melt anything that melts lower but never chain-melts its own material. Heat leaks at
-`0.8 + 0.35 × heat` per second; burning voxels stay at least at `ignite`.
-Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours up to `FLAME_T` 2.0 (above 4.0/s,
-beside 2.2/s, below 0.5/s), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 % and do not spread) and
-is gone when its fuel is spent (the structure rule then drops what it held). Flame points heat loose bodies (0.5 m bins), people
-(`heat_char`) and, from bodies, the world. `douse` on a fluid row puts fire out where its particles touch (water 1, sand 0.8,
-ice cream 0.6, honey 0.5); blasts ignite flammable voxels near the centre (30 %). Flames, soot, crackle and up to 4 fire lights
-per frame. Heat and fire ride along when pieces break off (`Cell.heat/fire`). Values: wood 1.2 / 7 s, velvet 0.7 / 3 s,
-vegetables 1.8 / 3 s, rubber 1.6 / 12 s. Hot fluids: lava `hot` 8, molten metal 8.5, molten glass 6; each cell they melt costs
-the particle 0.12 temperature.
+## [thermo] Heat in real units (Built, Tested)
+`thermal.rs` + `heat.rs` + `fire.rs` + `settle_fluids` (sandbox.rs). One model for every voxel, body cell and fluid particle:
+- **Heat content** `e` in °C of the thing's own heat capacity with latent heat folded in: `T = e` below `melt`, `T = melt` while
+  `melt < e < melt + lk` (part melted), `T = e − lk` above (`lk = latent / cap`). A solid melts once `e ≥ melt + lk`; a fluid sets
+  once at rest with `e ≤ melt`. So molten steel stays runny at its melting point until all its latent heat is out.
+- **Rows** (`Therm` on materials and fluids): `cap` MJ/m³K, `cond` W/mK, `latent` MJ/m³, `emis`. Steel 3.8/45/2100/0.7, vault
+  4.5/30/3000/0.6, copper 3.45/390/1830/0.5, stone 2.1/1.8/900/0.9, wood 0.9/0.15, ice 1.9/2.2/306/0.97; molten metal
+  4.5/30/2100/0.35 (bare liquid metal radiates little), water 4.18/0.6/334. `melt` is °C (steel plate 1480, armor 1650, vault
+  2400, brass 930, copper 1085, concrete 1500, wood 600 burn-away, ice 0); `ignite` °C (wood 300, velvet 250, rubber 320).
+- **World temperature** `Game::ambient` (°C, Settings → World, headless `ambient X`): cells not in `Game::heat` / `Body::heat`
+  are at it; new fluid with `t0` NaN (water uses 15) starts at it.
+- **Exchange** every `THERM_TICK` 0.1 s: listed cells conduct to 6 neighbours (series conductance of two half cells), lose heat
+  from open faces by convection `H_AIR` 10 W/m²K + radiation εσ(T⁴−Ta⁴); neighbours join the list when changed by > 0.02 K; cells
+  within 0.5 K of ambient leave it. Particles (`settle_fluids`) trade with touching cells (`contact_g`: fluid `contact` h in series
+  with the cell's half conductance), nearby bodies, neighbour particles and the air (open faces estimated from neighbours).
+- **Sources** give "kelvin per second on steel" (`REF_CAP` 3.8), scaled by `3.8 / cap`: torch 6000 to 1550 °C, lance 5000 to
+  3500 °C. `heat_world(k, add, max)` can push past `melt` only if `max ≥ melt` (so the torch never melts armor or vault).
+- **Timescales** (25-particle puddles, 20 °C room): molten metal sets in ~5–10 min, slag ~6 min, lava ~7 min; liquid nitrogen
+  boils ~2.5 particles per water particle frozen; a lance kerf in thick plate stays liquid long enough to pull the pieces apart.
+- Lava (1200 °C) ignites wood but cannot melt steel (1480 °C). Ignition by contact uses the face temperature (`surface_temp`:
+  fluid film and half cell in series), not the cell average: a 5 cm wood cell barely warms, its face reaches the lava's heat.
+Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours toward `FLAME_T` 500 °C (`SPREAD_UP`
+160, `SPREAD_SIDE` 60, `SPREAD_DOWN` 4 K/s on steel), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 %
+and do not spread) and is gone when its fuel is spent. Burning cells are held at ≥ `ignite`. Flame points heat loose bodies (0.5 m
+bins), people (`heat_char`) and, from bodies, the world. `douse` on a fluid row puts fire out where its particles touch; blasts
+ignite flammable voxels near the centre (30 %). Heat and fire ride along when pieces break off (`Cell.heat/fire`, NaN = ambient).
 Char is a surface layer, not a whole-object state: neighbours of a burning cell char by ⅔ of its char, a cell that burns out
-leaves `SCORCH_LAYER` (9) on its 6 neighbours, and flammables brown (`scorch_of(ignite, heat)`) before they catch. `color_of`
-turns charred flammables brown → cracked black and gives everything else a soot film.
+leaves `SCORCH_LAYER` (9) on its 6 neighbours, and flammables brown before they catch. `color_of` turns charred flammables brown →
+cracked black and gives everything else a soot film. Hot cells glow by temperature (`glow_of_temp`: from 480 °C).
 Cast solids (`cast.rs`): every cell a process forms (fluid `freeze` rows, `Phase::Solid` melts) goes into `game.cast` with the
-time it formed. Every 0.5 s connected cast cells (6-neighbours) are checked: all older than `CURE_T` 1.5 s and no setting fluid in
-or beside them → the component leaves the world as one loose body (keeping heat/fire/char), if it has `CAST_MIN` 4 to
-`CAST_MAX` 30 000 cells; smaller stays as spatter, larger as ground. E collects collectable cells from bodies too.
+time it formed. Every 0.5 s connected cast cells are checked: all older than `CURE_T` 1.5 s and no setting fluid (within
+`SETTING_K` 2 K of its latent band, or drying) in or beside them → the component leaves the world as one loose body if it has
+`CAST_MIN` 4 to `CAST_MAX` 30 000 cells. A loose body joins the cast only if embedded: ≥ `EMBED` 0.6 of its outer faces touch the
+cast (a ball frozen in); what it merely set against (the crate around the water, the floor) stays its own piece.
 
 ## [cold] Cold, ice and snow (Built, Tested)
-Temperature is one signed number per fluid particle (`Water.temp`; hot fluids start at `heat0` 1, water 0). Fluid rows: `chill`
-— cold given to touching particles per second (liquid nitrogen 2.5, boils off in ~2 s); `ice` — material it freezes into below
-`ICE_T` −0.3 once at rest (water → ice). Material row `chill`: fresh ice (a cast cell younger than `ICE_FRESH` 8 s) chills the water
-touching it, so a pool freezes through from where the cold started; water with nothing cold near warms back slowly. Ice is a glass
-material (clear, Fresnel), `melt` 0.8 → water. Snow (fluid row → grain material) settles like sand and melts at 0.4. Ice is a cast:
-it stays put while water still touches it fresh, then lifts out whole — with every loose body frozen into or against it (cells
-transformed into the cast: a ball in a crate of water becomes one block of ice, ball and crate).
+Cold is the same heat model: liquid nitrogen (t0 −196 °C, boils at −196 taking 161 MJ/m³, contact 5000) draws heat from what it
+touches until it boils off; water (melt 0, latent 334 MJ/m³) freezes to ICE once at rest and its latent heat is out. Freezing a
+crate of water takes about 2.5 particles of nitrogen per water particle and minutes, not seconds; a world temperature below 0 °C
+freezes standing water slowly through the air. Ice (clear glass material, melt 0) thaws back to water above 0 °C. Snow (fluid row →
+grain SNOW, t0 −5) settles like sand and thaws into water (`thaw`). Ice is a cast: it lifts out whole once no water is setting
+against it, leaving the crate behind (see [thermo] cast rule).
 
 ## [slag] Slag (Built, Tested)
 Masonry rows default to `phase: Fluid(SLAG)`: molten slag (hot 6.5, thick, glowing) sets into slag — dark, glassy, `Pores` pattern,
@@ -493,6 +513,12 @@ Edits remesh only touched chunks; stability runs regionally.
   every frame. Quantise size and colour.
 - **Half-res volumetrics** with a depth-aware upsample look identical to full res for soft smoke at a third of the cost.
 - **egui Areas fade in** by default (`fade_in(false)` for debug UI), which also makes headless shots show them half transparent.
+- **Light through walls:** a DDA that counts steps from the distance (not the summed cell span) skips cells on diagonal rays and
+  leaks light through 15 cm armor. Step count = |Δx|+|Δy|+|Δz| cells. Loose bodies must be stamped into the occupancy too.
+- **Heat in real units:** a hand-tuned cooling rate made metal set in seconds and re-weld a lance kerf. Latent heat + real heat
+  capacity/conductivity/emissivity gives minutes, and every material/fluid differs by its row only. Watch thresholds that equal
+  each other (fire `FLAME_T` = wood `melt` burned every flame away in 0.8 s).
+- **Bash on Windows:** `cat > file` with no heredoc blocks on stdin forever; write scripts to the scratchpad with a heredoc.
 - **Measure in the real loop:** the "outside frame" figure (wall time minus own work) found the input-starvation bug that per-system
   timers could not see.
 

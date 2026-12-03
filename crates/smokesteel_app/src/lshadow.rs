@@ -137,6 +137,17 @@ impl LShadow {
         }
     }
 
+    /// Boxes (metres) where loose bodies moved: grids overlapping them are re-traced.
+    pub fn boxes_changed(&mut self, boxes: &[([f32; 3], [f32; 3])]) {
+        for (lo, hi) in boxes {
+            for s in &mut self.slots {
+                if s.key.is_some() && (0..3).all(|a| lo[a] < s.lo[a] + s.size[a] && hi[a] > s.lo[a]) {
+                    s.stale = true;
+                }
+            }
+        }
+    }
+
     /// Match this frame's lights (renderer rows: pos, range, rgb, cone, dir, area size) to grids, queue the
     /// re-traces and write which grid each light reads.
     pub fn update(&mut self, queue: &wgpu::Queue, rows: &[[f32; 12]]) {

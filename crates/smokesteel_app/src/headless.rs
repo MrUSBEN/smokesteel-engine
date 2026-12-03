@@ -266,6 +266,8 @@ impl Ctx {
                 let d = smokesteel_core::math::v3(f(5)?, f(6)?, f(7)?);
                 self.game.place_lamp(k, p, d, [1.0, 0.97, 0.92]);
             }
+            "unlamp" => self.game.lamps.clear(),
+            "ambient" => self.game.ambient = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(20.0),
             "settings" => self.hud.settings_open = parts.get(1) != Some(&"off"),
             "preset" => {
                 let p = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(2);

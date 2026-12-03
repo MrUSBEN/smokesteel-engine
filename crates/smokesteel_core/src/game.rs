@@ -152,7 +152,11 @@ pub struct Game {
     pub exhibits: Vec<Exhibit>,
     pub bodies: Vec<Body>,
     pub next_body: u32,
+    /// Heat content of voxels away from the world temperature (see `thermal`).
     pub heat: HashMap<usize, f32>,
+    /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
+    pub ambient: f32,
+    pub(crate) therm_t: f32,
     pub wear: HashMap<usize, f32>,
     pub fx: Fx,
     pub smoke: Smoke,
@@ -286,6 +290,8 @@ impl Game {
             bodies: Vec::new(),
             next_body: 1,
             heat: HashMap::new(),
+            ambient: 20.0,
+            therm_t: 0.0,
             wear: HashMap::new(),
             fx: Fx::new(seed),
             smoke: Smoke::new(),
@@ -545,7 +551,12 @@ impl Game {
             }
         }
         if b == 2 && self.held.is_none() {
-            self.try_grab();
+            // a tool with options: right button held opens its radial menu (Q too); otherwise it grabs
+            if self.armed && !crate::sandbox::radial_options(self.cur).is_empty() {
+                self.radial_open();
+            } else {
+                self.try_grab();
+            }
         }
     }
     pub fn mouse_up(&mut self, b: u8) {
@@ -553,7 +564,11 @@ impl Game {
             self.firing = false;
         }
         if b == 2 {
-            self.release();
+            if self.radial.is_some() {
+                self.radial_close();
+            } else {
+                self.release();
+            }
         }
     }
     pub fn mouse_move(&mut self, dx: f32, dy: f32) {
@@ -720,7 +735,7 @@ impl Game {
         self.prof.explosives = lap(&mut t);
         self.update_bodies(dt);
         self.prof.bodies = lap(&mut t);
-        self.update_heat(dt);
+        self.update_thermal(dt);
         self.update_fires(dt);
         self.prof.heat = lap(&mut t);
         self.update_tracers(raw);

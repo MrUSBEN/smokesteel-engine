@@ -1,14 +1,14 @@
 //! Sandbox: the world-building tools and what they place. Every option is a table row: emitters for the particle
 //! gun (`EMITTERS`), loose objects for the object gun (`OBJECTS`), lights for the light tool (`LIGHT_KINDS`, colours
-//! in `LIGHT_COLORS`) plus fog volumes. A radial menu (hold Q) picks the selected tool's row. Placed lights and fog are
+//! in `LIGHT_COLORS`) plus fog volumes. A radial menu (hold right mouse or Q) picks the selected tool's row. Placed lights and fog are
 //! plain data the renderer reads; objects are ordinary loose bodies, grains ordinary voxels, so everything placed
 //! obeys the same rules as the rest of the world.
 //!
 //! Also here: the falling-grain rule (sand) and voxel placement for fluids that set (`place_voxel`).
 
 use crate::bodies::{Cell, Frame};
-use crate::cast::ICE_FRESH;
-use crate::fluids::{fluid, FLUIDS, FREEZE_T, ICE_T};
+use crate::fluids::{fluid, FLUIDS, NO_FLUID};
+use crate::thermal::{air_loss, contact_g, liquid_e, surface_temp, FACE};
 use crate::fx::hex;
 use crate::game::{Game, HintKind, Light};
 use crate::material::{class, id, material};
@@ -551,9 +551,13 @@ impl Game {
         true
     }
 
-    /// Fluid that set: hot fluid cold enough and at rest, or grains that have landed, become voxels of their
-    /// `freeze` material where they lie (or the first free cell above). Also lets hot fluid heat what it touches
-    /// and the people it touches. Scans a slice of the particles each frame.
+    /// Fluid heat and setting. Each particle trades heat with the voxels and bodies it touches (through its
+    /// `contact` coefficient and their conductivity), with the fluid around it and with the air (convection and
+    /// radiation against the world temperature); hot fluid burns the people near it. Then: past its boiling point
+    /// plus its heat of boiling it is gone as steam; past its melting heat a fluid that `thaw`s turns into that one
+    /// (snow → water); at rest with its latent heat given up (or grains landed, or a drying fluid old enough) it
+    /// becomes a voxel of its `freeze` material where it lies, keeping its heat. Scans a slice of the particles each
+    /// frame.
     pub(crate) fn settle_fluids(&mut self, dt: f32) {
         // steam where hot fluid met water
         let q = std::mem::take(&mut self.water.quench);
@@ -566,21 +570,26 @@ impl Game {
                 self.fx.noise(0.2, crate::fx::Filter::High, 3500.0, 0.1);
             }
         }
+        let amb = self.ambient;
+        self.water.ambient = amb;
         let n = self.water.n;
         if n == 0 {
             return;
         }
         let budget = n.min(2500);
-        // each particle is visited every n / budget frames: heat it gives scales up to match
+        // each particle is visited every n / budget frames: the heat it trades scales up to match
         let span = n as f32 / budget as f32;
+        let dts = dt * span;
         let mut gone: Vec<usize> = Vec::new();
         let chars: Vec<(usize, V3)> = self.chars.iter().enumerate().map(|(i, c)| (i, c.center())).collect();
         let mut burns: Vec<(usize, V3, f32, f32)> = Vec::new();
         let fire_on = self.any_fire();
-        // loose bodies by the 0.5 m cells their bounds cover, so a hot particle finds what it touches in one lookup
+        let scan = self.water.scan2;
+        // loose bodies by the 0.5 m cells their bounds cover, so a hot or cold particle finds what it touches in one
+        // lookup (only built when something in this slice is far from the world temperature)
         let mut bins: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
-        let hot_any = (0..budget).any(|s| FLUIDS[self.water.kind[(self.water.scan2 + s) % n] as usize].hot > 0.0);
-        if hot_any {
+        let off_any = (0..budget).any(|s| (self.water.temp_of((scan + s) % n) - amb).abs() > 30.0);
+        if off_any {
             for (bi, b) in self.bodies.iter().enumerate() {
                 let r = b.rad + VS;
                 let f = |v: f32| (v * 2.0).floor() as i32;
@@ -593,120 +602,146 @@ impl Game {
                 }
             }
         }
-        let mut body_heat: Vec<(usize, usize, f32, f32, usize)> = Vec::new();
-        let mut cooled: Vec<(usize, f32)> = Vec::new();
+        // heat trades (joules): into world cells, body cells and particles
+        let mut world_q: Vec<(usize, f32)> = Vec::new();
+        // flammable cells whose contact surface reaches their ignition temperature
+        let mut lit: Vec<usize> = Vec::new();
+        let mut lit_b: Vec<(usize, usize)> = Vec::new();
+        let mut body_q: Vec<(usize, usize, f32)> = Vec::new();
+        let mut part_q: Vec<(usize, f32)> = Vec::new();
         let mut boiled: Vec<usize> = Vec::new();
-        let mut chilled: Vec<(usize, f32)> = Vec::new();
         for s in 0..budget {
-            let i = (self.water.scan2 + s) % n;
+            let i = (scan + s) % n;
             let fd = &FLUIDS[self.water.kind[i] as usize];
-            let dousing = fire_on && fd.douse > 0.0;
-            if fd.freeze == 0 && fd.hot <= 0.0 && !dousing && fd.chill <= 0.0 && fd.ice == 0 {
-                continue;
-            }
+            self.water.age[i] += dts;
             let p = self.water.p[i];
-            let t = self.water.temp[i];
             let (cx, cy, cz) = p.cell();
-            if dousing && self.douse_at(p, fd.douse) && fd.boils && self.fx.rng.f() < 0.3 {
+            if fire_on && fd.douse > 0.0 && self.douse_at(p, fd.douse) && fd.boil.is_finite() && fd.boil > 0.0 && self.fx.rng.f() < 0.3 {
                 boiled.push(i);
             }
-            if fd.hot > 0.0 && t > 0.3 {
-                let add = fd.hot * t * dt * span * 1.5;
-                let max = fd.hot * t;
-                let mut lost = 0.0;
-                for (a, b, c) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
-                    if self.world.solid(cx + a, cy + b, cz + c) && self.heat_cell(cx + a, cy + b, cz + c, add, max) {
-                        // melting what it touches costs it heat
-                        lost += 0.12;
+            if fd.contact <= 0.0 {
+                continue;
+            }
+            let t = self.water.temp_of(i);
+            let mut q = 0.0f32;
+            let mut faces = 0.0f32;
+            // what it lies against
+            for (a, b, c) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+                let (x, y, z) = (cx + a, cy + b, cz + c);
+                if !in_bounds(x, y, z) {
+                    continue;
+                }
+                let k = idx(x, y, z);
+                let m = self.world.mat[k];
+                if m == 0 {
+                    continue;
+                }
+                faces += 1.0;
+                let mt = material(m);
+                let fixed = mt.class & (class::LOOT | class::FIXED) != 0;
+                let tk = if fixed { amb } else { self.cell_temp(k) };
+                if (tk - t).abs() < 0.5 {
+                    continue;
+                }
+                let f = contact_g(fd.contact, &mt.therm) * (tk - t);
+                q += f;
+                if !fixed {
+                    world_q.push((k, -f * dts));
+                    // a 5 cm cell warms slowly on average, but the face the fluid lies on is near the fluid's
+                    // temperature: flammables catch from that surface (piloted ignition)
+                    if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tk, t) >= mt.ignite {
+                        lit.push(k);
                     }
                 }
-                if lost > 0.0 {
-                    cooled.push((i, lost));
-                }
+            }
+            // loose bodies it touches
+            if off_any && (t - amb).abs() > 5.0 {
                 if let Some(list) = bins.get(&((p.x * 2.0).floor() as i32, (p.y * 2.0).floor() as i32, (p.z * 2.0).floor() as i32)) {
                     for &bi in list {
                         let b = &self.bodies[bi];
                         let l = b.to_grid(p);
                         let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
                         for (a, bb, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
-                            if b.get(lx + a, ly + bb, lz + c) != 0 {
-                                body_heat.push((bi, b.idx(lx + a, ly + bb, lz + c), add, max, i));
+                            let m = b.get(lx + a, ly + bb, lz + c);
+                            if m == 0 {
+                                continue;
+                            }
+                            let k = b.idx(lx + a, ly + bb, lz + c);
+                            faces += 1.0;
+                            let mt = material(m);
+                            let tb = self.body_temp(bi, k);
+                            let f = contact_g(fd.contact, &mt.therm) * (tb - t);
+                            q += f;
+                            body_q.push((bi, k, -f * dts));
+                            if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tb, t) >= mt.ignite {
+                                lit_b.push((bi, k));
                             }
                         }
                     }
                 }
+            }
+            // the fluid around it (each pair is visited from both sides: half each time)
+            let nb = self.water.nb[i];
+            for &j in &nb.j[..nb.n as usize] {
+                let j = j as usize;
+                if j >= n {
+                    continue;
+                }
+                let tj = self.water.temp_of(j);
+                if (tj - t).abs() < 0.5 {
+                    continue;
+                }
+                let fj = &FLUIDS[self.water.kind[j] as usize];
+                if fj.contact <= 0.0 {
+                    continue;
+                }
+                let g = 1.0 / (1.0 / (fd.contact * FACE) + 1.0 / (fj.contact * FACE));
+                let f = 0.5 * g * (tj - t);
+                q += f;
+                part_q.push((j, -f * dts));
+            }
+            // the air on its open sides
+            let open = (6.0 - faces - nb.n as f32 * 0.5).clamp(0.3, 5.0);
+            q -= open * air_loss(t, amb, fd.therm.emis);
+            part_q.push((i, q * dts));
+            if t > 70.0 {
+                let hu = (t - 40.0) / 125.0;
                 for &(ci, cc) in &chars {
                     if cc.dist_sq(p) < 1.2 * 1.2 {
-                        burns.push((ci, p, fd.hot * t * dt * span * 2.0, fd.hot));
+                        burns.push((ci, p, hu * dts * 2.0, hu));
                     }
-                }
-            }
-            // cold: a cryogenic fluid chills the fluid around it; ice that just formed chills the water touching it
-            if fd.chill > 0.0 {
-                let nb = self.water.nb[i];
-                for &j in &nb.j[..nb.n as usize] {
-                    let j = j as usize;
-                    if FLUIDS[self.water.kind[j] as usize].chill <= 0.0 {
-                        chilled.push((j, fd.chill * dt * span));
-                    }
-                }
-            }
-            if fd.ice != 0 {
-                let mut c = 0.0f32;
-                for (a, b, d) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
-                    let (x, y, z) = (cx + a, cy + b, cz + d);
-                    if in_bounds(x, y, z) {
-                        let k = idx(x, y, z);
-                        let mc = material(self.world.mat[k]).chill;
-                        if mc > 0.0 && self.cast.get(&k).map_or(false, |&t0| self.now - t0 < ICE_FRESH) {
-                            c = c.max(mc);
-                        }
-                    }
-                }
-                if c > 0.0 {
-                    chilled.push((i, c * dt * span));
-                } else if t < 0.0 {
-                    // nothing cold near: it slowly warms back
-                    chilled.push((i, -0.05 * dt * span));
-                }
-                if t <= ICE_T && self.water.set[i] && self.water.v[i].len_sq() < 0.36 {
-                    let mut y = cy;
-                    while y < cy + 4 && self.world.solid(cx, y, cz) {
-                        y += 1;
-                    }
-                    if self.place_voxel(cx, y, cz, fd.ice) {
-                        if in_bounds(cx, y, cz) {
-                            self.mark_cast(idx(cx, y, cz));
-                        }
-                        gone.push(i);
-                        continue;
-                    }
-                }
-            }
-            if fd.freeze != 0 && t <= FREEZE_T && self.water.set[i] && self.water.v[i].len_sq() < 0.36 {
-                let mut y = cy;
-                while y < cy + 4 && self.world.solid(cx, y, cz) {
-                    y += 1;
-                }
-                if self.place_voxel(cx, y, cz, fd.freeze) {
-                    if in_bounds(cx, y, cz) {
-                        self.mark_cast(idx(cx, y, cz));
-                    }
-                    gone.push(i);
                 }
             }
         }
-        self.water.scan2 = (self.water.scan2 + budget) % n.max(1);
-        for (j, c) in chilled {
-            if j < self.water.n {
-                self.water.temp[j] = (self.water.temp[j] - c).clamp(-1.0, 1.0f32.max(self.water.temp[j]));
+        self.water.scan2 = (scan + budget) % n.max(1);
+        for (j, q) in part_q {
+            let c = FLUIDS[self.water.kind[j] as usize].therm.c().max(1.0);
+            self.water.temp[j] += q / c;
+        }
+        for (k, q) in world_q {
+            self.add_heat_world(k, q);
+        }
+        for k in lit {
+            let mt = material(self.world.mat[k]);
+            if mt.ignite > 0.0 && !self.fires.contains_key(&k) {
+                self.fires.insert(k, mt.fuel);
+                let e = self.cell_e(k).max(mt.ignite);
+                self.heat.insert(k, e);
+            }
+        }
+        for (bi, k) in lit_b {
+            let Some(b) = self.bodies.get_mut(bi) else { continue };
+            let mt = material(b.gm[k]);
+            if mt.ignite > 0.0 && !b.fire.contains_key(&k) {
+                b.fire.insert(k, mt.fuel);
+                let e = b.heat.get(&k).copied().unwrap_or(amb).max(mt.ignite);
+                b.heat.insert(k, e);
             }
         }
         let mut split: Vec<u32> = Vec::new();
-        for (bi, k, add, max, i) in body_heat {
-            if bi < self.bodies.len() && self.heat_body(bi, k, add, max) == crate::heat::Heated::Changed {
+        for (bi, k, q) in body_q {
+            if bi < self.bodies.len() && self.add_heat_body(bi, k, q) == crate::heat::Heated::Changed {
                 split.push(self.bodies[bi].id);
-                cooled.push((i, 0.12));
             }
         }
         split.sort_unstable();
@@ -714,16 +749,76 @@ impl Game {
         for id in split {
             self.split_body(id);
         }
-        for (i, d) in cooled {
-            if i < self.water.n {
-                self.water.temp[i] = (self.water.temp[i] - d).max(0.0);
+        // phase changes: boil off, thaw into another fluid, or set into voxels
+        let n = self.water.n;
+        let mut steam: Vec<V3> = Vec::new();
+        for s in 0..budget.min(n) {
+            let i = (scan + s) % n;
+            let fd = &FLUIDS[self.water.kind[i] as usize];
+            let lk = fd.therm.lk();
+            let e = self.water.temp[i];
+            if fd.boil.is_finite() && fd.vap > 0.0 && e >= liquid_e(fd.boil, fd.melt, lk) + fd.vap / fd.therm.cap {
+                gone.push(i);
+                if steam.len() < 24 {
+                    steam.push(self.water.p[i]);
+                }
+                continue;
+            }
+            if fd.thaw != NO_FLUID && fd.melt.is_finite() && e >= fd.melt + lk {
+                let to = &FLUIDS[fd.thaw as usize];
+                self.water.kind[i] = fd.thaw;
+                self.water.temp[i] = liquid_e(fd.melt.max(to.melt), to.melt, to.therm.lk());
+                continue;
+            }
+            if fd.freeze == 0 || !self.water.set[i] || self.water.v[i].len_sq() >= 0.36 {
+                continue;
+            }
+            let grain = material(fd.freeze).class & class::GRAIN != 0;
+            let sets = if grain {
+                true
+            } else if fd.dry > 0.0 {
+                self.water.age[i] >= fd.dry
+            } else {
+                fd.melt.is_finite() && e <= fd.melt
+            };
+            if !sets {
+                continue;
+            }
+            let (cx, cy, cz) = self.water.p[i].cell();
+            let mut y = cy;
+            while y < cy + 4 && self.world.solid(cx, y, cz) {
+                y += 1;
+            }
+            if self.place_voxel(cx, y, cz, fd.freeze) {
+                if in_bounds(cx, y, cz) {
+                    let k = idx(cx, y, cz);
+                    self.mark_cast(k);
+                    // it keeps the heat it set with: a fresh casting is still hot (or a fresh ice block cold)
+                    let t = self.water.temp_of(i);
+                    if (t - amb).abs() > 0.5 {
+                        self.heat.insert(k, t.min(material(fd.freeze).melt));
+                    }
+                }
+                gone.push(i);
+            }
+        }
+        for (k, p) in steam.into_iter().enumerate() {
+            if k % 2 == 0 {
+                self.fx_smoke(p, 1, 0.03, crate::fluids::SmokeKind::Steam);
+            }
+            if k == 0 && self.now - self.sizzle_t > 0.12 {
+                self.sizzle_t = self.now;
+                let f = 3000.0 + self.fx.rng.f() * 1500.0;
+                self.fx.noise(0.2, crate::fx::Filter::High, f, 0.1);
             }
         }
         gone.extend(boiled);
         gone.sort_unstable_by(|a, b| b.cmp(a));
         gone.dedup();
         for i in gone {
-            self.water.del(i);
+            if i < self.water.n {
+                self.water.del(i);
+            }
         }
         burns.truncate(40);
         for (ci, p, add, max) in burns {
@@ -965,13 +1060,13 @@ fn shape_cells(o: &ObjDef, rnd: &mut dyn FnMut() -> f32) -> Vec<Cell> {
                 };
                 if keep {
                     let s = (90.0 + rnd() * 120.0) as u8;
-                    out.push(Cell { i, j, k, m, s, cr: 0, bu: 0, heat: 0.0, fire: 0.0 });
+                    out.push(Cell { i, j, k, m, s, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
                 }
             }
         }
     }
     if out.is_empty() {
-        out.push(Cell { i: 0, j: 0, k: 0, m: o.mat, s: 128, cr: 0, bu: 0, heat: 0.0, fire: 0.0 });
+        out.push(Cell { i: 0, j: 0, k: 0, m: o.mat, s: 128, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
     }
     out
 }

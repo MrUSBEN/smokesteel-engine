@@ -565,14 +565,15 @@ fn molten_metal_sets_into_mixed_metal() {
     g.mouse_up(0);
     let molten = g.water.count(fluid::MOLTEN);
     assert!(molten > 0, "melt became molten metal");
-    run(&mut g, 25.0);
+    // molten steel holds its latent heat: it is still runny half a minute later, and sets over minutes
+    run(&mut g, 30.0);
+    assert!(g.water.count(fluid::MOLTEN) > 0, "still liquid after 30 s");
+    run(&mut g, 400.0);
     let mixed = count_all(&g, MIXED_METAL);
     assert!(mixed > 0, "set into mixed metal: {mixed}");
-    // the pool melts some of the plate it lies against (by the same heat rule), but it cools as it does, so the
-    // pour runs down and sets
-    let m25 = g.water.count(fluid::MOLTEN);
-    run(&mut g, 40.0);
-    assert!(g.water.count(fluid::MOLTEN) < m25.max(1), "it keeps setting: {} -> {}", m25, g.water.count(fluid::MOLTEN));
+    let m1 = g.water.count(fluid::MOLTEN);
+    run(&mut g, 300.0);
+    assert!(g.water.count(fluid::MOLTEN) < m1.max(1), "it keeps setting: {} -> {}", m1, g.water.count(fluid::MOLTEN));
     // the cured casting is a loose lump: collect it
     let b = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).max_by_key(|b| b.gm.iter().filter(|&&m| m == MIXED_METAL).count()).expect("a mixed-metal lump");
     let p = b.pos;
@@ -594,7 +595,7 @@ fn cast_solids_come_loose() {
             g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.25, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::MOLTEN, V3::ZERO);
         }
     }
-    run(&mut g, 60.0);
+    run(&mut g, 900.0);
     assert_eq!(g.water.count(fluid::MOLTEN), 0, "all set");
     assert_eq!(count(&g, MIXED_METAL), 0, "none fused to the floor");
     let lumps = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).count();
@@ -612,7 +613,7 @@ fn fire_leaves_char_on_what_it_touched() {
             g.world.set(301, y, z, BRICK);
         }
     }
-    g.heat_world(idx(300, 5, 45), 2.0, 2.0);
+    g.heat_world(idx(300, 5, 45), 400.0, 400.0);
     run(&mut g, 40.0);
     let charred = (4..20).flat_map(|y| (40..50).map(move |z| (y, z))).filter(|&(y, z)| g.world.burn[idx(301, y, z)] >= 6).count();
     assert!(charred > 20, "the brick behind the burnt wood is charred: {charred}");
@@ -683,7 +684,7 @@ fn fire_spreads_burns_out_and_water_douses_it() {
         }
     }
     let w0 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
-    g.heat_world(idx(300, 5, 50), 2.0, 2.0);
+    g.heat_world(idx(300, 5, 50), 400.0, 400.0);
     assert!(g.fires.contains_key(&idx(300, 5, 50)), "it caught");
     run(&mut g, 8.0);
     let spread = g.fires.len();
@@ -718,16 +719,17 @@ fn objects_catch_fire() {
     let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
     let cells0 = g.bodies[bi].gm.iter().filter(|&&m| m != 0).count();
     let k = g.bodies[bi].gm.iter().position(|&m| m == WOOD).unwrap();
-    g.heat_body(bi, k, 2.0, 2.0);
+    g.heat_body(bi, k, 400.0, 400.0);
     assert!(!g.bodies[bi].fire.is_empty(), "it caught");
     run(&mut g, 25.0);
     let cells1: usize = g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum();
     assert!(cells1 + 10 < cells0, "the crate burned: {cells0} -> {cells1}");
 }
 
-/// Hot fluid is a heat source like any other: lava melts thin metal and sets wood alight.
+/// Hot fluid is a heat source like any other, at its own temperature: lava (1200 °C) sets wood alight but cannot
+/// melt steel (1420 °C) however long it lies against it.
 #[test]
-fn lava_melts_metal_and_ignites_wood() {
+fn lava_ignites_wood_but_cannot_melt_steel() {
     use smokesteel_core::fluids::fluid;
     let mut g = game();
     for y in 4..12 {
@@ -750,7 +752,7 @@ fn lava_melts_metal_and_ignites_wood() {
         lit |= g.fires.keys().any(|&k| g.world.mat[k] == WOOD);
     }
     let s1 = count_box(&g, THIN_SHEET, 299, 302, 4, 12, 44, 56);
-    assert!(s1 < s0, "lava melted the sheet: {s0} -> {s1}");
+    assert_eq!(s1, s0, "steel melts hotter than lava");
     assert!(lit || count_box(&g, WOOD, 305, 308, 4, 12, 44, 56) < 96, "lava set the wood alight");
 }
 
@@ -845,10 +847,11 @@ fn a_falling_brick_wall_breaks_into_chunks() {
     assert!(pieces <= 20, "chunks, not gravel: {pieces}");
 }
 
-/// Water and a ball in a crate, liquid nitrogen poured over: the water freezes through (fresh ice keeps freezing the
-/// water it touches), and once it has set the ice, the ball and the crate come out as one piece.
+/// Water in a crate with liquid nitrogen poured over it for half a minute: it freezes through (about 2.5 litres of
+/// nitrogen boil off per litre of water frozen) and once nothing in it is still setting, the ice comes out as its own
+/// block, leaving the crate it froze in as a separate piece.
 #[test]
-fn freezing_a_crate_of_water_makes_one_ice_block_with_the_ball_in_it() {
+fn freezing_a_crate_of_water_makes_an_ice_block_that_lifts_out() {
     use smokesteel_core::fluids::fluid;
     use smokesteel_core::sandbox::OBJECTS;
     let mut g = game();
@@ -857,8 +860,7 @@ fn freezing_a_crate_of_water_makes_one_ice_block_with_the_ball_in_it() {
     run(&mut g, 1.0);
     let b = g.body(crate_id).unwrap();
     let (cp, crad) = (b.pos, b.rad);
-    g.spawn_object(&OBJECTS[5], v3(cp.x, cp.y + 0.05, cp.z), 0.0, None).expect("ball");
-    for y in 0..4 {
+    for y in 0..3 {
         for z in -3..=3 {
             for x in -4..=4 {
                 g.water.add_kind(v3(cp.x + x as f32 * 0.05, cp.y + 0.02 + y as f32 * 0.05, cp.z + z as f32 * 0.05), V3::ZERO, fluid::WATER, V3::ZERO);
@@ -866,20 +868,26 @@ fn freezing_a_crate_of_water_makes_one_ice_block_with_the_ball_in_it() {
         }
     }
     run(&mut g, 2.0);
-    let near = |g: &Game| (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::WATER && g.water.p[i].dist(cp) < 0.8).count();
-    let water0 = near(&g);
-    for z in -2..=2 {
-        for x in -3..=3 {
-            g.water.add_kind(v3(cp.x + x as f32 * 0.05, cp.y + 0.3, cp.z + z as f32 * 0.05), V3::ZERO, fluid::NITROGEN, V3::ZERO);
+    for _ in 0..60 {
+        for z in -2..=2 {
+            for x in -3..=3 {
+                g.water.add_kind(v3(cp.x + x as f32 * 0.05, cp.y + 0.3, cp.z + z as f32 * 0.05), V3::ZERO, fluid::NITROGEN, V3::ZERO);
+            }
         }
+        run(&mut g, 0.5);
     }
-    run(&mut g, 30.0);
-    let water1 = near(&g);
-    assert!(water1 * 3 < water0, "most of the water froze: {water0} -> {water1}");
-    let block = g.bodies.iter().find(|b| b.gm.iter().any(|&m| m == ICE));
+    let ice_of = |b: &smokesteel_core::bodies::Body| b.gm.iter().filter(|&&m| m == ICE).count();
+    for _ in 0..30 {
+        if g.bodies.iter().any(|b| ice_of(b) > 20) {
+            break;
+        }
+        run(&mut g, 5.0);
+    }
+    let block = g.bodies.iter().max_by_key(|b| ice_of(b)).filter(|b| ice_of(b) > 0);
     let block = block.expect("an ice block came loose");
-    assert!(block.gm.iter().any(|&m| m == TOMATO), "the ball is frozen into it");
-    assert!(block.gm.iter().any(|&m| m == WOOD), "so is the crate");
+    assert!(ice_of(block) > 60, "the water froze through: {}", ice_of(block));
+    assert!(!block.gm.iter().any(|&m| m == WOOD), "the crate stays its own piece");
+    assert!(g.body(crate_id).is_some(), "and is still there to pull the block out of");
     assert!(block.pos.dist(cp) < crad + 0.5, "where the crate was");
 }
 
@@ -901,7 +909,7 @@ fn melted_concrete_runs_off_as_slag() {
             for z in 61..65 {
                 for x in 301..305 {
                     if g.world.mat[idx(x, y, z)] == CONCRETE {
-                        g.heat_world(idx(x, y, z), 1.0, 20.0);
+                        g.heat_world(idx(x, y, z), 400.0, 2500.0);
                     }
                 }
             }
@@ -910,6 +918,6 @@ fn melted_concrete_runs_off_as_slag() {
         made = made.max(g.water.count(fluid::SLAG));
     }
     assert!(made > 5, "the melt ran as slag: {made}");
-    run(&mut g, 40.0);
+    run(&mut g, 600.0);
     assert!(count_all(&g, SLAG) > 5, "it set into slag: {}", count_all(&g, SLAG));
 }

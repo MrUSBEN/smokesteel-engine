@@ -36,7 +36,9 @@ fn reach(a: vec3<f32>, b: vec3<f32>) -> f32 {
     if (r_fine_at(cell) == 2u) {
         return 0.0;
     }
-    let n = min(i32(len) + 3, 700);
+    // a grid walk crosses one cell face per step: |dx| + |dy| + |dz| steps, not the straight length
+    let span = abs(end - cell);
+    let n = min(span.x + span.y + span.z + 2, 1200);
     for (var k = 0; k < n; k++) {
         if (tmax.x < tmax.y && tmax.x < tmax.z) {
             cell.x += stp.x;

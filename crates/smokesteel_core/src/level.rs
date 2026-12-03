@@ -260,6 +260,14 @@ fn museum(w: &mut World, sh: &mut Sheets, exs: &mut Vec<Exhibit>) {
             }
         }
     }
+    // three test windows in the south wall, one pane in the middle of the wall's depth: frosted, milky opal and
+    // uneven rolled glass (east of the door), so the sun and the lamps can be judged through each
+    for (k, gm) in [FROSTED_GLASS, OPAL_GLASS, ROLLED_GLASS].into_iter().enumerate() {
+        let wx0 = 424 + k as i32 * 16;
+        w.clear_box(wx0, y0 + 14, z0, wx0 + 12, y0 + 40, z0 + 4);
+        w.fill(wx0, y0 + 14, z0 + 2, wx0 + 12, y0 + 40, z0 + 3, gm, None);
+        exs.push(ex((wx0 + 6) as f32, z0 as f32, 2.4, material(gm).name, "Window"));
+    }
     // entrance: clear the opening, hang an oak door on the outer half with a brass handle
     let [dx0, dx1, dtop] = DOOR;
     w.clear_box(dx0, y0, z0, dx1, dtop, z0 + 4);

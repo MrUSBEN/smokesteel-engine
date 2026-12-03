@@ -29,11 +29,13 @@ struct Globals {
 @group(0) @binding(2) var shadow_smp: sampler_comparison;
 
 // Material surfaces, one row per `MATERIALS` entry: a = rough, metal, emit, grain; b = vein rgb, vein strength;
-// c = vein frequency (1/m), grain texels per voxel.
+// c = vein frequency (1/m), grain texels per voxel, brush (streaks), unused; d = haze, wave, wave ripples per metre,
+// scuff (wear).
 struct Surf {
     a: vec4<f32>,
     b: vec4<f32>,
     c: vec4<f32>,
+    d: vec4<f32>,
 };
 @group(0) @binding(3) var<storage, read> mats: array<Surf>;
 // Dynamic lights: p = xyz + range, c = rgb * intensity + spot cone cosine (0 = point), d = spot direction + area
@@ -347,11 +349,51 @@ fn lambert(n: vec3<f32>, albedo: vec3<f32>, wpos: vec3<f32>, shadows: bool) -> v
 
 /// Full surface shading from material row `id`: grain and veins on the albedo, metal/dielectric split, GI ambient
 /// and reflections, sun and dynamic lights with Blinn-Phong highlights, glow. `ao` scales the ambient terms.
-fn surface(n: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, shadows: bool) -> vec3<f32> {
+fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, shadows: bool) -> vec3<f32> {
     let s = mats[id];
-    let rough = s.a.x;
+    var rough = s.a.x;
     let metal = s.a.y;
     var alb = base;
+    var n = n0;
+    // metal finish: wear (patches of different roughness, scratches, pits, a slightly wavy surface that breaks up
+    // reflections) and rolling / grinding streaks along the face
+    let scuff = s.d.w;
+    let brush = s.c.z;
+    if (scuff > 0.0 || brush > 0.0) {
+        let p = wpos * 7.0;
+        if (scuff > 0.0) {
+            let pch = vnoise3(p * 0.6) * 0.65 + vnoise3(p * 1.7) * 0.35;
+            rough = rough + scuff * (pch - 0.45) * 0.5;
+            alb *= 1.0 - scuff * (pch - 0.45) * 0.35;
+            // scratches: thin lines in two wandering directions, only where the patch noise lets them
+            let w = vnoise3(p * 0.9) * 3.0;
+            let l1 = abs(fract(dot(wpos, vec3<f32>(41.0, 13.0, 29.0)) + w) - 0.5);
+            let l2 = abs(fract(dot(wpos, vec3<f32>(-17.0, 37.0, 23.0)) + w * 1.3) - 0.5);
+            let mask = smoothstep(0.55, 0.8, vnoise3(p * 1.3 + 5.0));
+            let sc = (1.0 - smoothstep(0.0, 0.035, min(l1, l2))) * mask * scuff;
+            rough = mix(rough, rough + 0.25, sc);
+            alb *= 1.0 + sc * 0.25;
+            // pits
+            let pit = step(0.93, vh3(floor(wpos / VS_M * 8.0 + n * 0.01)));
+            alb *= 1.0 - pit * scuff * 0.35;
+            let dn = vec3<f32>(vnoise3(p * 2.0), vnoise3(p * 2.0 + 17.0), vnoise3(p * 2.0 + 31.0)) - 0.5;
+            n = normalize(n + (dn - n * dot(dn, n)) * scuff * 0.12);
+        }
+        if (brush > 0.0) {
+            // streaks run along a horizontal direction in the face (rolling direction)
+            var t = normalize(cross(n0, vec3<f32>(0.0, 1.0, 0.0)));
+            if (abs(n0.y) > 0.7) {
+                t = vec3<f32>(1.0, 0.0, 0.0);
+            }
+            let b = cross(n0, t);
+            let u = dot(wpos, b);
+            let along = dot(wpos, t);
+            let st = vnoise3(vec3<f32>(u * 90.0, along * 1.2, 0.0)) * 0.6 + vnoise3(vec3<f32>(u * 23.0, along * 0.4, 3.0)) * 0.4;
+            alb *= 1.0 + brush * (st - 0.5) * 0.3;
+            rough = rough + brush * (st - 0.5) * 0.25;
+        }
+        rough = clamp(rough, 0.04, 0.95);
+    }
     // sub-voxel grain (texels locked to the voxel grid) and veins wandering through the volume
     if (s.a.w > 0.0) {
         let gp = floor(wpos / VS_M * s.c.y + n * 0.01);
@@ -410,31 +452,6 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
     let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + i.emis.rgb;
     return vec4<f32>(fog_mix(c, i.wpos), 1.0);
-}
-
-@fragment
-fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
-    // a pane: a faint tint of what lights it, a mirror image by Fresnel, a sun glint; the rest of what is behind
-    // shows through (alpha). Reflection and glint are added at full strength (premultiplied over the tint).
-    let n = normalize(i.nrm);
-    let v = normalize(g.cam_pos.xyz - i.wpos);
-    let ndv = max(dot(n, v), 0.0);
-    let fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    let r = reflect(-v, n);
-    var env = gi_irr(i.wpos, r);
-    if (g.fog_far.y > 0.5) {
-        env = reflect_trace(i.wpos + n * 0.03, r, select(16, 40, g.fog_far.y > 1.5)).rgb;
-    }
-    let tint = lambert(n, i.col.rgb, i.wpos, true) * 0.35;
-    let h = normalize(g.sun_dir.xyz + v);
-    var glint = vec3<f32>(0.0);
-    if (dot(n, g.sun_dir.xyz) > 0.0) {
-        glint = SUN_COL * g.misc.w * pow(max(dot(n, h), 0.0), 400.0) * 6.0 * shadow(i.wpos, n);
-    }
-    let a = clamp(0.18 + 0.75 * fres, 0.0, 0.95);
-    // blended with src-alpha: scale the reflection up so it arrives at its full Fresnel weight
-    let c = (tint * (1.0 - fres) + env * fres + glint) / a;
-    return vec4<f32>(fog_mix(c, i.wpos), a);
 }
 
 // unlit additive: instance alpha scales the colour

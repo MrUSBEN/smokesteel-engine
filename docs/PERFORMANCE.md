@@ -20,6 +20,7 @@ Scene: `sandbox; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.
 | Part | ms | Note |
 |---|---|---|
 | sim (all systems) | ~1.0 | tools, bodies, heat, stability, fx |
+| thermal (`update_thermal`, in F3 `heat`) | <0.1 idle | 10 Hz; only listed hot/cold cells and their neighbours; particle heat runs in `settle_fluids` (F3 `water`): a 600-particle molten pour + sandbox water ≈ 4.5 ms sim at 1280×720 |
 | water (PBF) | ~1.6 | worker pool; scales with particles |
 | smoke volume (CPU splat + sun march + upload) | ~1.2 | scales with puffs × puff volume |
 | render record | ~1.6 | ~1 600 draws; instance + sprite upload |

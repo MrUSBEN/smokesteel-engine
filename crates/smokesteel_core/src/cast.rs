@@ -19,13 +19,15 @@ use crate::world::{idx, in_bounds, xyz};
 pub const CURE_T: f32 = 1.5;
 /// Seconds between cure checks.
 const CAST_TICK: f32 = 0.5;
-/// Seconds fresh ice keeps freezing the water touching it (and so keeps forming).
-pub const ICE_FRESH: f32 = 8.0;
+/// A fluid within this many kelvin of its setting point counts as setting (see `update_casts`).
+const SETTING_K: f32 = 2.0;
 /// Casts bigger than this stay part of the world (a lava field is ground, not an object).
 pub const CAST_MAX: usize = 30_000;
 /// Casts smaller than this stay where they set: a splash of droplets is a spatter on the floor, not a heap of
 /// one-voxel pebbles.
 pub const CAST_MIN: usize = 4;
+/// Share of a loose piece's outer faces the cast must cover for the piece to be frozen into it.
+pub const EMBED: f32 = 0.6;
 
 const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
 
@@ -50,23 +52,22 @@ impl Game {
             let m = w.mat[k];
             m > 1 && material(m).class & class::GRAIN == 0
         });
-        // still-liquid fluid that will set into something solid: a cast it touches is still forming
+        // fluid that is setting (at its setting point, giving up its latent heat) or drying: a cast it touches is
+        // still forming. Fluid well above its setting point (water in a warm room by a block of ice) does not count.
         let mut wet: HashSet<usize> = HashSet::new();
-        // water that can freeze: it keeps fresh ice forming (the ice is freezing it)
-        let mut icy: HashSet<usize> = HashSet::new();
         for i in 0..self.water.n {
             let fd = &FLUIDS[self.water.kind[i] as usize];
-            let (x, y, z) = self.water.p[i].cell();
-            if !in_bounds(x, y, z) {
-                continue;
-            }
-            if fd.ice != 0 {
-                icy.insert(idx(x, y, z));
-            }
             if fd.freeze == 0 || material(fd.freeze).class & class::GRAIN != 0 {
                 continue;
             }
-            wet.insert(idx(x, y, z));
+            let setting = fd.dry > 0.0 || (fd.melt.is_finite() && self.water.temp[i] < fd.melt + fd.therm.lk() + SETTING_K);
+            if !setting {
+                continue;
+            }
+            let (x, y, z) = self.water.p[i].cell();
+            if in_bounds(x, y, z) {
+                wet.insert(idx(x, y, z));
+            }
         }
         let mut keys: Vec<usize> = self.cast.keys().copied().collect();
         keys.sort_unstable();
@@ -84,8 +85,7 @@ impl Game {
                     set.contains(&c) || NB6.iter().any(|&(a, b, d)| in_bounds(x + a, y + b, z + d) && set.contains(&idx(x + a, y + b, z + d)))
                 })
             };
-            let fresh_ice = comp.iter().any(|&c| material(self.world.mat[c]).chill > 0.0 && self.now - self.cast[&c] < ICE_FRESH);
-            let touching = near(&wet) || (fresh_ice && !icy.is_empty() && near(&icy));
+            let touching = near(&wet);
             if cured && !touching {
                 if (CAST_MIN..=CAST_MAX).contains(&comp.len()) {
                     ready.push(comp);
@@ -108,8 +108,9 @@ impl Game {
         }
     }
 
-    /// A cured cast leaves the world as one loose body. Loose pieces it set around or against (a ball in a pool
-    /// that froze, the crate the water was in) are frozen into it and come along as part of the same body.
+    /// A cured cast leaves the world as one loose body. Loose pieces it set around (a ball in a pool that froze)
+    /// are frozen into it and come along as part of the same body; what it only set against (the crate the water was
+    /// in) stays its own piece, so the block can be lifted out.
     fn release_cast(&mut self, comp: Vec<usize>) {
         let mut cells = Vec::with_capacity(comp.len());
         let inside: HashSet<usize> = comp.iter().copied().collect();
@@ -131,9 +132,10 @@ impl Game {
             if b.pos.x + b.rad < blo.x || b.pos.x - b.rad > bhi.x || b.pos.y + b.rad < blo.y || b.pos.y - b.rad > bhi.y || b.pos.z + b.rad < blo.z || b.pos.z - b.rad > bhi.z {
                 continue;
             }
-            // the body's cells in world cells; it joins if any of them sits in or against the cast
+            // the body's cells in world cells; it joins only if it is embedded: most of its faces that are not
+            // against itself are against the cast (a ball frozen in the block), not something it was merely set
+            // against (the crate the water froze in, the floor under a puddle)
             let mut mine = Vec::new();
-            let mut touches = false;
             for k in 0..b.gm.len() {
                 if b.gm[k] == 0 {
                     continue;
@@ -144,19 +146,31 @@ impl Game {
                 if !in_bounds(wx, wy, wz) {
                     continue;
                 }
-                let wi = idx(wx, wy, wz);
-                if !touches {
-                    touches = inside.contains(&wi) || NB6.iter().any(|&(a, bb, d)| in_bounds(wx + a, wy + bb, wz + d) && inside.contains(&idx(wx + a, wy + bb, wz + d)));
-                }
-                mine.push((wi, wx, wy, wz, k));
+                mine.push((idx(wx, wy, wz), wx, wy, wz, k));
             }
-            if !touches {
+            let own: HashSet<usize> = mine.iter().map(|m| m.0).collect();
+            let (mut cast_f, mut other_f) = (0usize, 0usize);
+            for &(_, wx, wy, wz, _) in &mine {
+                for &(a, bb, d) in &NB6 {
+                    if !in_bounds(wx + a, wy + bb, wz + d) {
+                        other_f += 1;
+                        continue;
+                    }
+                    let j = idx(wx + a, wy + bb, wz + d);
+                    if inside.contains(&j) {
+                        cast_f += 1;
+                    } else if !own.contains(&j) {
+                        other_f += 1;
+                    }
+                }
+            }
+            if cast_f == 0 || (cast_f as f32) < EMBED * (cast_f + other_f) as f32 {
                 continue;
             }
             taken.push(b.id);
             for (wi, wx, wy, wz, k) in mine {
                 if used.insert(wi) {
-                    extra.push(Cell { i: wx, j: wy, k: wz, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k], heat: b.heat.get(&k).copied().unwrap_or(0.0), fire: b.fire.get(&k).copied().unwrap_or(0.0) });
+                    extra.push(Cell { i: wx, j: wy, k: wz, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k], heat: b.heat.get(&k).copied().unwrap_or(f32::NAN), fire: b.fire.get(&k).copied().unwrap_or(0.0) });
                 }
             }
         }
@@ -167,7 +181,7 @@ impl Game {
         for &i in &comp {
             let (x, y, z) = xyz(i);
             let w = &self.world;
-            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(0.0), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
+            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(f32::NAN), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
             c = c + crate::math::v3((x as f32 + 0.5) * crate::world::VS, (y as f32 + 0.5) * crate::world::VS, (z as f32 + 0.5) * crate::world::VS);
         }
         for &i in &comp {

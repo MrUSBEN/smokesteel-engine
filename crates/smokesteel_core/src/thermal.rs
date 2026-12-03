@@ -1,0 +1,306 @@
+//! Heat, in real units. Every voxel and fluid particle has a heat content `e` measured in °C of its own heat
+//! capacity, with melting folded in: below its melting point `e` is its temperature; between `melt` and
+//! `melt + lk` (`lk` = latent heat over heat capacity) it sits at the melting point, part melted; past that it is
+//! liquid at `e - lk`. So a solid melts only once its latent heat is in, and a melt sets only once it has given its
+//! latent heat back: molten metal stays runny at its melting point for as long as that takes.
+//!
+//! Voxels not listed in `Game::heat` (or a body's `heat`) are at the world temperature `Game::ambient`. Each
+//! thermal tick a listed voxel
+//!   - conducts to its six neighbours (series conductance of the two half cells, from each material's `cond`),
+//!   - loses heat from every open face to the air: convection (`H_AIR`) and radiation (its `emis`, σT⁴ against the
+//!     world temperature),
+//! and voxels that drift back to the world temperature leave the list. Fluid particles exchange heat with what
+//! they touch and with the air in `settle_fluids` by the same rules (`contact` conductance for the fluid side).
+//! Nothing here is per-material code: steel, ice, wood and basalt differ only by their rows.
+
+use std::collections::HashMap;
+
+use crate::game::Game;
+use crate::material::{material, Therm};
+use crate::world::{idx, in_bounds, xyz, VS};
+
+/// Seconds between thermal steps (conduction is slow at 5 cm: this is far inside the stable step).
+pub const THERM_TICK: f32 = 0.1;
+/// Still-air convection (W/m²·K).
+pub const H_AIR: f32 = 10.0;
+/// Stefan–Boltzmann (W/m²·K⁴).
+pub const SIGMA: f32 = 5.67e-8;
+/// Area of one voxel face (m²).
+pub const FACE: f32 = VS * VS;
+/// Steel's volumetric heat capacity: heat sources (tools, fire, blasts) are given as kelvin per second on steel, so
+/// what holds less heat per volume warms faster under the same flame.
+pub const REF_CAP: f32 = 3.8;
+/// A voxel closer than this (K) to the world temperature is dropped from the heat list.
+const SETTLE_K: f32 = 0.5;
+
+const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
+
+/// Temperature of heat content `e` for something melting at `melt` with latent kelvin `lk`.
+#[inline]
+pub fn temp(e: f32, melt: f32, lk: f32) -> f32 {
+    if !melt.is_finite() || e <= melt {
+        e
+    } else if e < melt + lk {
+        melt
+    } else {
+        e - lk
+    }
+}
+
+/// Heat content of something fully liquid at temperature `t` (melting at `melt`, latent kelvin `lk`).
+#[inline]
+pub fn liquid_e(t: f32, melt: f32, lk: f32) -> f32 {
+    if melt.is_finite() && t >= melt {
+        t + lk
+    } else {
+        t
+    }
+}
+
+/// Heat lost (W) through one open face at temperature `t` into air at `amb`: convection and radiation.
+#[inline]
+pub fn air_loss(t: f32, amb: f32, emis: f32) -> f32 {
+    let (a, b) = (t + 273.15, amb + 273.15);
+    FACE * (H_AIR * (t - amb) + emis * SIGMA * (a * a * a * a - b * b * b * b))
+}
+
+/// Conductance (W/K) between the centres of two touching voxels.
+#[inline]
+pub fn cond_between(a: &Therm, b: &Therm) -> f32 {
+    if a.cond <= 0.0 || b.cond <= 0.0 {
+        return 0.0;
+    }
+    // two half cells in series: (VS/2)/(k A) each
+    let r = 0.5 * VS / (a.cond * FACE) + 0.5 * VS / (b.cond * FACE);
+    1.0 / r
+}
+
+/// Conductance (W/K) between a fluid particle (surface coefficient `h`) and the solid voxel it touches.
+#[inline]
+pub fn contact_g(h: f32, solid: &Therm) -> f32 {
+    if h <= 0.0 || solid.cond <= 0.0 {
+        return 0.0;
+    }
+    1.0 / (1.0 / (h * FACE) + 0.5 * VS / (solid.cond * FACE))
+}
+
+/// Temperature of the face where a fluid (surface coefficient `h`, at `tf`) lies on a solid voxel whose centre is at
+/// `tc`: the two resistances in series split the drop, so a poor conductor's face sits near the fluid's temperature.
+#[inline]
+pub fn surface_temp(h: f32, solid: &Therm, tc: f32, tf: f32) -> f32 {
+    if h <= 0.0 || solid.cond <= 0.0 {
+        return tc;
+    }
+    let rs = 0.5 * VS / (solid.cond * FACE);
+    let rh = 1.0 / (h * FACE);
+    tc + (tf - tc) * rs / (rs + rh)
+}
+
+impl Game {
+    /// Heat content of world cell `k`.
+    pub fn cell_e(&self, k: usize) -> f32 {
+        self.heat.get(&k).copied().unwrap_or(self.ambient)
+    }
+
+    /// Temperature (°C) of world cell `k`.
+    pub fn cell_temp(&self, k: usize) -> f32 {
+        let mt = material(self.world.mat[k]);
+        temp(self.cell_e(k), mt.melt, mt.therm.lk())
+    }
+
+    /// Temperature (°C) of cell `k` of body `bi`.
+    pub fn body_temp(&self, bi: usize, k: usize) -> f32 {
+        let b = &self.bodies[bi];
+        let mt = material(b.gm[k]);
+        temp(b.heat.get(&k).copied().unwrap_or(self.ambient), mt.melt, mt.therm.lk())
+    }
+
+    pub(crate) fn update_thermal(&mut self, dt: f32) {
+        self.therm_t += dt;
+        if self.therm_t < THERM_TICK {
+            return;
+        }
+        let dt = self.therm_t;
+        self.therm_t = 0.0;
+        self.thermal_world(dt);
+        self.thermal_bodies(dt);
+    }
+
+    fn thermal_world(&mut self, dt: f32) {
+        if self.heat.is_empty() {
+            return;
+        }
+        let amb = self.ambient;
+        let w = &self.world;
+        let heat = &self.heat;
+        let e_of = |j: usize| heat.get(&j).copied().unwrap_or(amb);
+        let mut de: HashMap<usize, f32> = HashMap::with_capacity(heat.len() * 2);
+        for (&k, &e) in heat.iter() {
+            let m = w.mat[k];
+            if m == 0 {
+                continue;
+            }
+            let mt = material(m);
+            let th = mt.therm;
+            let t = temp(e, mt.melt, th.lk());
+            let (x, y, z) = xyz(k);
+            let mut q = 0.0f32;
+            for &(a, b, c) in &NB6 {
+                let (nx, ny, nz) = (x + a, y + b, z + c);
+                if !in_bounds(nx, ny, nz) {
+                    q -= air_loss(t, amb, th.emis);
+                    continue;
+                }
+                let j = idx(nx, ny, nz);
+                let mj = w.mat[j];
+                if mj == 0 {
+                    q -= air_loss(t, amb, th.emis);
+                    continue;
+                }
+                // each listed pair once: from the lower index (an unlisted neighbour only from this side)
+                if j < k && heat.contains_key(&j) {
+                    continue;
+                }
+                let mtj = material(mj);
+                let tj = temp(e_of(j), mtj.melt, mtj.therm.lk());
+                let f = cond_between(&th, &mtj.therm) * (tj - t);
+                q += f;
+                *de.entry(j).or_insert(0.0) -= f * dt;
+            }
+            *de.entry(k).or_insert(0.0) += q * dt;
+        }
+        let mut melt: Vec<usize> = Vec::new();
+        for (k, d) in de {
+            let m = self.world.mat[k];
+            if m == 0 {
+                continue;
+            }
+            let th = material(m).therm;
+            let c = th.c().max(1.0);
+            let dk = d / c;
+            match self.heat.get_mut(&k) {
+                Some(e) => *e += dk,
+                None => {
+                    // a neighbour warmed or chilled by a listed voxel joins the list once it is measurably off
+                    if dk.abs() > 0.02 {
+                        self.heat.insert(k, amb + dk);
+                    }
+                }
+            }
+        }
+        let (w, fires) = (&self.world, &self.fires);
+        self.heat.retain(|&k, e| {
+            let m = w.mat[k];
+            if m == 0 {
+                return false;
+            }
+            let mt = material(m);
+            if fires.contains_key(&k) {
+                *e = e.max(mt.ignite);
+                return true;
+            }
+            let lk = mt.therm.lk();
+            if mt.melts() && *e >= mt.melt + lk {
+                melt.push(k);
+                return true;
+            }
+            (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K
+        });
+        for k in melt {
+            let m = self.world.mat[k];
+            if m == 0 {
+                continue;
+            }
+            let (x, y, z) = xyz(k);
+            let p = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+            self.melt_cell(k, p, m);
+            self.wake_near(p, 0.4);
+        }
+    }
+
+    fn thermal_bodies(&mut self, dt: f32) {
+        let amb = self.ambient;
+        let mut split: Vec<u32> = Vec::new();
+        let mut melted: Vec<(usize, usize)> = Vec::new();
+        for (bi, b) in self.bodies.iter_mut().enumerate() {
+            if b.heat.is_empty() {
+                continue;
+            }
+            let mut de: HashMap<usize, f32> = HashMap::with_capacity(b.heat.len() * 2);
+            for (&k, &e) in b.heat.iter() {
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let mt = material(m);
+                let th = mt.therm;
+                let t = temp(e, mt.melt, th.lk());
+                let (x, y, z) = b.cell_of(k);
+                let mut q = 0.0f32;
+                for &(a, bb, c) in &NB6 {
+                    let mj = b.get(x + a, y + bb, z + c);
+                    if mj == 0 {
+                        q -= air_loss(t, amb, th.emis);
+                        continue;
+                    }
+                    let j = b.idx(x + a, y + bb, z + c);
+                    if j < k && b.heat.contains_key(&j) {
+                        continue;
+                    }
+                    let mtj = material(mj);
+                    let tj = temp(b.heat.get(&j).copied().unwrap_or(amb), mtj.melt, mtj.therm.lk());
+                    let f = cond_between(&th, &mtj.therm) * (tj - t);
+                    q += f;
+                    *de.entry(j).or_insert(0.0) -= f * dt;
+                }
+                *de.entry(k).or_insert(0.0) += q * dt;
+            }
+            for (k, d) in de {
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let dk = d / material(m).therm.c().max(1.0);
+                match b.heat.get_mut(&k) {
+                    Some(e) => *e += dk,
+                    None => {
+                        if dk.abs() > 0.02 {
+                            b.heat.insert(k, amb + dk);
+                        }
+                    }
+                }
+            }
+            let (gm, fire) = (&b.gm, &b.fire);
+            b.heat.retain(|&k, e| {
+                let m = gm[k];
+                if m == 0 {
+                    return false;
+                }
+                let mt = material(m);
+                if fire.contains_key(&k) {
+                    *e = e.max(mt.ignite);
+                    return true;
+                }
+                let lk = mt.therm.lk();
+                if mt.melts() && *e >= mt.melt + lk {
+                    melted.push((bi, k));
+                    return true;
+                }
+                (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K
+            });
+        }
+        for (bi, k) in melted {
+            if bi < self.bodies.len() && self.bodies[bi].gm[k] != 0 {
+                // already past its melting heat: any push melts it by the body rule
+                if self.heat_body(bi, k, 0.001, f32::INFINITY) == crate::heat::Heated::Changed {
+                    split.push(self.bodies[bi].id);
+                }
+            }
+        }
+        split.sort_unstable();
+        split.dedup();
+        for id in split {
+            self.split_body(id);
+        }
+    }
+}

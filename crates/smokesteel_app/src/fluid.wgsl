@@ -306,3 +306,85 @@ fn fs_wcomp(i: FOut) -> COut {
     o.depth = ndc_depth(d);
     return o;
 }
+
+
+// ---------------- glass ----------------
+// Panes are drawn after the opaque scene is resolved, so what is behind them can be bent and blurred by the
+// material row: `rough` frosts (blurs what shows through), `haze` scatters light inside (milky opal glass glows with
+// what lights either face and shows nothing through), `wave` lets the surface wander (rolled glass bends the view).
+// Clear glass still blends over the frame as it stands (water behind a window shows); the rest replaces it by the
+// share it bends or scatters. Premultiplied output: rgb added, alpha = how much of the frame behind is covered.
+
+/// Height of a rolled-glass surface at `q` (two octaves of value noise).
+fn wave_h(q: vec3<f32>) -> f32 {
+    return vnoise3(q) + 0.45 * vnoise3(q * 2.3 + vec3<f32>(5.1, 1.7, 3.3));
+}
+
+@fragment
+fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
+    let s = mats[i.surf];
+    let rough = s.a.x;
+    let haze = s.d.x;
+    let wave = s.d.y;
+    let n0 = normalize(i.nrm);
+    var n = n0;
+    if (wave > 0.0) {
+        let q = i.wpos * s.d.z;
+        let e = 0.2;
+        let h = wave_h(q);
+        var gr = vec3<f32>(wave_h(q + vec3<f32>(e, 0.0, 0.0)) - h, wave_h(q + vec3<f32>(0.0, e, 0.0)) - h, wave_h(q + vec3<f32>(0.0, 0.0, e)) - h) / e;
+        gr -= n0 * dot(gr, n0);
+        n = normalize(n0 - gr * wave);
+    }
+    let v = normalize(g.cam_pos.xyz - i.wpos);
+    let ndv = max(abs(dot(n, v)), 0.0);
+    let fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    let r = reflect(-v, n);
+    var env = gi_irr(i.wpos, normalize(mix(r, n, rough * rough)));
+    if (g.fog_far.y > 0.5 && rough < 0.3) {
+        env = mix(reflect_trace(i.wpos + n0 * 0.03, r, select(16, 40, g.fog_far.y > 1.5)).rgb, env, rough / 0.3);
+    }
+    let h = normalize(g.sun_dir.xyz + v);
+    var glint = vec3<f32>(0.0);
+    if (dot(n, g.sun_dir.xyz) > 0.0) {
+        let shin = exp2(1.0 + 11.0 * (1.0 - rough));
+        glint = SUN_COL * g.misc.w * pow(max(dot(n, h), 0.0), shin * 8.0) * 6.0 * (1.0 - rough) * shadow(i.wpos, n0);
+    }
+    let col = i.col.rgb;
+    // what comes through: the frame bent by the wandering surface and blurred by frosting and haze
+    let px = i.clip.xy / g.proj.zw;
+    let dn = n - n0;
+    var bend = vec2<f32>(dot(dn, g.cam_right.xyz), -dot(dn, g.cam_up.xyz)) * 0.035;
+    // only what is behind the pane can be bent into view (not the hand, not the frame's edge)
+    let dims = vec2<f32>(textureDimensions(t_b));
+    let my_z = dot(i.wpos - g.cam_pos.xyz, g.cam_fwd.xyz);
+    let bz = textureLoad(t_b, vec2<i32>(clamp((px + bend) * dims, vec2<f32>(0.0), dims - 1.0)), 0).r;
+    if (bz < my_z) {
+        bend = vec2<f32>(0.0);
+    }
+    let blur = rough * 0.035 + haze * 0.05;
+    var through = textureSampleLevel(t_a, s_lin, px + bend, 0.0).rgb;
+    if (blur > 0.002) {
+        // a golden-angle disc, scaled to the screen's shape
+        var acc = through;
+        let asp = g.proj.w / g.proj.z;
+        for (var k = 1; k < 12; k++) {
+            let rr = sqrt(f32(k) / 11.0) * blur;
+            let an = f32(k) * 2.39996;
+            acc += textureSampleLevel(t_a, s_lin, px + bend + vec2<f32>(cos(an) * asp, sin(an)) * rr, 0.0).rgb;
+        }
+        through = acc / 12.0;
+    }
+    // how much of the transmitted light this pane bends or scatters (the rest passes the frame through as it is)
+    let own = clamp(max(wave * 6.0, max((rough - 0.08) * 3.0, haze)), 0.0, 1.0);
+    let t = 1.0 - fres;
+    let tint = mix(vec3<f32>(1.0), col, 0.35 + 0.4 * haze);
+    // light scattered inside milky glass: what lights the facing side and, dimmer, the far side
+    let scatter = (lambert(n0, col, i.wpos, true) + lambert(-n0, col, i.wpos, true) * 0.8) * 0.6;
+    var rgb = env * fres + glint;
+    rgb += t * own * ((1.0 - haze) * through * tint * 0.9 + haze * scatter);
+    // clear glass keeps a faint tint of its own lighting, as before
+    rgb += t * (1.0 - own) * lambert(n0, col, i.wpos, true) * 0.06;
+    let a = 1.0 - t * (1.0 - own) * 0.85;
+    return vec4<f32>(fog_mix(rgb, i.wpos), a);
+}

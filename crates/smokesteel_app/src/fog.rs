@@ -5,7 +5,9 @@
 use smokesteel_core::game::Game;
 use smokesteel_core::material::material;
 use smokesteel_core::sandbox::{LKind, LIGHT_KINDS};
-use smokesteel_core::world::{World, CS, CX, CY, NX, NY, NZ};
+use smokesteel_core::bodies::Body;
+use smokesteel_core::math::v3;
+use smokesteel_core::world::{idx, in_bounds, World, CS, CX, CY, NX, NY, NZ, VS};
 
 /// In-scatter cells per box and boxes (stacked along z in one texture).
 pub const FD: [u32; 3] = [64, 48, 64];
@@ -37,6 +39,59 @@ pub struct Fog {
     /// Boxes this frame (0 = no fog: skip everything).
     pub boxes: u32,
     frame: u32,
+    /// Loose bodies stamped into the occupancy (so they cast lamp shadows, block fog light and show in reflections):
+    /// each one's pose and the world cells it covered when last stamped.
+    stamped: std::collections::HashMap<u32, Stamp>,
+}
+
+/// One body as last written into the occupancy.
+struct Stamp {
+    pose: [f32; 7],
+    rev: u32,
+    lo: [i32; 3],
+    hi: [i32; 3],
+    /// World cell index and occupancy (1 glass, 2 solid).
+    cells: Vec<(u32, u8)>,
+}
+
+/// A body's world cells: each voxel's centre and, for a turned body, its corners too, so a tilted plate stays
+/// closed instead of leaving pinholes between the sampled centres.
+fn body_cells(b: &Body) -> Stamp {
+    let vs = VS;
+    let mut cells: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let turned = b.q.w.abs() < 0.9999;
+    let offs: &[(f32, f32, f32)] = if turned {
+        &[(0.5, 0.5, 0.5), (0.15, 0.15, 0.15), (0.85, 0.15, 0.15), (0.15, 0.85, 0.15), (0.85, 0.85, 0.15), (0.15, 0.15, 0.85), (0.85, 0.15, 0.85), (0.15, 0.85, 0.85), (0.85, 0.85, 0.85)]
+    } else {
+        &[(0.5, 0.5, 0.5)]
+    };
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for k in 0..b.gm.len() {
+        let m = b.gm[k];
+        if m == 0 {
+            continue;
+        }
+        let o = occ_of(m);
+        let (lx, ly, lz) = b.cell_of(k);
+        for &(a, c, d) in offs {
+            let p = b.to_world(v3((lx as f32 + a) * vs, (ly as f32 + c) * vs, (lz as f32 + d) * vs));
+            let (x, y, z) = p.cell();
+            if !in_bounds(x, y, z) {
+                continue;
+            }
+            let e = cells.entry(idx(x, y, z) as u32).or_insert(0);
+            *e = (*e).max(o);
+            for (a, v) in [x, y, z].into_iter().enumerate() {
+                lo[a] = lo[a].min(v);
+                hi[a] = hi[a].max(v);
+            }
+        }
+    }
+    Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells: cells.into_iter().collect() }
+}
+
+fn pose_of(b: &Body) -> [f32; 7] {
+    [b.pos.x, b.pos.y, b.pos.z, b.q.x, b.q.y, b.q.z, b.q.w]
 }
 
 fn occ_of(m: u8) -> u8 {
@@ -139,7 +194,7 @@ impl Fog {
                 wgpu::BindGroupEntry { binding: 2, resource: ubo.as_entire_binding() },
             ],
         });
-        Fog { occ, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0 }
+        Fog { occ, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0, stamped: Default::default() }
     }
 
     pub fn set_pipeline(&mut self, p: wgpu::ComputePipeline) {
@@ -148,6 +203,7 @@ impl Fog {
 
     /// Upload the whole occupancy grid (start-up).
     pub fn load(&mut self, queue: &wgpu::Queue, w: &World) {
+        self.stamped.clear();
         let data: Vec<u8> = w.mat.iter().map(|&m| occ_of(m)).collect();
         queue.write_texture(
             wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -175,6 +231,8 @@ impl Fog {
                     }
                 }
             }
+            let (lo, hi) = ([x0 as i32, y0 as i32, z0 as i32], [(x0 + n - 1) as i32, (y0 + n - 1) as i32, (z0 + n - 1) as i32]);
+            self.stamp_into(&mut buf, lo, hi);
             queue.write_texture(
                 wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: x0 as u32, y: z0 as u32, z: y0 as u32 }, aspect: wgpu::TextureAspect::All },
                 &buf,
@@ -182,6 +240,84 @@ impl Fog {
                 wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: n as u32 },
             );
         }
+    }
+
+    /// Write the bodies stamped in a box (world cells `lo..=hi`) into `buf`, laid out x, z, y like the texture.
+    fn stamp_into(&self, buf: &mut [u8], lo: [i32; 3], hi: [i32; 3]) {
+        let (sx, sz) = ((hi[0] - lo[0] + 1) as usize, (hi[2] - lo[2] + 1) as usize);
+        for st in self.stamped.values() {
+            if (0..3).any(|a| st.hi[a] < lo[a] || st.lo[a] > hi[a]) {
+                continue;
+            }
+            for &(c, o) in &st.cells {
+                let c = c as usize;
+                let (x, z, y) = ((c % NX as usize) as i32, ((c / NX as usize) % NZ as usize) as i32, (c / (NX as usize * NZ as usize)) as i32);
+                if x < lo[0] || x > hi[0] || y < lo[1] || y > hi[1] || z < lo[2] || z > hi[2] {
+                    continue;
+                }
+                let j = (x - lo[0]) as usize + sx * ((z - lo[2]) as usize + sz * (y - lo[1]) as usize);
+                buf[j] = buf[j].max(o);
+            }
+        }
+    }
+
+    /// Keep loose bodies in the occupancy: a body that moved, changed or went is cleared from where it was and
+    /// written where it is. Returns the boxes that changed (metres: lo, hi) so lamp grids there are re-traced.
+    pub fn sync_bodies(&mut self, queue: &wgpu::Queue, w: &World, bodies: &[Body]) -> Vec<([f32; 3], [f32; 3])> {
+        let mut dirty: Vec<([i32; 3], [i32; 3])> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for b in bodies {
+            seen.insert(b.id);
+            let pose = pose_of(b);
+            let same = self.stamped.get(&b.id).map_or(false, |st| {
+                st.rev == b.rev && (0..3).all(|a| (st.pose[a] - pose[a]).abs() < 0.01) && (3..7).all(|a| (st.pose[a] - pose[a]).abs() < 0.004)
+            });
+            if same {
+                continue;
+            }
+            if let Some(old) = self.stamped.remove(&b.id) {
+                if old.lo[0] <= old.hi[0] {
+                    dirty.push((old.lo, old.hi));
+                }
+            }
+            let st = body_cells(b);
+            if st.lo[0] <= st.hi[0] {
+                dirty.push((st.lo, st.hi));
+            }
+            self.stamped.insert(b.id, st);
+        }
+        let gone: Vec<u32> = self.stamped.keys().copied().filter(|id| !seen.contains(id)).collect();
+        for id in gone {
+            if let Some(old) = self.stamped.remove(&id) {
+                if old.lo[0] <= old.hi[0] {
+                    dirty.push((old.lo, old.hi));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(dirty.len());
+        let mut buf = Vec::new();
+        for (lo, hi) in dirty {
+            let (sx, sy, sz) = ((hi[0] - lo[0] + 1) as usize, (hi[1] - lo[1] + 1) as usize, (hi[2] - lo[2] + 1) as usize);
+            buf.clear();
+            buf.resize(sx * sy * sz, 0u8);
+            for y in 0..sy {
+                for z in 0..sz {
+                    let row = lo[0] as usize + NX as usize * ((lo[2] as usize + z) + NZ as usize * (lo[1] as usize + y));
+                    for x in 0..sx {
+                        buf[x + sx * (z + sz * y)] = occ_of(w.mat[row + x]);
+                    }
+                }
+            }
+            self.stamp_into(&mut buf, lo, hi);
+            queue.write_texture(
+                wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 }, aspect: wgpu::TextureAspect::All },
+                &buf,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(sx as u32), rows_per_image: Some(sz as u32) },
+                wgpu::Extent3d { width: sx as u32, height: sz as u32, depth_or_array_layers: sy as u32 },
+            );
+            out.push(([lo[0] as f32 * VS, lo[1] as f32 * VS, lo[2] as f32 * VS], [(hi[0] + 1) as f32 * VS, (hi[1] + 1) as f32 * VS, (hi[2] + 1) as f32 * VS]));
+        }
+        out
     }
 
     /// Write this frame's boxes and lasers; returns whether the fog pass has anything to draw.

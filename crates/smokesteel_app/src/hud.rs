@@ -342,7 +342,7 @@ fn hud(ctx: &egui::Context, game: &Game) {
 
     // key help
     if !narrow {
-        let lines = ["Right mouse grab · left click throw · E use / pick up / loot", "Tab inventory · B tool shop · F flashlight · hold Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
+        let lines = ["Right mouse grab · left click throw · E use / pick up / loot", "Tab inventory · B tool shop · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
         // sit beside the quick bar when there is room, else above it
         let tw = lines.iter().map(|l| text_size(ctx, l, body(12.0)).x).fold(0.0, f32::max);
         let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 48.0 };
@@ -436,7 +436,7 @@ fn slot(p: &egui::Painter, r: Rect, st: Option<Stack>, sel: bool, key: Option<us
     }
 }
 
-/// The radial menu (hold Q): the held tool's options in a ring, the one the mouse points at lit.
+/// The radial menu (hold right mouse or Q): the held tool's options in a ring, the one the mouse points at lit.
 fn radial(p: &egui::Painter, ctx: &egui::Context, game: &Game, rm: &smokesteel_core::sandbox::Radial) {
     use smokesteel_core::sandbox::{radial_colors, radial_options};
     let opts = radial_options(rm.tool);
@@ -756,6 +756,8 @@ fn settings_card(ctx: &egui::Context, st: &mut Settings, actions: &mut Vec<Actio
             slider(ui, "Master volume", &mut st.vol_master, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
             slider(ui, "Effects", &mut st.vol_effects, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
             slider(ui, "Tool loops", &mut st.vol_tools, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+            section(ui, "World");
+            slider(ui, "World temperature", &mut st.world_temp, -40.0..=60.0, |v| format!("{v:.0} °C"));
             section(ui, "Controls");
             slider(ui, "Mouse sensitivity", &mut st.mouse, 0.2..=4.0, |v| format!("{v:.2}×"));
         });
@@ -765,9 +767,9 @@ fn settings_card(ctx: &egui::Context, st: &mut Settings, actions: &mut Vec<Actio
                 close = true;
             }
             if big_button(ui, "Defaults", false, true) {
-                let keep = (st.vol_master, st.vol_effects, st.vol_tools, st.mouse);
+                let keep = (st.vol_master, st.vol_effects, st.vol_tools, st.mouse, st.world_temp);
                 *st = Settings::default();
-                (st.vol_master, st.vol_effects, st.vol_tools, st.mouse) = keep;
+                (st.vol_master, st.vol_effects, st.vol_tools, st.mouse, st.world_temp) = keep;
             }
         });
     });

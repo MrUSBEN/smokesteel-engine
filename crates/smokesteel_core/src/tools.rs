@@ -37,7 +37,8 @@ pub struct Tool {
     /// Fatigue per blow and surface wear per blow.
     pub fat: f32,
     pub wear: f32,
-    /// Beam heating rate (/s) and the highest heat it can reach.
+    /// Beam heating rate (kelvin per second on steel at the centre of the beam; see `thermal::REF_CAP`) and its flame
+    /// temperature (°C), the hottest it can make anything.
     pub rate: f32,
     pub max_t: f32,
     /// Fuse (s) for explosives.
@@ -71,15 +72,15 @@ pub const NTOOLS: usize = 11;
 pub static TOOLS: [Tool; NTOOLS] = [
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
-    Tool { range: 1.7, cd: 0.05, r: 0.12, rate: 16.0, max_t: 12.0, desc: "Hold to heat metal until it melts: sheet, mesh, rebar, steel plate. Cannot get armor or vault steel hot enough. Burns wood.", ..t("Blowtorch", 400, Kind::Beam) },
+    Tool { range: 1.7, cd: 0.05, r: 0.12, rate: 6000.0, max_t: 1550.0, desc: "Hold to heat metal until it melts (flame tops out at 1550 °C): sheet, mesh, rebar, steel plate. Armor (1650 °C) and vault steel (2400 °C) melt higher. Burns wood.", ..t("Blowtorch", 400, Kind::Beam) },
     Tool { cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
     Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
-    Tool { range: 1.8, cd: 0.05, r: 0.15, rate: 30.0, max_t: 40.0, desc: "Heavy and slow to spool up, but melts anything, including armor and vault steel. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
+    Tool { range: 1.8, cd: 0.05, r: 0.15, rate: 5000.0, max_t: 3500.0, desc: "Heavy and slow to spool up, but burns at 3500 °C: melts anything, including armor and vault steel. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
     Tool { range: 60.0, cd: 0.16, desc: "Hold to fire. FMJ holes glass, wood, mesh and thin sheet. AP rounds pierce steel plate and dent armor; a burst on one spot breaks through armor. R switches ammo.", ..t("Rifle", 300, Kind::Gun) },
-    Tool { range: 6.0, desc: "Hold to spray. Hold Q for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
-    Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold Q to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
-    Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold Q for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
-    Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold Q to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
+    Tool { range: 6.0, desc: "Hold to spray. Hold right mouse (or Q) for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
+    Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
+    Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold right mouse (or Q) for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
+    Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
 ];
 
 pub const AP_PRICE: i64 = 1500;

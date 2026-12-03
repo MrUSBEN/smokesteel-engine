@@ -311,13 +311,13 @@ const MAX_LIGHTS: usize = 64;
 
 /// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
 /// c = vein frequency, grain texels per voxel.
-fn surf_rows() -> Vec<[f32; 12]> {
+fn surf_rows() -> Vec<[f32; 16]> {
     smokesteel_core::material::MATERIALS
         .iter()
         .map(|m| {
             let f = m.surf;
             let v = hex(f.vein);
-            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, 0.0, 0.0]
+            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, 0.0, f.haze, f.wave, f.wave_f, f.scuff]
         })
         .collect()
 }
@@ -880,7 +880,6 @@ impl Renderer {
         use wgpu::CompareFunction::{Always, Less};
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
         let lit = make("vs_main", "fs_main", false, None, true, Less, None);
-        let glass = make("vs_main", "fs_glass", false, alpha, false, Less, Some(wgpu::Face::Back));
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
         let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
@@ -992,6 +991,23 @@ impl Renderer {
             cache: None,
         });
         let p_smoke_up = make_post("vs_full", "fs_smoke_up", false, format, Some(premul), ds(false, wgpu::CompareFunction::Always), MSAA);
+        // glass: after the opaque scene is resolved (it samples it), premultiplied, depth-tested, no depth write
+        let glass = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass"),
+            layout: Some(&layout_post),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", compilation_options: Default::default(), buffers: &[vlayout.clone(), ilayout.clone()] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_glass",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(premul), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: ds(false, Less),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         let p_wcomp = make_post("vs_full", "fs_wcomp", false, format, alpha, ds(true, wgpu::CompareFunction::LessEqual), MSAA);
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
@@ -1290,6 +1306,8 @@ impl Renderer {
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
         }
+        let moved = self.fog.sync_bodies(&self.queue, &game.world, &game.bodies);
+        self.lshadow.boxes_changed(&moved);
         let mut seen = std::collections::HashSet::new();
         for b in &game.bodies {
             seen.insert(b.id);
@@ -1807,8 +1825,8 @@ impl Renderer {
         self.stats.gi_probes = self.gi.probes;
         self.stats.exposure = self.gi.exposure;
         ts(&mut enc, 2, &self.gpu_timer);
-        // glass goes in with the opaque scene so the water refracts it too
-        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Glass | Pipe::Decal)).count();
+        // glass is drawn after the scene is resolved (it bends and blurs what is behind it)
+        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Decal)).count();
         let draw_list = |pass: &mut wgpu::RenderPass, list: &[Draw]| {
             let mut cur: Option<Pipe> = None;
             for d in list {
@@ -1831,7 +1849,7 @@ impl Renderer {
             }
         };
         let pp = &self.post;
-        // 1. opaque scene + glass (MSAA), resolved for refraction; depth kept for the passes that follow
+        // 1. opaque scene (MSAA), resolved for refraction (water, glass); depth kept for the passes that follow
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque"),
@@ -1875,7 +1893,8 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         };
         let has_smoke = smoke_box.is_some();
-        if has_water || has_smoke || has_fog {
+        let has_glass = draws[n_lit..].iter().any(|d| d.pipe == Pipe::Glass);
+        if has_water || has_smoke || has_fog || has_glass {
             full(&mut enc, "zres", &pp.zbuf, &self.p_zres, &pp.bg_zres);
         }
         if has_water {
@@ -1951,6 +1970,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             let rest = &draws[n_lit..];
+            pass.set_bind_group(1, &pp.bg_comp, &[]);
             let n_before_smoke = rest.iter().take_while(|d| d.pipe != Pipe::Flat).count();
             draw_list(&mut pass, &rest[..n_before_smoke]);
             if has_smoke && self.smoke_half {

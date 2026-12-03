@@ -38,6 +38,8 @@ pub struct Settings {
     pub vol_effects: f32,
     pub vol_tools: f32,
     pub mouse: f32,
+    /// World temperature (°C): what everything not heated or chilled sits at and cools or warms back to.
+    pub world_temp: f32,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             vol_effects: 1.0,
             vol_tools: 1.0,
             mouse: 1.0,
+            world_temp: 20.0,
         };
         s.set_preset(2);
         s
@@ -120,6 +123,7 @@ impl Settings {
                 "vol_effects" => s.vol_effects = f.unwrap_or(1.0).clamp(0.0, 1.0),
                 "vol_tools" => s.vol_tools = f.unwrap_or(1.0).clamp(0.0, 1.0),
                 "mouse" => s.mouse = f.unwrap_or(1.0).clamp(0.2, 4.0),
+                "world_temp" => s.world_temp = f.unwrap_or(20.0).clamp(-40.0, 60.0),
                 _ => {}
             }
         }
@@ -129,8 +133,8 @@ impl Settings {
     pub fn save(&self) {
         let s = self;
         let text = format!(
-            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nshadows = {}\nlight_shadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\n",
-            s.preset, s.shadows, s.light_shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse
+            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nshadows = {}\nlight_shadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\nworld_temp = {}\n",
+            s.preset, s.shadows, s.light_shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse, s.world_temp
         );
         let _ = std::fs::write(Self::path(), text);
     }
@@ -155,6 +159,7 @@ impl Settings {
         }
         game.base_fov = self.fov;
         game.mouse_k = self.mouse;
+        game.ambient = self.world_temp;
         if let Some(a) = audio {
             a.set_volumes(self.vol_master, self.vol_effects, self.vol_tools);
         }

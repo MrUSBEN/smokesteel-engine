@@ -2,11 +2,12 @@
 //! collision so they never tunnel, boiling off hot metal as steam). Prototype `smoke`, `waterStep` (water solver replaced).
 
 use crate::bodies::exit_normal;
-use crate::fx::Filter;
 use crate::game::Game;
+use crate::material::{Therm, NEVER};
 use crate::math::{v3, Rng, V3};
+use crate::thermal::{liquid_e, temp};
 use crate::pool::par_for;
-use crate::world::{idx, in_bounds, World, VS};
+use crate::world::{idx, World, VS};
 
 pub const SMAX: usize = 2600;
 /// Live blast plumes at once.
@@ -388,25 +389,29 @@ pub struct FluidDef {
     pub evap: f32,
     /// Seconds a lone droplet lives (0 = forever).
     pub lone_life: f32,
-    /// Boils off hot metal as steam (and cools it).
-    pub boils: bool,
-    /// Temperature it leaves the emitter at (0 = cold fluid, 1 = fully molten) and how fast it cools (/s; twice
-    /// as fast lying on a surface, much faster in water, which it boils off).
-    pub heat0: f32,
-    pub cool: f32,
-    /// Material it freezes into (0 = never): a particle colder than `FREEZE_T` that has come to rest becomes one
-    /// voxel of it, so a pour sets into a heap of the shape it flowed into.
+    /// Material it sets into (0 = never): a particle at rest whose heat content has fallen to `melt` (its latent
+    /// heat given up) becomes one voxel of it, so a pour sets into the shape it flowed into. Grains (sand, snow) set
+    /// as soon as they rest; a fluid with `dry` sets after resting that long.
     pub freeze: u8,
-    /// Extra bulk damping as it cools (thickens before it sets).
+    /// Melting / setting point (°C; `NEVER` = no thermal setting): water 0, molten steel 1400.
+    pub melt: f32,
+    /// Temperature it leaves an emitter at (°C; NaN = the world temperature).
+    pub t0: f32,
+    /// Heat capacity, conductivity, latent heat of melting, emissivity (see `material::Therm`).
+    pub therm: Therm,
+    /// Heat transfer coefficient to what it touches (W/m²·K): liquid metal and boiling nitrogen are high, honey low.
+    pub contact: f32,
+    /// Boiling point (°C; `NEVER` = none) and latent heat of boiling (MJ/m³): heated past it, it boils away.
+    pub boil: f32,
+    pub vap: f32,
+    /// Fluid kind it turns into when it melts (`NO_FLUID` = none): snow → water.
+    pub thaw: u8,
+    /// Seconds at rest before it sets regardless of temperature (0 = never): radioactive goo dries to a crust.
+    pub dry: f32,
+    /// Extra bulk damping as it gets less liquid (thickens toward its setting point).
     pub stiff: f32,
-    /// Heat it can give what it touches (same units as beam heat; 0 = none): burns wood, softens and melts metal.
-    pub hot: f32,
     /// How well it puts out fire it touches (0 = not at all, 1 = water): smothers and cools burning voxels and people.
     pub douse: f32,
-    /// Cold it gives the fluid it touches (/s): liquid nitrogen freezes water around it.
-    pub chill: f32,
-    /// Material it freezes into when chilled below `ICE_T` (0 = never): water → ice.
-    pub ice: u8,
     pub look: FluidLook,
 }
 
@@ -459,11 +464,8 @@ pub mod fluid {
     pub const SNOW: u8 = 11;
 }
 
-/// Temperature (below 0 = cold) under which a fluid with an `ice` material freezes once it has come to rest.
-pub const ICE_T: f32 = -0.3;
-
-/// Temperature below which a fluid with a `freeze` material sets once it has come to rest.
-pub const FREEZE_T: f32 = 0.35;
+/// `FluidDef::thaw` of a fluid that melts into nothing else.
+pub const NO_FLUID: u8 = 255;
 
 pub static FLUIDS: [FluidDef; 12] = [
     FluidDef {
@@ -474,15 +476,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 0.0,
         evap: 8.0,
         lone_life: 3.0,
-        boils: true,
-        heat0: 0.0,
-        cool: 0.0,
-        freeze: 0,
+        freeze: crate::material::id::ICE,
+        melt: 0.0,
+        t0: 15.0,
+        therm: Therm { cap: 4.18, cond: 0.6, latent: 334.0, emis: 0.95 },
+        contact: 500.0,
+        boil: 100.0,
+        vap: 2260.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 1.0,
-        chill: 0.0,
-        ice: crate::material::id::ICE,
         look: FluidLook { col: 0x0f384c, tex: None, size: 0.085, smooth: 0.04, absorb: [3.2, 1.25, 0.75], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -493,15 +497,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 80.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
         freeze: 0,
+        melt: NEVER,
+        t0: f32::NAN,
+        therm: Therm { cap: 3.0, cond: 0.5, latent: 0.0, emis: 0.9 },
+        contact: 300.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.5,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -512,15 +518,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 2.5,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
         freeze: 0,
+        melt: NEVER,
+        t0: f32::NAN,
+        therm: Therm { cap: 2.0, cond: 0.2, latent: 0.0, emis: 0.95 },
+        contact: 300.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.0,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -531,15 +539,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 6.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
         freeze: 0,
+        melt: NEVER,
+        t0: -10.0,
+        therm: Therm { cap: 3.0, cond: 0.5, latent: 0.0, emis: 0.95 },
+        contact: 300.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.6,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook {
             col: 0xf4a6c6,
             tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
@@ -566,15 +576,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 5.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 1.0,
-        cool: 0.035,
         freeze: crate::material::id::BASALT,
+        melt: 1100.0,
+        t0: 1200.0,
+        therm: Therm { cap: 2.9, cond: 1.5, latent: 1080.0, emis: 0.9 },
+        contact: 2000.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 18.0,
-        hot: 8.0,
         douse: 0.0,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
     },
     FluidDef {
@@ -585,15 +597,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 2.5,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 1.0,
-        cool: 0.045,
         freeze: crate::material::id::MIXED_METAL,
+        melt: 1400.0,
+        t0: 1600.0,
+        therm: Therm { cap: 4.5, cond: 30.0, latent: 2100.0, emis: 0.35 },
+        contact: 3000.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 30.0,
-        hot: 8.5,
         douse: 0.0,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
     },
     FluidDef {
@@ -604,15 +618,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 1.2,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 1.0,
-        cool: 0.008,
         freeze: crate::material::id::RADIOACTIVE_WASTE,
+        melt: NEVER,
+        t0: f32::NAN,
+        therm: Therm { cap: 3.5, cond: 0.6, latent: 0.0, emis: 0.9 },
+        contact: 300.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 40.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.3,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
     },
     FluidDef {
@@ -623,15 +639,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 8.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
         freeze: crate::material::id::SAND,
+        melt: NEVER,
+        t0: f32::NAN,
+        therm: Therm { cap: 1.3, cond: 0.3, latent: 0.0, emis: 0.9 },
+        contact: 200.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.8,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -643,15 +661,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 3.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 1.0,
-        cool: 0.07,
         freeze: crate::material::id::GLASS,
+        melt: 900.0,
+        t0: 1300.0,
+        therm: Therm { cap: 2.5, cond: 1.2, latent: 0.0, emis: 0.9 },
+        contact: 1500.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 14.0,
-        hot: 6.0,
         douse: 0.0,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
     },
     FluidDef {
@@ -663,35 +683,39 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 5.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 1.0,
-        cool: 0.06,
         freeze: crate::material::id::SLAG,
+        melt: 1150.0,
+        t0: 1350.0,
+        therm: Therm { cap: 2.6, cond: 1.0, latent: 800.0, emis: 0.85 },
+        contact: 1500.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 16.0,
-        hot: 6.5,
         douse: 0.0,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0x2a1a12, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.3, spec_pow: 70.0, spec: 0.6, wrap: 0.2, foam: 0.0, trail: 0.04, emit: 2.0, glow: 0xff6a20 },
     },
     FluidDef {
-        // liquid nitrogen: runs like water, boils away in seconds, freezes the water it touches
+        // liquid nitrogen: runs like water at −196 °C, boils off what it touches, freezes the water it soaks
         name: "Liquid nitrogen",
         visc: 0.03,
         yield_v: 0.0,
         drag: 0.05,
         damp: 0.5,
-        evap: 2.0,
-        lone_life: 2.5,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
+        evap: 0.0,
+        lone_life: 0.0,
         freeze: 0,
+        melt: -210.0,
+        t0: -196.0,
+        therm: Therm { cap: 1.65, cond: 0.14, latent: 0.0, emis: 0.0 },
+        contact: 5000.0,
+        boil: -196.0,
+        vap: 161.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.6,
-        chill: 2.5,
-        ice: 0,
         look: FluidLook { col: 0xdde9f2, tex: None, size: 0.08, smooth: 0.05, absorb: [1.0, 0.8, 0.6], refract: 0.03, f0: 0.02, mirror: 0.7, spec_pow: 240.0, spec: 1.2, wrap: 0.0, foam: 0.3, trail: 0.05, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -703,15 +727,17 @@ pub static FLUIDS: [FluidDef; 12] = [
         damp: 9.0,
         evap: 0.0,
         lone_life: 0.0,
-        boils: false,
-        heat0: 0.0,
-        cool: 0.0,
         freeze: crate::material::id::SNOW,
+        melt: 0.0,
+        t0: -5.0,
+        therm: Therm { cap: 0.6, cond: 0.15, latent: 100.0, emis: 0.97 },
+        contact: 100.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: fluid::WATER,
+        dry: 0.0,
         stiff: 0.0,
-        hot: 0.0,
         douse: 0.5,
-        chill: 0.0,
-        ice: 0,
         look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
 ];
@@ -765,10 +791,14 @@ pub struct Water {
     /// on a surface or on grounded fluid: damping and yield act only there), seconds spent inside a drain.
     pub kind: Vec<u8>,
     pub tex: Vec<V3>,
-    /// Temperature (0..1 of molten; see `FluidDef::heat0`).
+    /// Heat content (°C of its own heat capacity, melting folded in: see `thermal`).
     pub temp: Vec<f32>,
+    /// Seconds since it was poured (for fluids that `dry`).
+    pub age: Vec<f32>,
+    /// The world temperature, which fluids poured without a temperature of their own take.
+    pub ambient: f32,
     pub(crate) set: Vec<bool>,
-    /// Where hot fluid met water this step (steam puffs for the game to spawn).
+    /// Where something boiled off this step (steam puffs for the game to spawn).
     pub quench: Vec<V3>,
     sink_t: Vec<f32>,
     pub drains: Vec<Drain>,
@@ -781,7 +811,6 @@ pub struct Water {
     key: Vec<u32>,
     rho0: f32,
     scorr_w: f32,
-    scan: usize,
     pub(crate) scan2: usize,
 }
 
@@ -821,7 +850,9 @@ impl Water {
             mass: vec![1.0; WMAX],
             kind: vec![0; WMAX],
             tex: vec![V3::ZERO; WMAX],
-            temp: vec![0.0; WMAX],
+            temp: vec![20.0; WMAX],
+            age: vec![0.0; WMAX],
+            ambient: 20.0,
             set: vec![false; WMAX],
             quench: Vec::new(),
             sink_t: vec![0.0; WMAX],
@@ -835,7 +866,6 @@ impl Water {
             key: vec![0; WMAX],
             rho0,
             scorr_w: poly6((0.2 * H) * (0.2 * H)),
-            scan: 0,
             scan2: 0,
         }
     }
@@ -857,7 +887,10 @@ impl Water {
         self.mass[n] = 1.0;
         self.kind[n] = kind;
         self.tex[n] = tex;
-        self.temp[n] = FLUIDS[kind as usize].heat0;
+        let fd = &FLUIDS[kind as usize];
+        let t = if fd.t0.is_nan() { self.ambient } else { fd.t0 };
+        self.temp[n] = liquid_e(t, fd.melt, fd.therm.lk());
+        self.age[n] = 0.0;
         self.set[n] = false;
         self.sink_t[n] = 0.0;
         self.n += 1;
@@ -872,6 +905,7 @@ impl Water {
         self.kind[i] = self.kind[n];
         self.tex[i] = self.tex[n];
         self.temp[i] = self.temp[n];
+        self.age[i] = self.age[n];
         self.set[i] = self.set[n];
         self.sink_t[i] = self.sink_t[n];
     }
@@ -1142,26 +1176,10 @@ impl Water {
             let nbi = &self.nb[i];
             let grounded = self.v[i].y > -1.0 && (on_surface || nbi.j[..nbi.n as usize].iter().any(|&j| was_set[j as usize] && self.p[j as usize].y < p.y - 0.02));
             self.set[i] = grounded;
-            // hot fluids cool (faster on a surface) and thicken as they do; water they touch flashes to steam and
-            // takes heat with it
+            // it thickens as it nears its setting point (heat is traded in `settle_fluids`)
             let mut damp = fd.damp;
-            if fd.heat0 > 0.0 {
-                let mut t = self.temp[i] - fd.cool * dt * if on_surface { 2.0 } else { 1.0 };
-                if t > 0.3 && fd.hot > 0.0 {
-                    let nb_i = self.nb[i];
-                    for &j in &nb_i.j[..nb_i.n as usize] {
-                        let j = j as usize;
-                        if FLUIDS[self.kind[j] as usize].boils && self.mass[j] > 0.0 {
-                            self.mass[j] = 0.0;
-                            t -= 0.06;
-                            if self.quench.len() < 64 {
-                                self.quench.push(self.p[j]);
-                            }
-                        }
-                    }
-                }
-                self.temp[i] = t.max(0.0);
-                damp += fd.stiff * (1.0 - self.temp[i] / fd.heat0).clamp(0.0, 1.0);
+            if fd.stiff > 0.0 {
+                damp += fd.stiff * (1.0 - self.fluidity(i));
             }
             if damp > 0.0 && grounded {
                 self.v[i] *= (-damp * dt).exp();
@@ -1199,16 +1217,44 @@ impl Water {
         }
     }
 
-    /// How strongly particle `i` glows (0..1): hot fluids by temperature, fading out well before they set.
+    /// Temperature (°C) of particle `i`.
+    pub fn temp_of(&self, i: usize) -> f32 {
+        let fd = &FLUIDS[self.kind[i] as usize];
+        // a boiling fluid stays at its boiling point while its heat of boiling goes in
+        temp(self.temp[i], fd.melt, fd.therm.lk()).min(fd.boil)
+    }
+
+    /// How liquid particle `i` is (0 at its setting point .. 1 well above it): part-set melt in its latent range,
+    /// then runnier the hotter it is; glass, with no latent heat, by how far above its setting point it is.
+    pub fn fluidity(&self, i: usize) -> f32 {
+        let fd = &FLUIDS[self.kind[i] as usize];
+        if !fd.melt.is_finite() {
+            return 1.0;
+        }
+        let lk = fd.therm.lk();
+        let e = self.temp[i];
+        if lk > 0.0 && e < fd.melt + lk {
+            return 0.5 * ((e - fd.melt) / lk).clamp(0.0, 1.0);
+        }
+        let over = temp(e, fd.melt, lk) - fd.melt;
+        let span = if fd.t0.is_finite() && fd.t0 > fd.melt { fd.t0 - fd.melt } else { 150.0 };
+        let k = (over / span).clamp(0.0, 1.0);
+        if lk > 0.0 { 0.5 + 0.5 * k } else { k }
+    }
+
+    /// How strongly particle `i` glows (0..1): hot fluids by their temperature (as anything glows), fluids that glow
+    /// of themselves (radioactive goo) fading as they dry.
     pub fn glow_of(&self, i: usize) -> f32 {
         let fd = &FLUIDS[self.kind[i] as usize];
         if fd.look.emit <= 0.0 {
             return 0.0;
         }
-        if fd.heat0 > 0.0 && fd.hot > 0.0 {
-            ((self.temp[i] / fd.heat0 - 0.2) / 0.8).clamp(0.0, 1.0)
+        if fd.t0.is_finite() && fd.t0 > 400.0 {
+            crate::heat::glow_of_temp(self.temp_of(i))
+        } else if fd.dry > 0.0 {
+            1.0 - 0.5 * (self.age[i] / fd.dry).min(1.0)
         } else {
-            0.5 + 0.5 * self.temp[i].min(1.0)
+            1.0
         }
     }
 
@@ -1335,49 +1381,6 @@ impl Game {
         let sub = ((dt / (1.0 / SUBHZ) - 0.01).ceil() as i32).clamp(1, 6);
         for _ in 0..sub {
             self.water.step(dt / sub as f32, &self.world);
-        }
-        // water on hot metal cools it and boils off as steam
-        if !self.heat.is_empty() && self.water.n > 0 {
-            let m = self.water.n.min(700);
-            let mut s = 0;
-            while s < m {
-                if self.water.n == 0 {
-                    break;
-                }
-                let i = (self.water.scan + s) % self.water.n;
-                let p = self.water.p[i];
-                if !FLUIDS[self.water.kind[i] as usize].boils {
-                    s += 1;
-                    continue;
-                }
-                let (cx, cy, cz) = p.cell();
-                let mut hit = false;
-                for (a, b, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
-                    if !in_bounds(cx + a, cy + b, cz + c) {
-                        continue;
-                    }
-                    let k = idx(cx + a, cy + b, cz + c);
-                    if let Some(h) = self.heat.get_mut(&k) {
-                        if *h > 0.4 {
-                            *h -= 1.2;
-                            hit = true;
-                        }
-                    }
-                }
-                if hit {
-                    self.fx_smoke(p + v3(0.0, 0.03, 0.0), 1, 0.02, SmokeKind::Steam);
-                    if self.now - self.sizzle_t > 0.12 {
-                        self.sizzle_t = self.now;
-                        let f = 3000.0 + self.fx.rng.f() * 1500.0;
-                        self.fx.noise(0.25, Filter::High, f, 0.12);
-                    }
-                    if self.fx.rng.f() < 0.3 {
-                        self.water.del(i);
-                    }
-                }
-                s += 1;
-            }
-            self.water.scan = (self.water.scan + m) % self.water.n.max(1);
         }
     }
 }

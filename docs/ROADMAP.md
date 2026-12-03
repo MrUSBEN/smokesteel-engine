@@ -44,6 +44,8 @@ a phase: fluid or another material); spreading fire in the world and in loose ob
 melt metal and set things alight; sand fuses to glass, glass melts and sets again, rock melts to lava under the lance; knocked-
 out sand keeps its mass as grains; lasers visible in clean air; wound stages (limp, kneel and fight back, out, dead).
 
+Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, built on the real-unit heat model (`[thermo]`).
+
 ## [M5] First level — Planned
 Sparse world storage, `.vox` import, a small city block, van + shop, saves of progress, the first real heist.
 

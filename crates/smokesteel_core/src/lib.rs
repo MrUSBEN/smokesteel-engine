@@ -27,6 +27,7 @@ pub mod raycast;
 pub mod sandbox;
 pub mod sheet;
 pub mod stability;
+pub mod thermal;
 pub mod tools;
 pub mod world;
 

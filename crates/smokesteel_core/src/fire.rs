@@ -15,12 +15,15 @@ use crate::world::{idx, in_bounds, xyz, VS};
 
 /// Seconds between fire steps.
 pub const FIRE_TICK: f32 = 0.1;
-/// Heat a burning voxel gives a neighbour per second: beside it, above it, below it.
-pub const SPREAD_SIDE: f32 = 2.2;
-pub const SPREAD_UP: f32 = 4.0;
-pub const SPREAD_DOWN: f32 = 0.5;
-/// The flame's own heat: what fire can heat things up to (ignites wood and cloth, never melts metal or fuses sand).
-pub const FLAME_T: f32 = 2.0;
+/// Heat a burning voxel gives a neighbour per second (kelvin on steel; wood, holding less heat, warms 4x faster):
+/// beside it, above it (the flame rises), below it.
+pub const SPREAD_SIDE: f32 = 60.0;
+pub const SPREAD_UP: f32 = 160.0;
+pub const SPREAD_DOWN: f32 = 4.0;
+/// Flame temperature (°C): what fire can heat things up to (ignites wood and cloth, below wood's 600 °C char-away
+/// point so a flame lights its neighbours rather than vaporising them; softens nothing structural,
+/// never melts steel or fuses sand).
+pub const FLAME_T: f32 = 500.0;
 /// Heat per second flames give a person standing in them, and the most they can reach.
 pub const FLAME_CHAR: f32 = 3.0;
 pub const FLAME_CHAR_MAX: f32 = 4.0;
