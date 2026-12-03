@@ -6,9 +6,12 @@ use egui::{pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2,
 use glam::{Mat4, Vec4};
 use smokesteel_core::game::{fmt_money, Cross, HintKind};
 use smokesteel_core::math::v3;
+use smokesteel_core::interact::{Stack, Use, BAG, BAR, ITEMS};
 use smokesteel_core::tools::{Kind, AP_PRICE, AP_SHOP, TOOLS};
 use smokesteel_core::world::VS;
 use smokesteel_core::Game;
+
+use crate::settings::{Settings, PRESETS};
 
 const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 18, 23, 209); // rgba(16,22,28,.82)
 const LINE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31); // rgba(255,255,255,.12)
@@ -23,6 +26,8 @@ const KBD_LINE: Color32 = Color32::from_rgb(0x3c, 0x4c, 0x58);
 pub enum Action {
     Start { sandbox: bool },
     CloseShop,
+    /// The settings were edited (apply and save them).
+    Settings,
 }
 
 fn disp(size: f32) -> FontId {
@@ -112,13 +117,16 @@ fn panel(p: &egui::Painter, r: Rect, radius: f32, fill: Color32, a: f32) {
 
 pub struct Hud {
     pub ctx: egui::Context,
+    pub settings: Settings,
+    /// The settings card is showing (in place of the pause card).
+    pub settings_open: bool,
 }
 
 impl Hud {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
-        Hud { ctx }
+        Hud { ctx, settings: Settings::default(), settings_open: false }
     }
 
     /// Lay out one frame of HUD/menus. `vp` is the camera view-projection (for world labels), `px` the window size
@@ -132,8 +140,16 @@ impl Hud {
             }
             if game.shop_open {
                 shop(ctx, game, &mut actions);
+            } else if game.inv_open {
+                inventory(ctx, game);
+            } else if !game.playing && self.settings_open {
+                if settings_card(ctx, &mut self.settings, &mut actions) {
+                    self.settings_open = false;
+                }
             } else if !game.playing {
-                start_card(ctx, game, &mut actions);
+                if start_card(ctx, game, &mut actions) {
+                    self.settings_open = true;
+                }
             }
             extra(ctx);
         });
@@ -164,6 +180,11 @@ fn labels(ctx: &egui::Context, game: &Game, vp: Mat4, px: (u32, u32)) {
         if c.w < 0.05 {
             continue;
         }
+        // fade out up close so a label never covers what it names (quantised: colour is part of the text cache key)
+        let near = (((dist - 1.8) / 1.4).clamp(0.0, 1.0) * 8.0).round() / 8.0;
+        if near <= 0.0 {
+            continue;
+        }
         let depth = c.w;
         let h = 0.465 * focal / depth;
         if h < 6.0 {
@@ -186,7 +207,7 @@ fn labels(ctx: &egui::Context, game: &Game, vp: Mat4, px: (u32, u32)) {
         let fog = ((((dist - 18.0) / (42.0 - 18.0)).clamp(0.0, 1.0)) * 16.0).round() / 16.0;
         let mixc = |c: Color32| -> Color32 {
             let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * fog) as u8;
-            Color32::from_rgba_unmultiplied(f(c.r(), sky.r()), f(c.g(), sky.g()), f(c.b(), sky.b()), c.a())
+            Color32::from_rgba_unmultiplied(f(c.r(), sky.r()), f(c.g(), sky.g()), f(c.b(), sky.b()), (c.a() as f32 * near) as u8)
         };
         let k = h / 170.0;
         let card = r.shrink(4.0 * k);
@@ -274,67 +295,57 @@ fn hud(ctx: &egui::Context, game: &Game) {
         p.text(r.center(), Align2::CENTER_CENTER, &game.hint, semi(15.0), alpha(col, a));
     }
 
-    // tool bar (names wrap at spaces like the HTML slots; all slots share the tallest height)
-    let n = TOOLS.len();
-    let sw = if narrow { ((scr.width() - 32.0 - 6.0 * (n - 1) as f32) / n as f32).min(104.0) } else { 104.0 };
-    let pad = if narrow { 6.0 } else { 9.0 };
-    let wrap = |name: &str| -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        for w in name.split(' ') {
-            let width = if lines.len() <= 1 { sw - 2.0 * pad - 12.0 } else { sw - 2.0 * pad };
-            match lines.last_mut() {
-                Some(l) if text_size(ctx, &format!("{l} {w}"), disp(13.0)).x <= width => {
-                    l.push(' ');
-                    l.push_str(w);
-                }
-                _ => lines.push(w.to_string()),
-            }
-        }
-        lines
-    };
-    let names: Vec<Vec<String>> = TOOLS.iter().map(|t| wrap(t.name)).collect();
-    let nl = names.iter().map(|l| l.len()).max().unwrap_or(1) as f32;
-    let sh = 16.0 + 2.0 + nl * 13.0 * 1.2 + if narrow { 0.0 } else { 12.0 * 1.5 };
-    let total = sw * n as f32 + 6.0 * (n - 1) as f32;
+    // quick bar: ten slots of the inventory (keys 1-9, 0), each with its item's icon
+    let (sw, gap) = if narrow { (((scr.width() - 32.0 - 5.0 * 9.0) / 10.0).min(58.0), 5.0) } else { (58.0, 6.0) };
+    let total = sw * BAR as f32 + gap * (BAR - 1) as f32;
     let x0 = c.x - total / 2.0;
-    let y0 = scr.bottom() - 16.0 - sh;
-    for (i, t) in TOOLS.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x0 + i as f32 * (sw + 6.0), y0), vec2(sw, sh));
-        let owned = game.owned[i];
-        let a = if owned { 1.0 } else { 0.45 };
-        let sel = i == game.cur;
-        p.rect(r, Rounding::same(10.0), alpha(PANEL, a), Stroke::new(if sel { 2.0f32 } else { 1.0 }, if sel { alpha(GOLD, a) } else { alpha(LINE, a) }));
-        p.text(pos2(r.right() - pad, r.top() + 9.0), Align2::RIGHT_TOP, format!("{}", i + 1), body(12.0), alpha(DIM, a));
-        for (k, line) in names[i].iter().enumerate() {
-            let mut nsz = 13.0;
-            let lw = if k == 0 { sw - 2.0 * pad - 12.0 } else { sw - 2.0 * pad };
-            while text_size(ctx, line, disp(nsz)).x > lw && nsz > 9.0 {
-                nsz -= 0.5;
+    let y0 = scr.bottom() - 16.0 - sw;
+    for i in 0..BAR {
+        let r = Rect::from_min_size(pos2(x0 + i as f32 * (sw + gap), y0), vec2(sw, sw));
+        slot(&p, r, game.inv.slots[i], i == game.inv.sel, Some((i + 1) % 10), 1.0);
+    }
+    // what the selected slot holds, above the bar
+    if let Some(st) = game.inv.selected() {
+        let def = &ITEMS[st.item as usize];
+        let sub = match def.use_ {
+            Use::Tool(t) => match TOOLS[t].kind {
+                Kind::Beam | Kind::Spray => "hold".to_string(),
+                Kind::Throw => "throw".to_string(),
+                Kind::Place => "plant".to_string(),
+                Kind::Gun => format!("{} rounds", if game.ammo_ap { "AP" } else { "FMJ" }),
+                Kind::Melee => "swing".to_string(),
+                Kind::Spawn | Kind::Remove | Kind::Build => String::new(),
+            },
+            Use::Key(_) => "opens a lock: E on it".to_string(),
+            Use::Stuff => format!("×{}", game.inv.count(st.item)),
+        };
+        // sandbox tools: the radial-menu choice (Q)
+        let sub = match def.use_ {
+            Use::Tool(t) if !game.option_name(t).is_empty() => {
+                let o = game.option_name(t);
+                if sub.is_empty() { format!("{o} · Q") } else { format!("{sub} {o} · Q") }
             }
-            bold_text(&p, pos2(r.left() + pad, r.top() + 9.0 + k as f32 * 13.0 * 1.2), Align2::LEFT_TOP, line, disp(nsz), alpha(INK, a));
-        }
-        if !narrow {
-            let sub = if owned {
-                match t.kind {
-                    Kind::Beam | Kind::Spray => "hold".to_string(),
-                    Kind::Throw => "throw".to_string(),
-                    Kind::Place => "plant".to_string(),
-                    Kind::Gun => format!("{} rounds", if game.ammo_ap { "AP" } else { "FMJ" }),
-                    Kind::Melee => "swing".to_string(),
-                }
-            } else {
-                format!("${}", fmt_money(t.price))
-            };
-            p.text(pos2(r.left() + pad, r.top() + 9.0 + names[i].len() as f32 * 13.0 * 1.2 + 1.0), Align2::LEFT_TOP, sub, body(12.0), alpha(DIM, a));
-        }
+            _ => sub,
+        };
+        let y = y0 - 8.0;
+        let nw = text_size(ctx, def.name, disp(15.0)).x;
+        let sw2 = text_size(ctx, &sub, body(12.0)).x;
+        let r = Rect::from_center_size(pos2(c.x, y - 13.0), vec2(nw + sw2 + 40.0, 26.0));
+        panel(&p, r, 13.0, PANEL, 0.9);
+        bold_text(&p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, def.name, disp(15.0), INK);
+        p.text(pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, sub, body(12.0), DIM);
+    }
+
+    if let Some(rm) = game.radial {
+        radial(&p, ctx, game, &rm);
     }
 
     // key help
     if !narrow {
-        let lines = ["Right mouse grab · left click throw", "E grab loot · B tool shop", "1–8 or wheel switch tool · R ammo · C crouch · hold V pour water · Esc pause"];
-        // sit beside the tool bar when there is room, else above it
+        let lines = ["Right mouse grab · left click throw · E use / pick up / loot", "Tab inventory · B tool shop · F flashlight · hold Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
+        // sit beside the quick bar when there is room, else above it
         let tw = lines.iter().map(|l| text_size(ctx, l, body(12.0)).x).fold(0.0, f32::max);
-        let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 10.0 };
+        let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 48.0 };
         for (k, l) in lines.iter().rev().enumerate() {
             p.text(pos2(scr.right() - 16.0, yb - k as f32 * 19.2), Align2::RIGHT_BOTTOM, *l, body(12.0), DIM);
         }
@@ -349,6 +360,188 @@ fn hud(ctx: &egui::Context, game: &Game) {
         let a = 1.0 - e;
         fg.text(pos + vec2(0.0, 2.0), Align2::CENTER_TOP, &pop.text, disp(30.0), alpha(Color32::from_black_alpha(160), a));
         bold_text(&fg, pos, Align2::CENTER_TOP, &pop.text, disp(30.0), alpha(GOLD, a));
+    }
+}
+
+// ---------------- items: icons, slots, inventory ----------------
+
+/// Draw an item's model boxes into `r` as a small 3/4 view: faces turned to the viewer, far ones first.
+pub fn icon(p: &egui::Painter, r: Rect, item: u16, a: f32) {
+    use glam::{Quat, Vec3};
+    let model = ITEMS[item as usize].model;
+    // the long (x) axis runs up to the right
+    let rot = Quat::from_rotation_z(0.62) * Quat::from_rotation_x(0.55) * Quat::from_rotation_y(-0.5);
+    let light = Vec3::new(-0.4, 0.8, 0.45).normalize();
+    let mut faces: Vec<(f32, [Vec3; 4], Color32)> = Vec::new();
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for b in model {
+        let (l, h) = (Vec3::from(b.lo), Vec3::from(b.hi));
+        let corner = |i: usize| rot * Vec3::new(if i & 1 != 0 { h.x } else { l.x }, if i & 2 != 0 { h.y } else { l.y }, if i & 4 != 0 { h.z } else { l.z });
+        // faces as corner indices (counter-clockwise from outside) with their normals
+        const F: [([usize; 4], [f32; 3]); 6] = [
+            ([1, 3, 7, 5], [1.0, 0.0, 0.0]),
+            ([0, 4, 6, 2], [-1.0, 0.0, 0.0]),
+            ([2, 6, 7, 3], [0.0, 1.0, 0.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            ([4, 5, 7, 6], [0.0, 0.0, 1.0]),
+            ([0, 2, 3, 1], [0.0, 0.0, -1.0]),
+        ];
+        let base = crate::render::hex(b.col);
+        for (idx, n) in F {
+            let n = rot * Vec3::from(n);
+            let pts = idx.map(corner);
+            for q in pts {
+                lo = lo.min(q);
+                hi = hi.max(q);
+            }
+            if n.z <= 0.0 {
+                continue;
+            }
+            let k = (0.5 + 0.55 * n.dot(light).max(0.0)) * (1.0 + b.emit * 0.8);
+            let col = Color32::from_rgb(
+                ((base[0] * k).min(1.0) * 255.0) as u8,
+                ((base[1] * k).min(1.0) * 255.0) as u8,
+                ((base[2] * k).min(1.0) * 255.0) as u8,
+            );
+            let depth = pts.iter().map(|q| q.z).sum::<f32>() / 4.0;
+            faces.push((depth, pts, col));
+        }
+    }
+    if faces.is_empty() {
+        return;
+    }
+    faces.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let inner = r.shrink(r.width() * 0.16);
+    let ext = (hi - lo).truncate().max(glam::Vec2::splat(1e-3));
+    let s = (inner.width() / ext.x).min(inner.height() / ext.y);
+    let mid = (lo + hi) * 0.5;
+    let to = |q: Vec3| pos2(inner.center().x + (q.x - mid.x) * s, inner.center().y - (q.y - mid.y) * s);
+    for (_, pts, col) in faces {
+        let edge = Stroke::new(0.6f32, alpha(Color32::from_black_alpha(90), a));
+        p.add(egui::Shape::convex_polygon(pts.iter().map(|&q| to(q)).collect(), alpha(col, a), edge));
+    }
+}
+
+/// One inventory slot: frame, icon, stack count and (bar slots) its key.
+fn slot(p: &egui::Painter, r: Rect, st: Option<Stack>, sel: bool, key: Option<usize>, a: f32) {
+    p.rect(r, Rounding::same(9.0), alpha(PANEL, a), Stroke::new(if sel { 2.0f32 } else { 1.0 }, if sel { alpha(GOLD, a) } else { alpha(LINE, a) }));
+    if let Some(k) = key {
+        p.text(pos2(r.left() + 6.0, r.top() + 4.0), Align2::LEFT_TOP, format!("{k}"), body(11.0), alpha(DIM, a));
+    }
+    if let Some(st) = st {
+        icon(p, r, st.item, a);
+        if st.n > 1 {
+            p.text(pos2(r.right() - 6.0, r.bottom() - 4.0), Align2::RIGHT_BOTTOM, format!("{}", st.n), semi(12.0), alpha(INK, a));
+        }
+    }
+}
+
+/// The radial menu (hold Q): the held tool's options in a ring, the one the mouse points at lit.
+fn radial(p: &egui::Painter, ctx: &egui::Context, game: &Game, rm: &smokesteel_core::sandbox::Radial) {
+    use smokesteel_core::sandbox::{radial_colors, radial_options};
+    let opts = radial_options(rm.tool);
+    let cols = radial_colors(rm.tool, game.light_col);
+    let n = opts.len().max(1);
+    let c = ctx.screen_rect().center();
+    let rad = 150.0f32.max(n as f32 * 18.0);
+    p.circle_filled(c, rad + 70.0, Color32::from_rgba_premultiplied(6, 9, 12, 150));
+    p.circle_filled(c, 46.0, PANEL);
+    bold_text(p, c, Align2::CENTER_CENTER, TOOLS[rm.tool].name, semi(14.0), INK);
+    for (k, name) in opts.iter().enumerate() {
+        let a = k as f32 / n as f32 * std::f32::consts::TAU;
+        let q = c + vec2(a.sin(), -a.cos()) * rad;
+        let sel = rm.pick == Some(k);
+        let w = text_size(ctx, name, semi(14.0)).x + 44.0;
+        let r = Rect::from_center_size(q, vec2(w, 32.0));
+        panel(p, r, 16.0, if sel { Color32::from_rgb(0x2c, 0x4a, 0x5e) } else { PANEL }, 1.0);
+        if sel {
+            p.rect_stroke(r, 16.0, egui::Stroke::new(2.0_f32, GOLD));
+        }
+        let h = cols.get(k).copied().unwrap_or(0xffffff);
+        p.circle_filled(pos2(r.left() + 16.0, q.y), 7.0, Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8));
+        p.text(pos2(r.left() + 30.0, q.y), Align2::LEFT_CENTER, name, semi(14.0), if sel { GOLD } else { INK });
+    }
+    // where the mouse points
+    p.line_segment([c, c + vec2(rm.x, rm.y) * 0.4], egui::Stroke::new(2.0_f32, GOLD));
+}
+
+/// Tab inventory: the bag above the quick bar. Drag an item onto another slot to move or swap it; click a bar
+/// slot to hold it.
+fn inventory(ctx: &egui::Context, game: &mut Game) {
+    dim_screen(ctx);
+    let scr = ctx.screen_rect();
+    let (cols, s, gap) = (10usize, 62.0f32, 8.0f32);
+    let w = cols as f32 * s + (cols - 1) as f32 * gap;
+    let rows = BAG / cols;
+    let h = 44.0 + rows as f32 * (s + gap) + 30.0 + s + 40.0;
+    let card = Rect::from_center_size(scr.center(), vec2(w + 48.0, h + 24.0));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("inv")));
+    panel(&p, card, 14.0, PANEL, 1.0);
+    bold_text(&p, pos2(card.left() + 24.0, card.top() + 20.0), Align2::LEFT_TOP, "Inventory", disp(22.0), INK);
+    p.text(pos2(card.right() - 24.0, card.top() + 26.0), Align2::RIGHT_TOP, "drag to move · click a bar slot to hold · Tab close", body(12.0), DIM);
+    let x0 = card.left() + 24.0;
+    let bag_y = card.top() + 64.0;
+    let bar_y = bag_y + rows as f32 * (s + gap) + 30.0;
+    p.text(pos2(x0, bar_y - 20.0), Align2::LEFT_TOP, "Quick bar", semi(13.0), DIM);
+    let rect_of = |k: usize| -> Rect {
+        if k < BAR {
+            Rect::from_min_size(pos2(x0 + k as f32 * (s + gap), bar_y), vec2(s, s))
+        } else {
+            let j = k - BAR;
+            Rect::from_min_size(pos2(x0 + (j % cols) as f32 * (s + gap), bag_y + (j / cols) as f32 * (s + gap)), vec2(s, s))
+        }
+    };
+    let drag_id = egui::Id::new("inv drag");
+    let dragging: Option<usize> = ctx.data(|d| d.get_temp(drag_id));
+    let mut hovered = None;
+    let mut drop_to = None;
+    let pointer = ctx.pointer_latest_pos();
+    egui::Area::new(egui::Id::new("inv area")).order(egui::Order::Foreground).fixed_pos(card.min).show(ctx, |ui| {
+        for k in 0..BAR + BAG {
+            let r = rect_of(k);
+            let resp = ui.interact(r, egui::Id::new(("inv slot", k)), Sense::click_and_drag());
+            let st = game.inv.slots[k];
+            let lifted = dragging == Some(k);
+            slot(&p, r, if lifted { None } else { st }, k < BAR && k == game.inv.sel, (k < BAR).then_some((k + 1) % 10), 1.0);
+            if resp.hovered() || pointer.is_some_and(|q| r.contains(q)) {
+                hovered = Some(k);
+                if dragging.is_some() {
+                    p.rect_stroke(r, Rounding::same(9.0), Stroke::new(2.0f32, alpha(GOLD, 0.6)));
+                }
+            }
+            if resp.drag_started() && st.is_some() {
+                ctx.data_mut(|d| d.insert_temp(drag_id, k));
+            }
+            if resp.clicked() && k < BAR {
+                game.select_slot(k);
+            }
+        }
+        if dragging.is_some() && ctx.input(|i| i.pointer.any_released()) {
+            drop_to = hovered;
+        }
+    });
+    if let Some(src) = dragging {
+        if let Some(dst) = drop_to {
+            if dst != src {
+                game.inv_move(src, dst);
+            }
+        }
+        if ctx.input(|i| i.pointer.any_released()) || !ctx.input(|i| i.pointer.any_down()) {
+            ctx.data_mut(|d| d.remove::<usize>(drag_id));
+        } else if let (Some(q), Some(st)) = (pointer, game.inv.slots[src]) {
+            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("inv held")));
+            icon(&top, Rect::from_center_size(q, vec2(s, s)), st.item, 0.9);
+        }
+    } else if let Some(st) = hovered.and_then(|k| game.inv.slots[k]) {
+        // what the hovered item is
+        let def = &ITEMS[st.item as usize];
+        let r = rect_of(hovered.unwrap());
+        let tw = text_size(ctx, def.desc, body(12.0)).x.max(text_size(ctx, def.name, disp(14.0)).x);
+        let tip = Rect::from_min_size(pos2(r.left(), r.top() - 52.0), vec2(tw + 20.0, 46.0));
+        let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("inv tip")));
+        panel(&top, tip, 8.0, Color32::from_rgb(16, 22, 28), 1.0);
+        bold_text(&top, pos2(tip.left() + 10.0, tip.top() + 6.0), Align2::LEFT_TOP, def.name, disp(14.0), INK);
+        top.text(pos2(tip.left() + 10.0, tip.top() + 26.0), Align2::LEFT_TOP, def.desc, body(12.0), DIM);
     }
 }
 
@@ -427,9 +620,11 @@ fn kbd_chip(ui: &mut egui::Ui, s: &str) {
     ui.painter().text(r.center(), Align2::CENTER_CENTER, s, font, Color32::WHITE);
 }
 
-fn start_card(ctx: &egui::Context, game: &Game, actions: &mut Vec<Action>) {
+/// Returns true when Settings was clicked.
+fn start_card(ctx: &egui::Context, game: &Game, actions: &mut Vec<Action>) -> bool {
     dim_screen(ctx);
     let paused = game.started;
+    let mut open_settings = false;
     card(ctx, "start", |ui| {
         let title = game.paused_title.clone().unwrap_or_else(|| "Vault Toy".into());
         ui.label(RichText::new(title).font(disp(40.0)).color(INK).strong());
@@ -469,12 +664,117 @@ fn start_card(ctx: &egui::Context, game: &Game, actions: &mut Vec<Action>) {
             if !paused && big_button(ui, "Sandbox: all tools", false, true) {
                 actions.push(Action::Start { sandbox: true });
             }
+            if big_button(ui, "Settings", false, true) {
+                open_settings = true;
+            }
         });
         if !paused {
             ui.add_space(14.0);
             ui.label(RichText::new("Desktop build · Esc pauses and frees the mouse.").font(body(13.0)).color(DIM));
         }
     });
+    open_settings
+}
+
+/// A row of choices; returns true when one was picked.
+fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, v: &mut T, opts: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(150.0, 26.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, body(14.0), INK);
+        for (o, name) in opts {
+            let on = *v == *o;
+            let font = semi(13.0);
+            let ts = text_size(ui.ctx(), name, font.clone());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ts.x + 20.0, 26.0), Sense::click());
+            let hover = resp.hovered();
+            let fill = if on { GOLD } else if hover { Color32::from_rgb(0x34, 0x44, 0x51) } else { KBD_BG };
+            let fg = if on { Color32::from_rgb(0x1a, 0x14, 0x05) } else { INK };
+            ui.painter().rect(rect, Rounding::same(6.0), fill, Stroke::new(1.0f32, if on { GOLD } else { KBD_LINE }));
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, font, fg);
+            if resp.clicked() && !on {
+                *v = *o;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, fmt: impl Fn(f32) -> String) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(150.0, 26.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, body(14.0), INK);
+        ui.spacing_mut().slider_width = 200.0;
+        let resp = ui.add(egui::Slider::new(v, range).show_value(false));
+        changed = resp.changed();
+        ui.label(RichText::new(fmt(*v)).font(body(13.0)).color(DIM));
+    });
+    changed
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(title).font(disp(18.0)).color(GOLD));
+    ui.add_space(4.0);
+}
+
+/// The settings card; returns true when it should close.
+fn settings_card(ctx: &egui::Context, st: &mut Settings, actions: &mut Vec<Action>) -> bool {
+    dim_screen(ctx);
+    let mut close = false;
+    let before = *st;
+    card(ctx, "settings", |ui| {
+        ui.label(RichText::new("Settings").font(disp(32.0)).color(INK).strong());
+        let avail = ui.available_height() - 70.0;
+        egui::ScrollArea::vertical().max_height(avail.max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
+            section(ui, "Graphics");
+            let mut p = st.preset;
+            if choice(ui, "Quality preset", &mut p, &[(0, PRESETS[0]), (1, PRESETS[1]), (2, PRESETS[2]), (3, PRESETS[3])]) {
+                st.set_preset(p);
+            }
+            choice(ui, "Sun shadows", &mut st.shadows, &[(false, "Off"), (true, "On")]);
+            choice(ui, "Shadow detail", &mut st.shadow_res, &[(1024, "1K"), (2048, "2K"), (3072, "3K"), (4096, "4K")]);
+            choice(ui, "Global light", &mut st.gi, &[(0, "Off"), (1, "Low"), (2, "High")]);
+            choice(ui, "Reflections", &mut st.reflections, &[(0, "Soft only"), (1, "Low"), (2, "High")]);
+            choice(ui, "Fog volumes", &mut st.fog, &[(0, "Low"), (1, "High")]);
+            choice(ui, "Smoke detail", &mut st.smoke_half, &[(true, "Half res"), (false, "Full res")]);
+            choice(ui, "Vsync", &mut st.vsync, &[(false, "Off"), (true, "On")]);
+            section(ui, "Image");
+            let mut bl = if st.bloom <= 0.0 { 0 } else if st.bloom < 0.045 { 1 } else if st.bloom < 0.075 { 2 } else { 3 };
+            if choice(ui, "Bloom", &mut bl, &[(0, "Off"), (1, "Subtle"), (2, "Normal"), (3, "Strong")]) {
+                st.bloom = [0.0, 0.03, 0.05, 0.1][bl];
+            }
+            choice(ui, "Eye adaptation", &mut st.auto_exposure, &[(false, "Off"), (true, "On")]);
+            choice(ui, "Bright-view metering", &mut st.view_metering, &[(false, "Off"), (true, "On")]);
+            choice(ui, "Vignette", &mut st.vignette, &[(false, "Off"), (true, "On")]);
+            slider(ui, "Brightness", &mut st.brightness, 0.5..=2.0, |v| format!("{:.0}%", v * 100.0));
+            slider(ui, "Field of view", &mut st.fov, 55.0..=100.0, |v| format!("{v:.0}°"));
+            section(ui, "Sound");
+            slider(ui, "Master volume", &mut st.vol_master, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+            slider(ui, "Effects", &mut st.vol_effects, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+            slider(ui, "Tool loops", &mut st.vol_tools, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+            section(ui, "Controls");
+            slider(ui, "Mouse sensitivity", &mut st.mouse, 0.2..=4.0, |v| format!("{v:.2}×"));
+        });
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if big_button(ui, "Back", true, true) {
+                close = true;
+            }
+            if big_button(ui, "Defaults", false, true) {
+                let keep = (st.vol_master, st.vol_effects, st.vol_tools, st.mouse);
+                *st = Settings::default();
+                (st.vol_master, st.vol_effects, st.vol_tools, st.mouse) = keep;
+            }
+        });
+    });
+    // any change of a graphics option away from the preset's values: still labelled by the preset it came from
+    if *st != before {
+        actions.push(Action::Settings);
+    }
+    close
 }
 
 fn shop(ctx: &egui::Context, game: &mut Game, actions: &mut Vec<Action>) {
@@ -509,7 +809,7 @@ fn shop(ctx: &egui::Context, game: &mut Game, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(10.0);
             };
-            for (i, t) in TOOLS.iter().enumerate() {
+            for (i, t) in TOOLS.iter().enumerate().filter(|(_, t)| t.shop) {
                 row(ui, t.name, t.desc, game.owned[i], t.price, i);
             }
             row(ui, "AP rounds", "Armor-piercing ammo for the rifle. Holes steel plate and armor plate. Press R to switch.", game.ap_owned, AP_PRICE, AP_SHOP);

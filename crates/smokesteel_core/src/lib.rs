@@ -7,17 +7,24 @@
 
 pub mod actions;
 pub mod bodies;
+pub mod cast;
+pub mod character;
 pub mod damage;
+pub mod fire;
 pub mod fluids;
 pub mod fx;
+pub mod gore;
 pub mod game;
 pub mod heat;
+pub mod interact;
 pub mod level;
 pub mod material;
 pub mod math;
 pub mod player;
 pub mod pool;
+pub mod ragdoll;
 pub mod raycast;
+pub mod sandbox;
 pub mod sheet;
 pub mod stability;
 pub mod tools;

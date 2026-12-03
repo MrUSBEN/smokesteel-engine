@@ -1,0 +1,926 @@
+//! Sandbox: the world-building tools and what they place. Every option is a table row: emitters for the particle
+//! gun (`EMITTERS`), loose objects for the object gun (`OBJECTS`), lights for the light tool (`LIGHT_KINDS`, colours
+//! in `LIGHT_COLORS`) plus fog volumes. A radial menu (hold Q) picks the selected tool's row. Placed lights and fog are
+//! plain data the renderer reads; objects are ordinary loose bodies, grains ordinary voxels, so everything placed
+//! obeys the same rules as the rest of the world.
+//!
+//! Also here: the falling-grain rule (sand) and voxel placement for fluids that set (`place_voxel`).
+
+use crate::bodies::{Cell, Frame};
+use crate::fluids::{fluid, FLUIDS, FREEZE_T};
+use crate::fx::hex;
+use crate::game::{Game, HintKind, Light};
+use crate::material::{class, id, material};
+use crate::math::{v3, Quat, V3};
+use crate::tools::{LIGHTER, NTOOLS, OBJGUN, PGUN, REMOVER, TOOLS};
+use crate::world::{idx, in_bounds, xyz, VS};
+
+// ---------------- tables ----------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Emit {
+    /// Particles of fluid kind `k` (index into `FLUIDS`).
+    Fluid(u8),
+    /// Smoke puffs (grey, rising).
+    Smoke,
+}
+
+/// A particle gun option: what it emits, how many a second and how fast.
+#[derive(Clone, Copy, Debug)]
+pub struct Emitter {
+    pub name: &'static str,
+    pub emit: Emit,
+    pub rate: f32,
+    pub speed: f32,
+    /// Swatch colour in the menu (sRGB).
+    pub icon: u32,
+}
+
+pub static EMITTERS: [Emitter; 10] = [
+    Emitter { name: "Water", emit: Emit::Fluid(fluid::WATER), rate: 450.0, speed: 10.0, icon: 0x3b8fd0 },
+    Emitter { name: "Honey", emit: Emit::Fluid(fluid::HONEY), rate: 220.0, speed: 6.0, icon: 0xd08a20 },
+    Emitter { name: "Tar", emit: Emit::Fluid(fluid::TAR), rate: 220.0, speed: 6.0, icon: 0x1a1714 },
+    Emitter { name: "Ice cream", emit: Emit::Fluid(fluid::ICE_CREAM), rate: 200.0, speed: 5.0, icon: 0xf2a0c4 },
+    Emitter { name: "Lava", emit: Emit::Fluid(fluid::LAVA), rate: 220.0, speed: 6.0, icon: 0xff5212 },
+    Emitter { name: "Molten metal", emit: Emit::Fluid(fluid::MOLTEN), rate: 260.0, speed: 6.5, icon: 0xffa040 },
+    Emitter { name: "Radioactive goo", emit: Emit::Fluid(fluid::RADIOACTIVE), rate: 300.0, speed: 7.0, icon: 0x5cff3a },
+    Emitter { name: "Sand", emit: Emit::Fluid(fluid::SAND), rate: 350.0, speed: 7.0, icon: 0xd6bd86 },
+    Emitter { name: "Molten glass", emit: Emit::Fluid(fluid::MOLTEN_GLASS), rate: 220.0, speed: 6.0, icon: 0xffa848 },
+    Emitter { name: "Smoke", emit: Emit::Smoke, rate: 40.0, speed: 2.5, icon: 0x8a8a8c },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Ellipsoid with half extents `size`.
+    Ball,
+    /// Solid box.
+    Block,
+    /// Open-topped box with 1-voxel walls.
+    Crate,
+    /// Ellipsoid tapering to a point along x (carrot), `accent` on the thick end.
+    Taper,
+}
+
+/// An object gun option: a loose body of material `mat` (with `accent` cells where the shape puts them).
+#[derive(Clone, Copy, Debug)]
+pub struct ObjDef {
+    pub name: &'static str,
+    pub mat: u8,
+    pub accent: u8,
+    pub shape: Shape,
+    /// Half extents (m).
+    pub size: [f32; 3],
+    /// Spawn a crate of this many random vegetables instead of one object.
+    pub fill: u8,
+}
+
+pub static OBJECTS: [ObjDef; 10] = [
+    ObjDef { name: "Rubber ball", mat: id::RUBBER, accent: 0, shape: Shape::Ball, size: [0.14, 0.14, 0.14], fill: 0 },
+    ObjDef { name: "Steel ball", mat: id::STEEL_PLATE, accent: 0, shape: Shape::Ball, size: [0.12, 0.12, 0.12], fill: 0 },
+    ObjDef { name: "Wood block", mat: id::WOOD, accent: 0, shape: Shape::Block, size: [0.2, 0.1, 0.1], fill: 0 },
+    ObjDef { name: "Crate", mat: id::WOOD, accent: 0, shape: Shape::Crate, size: [0.3, 0.2, 0.25], fill: 0 },
+    ObjDef { name: "Crate of veg", mat: id::WOOD, accent: 0, shape: Shape::Crate, size: [0.3, 0.2, 0.25], fill: 10 },
+    ObjDef { name: "Tomato", mat: id::TOMATO, accent: id::CABBAGE, shape: Shape::Ball, size: [0.06, 0.055, 0.06], fill: 0 },
+    ObjDef { name: "Cabbage", mat: id::CABBAGE, accent: 0, shape: Shape::Ball, size: [0.1, 0.09, 0.1], fill: 0 },
+    ObjDef { name: "Potato", mat: id::POTATO, accent: 0, shape: Shape::Ball, size: [0.08, 0.05, 0.055], fill: 0 },
+    ObjDef { name: "Carrot", mat: id::CARROT, accent: id::CABBAGE, shape: Shape::Taper, size: [0.12, 0.035, 0.035], fill: 0 },
+    ObjDef { name: "Melon", mat: id::MELON, accent: id::CABBAGE, shape: Shape::Ball, size: [0.15, 0.11, 0.11], fill: 0 },
+];
+/// Vegetables a crate is filled from (indices into `OBJECTS`).
+const VEG: [usize; 5] = [5, 6, 7, 8, 9];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LKind {
+    /// All around, falling off to `range`.
+    Point,
+    /// A cone of half angle acos(`cone`).
+    Spot,
+    /// A glowing panel `size` across, lighting the half space in front of it.
+    Area,
+    /// A beam `size` wide: a thin line in clean air, a bright shaft in fog or smoke, a dot where it lands.
+    Laser,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LightDef {
+    pub name: &'static str,
+    pub kind: LKind,
+    pub intensity: f32,
+    pub range: f32,
+    pub cone: f32,
+    pub size: f32,
+}
+
+pub static LIGHT_KINDS: [LightDef; 4] = [
+    LightDef { name: "Point light", kind: LKind::Point, intensity: 1.2, range: 5.0, cone: 0.0, size: 0.08 },
+    LightDef { name: "Spot light", kind: LKind::Spot, intensity: 5.0, range: 16.0, cone: 0.95, size: 0.12 },
+    LightDef { name: "Area light", kind: LKind::Area, intensity: 2.0, range: 9.0, cone: 0.0, size: 0.6 },
+    LightDef { name: "Laser", kind: LKind::Laser, intensity: 40.0, range: 40.0, cone: 0.0, size: 0.012 },
+];
+/// The light tool's last radial option: a fog volume instead of a light.
+pub const FOG_OPTION: usize = LIGHT_KINDS.len();
+
+pub static LIGHT_COLORS: [(&str, u32); 6] =
+    [("white", 0xfff4e6), ("warm", 0xffb468), ("red", 0xff2a20), ("green", 0x38ff5a), ("blue", 0x3a78ff), ("violet", 0xb048ff)];
+
+/// Fog volume defaults: size (m), extinction per metre, colour.
+pub const FOG_SIZE: [f32; 3] = [4.0, 3.0, 4.0];
+pub const FOG_DENSITY: f32 = 0.3;
+
+/// Remover modes.
+pub static REMOVE_MODES: [&str; 2] = ["Things", "Things + voxels"];
+
+// ---------------- placed things ----------------
+
+/// A light placed with the light tool.
+#[derive(Clone, Copy, Debug)]
+pub struct Lamp {
+    pub def: usize,
+    pub pos: V3,
+    pub dir: V3,
+    pub color: [f32; 3],
+    /// Laser: where the beam lands this frame.
+    pub end: V3,
+}
+
+/// A box of fog: participating medium the renderer ray-marches (light shafts from every light inside or shining in).
+#[derive(Clone, Copy, Debug)]
+pub struct FogBox {
+    pub lo: V3,
+    pub hi: V3,
+    /// Extinction per metre.
+    pub density: f32,
+    /// Scattering colour (sRGB).
+    pub color: [f32; 3],
+}
+
+/// The radial menu while Q is held: accumulated mouse offset and the option under it.
+#[derive(Clone, Copy, Debug)]
+pub struct Radial {
+    pub tool: usize,
+    pub x: f32,
+    pub y: f32,
+    pub pick: Option<usize>,
+}
+
+/// Option names of tool `t`'s radial menu (empty: the tool has none).
+pub fn radial_options(t: usize) -> Vec<&'static str> {
+    match t {
+        PGUN => EMITTERS.iter().map(|e| e.name).collect(),
+        OBJGUN => OBJECTS.iter().map(|o| o.name).collect(),
+        LIGHTER => LIGHT_KINDS.iter().map(|l| l.name).chain(std::iter::once("Fog volume")).collect(),
+        REMOVER => REMOVE_MODES.to_vec(),
+        _ => Vec::new(),
+    }
+}
+/// Swatch colours for the menu (sRGB hex), parallel to `radial_options`.
+pub fn radial_colors(t: usize, light_col: usize) -> Vec<u32> {
+    match t {
+        PGUN => EMITTERS.iter().map(|e| e.icon).collect(),
+        OBJGUN => OBJECTS.iter().map(|o| material(o.mat).color).collect(),
+        LIGHTER => LIGHT_KINDS.iter().map(|_| LIGHT_COLORS[light_col].1).chain(std::iter::once(0xc8ccd0)).collect(),
+        REMOVER => vec![0xff6050, 0xff2a20],
+        _ => Vec::new(),
+    }
+}
+
+/// Bodies lighter than this (voxels) never block the player: no tripping on vegetables, lumps or debris.
+pub const SMALL_BODY: f32 = 120.0;
+
+impl Game {
+    // ---------------- radial menu ----------------
+    pub fn radial_open(&mut self) {
+        let t = self.cur;
+        if !self.armed || radial_options(t).is_empty() {
+            return;
+        }
+        self.firing = false;
+        self.radial = Some(Radial { tool: t, x: 0.0, y: 0.0, pick: Some(self.opt[t]) });
+    }
+    /// Mouse motion while the menu is open steers the pick instead of the view.
+    pub fn radial_move(&mut self, dx: f32, dy: f32) {
+        let Some(r) = &mut self.radial else { return };
+        r.x += dx;
+        r.y += dy;
+        let l = (r.x * r.x + r.y * r.y).sqrt();
+        if l > 120.0 {
+            r.x *= 120.0 / l;
+            r.y *= 120.0 / l;
+        }
+        if l > 25.0 {
+            let n = radial_options(r.tool).len();
+            r.pick = Some(radial_sector(r.x, r.y, n));
+        }
+    }
+    pub fn radial_close(&mut self) {
+        let Some(r) = self.radial.take() else { return };
+        if let Some(k) = r.pick {
+            self.opt[r.tool] = k;
+            let name = radial_options(r.tool)[k];
+            self.set_hint(format!("{} — {}", TOOLS[r.tool].name, name), HintKind::Good);
+            self.fx.tone(700.0, 900.0, 0.05, 0.04, crate::fx::Wave::Triangle);
+        }
+    }
+    /// The selected option's name for the HUD ("" when the tool has none).
+    pub fn option_name(&self, t: usize) -> String {
+        let o = radial_options(t);
+        if o.is_empty() {
+            return String::new();
+        }
+        let n = o[self.opt[t].min(o.len() - 1)];
+        if t == LIGHTER && self.opt[t] < FOG_OPTION {
+            format!("{n} · {}", LIGHT_COLORS[self.light_col].0)
+        } else {
+            n.to_string()
+        }
+    }
+    pub fn cycle_light_color(&mut self) {
+        self.light_col = (self.light_col + 1) % LIGHT_COLORS.len();
+        self.set_hint(format!("Light colour: {}", LIGHT_COLORS[self.light_col].0), HintKind::Good);
+        self.fx.tone(600.0, 900.0, 0.06, 0.05, crate::fx::Wave::Square);
+    }
+
+    // ---------------- particle gun ----------------
+    /// Particle gun: a steady jet of the selected emitter from the nozzle (inherits the player's motion).
+    pub(crate) fn emit_tick(&mut self, dt: f32) {
+        let e = EMITTERS[self.opt[PGUN].min(EMITTERS.len() - 1)];
+        let d = self.cam_dir;
+        let nozzle = self.vm_to_world(v3(0.0, 0.02, -0.62));
+        let pv = self.pl.v;
+        match e.emit {
+            Emit::Fluid(k) => {
+                if self.water.full() {
+                    if self.now - self.beam_hint_t > 2.0 {
+                        self.beam_hint_t = self.now;
+                        self.set_hint("Particle budget full — the remover (Q: things) clears fluid", HintKind::Plain);
+                    }
+                    return;
+                }
+                let textured = FLUIDS[k as usize].look.tex.is_some();
+                self.spray_acc += dt * e.rate;
+                while self.spray_acc >= 1.0 {
+                    self.spray_acc -= 1.0;
+                    let r = &mut self.fx.rng;
+                    let v = d * (e.speed + r.f() * e.speed * 0.15) + v3(r.r(0.45), r.r(0.45), r.r(0.45)) + pv;
+                    let lead = r.f() * dt;
+                    let tex = if textured { v3(r.r(1.0), r.r(1.0), r.r(1.0)) } else { V3::ZERO };
+                    self.water.add_kind(nozzle + v * lead, v, k, tex);
+                }
+            }
+            Emit::Smoke => {
+                self.spray_acc += dt * e.rate;
+                while self.spray_acc >= 1.0 {
+                    self.spray_acc -= 1.0;
+                    let r = &mut self.fx.rng;
+                    let v = d * (e.speed + r.f()) + v3(r.r(0.3), r.r(0.3), r.r(0.3)) + pv * 0.5;
+                    let g = 0.55 + r.f() * 0.1;
+                    let (s0, life) = (0.1 + r.f() * 0.08, 5.0 + r.f() * 3.0);
+                    self.smoke.spawn(nozzle, v, [g, g, g * 1.01], 0.5, s0, 1.1, life, 0.15);
+                }
+            }
+        }
+        // the jet shoves light loose pieces
+        if let Some(h) = self.raycast(self.cam_pos, d, TOOLS[self.cur].range, None) {
+            if let Some(bid) = h.body {
+                let hp = self.cam_pos + d * h.t;
+                if let Some(b) = self.body_mut(bid) {
+                    b.wake();
+                    let r = hp - b.pos;
+                    let j = b.m.min(4.0) * 2.2 * dt;
+                    b.impulse(d, j, r);
+                }
+            }
+        }
+    }
+
+    // ---------------- object gun ----------------
+    pub(crate) fn spawn_tick(&mut self) {
+        let o = OBJECTS[self.opt[OBJGUN].min(OBJECTS.len() - 1)];
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let r = o.size[0].max(o.size[1]).max(o.size[2]);
+        let at = match self.raycast(cp, cd, TOOLS[OBJGUN].range, None) {
+            Some(h) => cp + cd * (h.t - r - 0.06).max(0.4) + h.n * 0.02,
+            None => cp + cd * 2.5,
+        };
+        let yaw = self.pl.yaw;
+        let v = cd * 1.5;
+        self.spawn_object(&o, at, yaw, Some(v));
+        self.fx.tone(320.0, 520.0, 0.08, 0.06, crate::fx::Wave::Triangle);
+    }
+
+    /// Build object `o` as a loose body centred at `p`, turned `yaw` about up. A filled crate also spawns its
+    /// vegetables inside it. Returns the body id.
+    pub fn spawn_object(&mut self, o: &ObjDef, p: V3, yaw: f32, v: Option<V3>) -> Option<u32> {
+        let cells = shape_cells(o, &mut || self.fx.rng.f());
+        let q = Quat::from_axis_angle(V3::Y, yaw);
+        // cells are centred on the grid origin; the frame puts their centre at p
+        let id = self.build_body(&cells, Frame { pos: p, q, c: V3::ZERO }, v, Some(V3::ZERO));
+        if o.fill > 0 {
+            let (hx, hz) = (o.size[0] - VS * 2.0, o.size[2] - VS * 2.0);
+            for k in 0..o.fill {
+                let veg = OBJECTS[VEG[(self.fx.rng.f() * VEG.len() as f32) as usize % VEG.len()]];
+                let r = &mut self.fx.rng;
+                let lp = v3(r.r(hx * 0.6), -o.size[1] + VS * 2.5 + (k / 4) as f32 * 0.09, r.r(hz * 0.6));
+                let wp = p + q.rot(lp);
+                let yw = r.r(3.0);
+                self.spawn_object(&veg, wp, yw, v);
+            }
+        }
+        id
+    }
+
+    // ---------------- remover ----------------
+    /// Delete what the crosshair is on: a placed light, a world item, a person, a loose body, fluid around the aim
+    /// point, the fog volume the aim point is in; in voxel mode also the voxels there.
+    pub(crate) fn remove_tick(&mut self) {
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let range = TOOLS[REMOVER].range;
+        let wh = self.raycast(cp, cd, range, None);
+        let wall = wh.as_ref().map_or(range, |h| h.t);
+        let mut what = String::new();
+        // lamps (their gizmo sphere)
+        let lamp = self.lamps.iter().enumerate().filter_map(|(k, l)| ray_sphere(cp, cd, l.pos, 0.18).filter(|&t| t < wall).map(|t| (k, t))).min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((k, _)) = lamp {
+            what = LIGHT_KINDS[self.lamps[k].def].name.to_string();
+            self.lamps.remove(k);
+        } else if let Some((k, _)) = self.item_on_ray(cp, cd, wall) {
+            what = crate::interact::item_def(self.items[k].item).name.to_string();
+            self.items.swap_remove(k);
+        } else if let Some(ch) = self.raycast_chars(cp, cd, wall) {
+            what = "Person".into();
+            self.chars.remove(ch.c);
+        } else if let Some(bid) = wh.as_ref().and_then(|h| h.body) {
+            what = "Object".into();
+            self.remove_body(bid);
+        } else {
+            let hp = cp + cd * wall;
+            let n = self.remove_fluid_near(cp, cd, wall, 0.35);
+            if n > 0 {
+                what = format!("{n} fluid particles");
+            } else if self.opt[REMOVER] == 1 && wh.is_some() {
+                let k = self.remove_voxels(hp + cd * 0.03, 0.22);
+                if k > 0 {
+                    what = format!("{k} voxels");
+                }
+            } else if let Some(k) = self.fogs.iter().position(|f| inside(hp - cd * 0.05, f.lo, f.hi)) {
+                what = "Fog volume".into();
+                self.fogs.remove(k);
+            }
+        }
+        if what.is_empty() {
+            self.fx.deny();
+        } else {
+            self.set_hint(format!("Removed: {what}"), HintKind::Good);
+            self.fx.tone(900.0, 300.0, 0.08, 0.06, crate::fx::Wave::Square);
+        }
+    }
+
+    /// Delete fluid particles within `r` of the ray (up to `max` metres along it). Returns how many.
+    pub fn remove_fluid_near(&mut self, o: V3, d: V3, max: f32, r: f32) -> usize {
+        let mut i = self.water.n;
+        let mut n = 0;
+        while i > 0 {
+            i -= 1;
+            let q = self.water.p[i] - o;
+            let t = q.dot(d).clamp(0.0, max + r);
+            if (q - d * t).len_sq() < r * r && (t > max - 1.0 || (q - d * t).len_sq() < (r * 0.5) * (r * 0.5)) {
+                self.water.del(i);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Clear the world voxels within `r` of `c` (not bedrock). Returns how many.
+    pub fn remove_voxels(&mut self, c: V3, r: f32) -> u32 {
+        let rr = r / VS;
+        let (lx, ly, lz) = (c.x / VS, c.y / VS, c.z / VS);
+        let mut n = 0;
+        for y in (ly - rr).floor() as i32..=(ly + rr).floor() as i32 {
+            for z in (lz - rr).floor() as i32..=(lz + rr).floor() as i32 {
+                for x in (lx - rr).floor() as i32..=(lx + rr).floor() as i32 {
+                    if !in_bounds(x, y, z) || y < crate::world::FLOOR {
+                        continue;
+                    }
+                    let d2 = (x as f32 + 0.5 - lx).powi(2) + (y as f32 + 0.5 - ly).powi(2) + (z as f32 + 0.5 - lz).powi(2);
+                    let m = self.world.get(x, y, z);
+                    if d2 > rr * rr || m == 0 || m == id::BEDROCK {
+                        continue;
+                    }
+                    let k = idx(x, y, z);
+                    self.sheet_loss(k);
+                    self.world.clear_cell(k);
+                    self.heat.remove(&k);
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            self.wake_near(c, r + 0.3);
+        }
+        n
+    }
+
+    // ---------------- light tool ----------------
+    pub(crate) fn build_tick(&mut self) {
+        let (cp, cd) = (self.cam_pos, self.cam_dir);
+        let k = self.opt[LIGHTER];
+        let h = self.raycast(cp, cd, TOOLS[LIGHTER].range, None);
+        if k == FOG_OPTION {
+            let Some(h) = h else {
+                self.fx.deny();
+                return;
+            };
+            let hp = cp + cd * h.t;
+            let (sx, sy, sz) = (FOG_SIZE[0] * 0.5, FOG_SIZE[1], FOG_SIZE[2] * 0.5);
+            // sits on what you aim at (or hangs below it when aiming up at a ceiling)
+            let base = if h.n.y < -0.5 { hp.y - sy } else { hp.y };
+            self.fogs.push(FogBox { lo: v3(hp.x - sx, base, hp.z - sz), hi: v3(hp.x + sx, base + sy, hp.z + sz), density: FOG_DENSITY, color: [0.82, 0.84, 0.86] });
+            if self.fogs.len() > 4 {
+                self.fogs.remove(0);
+            }
+            self.set_hint("Fog volume placed — shine lights through it", HintKind::Good);
+        } else {
+            let def = &LIGHT_KINDS[k];
+            let (pos, dir) = match h {
+                Some(h) => (cp + cd * h.t + h.n * (def.size * 0.5 + 0.04), h.n),
+                None => (cp + cd * 3.0, cd),
+            };
+            // a spot or laser on a floor aims up; on a wall it aims out of the wall, tilted toward the player's aim
+            let dir = if def.kind == LKind::Point { dir } else { (dir * 0.75 + cd * -0.25 * dir.dot(cd).signum()).norm() };
+            let dir = if dir.len_sq() < 0.5 { cd } else { dir };
+            self.place_lamp(k, pos, dir, hex(LIGHT_COLORS[self.light_col].1));
+            self.set_hint(format!("{} placed ({})", def.name, LIGHT_COLORS[self.light_col].0), HintKind::Good);
+        }
+        self.fx.tone(500.0, 800.0, 0.07, 0.05, crate::fx::Wave::Triangle);
+    }
+
+    pub fn place_lamp(&mut self, def: usize, pos: V3, dir: V3, color: [f32; 3]) {
+        self.lamps.push(Lamp { def, pos, dir: dir.norm(), color, end: pos });
+        if self.lamps.len() > 24 {
+            self.lamps.remove(0);
+        }
+        self.update_lamps();
+    }
+
+    /// Lasers find where they land.
+    pub(crate) fn update_lamps(&mut self) {
+        for k in 0..self.lamps.len() {
+            let l = self.lamps[k];
+            let def = &LIGHT_KINDS[l.def];
+            if def.kind != LKind::Laser {
+                continue;
+            }
+            let wt = self.raycast(l.pos + l.dir * 0.05, l.dir, def.range, None).map_or(def.range, |h| h.t + 0.05);
+            let ct = self.raycast_chars(l.pos + l.dir * 0.05, l.dir, wt).map_or(wt, |c| c.t + 0.05);
+            self.lamps[k].end = l.pos + l.dir * ct;
+        }
+    }
+
+    /// Placed lights as renderer lights (lasers light only the spot where they land).
+    pub fn lamp_lights(&self, out: &mut Vec<Light>) {
+        for l in &self.lamps {
+            let def = &LIGHT_KINDS[l.def];
+            match def.kind {
+                LKind::Laser => out.push(Light { pos: l.end - l.dir * 0.04, color: l.color, intensity: 2.0, range: 0.8, ..Default::default() }),
+                _ => out.push(Light {
+                    pos: l.pos,
+                    color: l.color,
+                    intensity: def.intensity,
+                    range: def.range,
+                    dir: if def.kind == LKind::Point { V3::ZERO } else { l.dir },
+                    cone: def.cone,
+                    kind: if def.kind == LKind::Area { 1 } else { 0 },
+                    size: def.size,
+                }),
+            }
+        }
+    }
+
+    /// Glowing fluid as point lights: emissive particles binned into half-metre cells, the brightest cells lit.
+    pub fn fluid_lights(&self, out: &mut Vec<Light>, max: usize) {
+        let w = &self.water;
+        if w.n == 0 {
+            return;
+        }
+        let mut bins: std::collections::HashMap<(i32, i32, i32), (V3, f32, u8)> = Default::default();
+        for i in 0..w.n {
+            let k = w.kind[i];
+            if FLUIDS[k as usize].look.emit <= 0.0 {
+                continue;
+            }
+            let g = w.glow_of(i);
+            if g < 0.05 {
+                continue;
+            }
+            let p = w.p[i];
+            let key = ((p.x * 2.0).floor() as i32, (p.y * 2.0).floor() as i32, (p.z * 2.0).floor() as i32);
+            let e = bins.entry(key).or_insert((V3::ZERO, 0.0, k));
+            e.0 += p * g;
+            e.1 += g;
+        }
+        let mut v: Vec<(V3, f32, u8)> = bins.into_values().collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (ps, g, k) in v.into_iter().take(max) {
+            let lk = &FLUIDS[k as usize].look;
+            let c = hex(lk.glow);
+            let s = g.sqrt();
+            out.push(Light { pos: ps / g + v3(0.0, 0.12, 0.0), color: c, intensity: (lk.emit * 0.18 * s).min(5.0), range: (1.2 + s * 0.35).min(6.0), ..Default::default() });
+        }
+    }
+
+    // ---------------- placing voxels, grains ----------------
+    /// Put material `m` into the world at a cell (marks remesh and support; grains join the falling rule).
+    pub fn place_voxel(&mut self, x: i32, y: i32, z: i32, m: u8) -> bool {
+        if !in_bounds(x, y, z) || self.world.get(x, y, z) != 0 {
+            return false;
+        }
+        self.world.set(x, y, z, m);
+        self.world.mark_dirty(x, y, z);
+        self.world.mark_stab(x, z);
+        if material(m).class & class::GRAIN != 0 {
+            self.world.grain_wake.push(idx(x, y, z) as u32);
+        }
+        true
+    }
+
+    /// Fluid that set: hot fluid cold enough and at rest, or grains that have landed, become voxels of their
+    /// `freeze` material where they lie (or the first free cell above). Also lets hot fluid heat what it touches
+    /// and the people it touches. Scans a slice of the particles each frame.
+    pub(crate) fn settle_fluids(&mut self, dt: f32) {
+        // steam where hot fluid met water
+        let q = std::mem::take(&mut self.water.quench);
+        for (k, p) in q.into_iter().enumerate() {
+            if k % 3 == 0 {
+                self.fx_smoke(p, 1, 0.03, crate::fluids::SmokeKind::Steam);
+            }
+            if k == 0 && self.now - self.sizzle_t > 0.12 {
+                self.sizzle_t = self.now;
+                self.fx.noise(0.2, crate::fx::Filter::High, 3500.0, 0.1);
+            }
+        }
+        let n = self.water.n;
+        if n == 0 {
+            return;
+        }
+        let budget = n.min(2500);
+        // each particle is visited every n / budget frames: heat it gives scales up to match
+        let span = n as f32 / budget as f32;
+        let mut gone: Vec<usize> = Vec::new();
+        let chars: Vec<(usize, V3)> = self.chars.iter().enumerate().map(|(i, c)| (i, c.center())).collect();
+        let mut burns: Vec<(usize, V3, f32, f32)> = Vec::new();
+        let fire_on = self.any_fire();
+        // loose bodies by the 0.5 m cells their bounds cover, so a hot particle finds what it touches in one lookup
+        let mut bins: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
+        let hot_any = (0..budget).any(|s| FLUIDS[self.water.kind[(self.water.scan2 + s) % n] as usize].hot > 0.0);
+        if hot_any {
+            for (bi, b) in self.bodies.iter().enumerate() {
+                let r = b.rad + VS;
+                let f = |v: f32| (v * 2.0).floor() as i32;
+                for y in f(b.pos.y - r)..=f(b.pos.y + r) {
+                    for z in f(b.pos.z - r)..=f(b.pos.z + r) {
+                        for x in f(b.pos.x - r)..=f(b.pos.x + r) {
+                            bins.entry((x, y, z)).or_default().push(bi);
+                        }
+                    }
+                }
+            }
+        }
+        let mut body_heat: Vec<(usize, usize, f32, f32, usize)> = Vec::new();
+        let mut cooled: Vec<(usize, f32)> = Vec::new();
+        let mut boiled: Vec<usize> = Vec::new();
+        for s in 0..budget {
+            let i = (self.water.scan2 + s) % n;
+            let fd = &FLUIDS[self.water.kind[i] as usize];
+            let dousing = fire_on && fd.douse > 0.0;
+            if fd.freeze == 0 && fd.hot <= 0.0 && !dousing {
+                continue;
+            }
+            let p = self.water.p[i];
+            let t = self.water.temp[i];
+            let (cx, cy, cz) = p.cell();
+            if dousing && self.douse_at(p, fd.douse) && fd.boils && self.fx.rng.f() < 0.3 {
+                boiled.push(i);
+            }
+            if fd.hot > 0.0 && t > 0.3 {
+                let add = fd.hot * t * dt * span * 1.5;
+                let max = fd.hot * t;
+                let mut lost = 0.0;
+                for (a, b, c) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+                    if self.world.solid(cx + a, cy + b, cz + c) && self.heat_cell(cx + a, cy + b, cz + c, add, max) {
+                        // melting what it touches costs it heat
+                        lost += 0.12;
+                    }
+                }
+                if lost > 0.0 {
+                    cooled.push((i, lost));
+                }
+                if let Some(list) = bins.get(&((p.x * 2.0).floor() as i32, (p.y * 2.0).floor() as i32, (p.z * 2.0).floor() as i32)) {
+                    for &bi in list {
+                        let b = &self.bodies[bi];
+                        let l = b.to_grid(p);
+                        let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                        for (a, bb, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+                            if b.get(lx + a, ly + bb, lz + c) != 0 {
+                                body_heat.push((bi, b.idx(lx + a, ly + bb, lz + c), add, max, i));
+                            }
+                        }
+                    }
+                }
+                for &(ci, cc) in &chars {
+                    if cc.dist_sq(p) < 1.2 * 1.2 {
+                        burns.push((ci, p, fd.hot * t * dt * span * 2.0, fd.hot));
+                    }
+                }
+            }
+            if fd.freeze != 0 && t <= FREEZE_T && self.water.set[i] && self.water.v[i].len_sq() < 0.36 {
+                let mut y = cy;
+                while y < cy + 4 && self.world.solid(cx, y, cz) {
+                    y += 1;
+                }
+                if self.place_voxel(cx, y, cz, fd.freeze) {
+                    if in_bounds(cx, y, cz) {
+                        self.mark_cast(idx(cx, y, cz));
+                    }
+                    gone.push(i);
+                }
+            }
+        }
+        self.water.scan2 = (self.water.scan2 + budget) % n.max(1);
+        let mut split: Vec<u32> = Vec::new();
+        for (bi, k, add, max, i) in body_heat {
+            if bi < self.bodies.len() && self.heat_body(bi, k, add, max) == crate::heat::Heated::Changed {
+                split.push(self.bodies[bi].id);
+                cooled.push((i, 0.12));
+            }
+        }
+        split.sort_unstable();
+        split.dedup();
+        for id in split {
+            self.split_body(id);
+        }
+        for (i, d) in cooled {
+            if i < self.water.n {
+                self.water.temp[i] = (self.water.temp[i] - d).max(0.0);
+            }
+        }
+        gone.extend(boiled);
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        gone.dedup();
+        for i in gone {
+            self.water.del(i);
+        }
+        burns.truncate(40);
+        for (ci, p, add, max) in burns {
+            self.heat_char(ci, p, 0.06, add, max);
+        }
+    }
+
+    /// Falling grains (30 steps a second): a grain with air below falls; one on a heap slides to a free diagonal
+    /// below (so heaps settle at 45 degrees). Only grains that were woken move: those just placed, and those next to
+    /// a cell that was emptied.
+    pub(crate) fn update_sand(&mut self, dt: f32) {
+        self.sand_t += dt;
+        if self.sand_t < 1.0 / 30.0 {
+            return;
+        }
+        self.sand_t = 0.0;
+        let mut act = std::mem::take(&mut self.world.grain_wake);
+        if act.is_empty() {
+            return;
+        }
+        act.sort_unstable();
+        act.dedup();
+        // lowest first, so a column falls as one
+        act.sort_by_key(|&i| xyz(i as usize).1);
+        let mut next = Vec::new();
+        let budget = act.len().min(6000);
+        for &i in &act[..budget] {
+            let (x, y, z) = xyz(i as usize);
+            let m = self.world.mat[i as usize];
+            if m == 0 || material(m).class & class::GRAIN == 0 {
+                continue;
+            }
+            let shade = self.world.shade[i as usize];
+            let mut to = None;
+            if !self.world.solid(x, y - 1, z) {
+                // fall up to 3 cells this step
+                let mut ty = y - 1;
+                while ty > y - 3 && !self.world.solid(x, ty - 1, z) {
+                    ty -= 1;
+                }
+                to = Some((x, ty, z));
+            } else {
+                let r = (self.fx.rng.f() * 4.0) as usize;
+                for k in 0..4 {
+                    let (dx, dz) = [(1, 0), (-1, 0), (0, 1), (0, -1)][(r + k) % 4];
+                    if !self.world.solid(x + dx, y, z + dz) && !self.world.solid(x + dx, y - 1, z + dz) {
+                        to = Some((x + dx, y - 1, z + dz));
+                        break;
+                    }
+                }
+            }
+            let Some((nx, ny, nz)) = to else { continue };
+            if !in_bounds(nx, ny, nz) {
+                continue;
+            }
+            self.world.clear_cell(i as usize);
+            let j = idx(nx, ny, nz);
+            self.world.mat[j] = m;
+            self.world.shade[j] = shade;
+            self.world.mark_dirty(nx, ny, nz);
+            self.world.mark_stab(nx, nz);
+            next.push(j as u32);
+        }
+        next.extend_from_slice(&act[budget..]);
+        self.world.grain_wake.extend(next);
+    }
+
+    /// Small loose bodies the player walks into get nudged along (they never block: see `SMALL_BODY`).
+    pub(crate) fn kick_small_bodies(&mut self) {
+        let (p, v) = (self.pl.p, self.pl.v);
+        let sp = v3(v.x, 0.0, v.z);
+        if sp.len_sq() < 0.25 {
+            return;
+        }
+        for b in &mut self.bodies {
+            if b.m >= SMALL_BODY {
+                continue;
+            }
+            let d = b.pos - v3(p.x, b.pos.y, p.z);
+            if d.len() < crate::player::PW + b.rad && b.pos.y < p.y + 0.5 && b.pos.y > p.y - 0.2 {
+                b.wake();
+                if b.v.dot(sp) < sp.len() {
+                    b.v += sp * 0.12 + v3(0.0, 0.3, 0.0);
+                }
+            }
+        }
+    }
+
+    /// Every light from the sandbox: placed lights, glowing fluid, burning people.
+    pub fn sandbox_lights(&self, out: &mut Vec<Light>) {
+        self.lamp_lights(out);
+        self.fluid_lights(out, 10);
+        for p in self.char_fires() {
+            let f = 0.8 + 0.2 * (self.now * 21.0 + p.x * 5.0).sin();
+            out.push(Light { pos: p + v3(0.0, 0.1, 0.0), color: [1.0, 0.55, 0.2], intensity: 1.4 * f, range: 4.0, ..Default::default() });
+        }
+    }
+
+    /// E on a loose lump of a collectable material: the cells of that material go into the inventory (up to the
+    /// room there is); what is left of the body falls apart by the usual split.
+    fn collect_body(&mut self, id: u32, h: &crate::raycast::Hit) -> bool {
+        let Some(bi) = self.body_index(id) else { return false };
+        let m = self.bodies[bi].get(h.x, h.y, h.z);
+        let it = material(m).collect;
+        if m == 0 || it == 0 {
+            return false;
+        }
+        let cells: Vec<usize> = (0..self.bodies[bi].gm.len()).filter(|&k| self.bodies[bi].gm[k] == m).collect();
+        let mut n = 0;
+        for k in cells {
+            if self.inv.add(it).is_none() {
+                break;
+            }
+            let b = &mut self.bodies[bi];
+            b.gm[k] = 0;
+            b.heat.remove(&k);
+            b.fire.remove(&k);
+            n += 1;
+        }
+        if n == 0 {
+            self.set_hint("Inventory full", crate::game::HintKind::Bad);
+            self.fx.deny();
+            return true;
+        }
+        let b = &mut self.bodies[bi];
+        b.rev = b.rev.wrapping_add(1);
+        if b.gm.iter().all(|&g| g == 0) {
+            self.remove_body(id);
+        } else {
+            self.bodies[bi].wake();
+            self.split_body(id);
+        }
+        self.fx.grab();
+        let name = crate::interact::item_def(it).name;
+        self.pops.push(crate::game::Pop { text: format!("+{n} {name}"), t: 0.0 });
+        let total = self.inv.count(it);
+        self.set_hint(format!("{name} ×{total}"), HintKind::Good);
+        self.refresh_hand();
+        true
+    }
+
+    /// E on a collectable material: take the connected lump into the inventory.
+    pub(crate) fn collect_at(&mut self, h: &crate::raycast::Hit) -> bool {
+        if let Some(id) = h.body {
+            return self.collect_body(id, h);
+        }
+        let m = self.world.get(h.x, h.y, h.z);
+        let it = material(m).collect;
+        if m == 0 || it == 0 {
+            return false;
+        }
+        let i0 = idx(h.x, h.y, h.z);
+        let cells = self.flood(i0, |j| self.world.mat[j] == m, 64);
+        let mut n = 0;
+        for &k in &cells {
+            if self.inv.add(it).is_none() {
+                break;
+            }
+            self.world.clear_cell(k);
+            self.heat.remove(&k);
+            n += 1;
+        }
+        if n == 0 {
+            self.set_hint("Inventory full", crate::game::HintKind::Bad);
+            self.fx.deny();
+            return true;
+        }
+        self.fx.grab();
+        let name = crate::interact::item_def(it).name;
+        self.pops.push(crate::game::Pop { text: format!("+{n} {name}"), t: 0.0 });
+        let total = self.inv.count(it);
+        self.set_hint(format!("{name} ×{total}"), HintKind::Good);
+        self.refresh_hand();
+        true
+    }
+}
+
+/// Which of `n` sectors (0 at the top, clockwise) a mouse offset points into.
+pub fn radial_sector(x: f32, y: f32, n: usize) -> usize {
+    let a = x.atan2(-y).rem_euclid(std::f32::consts::TAU);
+    let k = (a / std::f32::consts::TAU * n as f32 + 0.5).floor() as usize;
+    k % n.max(1)
+}
+
+fn ray_sphere(o: V3, d: V3, c: V3, r: f32) -> Option<f32> {
+    let oc = c - o;
+    let t = oc.dot(d);
+    if t < 0.0 {
+        return None;
+    }
+    let d2 = (oc - d * t).len_sq();
+    if d2 > r * r {
+        None
+    } else {
+        Some(t - (r * r - d2).sqrt())
+    }
+}
+
+fn inside(p: V3, lo: V3, hi: V3) -> bool {
+    p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z
+}
+
+/// Voxel cells of an object, centred on the grid origin (cell (i,j,k) spans [i, i+1) * VS).
+fn shape_cells(o: &ObjDef, rnd: &mut dyn FnMut() -> f32) -> Vec<Cell> {
+    let h = [o.size[0] / VS, o.size[1] / VS, o.size[2] / VS];
+    let n = [h[0].ceil() as i32, h[1].ceil() as i32, h[2].ceil() as i32];
+    let mut out = Vec::new();
+    for j in -n[1]..n[1] {
+        for k in -n[2]..n[2] {
+            for i in -n[0]..n[0] {
+                let c = [(i as f32 + 0.5) / h[0], (j as f32 + 0.5) / h[1], (k as f32 + 0.5) / h[2]];
+                let mut m = o.mat;
+                let keep = match o.shape {
+                    Shape::Ball => {
+                        let r2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                        // stem on top (tomato), stripes (melon)
+                        if o.accent != 0 && o.mat == id::TOMATO && j == n[1] - 1 && i.abs() <= 0 && k.abs() <= 0 {
+                            m = o.accent;
+                        }
+                        if o.accent != 0 && o.mat == id::MELON && (k + n[2]) % 3 == 0 {
+                            m = o.accent;
+                        }
+                        r2 <= 1.0
+                    }
+                    Shape::Block => true,
+                    Shape::Crate => {
+                        let edge = i == -n[0] || i == n[0] - 1 || k == -n[2] || k == n[2] - 1 || j == -n[1];
+                        edge
+                    }
+                    Shape::Taper => {
+                        // thick at -x, a point at +x; leaves on the thick end
+                        let t = (c[0] * 0.5 + 0.5).clamp(0.0, 1.0);
+                        let rr = 1.0 - t * 0.8;
+                        let r2 = c[1] * c[1] + c[2] * c[2];
+                        if o.accent != 0 && i == -n[0] {
+                            m = o.accent;
+                        }
+                        r2 <= rr * rr
+                    }
+                };
+                if keep {
+                    let s = (90.0 + rnd() * 120.0) as u8;
+                    out.push(Cell { i, j, k, m, s, cr: 0, bu: 0, heat: 0.0, fire: 0.0 });
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Cell { i: 0, j: 0, k: 0, m: o.mat, s: 128, cr: 0, bu: 0, heat: 0.0, fire: 0.0 });
+    }
+    out
+}
+
+/// Zero options for tools without a menu (keeps `Game::opt` the right size).
+pub const NO_OPTS: [usize; NTOOLS] = [0; NTOOLS];

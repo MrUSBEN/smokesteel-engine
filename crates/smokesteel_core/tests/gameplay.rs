@@ -29,6 +29,18 @@ fn stand_and_aim(g: &mut Game, x: f32, z: f32, t: V3) {
     }
 }
 
+/// Turn to look at `t` from where the player stands and keep simulating for `secs`.
+fn aim_at(g: &mut Game, t: V3, secs: f32) {
+    let n = ((secs / DT) as i32).max(1);
+    for _ in 0..n {
+        let e = g.cam_pos;
+        let d = (t - e).norm();
+        g.pl.yaw = (-d.x).atan2(-d.z);
+        g.pl.pitch = d.y.asin();
+        g.step(DT);
+    }
+}
+
 fn count(g: &Game, m: u8) -> usize {
     g.world.mat.iter().filter(|&&v| v == m).count()
 }
@@ -44,6 +56,11 @@ fn count_box(g: &Game, m: u8, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i
         }
     }
     n
+}
+
+/// Cells of material `m` in the world and in every loose body.
+fn count_all(g: &Game, m: u8) -> usize {
+    count(g, m) + g.bodies.iter().map(|b| b.gm.iter().filter(|&&v| v == m).count()).sum::<usize>()
 }
 
 fn hold_fire(g: &mut Game, secs: f32) {
@@ -273,4 +290,531 @@ fn water_gun_sprays() {
     g.mouse_up(0);
     assert!(g.water.n > n0 + 300, "sprayed {} particles", g.water.n - n0);
     assert!(g.hiss.0 == 0.0 || g.spray_on, "hiss follows the spray");
+}
+
+/// Pour `secs` of fluid `kind` from 1.4 m onto a bare floor, let it settle, return (pile height, spread radius) in m.
+fn pour(kind: u8, secs: f32, settle: f32) -> (f32, f32) {
+    use smokesteel_core::fluids::{Tap, Water};
+    let mut w = smokesteel_core::World::new();
+    w.fill(0, 0, 0, NX, 4, NZ, BEDROCK, None);
+    let mut water = Water::new();
+    let c = v3(8.0, 0.2, 8.0);
+    let mut taps = [Tap { p: c + v3(0.0, 1.4, 0.0), dir: v3(0.0, -1.0, 0.0), speed: 1.1, rate: 60.0, kind, ring: 1, radius: 0.0, spin: 0.0, range: 9.0, on: true, acc: 0.0, t: 0.0 }];
+    let mut t = 0.0;
+    while t < secs + settle {
+        taps[0].on = t < secs;
+        water.taps_and_drains(&mut taps, c, DT);
+        for _ in 0..2 {
+            water.step(DT / 2.0, &w);
+        }
+        t += DT;
+    }
+    let n = water.n;
+    // the heap: particles that have come to rest (not the falling stream)
+    let mut ys: Vec<f32> = (0..n).filter(|&i| water.v[i].len() < 0.5).map(|i| water.p[i].y - 0.2).collect();
+    ys.push(0.0);
+    let nh = ys.len();
+    let mut rs: Vec<f32> = (0..n).map(|i| { let d = water.p[i] - c; (d.x * d.x + d.z * d.z).sqrt() }).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    rs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (ys[nh * 97 / 100], rs[n * 9 / 10])
+}
+
+#[test]
+fn fluids_differ_only_by_their_numbers() {
+    use smokesteel_core::fluids::fluid::*;
+    // (height, spread) while still pouring, then after settling
+    let r: Vec<((f32, f32), (f32, f32))> = [HONEY, TAR, ICE_CREAM].iter().map(|&k| (pour(k, 4.0, 0.0), pour(k, 4.0, 4.0))).collect();
+    let (honey, tar, cream) = (r[0], r[1], r[2]);
+    let water = pour(WATER, 2.0, 1.0);
+    eprintln!("(height, spread) m pouring -> settled
+ honey {honey:?}
+ tar {tar:?}
+ ice cream {cream:?}
+ water {water:?}");
+    assert!(cream.1 .0 > honey.0 .0 && honey.0 .0 > tar.0 .0 * 1.5, "ice cream piles highest, honey heaps, tar lies flat");
+    assert!(honey.1 .1 > honey.0 .1 * 1.05 && honey.1 .0 < honey.0 .0, "honey spreads out after the pour");
+    assert!(cream.1 .0 > cream.0 .0 * 0.85 && cream.1 .1 < cream.0 .1 * 1.1, "ice cream holds its shape");
+    assert!(tar.1 .1 > cream.1 .1 && water.1 > tar.1 .1, "tar flows wider than ice cream, water widest");
+}
+
+// ---------- people ----------
+use smokesteel_core::character::{bone, role};
+
+fn person(g: &Game, r: usize) -> usize {
+    g.chars.iter().position(|c| c.role == r).expect("person in the level")
+}
+
+/// Freeze person `ci` where they stand, step back `dist` m along -z of them and shoot at part `b`.
+fn shoot_part(g: &mut Game, ci: usize, b: usize, dist: f32) {
+    g.chars[ci].frozen = true;
+    run(g, 0.2);
+    let t = g.chars[ci].parts.iter().find(|p| p.bone == b).unwrap().x();
+    let c = g.chars[ci].center();
+    stand_and_aim(g, c.x + 0.3, c.z - dist, t);
+    g.select(RIFLE);
+    g.ammo_ap = false;
+    hold_fire(g, 0.05);
+}
+
+#[test]
+fn people_stand_walk_and_keep_their_feet_on_the_floor() {
+    let mut g = game();
+    assert!(g.chars.len() >= 2);
+    let gi = person(&g, role::GUARD);
+    let p0 = g.chars[gi].pos;
+    run(&mut g, 3.0);
+    let c = &g.chars[gi];
+    assert!(c.pos.dist(p0) > 1.0, "guard patrols: moved {:.2} m", c.pos.dist(p0));
+    assert!(!c.ragdoll && c.conscious && c.health() > 0.99);
+    let low = c.parts.iter().filter(|p| p.n > 0).map(|p| p.x().y).fold(9.0, f32::min);
+    assert!(low > 0.2 && c.center().y > 0.8 && c.center().y < 1.4, "standing upright: lowest part {low:.2}, centre {:?}", c.center());
+}
+
+#[test]
+fn a_body_shot_bleeds_and_blood_lands_as_decals() {
+    let mut g = game();
+    let ci = person(&g, role::CIVILIAN);
+    shoot_part(&mut g, ci, bone::TORSO, 3.0);
+    let c = &g.chars[ci];
+    assert!(!c.wounds.is_empty(), "the bullet opened a wound");
+    let b0 = c.blood;
+    run(&mut g, 3.0);
+    let c = &g.chars[ci];
+    assert!(c.blood < b0 - 0.05, "bleeding: {b0:.2} -> {:.2} L", c.blood);
+    assert!(!g.blood.decals.is_empty(), "drops landed as decals ({} live drops)", g.blood.live());
+}
+
+#[test]
+fn a_head_shot_kills_and_the_body_falls() {
+    let mut g = game();
+    let ci = person(&g, role::CIVILIAN);
+    shoot_part(&mut g, ci, bone::HEAD, 3.0);
+    assert!(g.chars[ci].dead() && g.chars[ci].ragdoll, "cause: {:?}", g.chars[ci].cause);
+    run(&mut g, 3.0);
+    let c = &g.chars[ci];
+    assert!(c.center().y < 0.6, "lying on the floor: centre {:?}", c.center());
+    let low = c.parts.iter().filter(|p| p.n > 0).map(|p| p.x().y).fold(9.0, f32::min);
+    assert!(low > 0.15, "not through the floor: {low:.2}");
+}
+
+#[test]
+fn a_bomb_at_their_feet_tears_limbs_off() {
+    let mut g = game();
+    let gi = person(&g, role::GUARD);
+    g.chars[gi].frozen = true;
+    run(&mut g, 0.1);
+    let p = g.chars[gi].pos + v3(0.25, 0.1, 0.0);
+    g.explode(p, BOMB, None);
+    run(&mut g, 1.0);
+    let c = &g.chars[gi];
+    assert!(c.ragdoll && c.dead(), "killed: {:?}", c.cause);
+    assert!(c.parts.iter().any(|p| p.free), "something came off");
+}
+
+/// The museum flow, all through the generic systems: the door is a hinge, the chest lid a hinge with lock 1, the
+/// key an item whose `Use::Key(1)` opens it, the guard room's bars a sheet the torch melts.
+#[test]
+fn museum_door_bars_key_and_chest() {
+    use smokesteel_core::interact::item;
+    let mut g = game();
+    let wood = |g: &Game, x0, x1, y0, y1, z0, z1| count_box(g, DARK_WOOD, x0, x1, y0, y1, z0, z1);
+    // the door opens outward with E
+    let closed = wood(&g, 396, 416, 4, 50, 168, 170);
+    assert!(closed > 1500, "door in place: {closed}");
+    stand_and_aim(&mut g, 20.3, 7.4, v3(20.3, 1.2, 8.4));
+    g.key_down(Key::E);
+    run(&mut g, 1.0);
+    assert_eq!(wood(&g, 396, 416, 4, 50, 168, 170), 0, "doorway clear once open");
+    assert_eq!(wood(&g, 396, 398, 4, 50, 148, 168), closed, "door swung out, every voxel kept");
+    // the chest will not open without its key
+    stand_and_aim(&mut g, 20.4, 12.9, v3(20.4, 0.93, 13.9));
+    g.key_down(Key::E);
+    run(&mut g, 1.0);
+    assert!(g.hinges[1].locked && !g.hinges[1].open, "locked without the key");
+    // the key can be seen through the bars but not reached through them
+    let kp = g.items[0].p;
+    stand_and_aim(&mut g, kp.x, 12.8, kp);
+    g.key_down(Key::E);
+    run(&mut g, 0.1);
+    assert_eq!(g.items.len(), 1, "no reaching through 5 cm gaps");
+    // the guard room's bars melt under the torch
+    let bars = |g: &Game| count_box(g, STEEL_BARS, 340, 372, 5, 56, 266, 267);
+    let b0 = bars(&g);
+    // bars are 5 cm thick every 15 cm with cross bars at 1.1 m and 1.95 m: a torch only melts what it touches, so
+    // cut a doorway the way a player would: sweep low and high across the bars, then cut the cross bar's ends;
+    // the freed panel comes away as a loose piece
+    g.key_down(Key::Digit(3));
+    stand_and_aim(&mut g, 17.6, 12.6, v3(17.6, 1.0, 13.32));
+    g.mouse_down(0);
+    for (y, x0, x1) in [(0.35, 17.2, 18.0), (1.75, 17.2, 18.0)] {
+        for k in 0..=40 {
+            aim_at(&mut g, v3(x0 + (x1 - x0) * k as f32 / 40.0, y, 13.32), 0.2);
+        }
+    }
+    for x in [17.2, 17.95] {
+        for k in 0..=8 {
+            aim_at(&mut g, v3(x, 1.06 + k as f32 * 0.015, 13.32), 0.25);
+        }
+    }
+    g.mouse_up(0);
+    run(&mut g, 1.0);
+    assert!(bars(&g) + 60 < b0, "a panel of bars cut free: {} -> {}", b0, bars(&g));
+    // pick up the key from the desk: it lands in the quick bar
+    stand_and_aim(&mut g, kp.x, kp.z - 1.0, kp);
+    g.key_down(Key::E);
+    run(&mut g, 0.1);
+    assert!(g.items.is_empty(), "key picked up");
+    let mut slot = g.inv.find(item::GOLD_KEY).expect("key in inventory");
+    if slot >= smokesteel_core::interact::BAR {
+        // sandbox fills the quick bar with tools: drag the key onto slot 0 like a player would
+        g.inv_move(slot, 9);
+        slot = 9;
+    }
+    // holding the key is not holding a tool
+    g.key_down(Key::Digit(((slot + 1) % 10) as u8));
+    assert!(!g.armed);
+    // now the chest unlocks and the lid stands up
+    stand_and_aim(&mut g, 20.4, 12.9, v3(20.4, 0.93, 13.9));
+    g.key_down(Key::E);
+    run(&mut g, 1.0);
+    assert!(!g.hinges[1].locked && g.hinges[1].open, "unlocked and open");
+    assert_eq!(wood(&g, 397, 419, 17, 31, 285, 287), 616, "lid standing open on the back wall");
+    // and the gold inside can be taken
+    let m0 = g.money;
+    stand_and_aim(&mut g, 20.4, 13.1, v3(20.4, 0.6, 13.86));
+    g.key_down(Key::E);
+    assert!(g.money > m0, "gold bar looted: {} -> {}", m0, g.money);
+}
+
+// ---------------- round 3: rules instead of scripts ----------------
+
+/// Repeated rifle hits on one spot of concrete chip it away layer by layer until they hole the wall.
+#[test]
+fn bullets_hole_concrete_by_wear() {
+    let mut g = game();
+    // a 20 cm concrete slab standing in the open yard
+    for y in 4..40 {
+        for z in 30..70 {
+            for x in 300..304 {
+                g.world.set(x, y, z, CONCRETE);
+            }
+        }
+    }
+    g.select(smokesteel_core::tools::RIFLE);
+    stand_and_aim(&mut g, 13.5, 2.5, v3(15.0, 1.0, 2.5));
+    let before = count_box(&g, CONCRETE, 300, 304, 4, 40, 30, 70);
+    for _ in 0..60 {
+        aim_at(&mut g, v3(15.0, 1.0, 2.5), 0.0);
+        g.mouse_down(0);
+        run(&mut g, 0.17);
+        g.mouse_up(0);
+        run(&mut g, 0.05);
+    }
+    let after = count_box(&g, CONCRETE, 300, 304, 4, 40, 30, 70);
+    // a clear line of sight through the slab where the bullets went
+    let (cp, d) = (g.cam_pos, (v3(15.0, 1.0, 2.5) - g.cam_pos).norm());
+    let through = g.raycast(cp, d, 4.0, None).map_or(true, |h| h.x >= 304);
+    assert!(after < before && through, "holed: {before} -> {after}, see-through {through}");
+}
+
+/// The torch scorches and burns a person like any other burnable thing; their clothes catch fire.
+#[test]
+fn torch_burns_people() {
+    let mut g = game();
+    let gi = 0;
+    g.chars[gi].frozen = true;
+    run(&mut g, 0.2);
+    let c = g.chars[gi].center();
+    let cells0: usize = g.chars[gi].parts.iter().map(|p| p.tis.iter().filter(|&&t| t != 0).count()).sum();
+    g.select(smokesteel_core::tools::TORCH);
+    stand_and_aim(&mut g, c.x, c.z - 1.0, c + v3(0.0, 0.15, 0.0));
+    g.mouse_down(0);
+    for _ in 0..60 {
+        let c = g.chars[gi].center();
+        aim_at(&mut g, c + v3(0.0, 0.15, 0.0), 0.05);
+    }
+    g.mouse_up(0);
+    let cells1: usize = g.chars[gi].parts.iter().map(|p| p.tis.iter().filter(|&&t| t != 0).count()).sum();
+    let c = &g.chars[gi];
+    assert!(cells1 < cells0, "tissue burned away: {cells0} -> {cells1}");
+    assert!(c.threat > 0.0 || !c.conscious, "they felt it");
+}
+
+/// Metal the torch melts runs off as molten metal, which cools and sets into mixed metal that E collects.
+#[test]
+fn molten_metal_sets_into_mixed_metal() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::interact::item;
+    let mut g = game();
+    // a steel plate standing on the yard floor, cut with the torch
+    for y in 4..30 {
+        for z in 40..60 {
+            g.world.set(300, y, z, THIN_SHEET);
+        }
+    }
+    g.select(smokesteel_core::tools::TORCH);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    g.mouse_down(0);
+    for k in 0..40 {
+        aim_at(&mut g, v3(15.0, 0.6 + k as f32 * 0.01, 2.3 + k as f32 * 0.01), 0.1);
+    }
+    g.mouse_up(0);
+    let molten = g.water.count(fluid::MOLTEN);
+    assert!(molten > 0, "melt became molten metal");
+    run(&mut g, 25.0);
+    let mixed = count_all(&g, MIXED_METAL);
+    assert!(mixed > 0, "set into mixed metal: {mixed}");
+    // the pool melts some of the plate it lies against (by the same heat rule), but it cools as it does, so the
+    // pour runs down and sets
+    let m25 = g.water.count(fluid::MOLTEN);
+    run(&mut g, 40.0);
+    assert!(g.water.count(fluid::MOLTEN) < m25.max(1), "it keeps setting: {} -> {}", m25, g.water.count(fluid::MOLTEN));
+    // the cured casting is a loose lump: collect it
+    let b = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).max_by_key(|b| b.gm.iter().filter(|&&m| m == MIXED_METAL).count()).expect("a mixed-metal lump");
+    let p = b.pos;
+    let side = if p.x < 15.0 { -1.0 } else { 1.0 };
+    stand_and_aim(&mut g, p.x + side, p.z, p);
+    g.key_down(Key::E);
+    run(&mut g, 0.1);
+    assert!(g.inv.count(item::MIXED_METAL) > 0, "collected");
+}
+
+/// Whatever a process forms leaves the world as a loose piece once it has cured: a puddle of molten metal is a
+/// lump to lift, not part of the floor.
+#[test]
+fn cast_solids_come_loose() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    for z in 48..53 {
+        for x in 300..305 {
+            g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.25, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::MOLTEN, V3::ZERO);
+        }
+    }
+    run(&mut g, 60.0);
+    assert_eq!(g.water.count(fluid::MOLTEN), 0, "all set");
+    assert_eq!(count(&g, MIXED_METAL), 0, "none fused to the floor");
+    let lumps = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).count();
+    assert!(lumps >= 1, "a loose lump formed");
+    assert!(count_all(&g, MIXED_METAL) >= 20, "it kept its mass: {}", count_all(&g, MIXED_METAL));
+}
+
+/// Fire leaves its mark: what it burnt against keeps a char layer, and a fire put out early leaves char behind.
+#[test]
+fn fire_leaves_char_on_what_it_touched() {
+    let mut g = game();
+    for y in 4..20 {
+        for z in 40..50 {
+            g.world.set(300, y, z, WOOD);
+            g.world.set(301, y, z, BRICK);
+        }
+    }
+    g.heat_world(idx(300, 5, 45), 2.0, 2.0);
+    run(&mut g, 40.0);
+    let charred = (4..20).flat_map(|y| (40..50).map(move |z| (y, z))).filter(|&(y, z)| g.world.burn[idx(301, y, z)] >= 6).count();
+    assert!(charred > 20, "the brick behind the burnt wood is charred: {charred}");
+    let clean_far = g.world.burn[idx(301, 30, 45)];
+    assert_eq!(clean_far, 0);
+}
+
+/// A limb shot away at the joint drops off even if the limb itself is intact.
+#[test]
+fn a_limb_shot_loose_at_the_joint_drops() {
+    let mut g = game();
+    let ci = person(&g, role::CIVILIAN);
+    // destroy most of the thigh around the knee, as a burst of shots would
+    {
+        let c = &mut g.chars[ci];
+        let si = c.parts.iter().position(|p| p.bone == bone::SHIN_L).unwrap();
+        let a = c.parts[si].anchor;
+        let ti = c.parts[si].parent.unwrap();
+        let t = &mut c.parts[ti];
+        for n in 0..t.tis.len() {
+            let (i, j, k) = t.cell_of(n);
+            if t.local(i, j, k).dist(a) < 0.09 {
+                t.tis[n] = 0;
+            }
+        }
+    }
+    shoot_part(&mut g, ci, bone::THIGH_L, 3.0);
+    let c = &g.chars[ci];
+    let shin = c.parts.iter().find(|p| p.bone == bone::SHIN_L).unwrap();
+    assert!(shin.free && shin.parent.is_none(), "the shin came off");
+}
+
+/// Sand under nothing falls and heaps; the player never trips on small loose objects.
+#[test]
+fn sand_falls_and_objects_spawn() {
+    let mut g = game();
+    // a floating slab of sand drops and spreads
+    for y in 30..34 {
+        for z in 40..46 {
+            for x in 300..306 {
+                g.place_voxel(x, y, z, SAND);
+            }
+        }
+    }
+    run(&mut g, 3.0);
+    assert_eq!(count_box(&g, SAND, 290, 316, 20, 40, 30, 56), 0, "nothing left in the air");
+    assert!(count_box(&g, SAND, 290, 316, 4, 10, 30, 56) >= 140, "it landed");
+    // the object gun makes loose bodies of the table's rows
+    let n0 = g.bodies.len();
+    g.select(smokesteel_core::tools::OBJGUN);
+    g.opt[smokesteel_core::tools::OBJGUN] = 5;
+    stand_and_aim(&mut g, 13.0, 2.5, v3(15.0, 0.3, 2.5));
+    g.mouse_down(0);
+    run(&mut g, 0.1);
+    g.mouse_up(0);
+    run(&mut g, 2.0);
+    assert!(g.bodies.len() > n0, "tomato spawned");
+}
+
+/// Fire is one rule for every flammable voxel: a wall lit at one spot spreads (fastest upward), chars and burns
+/// away; water puts it out.
+#[test]
+fn fire_spreads_burns_out_and_water_douses_it() {
+    let mut g = game();
+    for y in 4..30 {
+        for z in 40..60 {
+            g.world.set(300, y, z, WOOD);
+        }
+    }
+    let w0 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
+    g.heat_world(idx(300, 5, 50), 2.0, 2.0);
+    assert!(g.fires.contains_key(&idx(300, 5, 50)), "it caught");
+    run(&mut g, 8.0);
+    let spread = g.fires.len();
+    assert!(spread > 12, "fire spread: {spread} burning");
+    let above = g.fires.keys().filter(|&&k| k / (NX as usize * NZ as usize) > 8).count();
+    assert!(above > 0, "it climbed");
+    run(&mut g, 20.0);
+    let w1 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
+    assert!(w1 + 20 < w0, "wood burned away: {w0} -> {w1}");
+    // douse what is still burning
+    let burning: Vec<usize> = g.fires.keys().copied().collect();
+    let n0 = burning.len();
+    if n0 > 0 {
+        for &k in &burning {
+            let (x, y, z) = ((k % NX as usize) as f32, (k / (NX as usize * NZ as usize)) as f32, ((k / NX as usize) % NZ as usize) as f32);
+            for dx in [-1.0, 1.0] {
+                g.water.add(v3((x + 0.5 + dx) * 0.05, (y + 0.5) * 0.05, (z + 0.5) * 0.05), V3::ZERO);
+            }
+        }
+        run(&mut g, 1.5);
+        assert!(g.fires.len() * 3 < n0.max(3), "water put it out: {} -> {}", n0, g.fires.len());
+    }
+}
+
+/// Loose objects burn by the same rule: a crate set alight loses cells to the fire.
+#[test]
+fn objects_catch_fire() {
+    let mut g = game();
+    let o = &smokesteel_core::sandbox::OBJECTS[3];
+    let id = g.spawn_object(o, v3(15.0, 0.4, 2.5), 0.0, None).expect("crate");
+    run(&mut g, 2.0);
+    let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
+    let cells0 = g.bodies[bi].gm.iter().filter(|&&m| m != 0).count();
+    let k = g.bodies[bi].gm.iter().position(|&m| m == WOOD).unwrap();
+    g.heat_body(bi, k, 2.0, 2.0);
+    assert!(!g.bodies[bi].fire.is_empty(), "it caught");
+    run(&mut g, 25.0);
+    let cells1: usize = g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum();
+    assert!(cells1 + 10 < cells0, "the crate burned: {cells0} -> {cells1}");
+}
+
+/// Hot fluid is a heat source like any other: lava melts thin metal and sets wood alight.
+#[test]
+fn lava_melts_metal_and_ignites_wood() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    for y in 4..12 {
+        for z in 44..56 {
+            g.world.set(300, y, z, THIN_SHEET);
+            g.world.set(306, y, z, WOOD);
+        }
+    }
+    let s0 = count_box(&g, THIN_SHEET, 299, 302, 4, 12, 44, 56);
+    for y in 5..12 {
+        for z in 45..55 {
+            for x in 301..306 {
+                g.water.add_kind(v3((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::LAVA, V3::ZERO);
+            }
+        }
+    }
+    let mut lit = false;
+    for _ in 0..12 {
+        run(&mut g, 0.5);
+        lit |= g.fires.keys().any(|&k| g.world.mat[k] == WOOD);
+    }
+    let s1 = count_box(&g, THIN_SHEET, 299, 302, 4, 12, 44, 56);
+    assert!(s1 < s0, "lava melted the sheet: {s0} -> {s1}");
+    assert!(lit || count_box(&g, WOOD, 305, 308, 4, 12, 44, 56) < 96, "lava set the wood alight");
+}
+
+/// Heat changes what things are: sand under the torch fuses into glass.
+#[test]
+fn torch_fuses_sand_into_glass() {
+    let mut g = game();
+    for y in 4..8 {
+        for z in 46..56 {
+            for x in 296..306 {
+                g.world.set(x, y, z, SAND);
+            }
+        }
+    }
+    g.select(TORCH);
+    stand_and_aim(&mut g, 15.0, 1.6, v3(15.05, 0.38, 2.55));
+    g.mouse_down(0);
+    aim_at(&mut g, v3(15.05, 0.38, 2.55), 2.5);
+    g.mouse_up(0);
+    let glass = count_box(&g, GLASS, 294, 308, 3, 10, 44, 58) + count_all(&g, GLASS) - count(&g, GLASS);
+    assert!(glass > 0, "sand fused into glass");
+    // once cured the glass is a loose nugget
+    run(&mut g, 4.0);
+    assert!(g.bodies.iter().any(|b| b.gm.iter().any(|&m| m == GLASS) && b.pos.dist(v3(15.05, 0.38, 2.55)) < 0.6), "a glass nugget came loose");
+}
+
+/// Grains keep their mass: a blast in a sand pile throws sand around but none of it vanishes.
+#[test]
+fn blasted_sand_keeps_its_mass() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    let total = |g: &Game| count(g, SAND) + g.water.count(fluid::SAND);
+    let s0 = total(&g);
+    assert!(s0 > 1000, "the yard has a sand pile: {s0}");
+    g.explode(v3(12.5, 0.6, 2.5), BOMB, None);
+    let flying = g.water.count(fluid::SAND);
+    assert!(flying > 50, "sand thrown as grains: {flying}");
+    run(&mut g, 1.0);
+    let s1 = total(&g);
+    assert!(s1 * 100 >= s0 * 98, "mass kept: {s0} -> {s1}");
+    run(&mut g, 15.0);
+    assert!(g.water.count(fluid::SAND) * 4 < flying, "most grains settled back into sand");
+}
+
+/// Blood loss works in stages: limping, then on the knees but awake (still facing threats), then out, then dead.
+#[test]
+fn wounded_people_limp_kneel_then_pass_out() {
+    let mut g = game();
+    let ci = 0;
+    let b0 = g.chars[ci].blood0;
+    let vit = g.chars[ci].def().vitals;
+    g.chars[ci].blood = b0 * (vit.limp - 0.05);
+    run(&mut g, 1.0);
+    assert!(g.chars[ci].conscious && !g.chars[ci].downed, "still on their feet");
+    g.chars[ci].blood = b0 * (vit.down - 0.05);
+    run(&mut g, 1.0);
+    let c = &g.chars[ci];
+    assert!(c.conscious && c.downed && !c.ragdoll, "on the knees but awake");
+    // a threat still gets a reaction from the knees
+    g.chars[ci].threat = 3.0;
+    g.chars[ci].threat_at = g.pl.p;
+    run(&mut g, 0.5);
+    assert_eq!(g.chars[ci].clip, g.chars[ci].def().down_threat_clip, "fights back or pleads");
+    g.chars[ci].blood = b0 * (vit.out - 0.03);
+    run(&mut g, 0.5);
+    assert!(!g.chars[ci].conscious && g.chars[ci].beating, "out cold, heart still going");
+    g.chars[ci].blood = b0 * (vit.dead - 0.02);
+    run(&mut g, 0.5);
+    assert!(!g.chars[ci].beating, "dead");
 }

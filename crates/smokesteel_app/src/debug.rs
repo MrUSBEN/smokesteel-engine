@@ -25,6 +25,10 @@ pub struct FrameStat {
 #[derive(Clone, Default)]
 pub struct Counts {
     pub water: usize,
+    /// People (standing / down), blood drops in flight, blood decals.
+    pub people: (usize, usize),
+    pub drops: usize,
+    pub decals: usize,
     pub smoke: usize,
     pub plumes: usize,
     pub bodies: usize,
@@ -147,11 +151,15 @@ impl Debug {
             out.push(format!("now: {}", breakdown(f)));
         }
         out.push(format!(
-            "water {} · smoke {} puffs/{} plumes · bodies {} · {} k tris · {}x{} · vsync {}",
+            "water {} · smoke {} puffs/{} plumes · bodies {} · people {}/{} down · blood {} drops/{} decals · {} k tris · {}x{} · vsync {}",
             c.water,
             c.smoke,
             c.plumes,
             c.bodies,
+            c.people.0 + c.people.1,
+            c.people.1,
+            c.drops,
+            c.decals,
             c.tris / 1000,
             c.size.0,
             c.size.1,
@@ -233,6 +241,7 @@ impl Debug {
                     row(ui, "  water", format!("{:.2}", s.water), DIM);
                     row(ui, "  smoke", format!("{:.2}", s.smoke), DIM);
                     row(ui, "  bodies", format!("{:.2}", s.bodies), DIM);
+                    row(ui, "  people · blood", format!("{:.2} · {:.2}", s.chars, s.blood), DIM);
                     row(ui, "  stability", format!("{:.2}", s.stability), DIM);
                     row(ui, "  tools/player", format!("{:.2}", s.tools), DIM);
                     row(ui, "  explosives", format!("{:.2}", s.explosives), DIM);
@@ -240,13 +249,15 @@ impl Debug {
                     let r = last.r;
                     row(ui, "re-mesh", format!("{:.2}  ({} chunks, {} bodies)", r.sync_ms, r.chunks_remeshed, r.bodies_remeshed), INK);
                     row(ui, "smoke volume", format!("{:.2}", r.smoke_vol_ms), INK);
+                    row(ui, "lights · GI probes · exposure", format!("{} · {} · {:.2}", r.lights, r.gi_probes, r.exposure), DIM);
+                    row(ui, "people/blood inst", format!("{:.2}", r.chars_ms), INK);
                     row(ui, "render record", format!("{:.2}  ({} draws, {} inst, {} chunks culled)", r.record_ms, r.draws, r.instances, r.chunks_culled), INK);
                     row(ui, "hud", format!("{:.2}", r.hud_ms), INK);
                     row(ui, "swapchain wait", format!("{:.2}", r.acquire_ms), if r.acquire_ms > 4.0 { WARN } else { INK });
                     row(ui, "submit+present", format!("{:.2}", r.present_ms), INK);
                     if let Some(g) = r.gpu {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(format!("GPU {:.2} ms", g[5])).font(mono(12.0)).color(ms_col(g[5])));
+                        ui.label(RichText::new(format!("GPU {:.2} ms", g[6])).font(mono(12.0)).color(ms_col(g[6])));
                         for (k, name) in GPU_SEGMENTS.iter().enumerate() {
                             row(ui, &format!("  {name}"), format!("{:.2}", g[k]), DIM);
                         }
@@ -261,6 +272,7 @@ impl Debug {
                     ui.add_space(4.0);
                     row(ui, "water / smoke", format!("{} / {} puffs, {} plumes", c.water, c.smoke, c.plumes), DIM);
                     row(ui, "bodies / tris", format!("{} / {} k", c.bodies, c.tris / 1000), DIM);
+                    row(ui, "people / blood", format!("{} up, {} down · {} drops, {} decals", c.people.0, c.people.1, c.drops, c.decals), DIM);
                     row(
                         ui,
                         "res / sync",
@@ -344,6 +356,8 @@ fn breakdown(f: &FrameStat) -> String {
         ("water", s.water),
         ("smoke", s.smoke),
         ("bodies", s.bodies),
+        ("people", s.chars),
+        ("blood", s.blood),
         ("stab", s.stability),
         ("tools", s.tools),
         ("expl", s.explosives),

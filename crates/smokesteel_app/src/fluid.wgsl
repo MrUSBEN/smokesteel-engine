@@ -1,16 +1,38 @@
-// Screen-space fluid rendering for the water particles (appended to voxel.wgsl, shares its globals):
+// Screen-space fluid rendering for every fluid's particles (appended to voxel.wgsl, shares its globals). Nothing
+// here is per-fluid code: each pixel takes the look row (`looks[k]`, uploaded from FLUIDS[k].look) of the nearest
+// particle and is shaded by its numbers.
 //   zres:    MSAA scene depth (sample 0) -> linear eye depth (R32F)
-//   wdepth:  particles as sphere impostors -> nearest water surface depth (R32F, own depth test)
+//   wdepth:  particles as sphere impostors -> nearest surface depth + look code (RG32F, own depth test)
 //   wthick:  particles additively -> water thickness along the view ray (r) and foam (g)
-//   blur:    separable bilateral blur of the surface depth (keeps edges) and plain blur of thickness/foam
-//   wcomp:   normals from the smoothed depth; refraction of the opaque scene, Beer-Lambert absorption, Fresnel
-//            reflection of the room/sky, sun specular with shadow, foam on fast water; writes the water's depth.
+//   blur:    separable bilateral blur of the surface depth (keeps edges; radius from the look), the texture mix
+//            (only among pixels of the same fluid) and plain blur of thickness/foam
+//   wcomp:   normals from the smoothed depth; refraction of the opaque scene, Beer-Lambert absorption, body colour
+//            lit with wrapped diffuse, Fresnel reflection of the room/sky, sun specular with shadow, foam; writes depth.
 
 @group(1) @binding(0) var t_a: texture_2d<f32>;
 @group(1) @binding(1) var t_b: texture_2d<f32>;
 @group(1) @binding(2) var t_c: texture_2d<f32>;
 @group(1) @binding(3) var t_msd: texture_depth_multisampled_2d;
 @group(1) @binding(4) var s_lin: sampler;
+
+// One row per fluid kind (see FluidLook): a = colour A + refraction, b = colour B + smoothing radius (m),
+// k = absorption per metre + f0, p = highlight sharpness, highlight strength, wrap, mirror,
+// e = glow colour x strength (w = 1: the look code's mix carries the glow instead of a texture mix).
+struct Look {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    k: vec4<f32>,
+    p: vec4<f32>,
+    e: vec4<f32>,
+};
+@group(1) @binding(5) var<uniform> looks: array<Look, 12>;
+// Look code = kind + 0.99 * texture mix.
+fn code_kind(c: f32) -> u32 {
+    return min(u32(max(c, 0.0) + 0.001), 11u);
+}
+fn code_mix(c: f32) -> f32 {
+    return clamp(fract(c + 0.0005) / 0.99, 0.0, 1.0);
+}
 
 const NEAR: f32 = 0.02;
 const FAR: f32 = 60.0;
@@ -49,6 +71,7 @@ struct WOut {
     @location(1) lin: f32,
     @location(2) r: f32,
     @location(3) foam: f32,
+    @location(4) code: f32,
 };
 
 @vertex
@@ -64,6 +87,7 @@ fn vs_wsphere(v: SIn) -> WOut {
     o.r = r;
     // speed (m/s) -> foam: only really fast or splashing water whitens
     o.foam = clamp((v.col.r * 16.0 - 4.5) / 8.0, 0.0, 1.0) * 0.7 + v.col.g * 0.15;
+    o.code = v.col.a;
     return o;
 }
 
@@ -84,7 +108,7 @@ fn fs_wdepth(i: WOut) -> DOut {
         discard;
     }
     var o: DOut;
-    o.c = vec4<f32>(lin, 0.0, 0.0, 0.0);
+    o.c = vec4<f32>(lin, i.code, 0.0, 0.0);
     o.depth = ndc_depth(lin);
     return o;
 }
@@ -108,71 +132,83 @@ fn fs_wthick(i: WOut) -> @location(0) vec4<f32> {
 }
 
 // ---------------- blur ----------------
-fn blur_px(d0: f32) -> f32 {
-    // pixels covering ~4 cm of water surface at this depth
+fn blur_px(d0: f32, smooth_m: f32) -> f32 {
+    // pixels covering `smooth_m` metres of surface at this depth
     let h = f32(textureDimensions(t_b).y);
-    return clamp(0.04 * g.proj.y * h * 0.5 / d0, 1.0, 16.0);
+    return clamp(smooth_m * g.proj.y * h * 0.5 / d0, 1.0, 32.0);
 }
 
-@fragment
-fn fs_blur_h(i: FOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(i.clip.xy);
-    let d0 = textureLoad(t_b, p, 0).r;
-    let dim = vec2<i32>(textureDimensions(t_b));
-    let rad = blur_px(max(d0, 0.05));
+// One bilateral blur step along `dir`: depth (edge-preserving), texture mix (same fluid only), thickness/foam.
+// `src` channels: r = depth, a = look code, gb = thickness/foam (the first pass reads them from two textures).
+fn blur_dir(p: vec2<i32>, dir: vec2<i32>, first: bool) -> vec4<f32> {
+    var d0: f32;
+    var c0: f32;
+    var dim: vec2<i32>;
+    if (first) {
+        let w = textureLoad(t_b, p, 0);
+        d0 = w.r;
+        c0 = w.g;
+        dim = vec2<i32>(textureDimensions(t_b));
+    } else {
+        let w = textureLoad(t_c, p, 0);
+        d0 = w.r;
+        c0 = w.a;
+        dim = vec2<i32>(textureDimensions(t_c));
+    }
+    let kind = code_kind(c0);
+    let smooth_m = select(0.04, looks[kind].b.w, d0 > 0.0);
+    let rad = blur_px(max(d0, 0.05), smooth_m);
     let n = i32(ceil(rad));
     let s2 = 2.0 * (rad * 0.5) * (rad * 0.5);
     var dz = 0.0;
     var wz = 0.0;
+    var mz = 0.0;
+    var wm = 0.0;
     var th = vec2<f32>(0.0);
     var wt = 0.0;
     for (var k = -n; k <= n; k++) {
-        let q = clamp(p + vec2<i32>(k, 0), vec2<i32>(0), dim - 1);
+        let q = clamp(p + dir * k, vec2<i32>(0), dim - 1);
+        var dq: f32;
+        var cq: f32;
+        var tq: vec2<f32>;
+        if (first) {
+            let w = textureLoad(t_b, q, 0);
+            dq = w.r;
+            cq = w.g;
+            tq = textureLoad(t_a, q, 0).rg;
+        } else {
+            let w = textureLoad(t_c, q, 0);
+            dq = w.r;
+            cq = w.a;
+            tq = w.gb;
+        }
         let ws = exp(-f32(k * k) / s2);
-        th += textureLoad(t_a, q, 0).rg * ws;
+        th += tq * ws;
         wt += ws;
-        if (d0 > 0.0) {
-            let dq = textureLoad(t_b, q, 0).r;
-            if (dq > 0.0) {
-                let e = (dq - d0) / 0.05;
-                let w = ws * exp(-e * e);
-                dz += dq * w;
-                wz += w;
+        if (d0 > 0.0 && dq > 0.0) {
+            let e = (dq - d0) / 0.05;
+            let w = ws * exp(-e * e);
+            dz += dq * w;
+            wz += w;
+            if (code_kind(cq) == kind) {
+                mz += code_mix(cq) * w;
+                wm += w;
             }
         }
     }
     let z = select(0.0, dz / max(wz, 1e-6), d0 > 0.0);
-    return vec4<f32>(z, th / wt, 1.0);
+    let m = select(code_mix(c0), mz / max(wm, 1e-6), wm > 0.0);
+    return vec4<f32>(z, th / wt, f32(kind) + 0.99 * m);
+}
+
+@fragment
+fn fs_blur_h(i: FOut) -> @location(0) vec4<f32> {
+    return blur_dir(vec2<i32>(i.clip.xy), vec2<i32>(1, 0), true);
 }
 
 @fragment
 fn fs_blur_v(i: FOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(i.clip.xy);
-    let c0 = textureLoad(t_c, p, 0);
-    let d0 = c0.r;
-    let dim = vec2<i32>(textureDimensions(t_c));
-    let rad = blur_px(max(d0, 0.05));
-    let n = i32(ceil(rad));
-    let s2 = 2.0 * (rad * 0.5) * (rad * 0.5);
-    var dz = 0.0;
-    var wz = 0.0;
-    var th = vec2<f32>(0.0);
-    var wt = 0.0;
-    for (var k = -n; k <= n; k++) {
-        let q = clamp(p + vec2<i32>(0, k), vec2<i32>(0), dim - 1);
-        let cq = textureLoad(t_c, q, 0);
-        let ws = exp(-f32(k * k) / s2);
-        th += cq.gb * ws;
-        wt += ws;
-        if (d0 > 0.0 && cq.r > 0.0) {
-            let e = (cq.r - d0) / 0.05;
-            let w = ws * exp(-e * e);
-            dz += cq.r * w;
-            wz += w;
-        }
-    }
-    let z = select(0.0, dz / max(wz, 1e-6), d0 > 0.0);
-    return vec4<f32>(z, th / wt, 1.0);
+    return blur_dir(vec2<i32>(i.clip.xy), vec2<i32>(0, 1), false);
 }
 
 // ---------------- composite ----------------
@@ -198,6 +234,10 @@ fn fs_wcomp(i: FOut) -> COut {
     }
     let thick = f.g;
     let foam = clamp(f.b, 0.0, 1.0);
+    let lk = looks[code_kind(f.a)];
+    let alb = mix(lk.a.rgb, lk.b.rgb, code_mix(f.a));
+    // glowing fluids: hot lava and metal by temperature, radioactive goo always
+    let glow = select(0.0, code_mix(f.a), lk.e.w > 0.5);
     let pf = vec2<f32>(p);
     let vp = view_pos(pf, d, dim);
     // normal from the smoothed depth, using the side with the smaller step (keeps silhouettes clean)
@@ -224,11 +264,11 @@ fn fs_wcomp(i: FOut) -> COut {
     let wpos = g.cam_pos.xyz + g.cam_fwd.xyz * d + g.cam_right.xyz * vp.x + g.cam_up.xyz * vp.y;
     let v = normalize(g.cam_pos.xyz - wpos);
     let ndv = max(dot(n, v), 0.0);
-    let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+    let fres = lk.k.w + (1.0 - lk.k.w) * pow(1.0 - ndv, 5.0);
 
     // refraction: bend the background by the surface normal, more for thicker water; never pull in things in front
     let uv0 = (pf + 0.5) / dim;
-    var ruv = uv0 + vec2<f32>(nv.x, -nv.y) * (0.035 * clamp(thick * 4.0, 0.15, 1.0)) * g.proj.y / max(d, 0.3);
+    var ruv = uv0 + vec2<f32>(nv.x, -nv.y) * (lk.a.w * clamp(thick * 4.0, 0.15, 1.0)) * g.proj.y / max(d, 0.3);
     ruv = clamp(ruv, vec2<f32>(0.0), vec2<f32>(1.0));
     let rz = textureLoad(t_b, vec2<i32>(ruv * dim), 0).r;
     if (rz < d) {
@@ -237,38 +277,32 @@ fn fs_wcomp(i: FOut) -> COut {
     let bg = textureSampleLevel(t_a, s_lin, ruv, 0.0).rgb;
 
     // light at the surface
-    let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
+    let wrap = lk.p.z;
+    let ndl = max((dot(n, g.sun_dir.xyz) + wrap) / (1.0 + wrap), 0.0);
     var sh = 1.0;
     if (g.sun_dir.w > 0.5) {
         sh = shadow(wpos, n);
     }
-    let amb = mix(vec3<f32>(0.353, 0.298, 0.243), vec3<f32>(0.910, 0.941, 1.0), n.y * 0.5 + 0.5) * 0.62;
-    var light = amb + ndl * sh * vec3<f32>(1.0, 0.941, 0.847) * 0.85;
-    for (var k = 0; k < 3; k++) {
-        let lc = g.light_col[k].rgb;
-        if (dot(lc, lc) > 0.0) {
-            let lv = g.light_pos[k].xyz - wpos;
-            let ld = length(lv);
-            let a = clamp(1.0 - ld / g.light_pos[k].w, 0.0, 1.0);
-            light += lc * (a * a);
-        }
-    }
+    var light = gi_irr(wpos, n) + ndl * sh * SUN_COL * g.misc.w;
+    light += dyn_lights(n, v, wpos, 8.0)[0];
 
-    // Beer-Lambert absorption (red goes first) plus in-scattered blue-green
-    let absorb = exp(-thick * vec3<f32>(3.2, 1.25, 0.75));
-    let scatter = vec3<f32>(0.06, 0.22, 0.30) * light * (1.0 - absorb.g);
+    // Beer-Lambert: the background seen through the fluid, plus light scattered back out by its body
+    let absorb = exp(-thick * lk.k.rgb);
+    let scatter = alb * light * (1.0 - absorb.g);
     var col = bg * absorb + scatter;
     // reflection of the room: dark walls low, sky above (open ceiling)
     let r = reflect(-v, n);
     let env = mix(vec3<f32>(0.3, 0.31, 0.33), g.fog.rgb * 1.05, smoothstep(-0.05, 0.6, r.y));
-    col = mix(col, env, fres);
+    col = mix(col, env, fres * lk.p.w);
     let hv = normalize(g.sun_dir.xyz + v);
-    col += vec3<f32>(1.0, 0.97, 0.9) * pow(max(dot(n, hv), 0.0), 220.0) * sh * 1.6 * smoothstep(0.0, 0.03, thick);
+    col += vec3<f32>(1.0, 0.97, 0.9) * pow(max(dot(n, hv), 0.0), lk.p.x) * sh * lk.p.y * smoothstep(0.0, 0.03, thick);
     col = mix(col, vec3<f32>(0.9, 0.94, 0.97) * min(light, vec3<f32>(1.1)), foam * 0.85);
+    // incandescence: a hot crust cracks open to a bright core (glow^2 keeps cooling fluid dark at the edges)
+    col = col * (1.0 - 0.6 * glow) + lk.e.rgb * (glow * (0.35 + 0.65 * glow));
 
     var o: COut;
     let edge = smoothstep(0.0, 0.012, thick);
-    o.c = vec4<f32>(fog_mix(min(col, vec3<f32>(1.0)), wpos), edge);
+    o.c = vec4<f32>(fog_mix(col, wpos), edge);
     o.depth = ndc_depth(d);
     return o;
 }

@@ -46,7 +46,20 @@ impl Game {
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         match sw.kind {
             Kind::Melee => {
-                let Some(h) = self.raycast(cp, cd, tl.range, None) else { return };
+                let wh = self.raycast(cp, cd, tl.range, None);
+                if let Some(ch) = self.raycast_chars(cp, cd, wh.map_or(tl.range, |h| h.t)) {
+                    let slash = self.cam_q.rot(v3(-0.45, -0.9, 0.0)).norm();
+                    let kind = if sw.tool == 1 { crate::gore::Blow::Crush } else { crate::gore::Blow::Slash };
+                    self.melee_char(ch, cd, slash, kind);
+                    self.set_swing_hit(true);
+                    self.stop_t = tim.stop * 1.3;
+                    self.kick_p += tim.kick * 0.6;
+                    self.kick_y += self.fx.rng.r(tim.kick);
+                    self.trauma = (self.trauma + if sw.tool == 1 { 0.3 } else { 0.15 }).min(1.0);
+                    self.hit_feedback(Cross::Hit);
+                    return;
+                }
+                let Some(h) = wh else { return };
                 let hp = cp + cd * h.t;
                 let m0 = self.cell_mat(&h);
                 let c = hp + cd * (tl.r * 0.55);
@@ -173,39 +186,6 @@ impl Game {
         (c.wp, c.wn)
     }
 
-    /// Water gun: a steady jet from the nozzle (inherits the player's motion) that shoves light loose pieces.
-    pub(crate) fn spray_tick(&mut self, dt: f32) {
-        if self.water.full() {
-            if self.now - self.beam_hint_t > 2.0 {
-                self.beam_hint_t = self.now;
-                self.set_hint("The room holds all the water it can — puddles evaporate slowly", HintKind::Plain);
-            }
-            return;
-        }
-        let d = self.cam_dir;
-        let nozzle = self.vm_to_world(v3(0.0, 0.02, -0.62));
-        let pv = self.pl.v;
-        self.spray_acc += dt * 450.0;
-        while self.spray_acc >= 1.0 {
-            self.spray_acc -= 1.0;
-            let r = &mut self.fx.rng;
-            let v = d * (10.0 + r.f() * 1.5) + v3(r.r(0.45), r.r(0.45), r.r(0.45)) + pv;
-            let lead = r.f() * dt;
-            self.water.add(nozzle + v * lead, v);
-        }
-        if let Some(h) = self.raycast(self.cam_pos, d, TOOLS[self.cur].range, None) {
-            if let Some(bid) = h.body {
-                let hp = self.cam_pos + d * h.t;
-                if let Some(b) = self.body_mut(bid) {
-                    b.wake();
-                    let r = hp - b.pos;
-                    let j = b.m.min(4.0) * 2.2 * dt;
-                    b.impulse(d, j, r);
-                }
-            }
-        }
-    }
-
     pub(crate) fn beam_tick(&mut self, el: f32) {
         let tl = TOOLS[self.cur];
         let lance = self.cur == LANCE;
@@ -216,6 +196,24 @@ impl Game {
         if lance && self.lance_spool < 0.35 {
             if self.fx.rng.f() < 0.5 {
                 self.fx.sparks(self.beam_end, 1, 0xffe0a0, 1.0, V3::ZERO);
+            }
+            return;
+        }
+        // a person in the way takes the flame first (same heat rule as the world, tissue numbers instead)
+        if let Some(ch) = self.raycast_chars(cp, cd, h.as_ref().map_or(tl.range, |h| h.t)) {
+            let hp = cp + cd * ch.t;
+            self.beam_end = hp;
+            let spool = if lance { self.lance_spool } else { 1.0 };
+            self.heat_char(ch.c, hp + cd * 0.02, tl.r, tl.rate * el * spool, tl.max_t);
+            self.torch.pos = hp + ch.n * 0.15;
+            self.torch.color = if lance { hex(0xffc070) } else { hex(0xff8a30) };
+            self.torch.intensity = (if lance { 4.5 * self.lance_spool } else { 2.0 }) * (0.7 + self.fx.rng.f() * 0.6);
+            self.fx.fire(hp + ch.n * 0.03, 3, 1.2, false);
+            if self.fx.rng.f() < 0.4 {
+                self.fx_smoke(hp + ch.n * 0.05, 1, 0.03, SmokeKind::Soot);
+            }
+            if lance {
+                self.fx.sparks(hp, 5, 0xfff3c0, 5.0, ch.n);
             }
             return;
         }
@@ -246,7 +244,7 @@ impl Game {
         } else {
             self.fx.fire(hp + n * 0.03, 3, 1.2, false);
             // burning wood pours out a steady soot column; hot metal only wisps
-            if self.cell_mat(&h) == id::WOOD {
+            if material(self.cell_mat(&h)).burns {
                 self.fx_smoke(hp + n * 0.06, 1, 0.03, SmokeKind::Soot);
             } else if self.fx.rng.f() < 0.15 {
                 self.fx_smoke(hp + n * 0.06, 1, 0.03, SmokeKind::Grey);
@@ -367,8 +365,26 @@ impl Game {
             self.fx.chunks.spawn(r, v3(mz.x - cd.x * 0.4, mz.y - 0.05, mz.z - cd.z * 0.4), v, hex(0xc9a24a), 0.018, 1.5, POpt { dr: 0.2, sr: Some(sr), ..Default::default() });
         }
         let ap = self.ammo_ap;
-        for seg in 0..6 {
-            let Some(h) = self.raycast(o, d, 60.0, None) else {
+        let pp = self.pl.p;
+        self.alert(pp, 18.0);
+        let ek = if ap { 1.6 } else { 1.0 };
+        for seg in 0..8 {
+            let wh = self.raycast(o, d, 60.0, None);
+            if let Some(ch) = self.raycast_chars(o, d, wh.map_or(60.0, |h| h.t)) {
+                let hp = o + d * ch.t;
+                self.tracers.push(Tracer { a: from, b: hp, t: 0.07, ap });
+                from = hp;
+                self.hit_feedback(Cross::Hit);
+                match self.bullet_char(ch, d, pc.max(0) as u8, e * ek) {
+                    Some((exit, e2)) => {
+                        e = e2 / ek;
+                        o = exit;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let Some(h) = wh else {
                 self.tracers.push(Tracer { a: from, b: o + d * 60.0, t: 0.07, ap });
                 break;
             };
@@ -413,7 +429,7 @@ impl Game {
                 }
                 break;
             }
-            if m == id::GLASS || mt.class & class::SOFT != 0 {
+            if mt.glass || mt.class & class::SOFT != 0 {
                 self.carve_at(&h, hp + d * 0.03, 0.04, 0, 1, &CarveOpts { shell: 0.03, chunks: 2.0, ..Default::default() });
                 self.fx.mat_sound(m, 0.5);
                 self.fx.dust(hp, mat_rgb(m), 3, 0.03, 0.4);
@@ -425,7 +441,7 @@ impl Game {
                 if mt.tier <= if ap { 3 } else { 2 } {
                     self.carve_at(&h, hp + d * 0.03, 0.035, if ap { 3 } else { 1 }, mt.tier, &CarveOpts { shell: 0.04, chunks: 3.0, ..Default::default() });
                 } else {
-                    self.surface_wear(&h, a.wear, 0.8);
+                    self.surface_wear(&h, a.spall, 1.2);
                 }
                 self.fx.mat_sound(m, 0.45);
                 self.fx.dust(hp, mat_rgb(m), 6, 0.04, 0.5);
@@ -646,12 +662,26 @@ impl Game {
             self.look_text = "Swing the mouse and let go to flick · left click to throw · wheel to adjust reach".into();
             return;
         }
+        if let Some(t) = self.interact_text() {
+            self.look_key_mut().clear();
+            self.look_text = t;
+            return;
+        }
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         let Some(h) = self.raycast(cp, cd, 4.0, None) else {
+            if let Some(ch) = self.raycast_chars(cp, cd, 4.0) {
+                self.look_text = self.person_text(&ch);
+                return;
+            }
             self.look_key_mut().clear();
             self.look_text.clear();
             return;
         };
+        if let Some(ch) = self.raycast_chars(cp, cd, h.t) {
+            self.look_key_mut().clear();
+            self.look_text = self.person_text(&ch);
+            return;
+        }
         let m = self.cell_mat(&h);
         let mt = material(m);
         let key = format!("{}:{},{},{}:{}", h.body.map_or("w".to_string(), |b| format!("b{b}:{}", self.body(b).map_or(0.0, |b| b.m))), h.x, h.y, h.z, m);

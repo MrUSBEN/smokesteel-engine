@@ -9,8 +9,14 @@ pub enum Kind {
     Throw,
     Place,
     Gun,
-    /// Hold to spray (water gun).
+    /// Hold to spray (particle gun: the emitter picked in its radial menu).
     Spray,
+    /// Click to spawn the object picked in its radial menu (object gun).
+    Spawn,
+    /// Click to delete what it points at (remover).
+    Remove,
+    /// Click to place the light or fog volume picked in its radial menu (light tool).
+    Build,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,10 +43,12 @@ pub struct Tool {
     /// Fuse (s) for explosives.
     pub fuse: f32,
     pub desc: &'static str,
+    /// Sold in the shop (sandbox tools are only handed out in sandbox mode).
+    pub shop: bool,
 }
 
 const fn t(name: &'static str, price: i64, kind: Kind) -> Tool {
-    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, rate: 0.0, max_t: 0.0, fuse: 0.0, desc: "" }
+    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, rate: 0.0, max_t: 0.0, fuse: 0.0, desc: "", shop: true }
 }
 
 pub const CROWBAR: usize = 0;
@@ -50,11 +58,17 @@ pub const BOMB: usize = 3;
 pub const CHARGE: usize = 4;
 pub const LANCE: usize = 5;
 pub const RIFLE: usize = 6;
+/// Particle gun (was the water gun).
 pub const HOSE: usize = 7;
+pub const PGUN: usize = 7;
+pub const OBJGUN: usize = 8;
+pub const REMOVER: usize = 9;
+pub const LIGHTER: usize = 10;
 /// Shop row index for AP rounds (after the tools).
-pub const AP_SHOP: usize = 8;
+pub const AP_SHOP: usize = 11;
+pub const NTOOLS: usize = 11;
 
-pub static TOOLS: [Tool; 8] = [
+pub static TOOLS: [Tool; NTOOLS] = [
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
     Tool { range: 1.7, cd: 0.05, r: 0.12, rate: 16.0, max_t: 12.0, desc: "Hold to heat metal until it melts: sheet, mesh, rebar, steel plate. Cannot get armor or vault steel hot enough. Burns wood.", ..t("Blowtorch", 400, Kind::Beam) },
@@ -62,7 +76,10 @@ pub static TOOLS: [Tool; 8] = [
     Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
     Tool { range: 1.8, cd: 0.05, r: 0.15, rate: 30.0, max_t: 40.0, desc: "Heavy and slow to spool up, but melts anything, including armor and vault steel. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
     Tool { range: 60.0, cd: 0.16, desc: "Hold to fire. FMJ holes glass, wood, mesh and thin sheet. AP rounds pierce steel plate and dent armor; a burst on one spot breaks through armor. R switches ammo.", ..t("Rifle", 300, Kind::Gun) },
-    Tool { range: 6.0, desc: "Hold to spray water. Fill the tanks, flood the floor, knock light debris around, cool hot metal into steam.", ..t("Water gun", 250, Kind::Spray) },
+    Tool { range: 6.0, desc: "Hold to spray. Hold Q for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
+    Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold Q to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
+    Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold Q for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
+    Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold Q to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
 ];
 
 pub const AP_PRICE: i64 = 1500;
@@ -74,9 +91,11 @@ pub struct Ammo {
     pub cap: f32,
     pub fat: f32,
     pub wear: f32,
+    /// Wear a hit spalls off masonry too hard to punch through (a crater a few cm deep and wide per round).
+    pub spall: f32,
 }
-pub const FMJ: Ammo = Ammo { name: "FMJ", pc: 2, cap: 2.0, fat: 0.1, wear: 2.0 };
-pub const AP: Ammo = Ammo { name: "AP", pc: 4, cap: 4.0, fat: 0.5, wear: 3.0 };
+pub const FMJ: Ammo = Ammo { name: "FMJ", pc: 2, cap: 2.0, fat: 0.1, wear: 2.0, spall: 6.0 };
+pub const AP: Ammo = Ammo { name: "AP", pc: 4, cap: 4.0, fat: 0.5, wear: 3.0, spall: 8.0 };
 
 /// Swing timing per tool: wind-up, strike, recover (s), hit-stop and camera kick.
 #[derive(Clone, Copy, Debug)]
@@ -105,10 +124,10 @@ pub fn can_break(t: usize, m: u8, p: u8) -> bool {
     }
     match t {
         0 | 1 | 3 | 4 => mt.class & class::METAL == 0 && mt.tier <= p,
-        2 => (mt.class & class::METAL != 0 && mt.melt <= TOOLS[2].max_t) || m == 3,
+        2 => (mt.class & class::METAL != 0 && mt.melt <= TOOLS[2].max_t) || mt.burns,
         5 => true,
-        7 => false,
-        _ => m == 2,
+        7..=10 => false,
+        _ => mt.glass,
     }
 }
 

@@ -6,6 +6,12 @@ prototype's behaviour wins unless a section says **Locked** here. Grep a tag (`#
 
 Status words: Idea, Planned, Built, Tested, Dropped (features); Draft, Locked, Superseded (decisions).
 
+## [modular] Property tables, not scripts (Locked)
+Every simulation and material is one reusable system driven by a table of properties; a new behaviour is a new row of numbers,
+never a new code path. Tables so far: `MATERIALS` (material.rs), `FLUIDS` (fluids.rs), `TISSUES`, `BONES`, `CLIPS`, `ROLES`
+(character.rs), `STATIONS` (level.rs fluid lab), `TOOLS` (tools.rs). When adding a feature: define its table first, make the code read
+only those stats, document the table here.
+
 ## [overview] What Smokesteel is
 A custom Rust voxel engine and editor for small, fully destructible worlds, and the heist game built in it. Physics
 of materials is the point: masonry crumbles, wood splinters and burns, metal **dents, fatigues and tears** instead
@@ -29,20 +35,26 @@ Dependency-light by rule: the simulation core has **no** dependencies so it buil
 - `crates/smokesteel_core`: simulation only. No graphics, no deps, fully unit tested.
 - `crates/smokesteel_app`: binary `smokesteel`. `main.rs` window + input, `render.rs` wgpu renderer (+ `voxel.wgsl`, `fluid.wgsl` water, `smoke.wgsl` + `smoke_vol.rs` volumetric smoke), `mesh.rs` mesher + primitives,
   `hud.rs` egui HUD/menus, `debug.rs` F3 perf overlay + console, `audio.rs` cpal synth, `headless.rs` offscreen screenshots/scripts.
-- Core modules: `world`, `level`, `material`, `sheet`, `stability`, `raycast`, `tools`, `damage`, `heat`, `bodies`, `fx`, `fluids` (water PBF + smoke),
-  `player`, `actions`, `math`, `game` (`Game::step`, per-system `Prof` timers), `pool` (worker pool).
+- Core modules: `world`, `level`, `material`, `sheet`, `stability`, `raycast`, `tools`, `damage`, `heat`, `bodies`, `fx`, `fluids` (fluid PBF with
+  the `FLUIDS` table, taps, drains, blood drops and decals, smoke), `character` (tissues, bones, clips, roles, voxel parts, AI), `ragdoll`
+  (XPBD), `gore` (wounds, bleeding, tearing, weapon hits on people), `player`, `actions`, `math`, `game` (`Game::step`, per-system `Prof`
+  timers), `pool` (worker pool).
 - Planned splits once they grow: `smokesteel_render`, `smokesteel_game` (tools, economy, player), `levels/` data.
 
 ## [voxel] World grid (Built)
 - Voxel edge **VS = 0.05 m** (5 cm). Locked: 10 cm looked too blocky for dented metal.
-- Test room grid 320 × 80 × 320 = 16 m × 4 m × 16 m, index `x + NX*(z + NZ*y)`. Dense `Vec<u8>` per field.
+- Test room grid 480 × 80 × 320 = 24 m × 4 m × 16 m (x 16–24 m is the fluid lab, added 2026-12-03), index `x + NX*(z + NZ*y)`.
+  Dense `Vec<u8>` per field. `smoke.wgsl` `ROOM` must match the room size.
 - Per voxel: `mat` (material id), `shade` (colour variation 0-255), `crack` (0-3), `burn` (0-15), `owner` (sheet id, 0 = none).
 - Floor = bedrock y 0..4 (top at 0.2 m). Perimeter bedrock walls to y 60. `get(y<0)` returns bedrock.
 - `hash(x,y,z)` is bit-identical to the prototype so patterns match. `shade_for` gives brick courses + mortar (mortar shade < 40), wood planks, vault panel lines every 20 cells, mottled metal.
 - Larger levels (Planned, M5): sparse 32³ bricks with a palette, same API.
 
 ## [materials] Material table (Built)
-Ids 0-16, see `material.rs` (single source). Key columns: tier (tool power needed), class (SOFT/MASONRY/METAL/LOOT/FIXED),
+Ids 0-27, see `material.rs` (single source; behaviour comes only from these numbers: `burns`, `glass`, `sheet`, `melt`...).
+Each row also carries a `Pattern` (how `shade` varies over the block: Noise, Courses/mortar, Planks, Panels, Mottle, Blocks/grout)
+and a `Surface` (rough 0 mirror..1 chalk, metal 0..1, emit ×colour, grain strength + texels per voxel, vein colour/strength/frequency)
+that the shaders read from a storage buffer (`mats`, one row per id; mesh vertices carry the id, 0 = plain for tools/props/people). Key columns: tier (tool power needed), class (SOFT/MASONRY/METAL/LOOT/FIXED),
 span (support, cells), melt (heat to melt), sheet props (k stiffness, tear, pierce), tough (fatigue absorbed), value ($/voxel).
 
 | Material | Tier | Span | Melt | Sheet k / tear / pierce / tough |
@@ -59,7 +71,17 @@ span (support, cells), melt (heat to melt), sheet props (k stiffness, tear, pier
 | Wire mesh | 3 | 40 | 3 | 1.25 / 6 / 1 / 0.5 |
 | Steel plate | 4 | 48 | 9 | 0.45 / 4.2 / 3 / 3 |
 | Armor | 5 | 40 | 18 | 0.25 / 2.9 / 5 / 7 |
-Loot (cash $3/8, jewels $10/8, gold $25/8 per voxel) has tier 99: never broken, only grabbed.
+| Marble | 2 | 20 | 12 | — (blocks + grey veins, rough .12) |
+| Plaster | 1 | 8 | 2.5 | — |
+| Dark wood | 1 | 16 | 2.5 (burns) | — (planks, rough .4) |
+| Brass / Copper | 3 | 30 | 6 / 5 | — (metal 1) |
+| Lamp | 1 | 4 | 2 | — (emit 1.6: lights the room through GI) |
+| Stone | 3 | 24 | 14 | — (blocks + grout) |
+| Tile | 2 | 10 | 9 | — |
+| Steel bars | 4 | 40 | 4.5 | 0.12 / 3 / 4 / 20 (torch melts; cut low + high to free a panel) |
+| Velvet | 1 | 6 | 1.5 (burns) | — |
+| Wired glass | 2 | 48 | 6 | — (glass that spans a roof frame) |
+Loot (cash $3/8, jewels $10/8, gold $25/8 per voxel) has tier 99: never broken, only grabbed. Gold: rough .18, metal 1.
 
 ## [stability] Structural support (Built, Tested)
 - 0-1 BFS from bedrock. Moving **up costs 0** (load rests on what is below); sideways or down costs 1. A voxel holds while cost ≤ its material's span.
@@ -172,27 +194,234 @@ resolved opaque scene (glass included), Beer–Lambert absorption (red first), b
 shadowed sun specular, foam on fast water; writes its own depth. Lone droplets draw smaller.
 Water gun (tool 8, $250): ~450 particles/s at ~11 m/s from the nozzle plus the player's velocity, pushes light loose bodies, hiss sound.
 
+## [fluids] Fluid kinds (Built, Tested)
+All fluids are particles of the one PBF solver; each particle carries a `kind` (row of `FLUIDS`) and a material coordinate `tex`.
+| Stat | Meaning | Water | Honey | Tar | Ice cream |
+|---|---|---|---|---|---|
+| `visc` | XSPH: velocity shared with neighbours per substep | 0.04 | 0.6 | 0.3 | 0.75 |
+| `yield_v` | m/s; a *grounded* particle slower than this stops dead (Bingham) | 0 | 0.012 | 0 | 0.3 |
+| `drag` | sliding speed lost per substep on a surface | 0.005 | 0.2 | 0.03 | 0.7 |
+| `damp` | 1/s bulk damping while grounded | 0 | 80 | 2.5 | 6 |
+| `evap` / `lone_life` | film drying s / lone droplet life s (0 = never) | 8 / 3 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `boils` | steams off hot metal | yes | no | no | no |
+| look | `FluidLook` row (below) | clear blue | amber, translucent | black mirror | matte, `VolTex` pink/blue |
+**Grounded** = resting on a solid, or on fluid that was grounded last step, and not falling faster than 1 m/s (falling streams are never
+grounded, so they fall freely and only the pile is held). Measured by `fluids_differ_only_by_their_numbers` (240 particles poured from
+1.4 m): honey heaps 8.8 cm and sags to 8.0 cm while widening, tar lies one particle deep and spreads widest, ice cream stacks 26–29 cm
+and keeps its footprint.
+**Taps** (`Tap`): emit whole layers at rest spacing (0.95 × 5 cm), each a sunflower disc of `rate / (speed / spacing)` particles, so
+streams start at rest density (overlapping emission explodes); `radius` + `spin` move the nozzle (soft-serve), `ring` splits the mouth
+into sectors recorded in `tex`; run only within `range` of the player. **Drains** (`Drain`): a box; particles inside longer than
+`delay` s are removed (keeps a basin full and the count flat). **VolTex** (material.rs): two colours banded along `tex.x`, bent by 3D
+value noise (`math::noise3`); evaluated per particle (or voxel later), so the pattern moves with the material.
+Fluid lab (`level::STATIONS`): honey / tar / ice cream basins (1 m inside, 35 cm walls) at x 17.5 / 20 / 22.5 m, z 5 m; rates 100 /
+100 / 90 per s, delays 4 / 4 / 6 s → ~400 / 400 / 600 particles steady.
+Rendering: every kind goes through the one screen-space surface (`fluid.wgsl`); the renderer uploads one `FluidLook` row per kind
+(uniform `looks`, binding 5) and each pixel is shaded by the row of the nearest particle (look code = kind + 0.99 × texture mix, in the
+surface depth target's g channel). No per-fluid shader code.
+| Look | Meaning | Water | Honey | Tar | Ice cream |
+|---|---|---|---|---|---|
+| `col` / `tex` | body colour; `VolTex` gives two colours mixed per particle (mix blurred within the same fluid) | 0x0f384c | 0xd07a10 | 0x0c0a09 | pink/blue |
+| `size` | splat diameter m (× 0.55 lone, × film left) | 0.085 | 0.095 | 0.095 | 0.1 |
+| `smooth` | bilateral depth blur radius m (≤ 32 px) | 0.04 | 0.075 | 0.06 | 0.06 |
+| `absorb` | Beer-Lambert 1/m (r, g, b); ~400 = opaque | 3.2 1.25 0.75 | 3 14 60 | 400 | 400 |
+| `refract` | background bend | 0.035 | 0.025 | 0 | 0 |
+| `f0` / `mirror` | Fresnel at normal / room reflection share | 0.02 / 1 | 0.04 / 0.7 | 0.05 / 1 | 0.02 / 0.08 |
+| `spec_pow` / `spec` | sun highlight sharpness / strength | 220 / 1.6 | 160 / 1.4 | 260 / 2 | 14 / 0.2 |
+| `wrap` | wrapped diffuse | 0 | 0.35 | 0 | 0.6 |
+| `foam` | speed/spray → foam | 1 | 0 | 0 | 0 |
+| `trail` | s of motion smeared into extra splats (≤ 4) so a stretched stream stays one rope | 0 | 0.04 | 0.04 | 0.04 |
+
+
+## [people] Characters (Built, Tested)
+Voxel people at 5 cm, built from a recipe of boxes per bone (`build_parts`): solid boxes paint the surface, the interior becomes
+`FLESH` except armour (`KEVLAR`, `HARD`) which stays solid; paint boxes place organs by depth (`HEART` in the torso, `BRAIN` in the
+head); right side mirrored from the left. 11 bones (`BONES`): pelvis, torso, head, upper/fore arms, thighs, shins; each with anchor,
+joint (`Cone`, `Knee`, `Elbow`), bleed factor, blood cap and tear strength (head 70, upper arm 46, forearm 34, thigh 70, shin 46).
+`TISSUES`: armor, drag (bullet energy lost per voxel), cut, bleed, vital, colour. Body mass 75 kg spread over the voxels.
+Animation: `CLIPS` are channels of waves per bone (Time or Gait clock), crossfaded 0.35 s; WALK, STROLL, LOOK, RADIO, AIM, PHONE,
+COWER, IDLE. `ROLES`: **guard** (navy uniform, kevlar vest, cap, badge, radio, holstered pistol; patrols a rectangle, LOOK 6 s, RADIO
+5 s; on threat draws the pistol and AIMs, 5.2 L blood) and **civilian** (teal polo, jeans; PHONE 9 s, IDLE, strolls; on threat COWERs,
+4.8 L). Routes are data (`level::people`, plaza at 10.6–14.4 × 9.6–13.8 m). Threat: shots within 18 m, blasts within 25 m, hits.
+Ragdoll (`ragdoll.rs`): XPBD rigid bodies (Müller 2020), 10 substeps, position joints + swing limits (child axis clamped in the parent
+frame), contacts = surface sample points pushed out of voxels with positional friction 0.9, sleep after 1.2 s calm.
+Health = blood / blood0: below 0.62 the body collapses (ragdoll), below 0.45 the heart stops. Vital tissue hit = dead ("head shot").
+
+## [blood] Wounds and blood (Built, Tested)
+Wounds are where voxels were removed: rate = Σ tissue.bleed × bone.bleed (L/s), limited by the bone's blood cap; arterial wounds
+pulse with the heartbeat; flow eases as the cap empties (√left/cap); dead bodies ooze at ×0.12. Bullets step through the part
+voxel by voxel losing energy by tissue drag, stop on armour ≥ penetration (vest scuff), open entry and exit wounds with mist and exit
+spatter. Melee: crowbar slashes a gash, sledge crushes a 8.5 cm crater and knocks down. Blasts kill within 1.1 r, collapse within
+2.4 r, carve within 0.55 r, add impulse and strain. Strain above tear × remaining joint voxels tears the subtree off as a free
+body with arterial stumps both sides; split parts break into new free parts; crumbs < 8 voxels become chunk particles.
+Blood (`Blood` in fluids.rs): 4 ml droplets with gravity and drag, swept through the voxel grid; on landing a droplet becomes a
+decal and is deleted. Decals: 0.5 m² per litre, max radius 0.5 m on floors / 0.16 m on walls, stretched by tangential speed; a drop
+landing on a coplanar decal grows it into a pool; ring of 900; 48 per frame checked and dropped if their voxel is gone.
+Rendering: drops are dark-red streaks along the velocity; decals are a procedural splat shader (`fs_decal`: ragged rim from angular
+noise, satellite droplets, darker deep centre, wet specular that fades, fresh red drying to brown over 45 s), alpha-blended at
+LessEqual depth 3 mm off the surface.
+
 ## [render] Renderer (M1 Built in app crate)
 Chunks of 16³, one quad per exposed face, per-corner AO (0-3, diagonal flipped by AO), separate glass mesh (alpha .36); bedrock faces
 in their own mesh so they receive but never cast shadows (prototype draws bedrock as planes).
 Lighting matches three.js r128 with no output encoding: Lambert on raw sRGB numbers, written to a UNORM (non-sRGB) target.
-Hemisphere e8f0ff/5a4c3e ×0.62, sun fff0d8 ×0.85 from (+4,14,−5) with a 3072² PCF shadow map (ortho ±11 m, near 1, far 40),
-up to 3 point lights (flash, torch, muzzle; attenuation (1−d/range)²), linear fog 18–42 m in sky a9c3d6, FOV 72, MSAA 4×.
-Everything else is instanced: bodies, lit debris cubes, additive glow (sparks, fire, hot voxels, lance beam, tracers), view-model parts
+Ambient comes from the GI volume (`[gi]`; with GI off, the hemisphere e8f0ff/5a4c3e ×0.62), sun fff0d8 ×0.85 from (+4,14,−5) with a
+3072² PCF shadow map (ortho ±15 × ±11 m, near 1, far 44), dynamic lights from a storage buffer (below), linear fog 18–42 m in sky a9c3d6, FOV 72, MSAA 4×.
+Character parts are meshed per part (keyed by character id + part, remeshed when the part's `rev` changes) and drawn with the
+part's transform; props are cubes. Everything else is instanced: bodies, lit debris cubes, blood drops, decals (`Pipe::Decal`), additive glow (sparks, fire, hot voxels, lance beam, tracers), view-model parts
 with depth squashed in front of the world.
-Frame: shadow map → opaque + glass (MSAA, resolved to a scene texture, depth kept) → linear depth → water passes → half-res smoke
+Frame: shadow map → GI probe updates (compute) → opaque + glass (MSAA, resolved to a scene texture, depth kept) → linear depth → water passes → half-res smoke
 march → main pass (water composite, additive, smoke upsample, overlays) → egui. Chunk draws are frustum-culled (camera for the scene,
 the sun's box for shadows). GPU timestamps around each pass feed the F3 overlay. Frames are driven from winit `about_to_wait`
 (not `RedrawRequested`, which mouse input starves on Windows).
+Surface shading (`surface()` in voxel.wgsl): Blinn-Phong with shininess from roughness, metals tint their reflections and lose
+diffuse, a GI reflection term (irradiance volume sampled along the reflection), emissive = colour × emit, grain (3D value noise per
+sub-voxel texel) and veins (warped noise bands) — all from the `mats` row.
+Dynamic lights: storage buffer of up to 64 (`Game::lights()`: flash, torch, muzzle, flashlight spot (L), fires), nearest first;
+point or spot (cone cosine + direction), attenuation (1−d/range)². They cast no shadows, so glowing voxels light only through GI.
 Planned (M6): sparse brick ray marching for far detail, SSAO.
+
+## [post] HDR, metering, bloom, tone (Built, headless shots)
+`post.rs` + `post.wgsl` + `meter.wgsl`. Every scene pass renders into `Rgba16Float` (`post::HDR`); values above 1 survive.
+Metering compute (one 16×16 group, 64×36 centre-weighted samples, 3-slot readback): log-average + the share of the view above
+1.3. View exposure target `min((0.34/m)^0.8, 1 − 1.4·(hot − 0.06))` clamped 0.35–1, eased with tau 0.5 s — it stacks on the GI eye
+adaptation and only ever darkens (a lit doorway seen from a dark room). Bloom: 5 mips, 13-tap Karis downsample with a soft
+threshold at 1.0, tent upsample added back. Tone: identity to 0.72, exponential shoulder by the brightest channel (hue kept),
+far-over-white washes toward white, vignette, brightness. Headless shots settle the metering before saving.
+
+## [reflect] Reflections (Built, headless shots)
+`reflect_trace` in voxel.wgsl: a 5 cm DDA over the fog occupancy texture (16 or 48 steps by quality), then a 20 cm march over the
+GI occupancy/emission grids, composited by coverage, then sky. Hits are shaded with GI + shadow-mapped sun + glow (`rfl_hit`).
+Rough surfaces blend toward the GI probe reflection (split-sum style), Fresnel × (1 − rough); glass (`fs_glass`) gets Fresnel
+reflection, a sun glint and alpha 0.18 + 0.75·F. Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
+
+## [settings] Settings (Built)
+`settings.rs`, pause menu card in `hud.rs`. Presets Low/Medium/High/Ultra set shadows, shadow size (1–4K), GI (off/low/high:
+rays 24/16 vs full), reflections (0–2), fog steps, smoke res, bloom; then per option. Image: bloom, eye adaptation, view metering,
+vignette, brightness, FOV. Sound: master/effects/tools (`Audio::set_volumes`). Controls: mouse. Saved to `settings.txt` beside
+the exe; `apply` pushes to renderer, audio and `Game` (`base_fov`, `mouse_k`).
+
+## [gi] Global illumination (Built, headless shots)
+`gi.rs` + `gi.wgsl`. Coarse grid 120×20×80 cells (4³ voxels = 20 cm): average colour, opaque coverage per face direction (three 0..16
+counts packed in one float, so a one-voxel floor blocks rays going down but not along it), glow and glass coverage.
+Probes at cell centres hold six directional bins (+x −x +y −y +z −z, cosine-weighted average radiance, validity in alpha) plus a
+seventh slab of sun visibility, in two Rgba16Float 3D textures (120 × 140 × 80) ping-ponged per update.
+Each update traces rays per probe (DDA ≤128 cells): miss → sky (zenith SKY_AMB, horizon fog, below ground GROUND_AMB);
+hit → glow + albedo × (sun × cached sun visibility of the cell in front + that cell's previous irradiance) — so each update adds a
+bounce. Glass dims 22 % per cell, partial cells block stochastically. Probes inside walls are invalid; shading renormalises.
+Schedule: load = 14 full passes (48 rays, running average; ~150 ms once); an edit (any remeshed chunk: digging, melting, doors) =
+a box padded 10 cells re-traced at once (blend .6) then refined for 40 frames (.2); background = one z-slab of 2 rows per frame
+(24 rays, blend .15; whole grid every 40 frames). Cost ~0.4 ms GPU per frame (RTX 4070).
+Eye adaptation: the camera's probe is read back a few frames late (no stall); exposure = (0.42 / its brightness)^0.8 clamped 1..5,
+eased over 0.6 s, applied to sky, bounce and sun light only (not to hand/effect lights or glow). Headless shots settle it first.
+Console/headless: `gi off|on|<strength>`, `exposure off|on`; F3 shows lights · probes · exposure and a `gi` GPU segment.
+Noise fix (2026-12-03, after research into Teardown, DDGI and Flax): partial cells no longer block stochastically — a ray
+composites coverage (`acc += thru·cv·light; thru *= 1 − cv`, stop below 3 %), so the same probe gives the same answer every update.
+Hysteresis is change-aware: rolling blend 0.06 at 32 rays, raised up to ×7 only where the new value differs a lot (lights moved,
+walls opened), so stable areas stop crawling while edits still update fast. Area lights: `Light.size > 0` faces `d`.
+
+## [interact] Interaction, items and inventory (Built, Tested)
+`interact.rs`. Items are rows of `ITEMS` (name, desc, `Use::Tool(i)` or `Use::Key(lock)`, stack size, model boxes used for the
+world mesh, the held view and the HUD icon). Inventory: 10 quick-bar slots + 20 bag slots of stacks; pick-ups go to the bar first.
+Keys 1–9, 0 and the wheel select bar slots; a slot without a tool leaves you unarmed (holding a key shows its model).
+Tab opens the inventory (drag any item to any slot to move/swap, click a bar slot to hold, hover for the description).
+E: pick up the item under the crosshair (only if a 12 cm hand fits along the way: no reaching through bars), else work a hinge,
+else grab loot. Hinges: captured voxel sets that turn by exact quarter turns about a pivot edge (doubled-centre rotation, so
+every voxel is kept); while swinging they leave the world and draw as a mesh, then are written back (stability and GI update).
+A hinge with a lock number opens only if a carried item has `Use::Key(lock)`; it refuses to swing into the player or solid cells.
+
+## [museum] Museum room (test_room, east side)
+x 336–472, z 168–312 cells; stone + plaster walls, reinforced roof, marble floor, six stone columns. Only light: a steel-framed
+wired-glass skylight (x 370–422, z 186–230), so sun patch, bounce and a dark far corner come from GI alone. Oak door (hinge,
+opens outward). Guard room (north-west) behind 5 cm steel bars every 15 cm with cross bars at 1.1 / 1.95 m; the gold key lies
+on its desk. Display chest: dark wood + brass, locked lid (lock 1) on its back edge, lamp strips inside, gold on velvet.
+
+## [sandbox] Sandbox tools (Built, Tested)
+`sandbox.rs`, all table rows. Hold Q for a radial menu of the selected tool's options (release Q or left click to pick).
+- Particle gun (tool 8, was the water gun): `EMITTERS` rows — water, honey, tar, ice cream, lava, molten metal, radioactive goo,
+  sand, smoke. Each row names a fluid kind (or grain/smoke) and a rate.
+- Object gun (9): `OBJECTS` rows (shape Ball/Block/Crate/Taper, size, material, fill) — rubber/steel balls, wood block, crate,
+  crate of vegetables, tomato, cabbage, potato, carrot, melon. Objects are ordinary loose bodies built from material cells, so they
+  break, burn, bounce (`Material.bounce`, mass-averaged restitution) and get removed by the same rules as everything else.
+- Remover (10): deletes what it points at, nearest first: lamp → item → person → body → fluid near the ray → (mode 2) voxels →
+  fog box. Keeps scenes clean for perf.
+- Light tool (11): `LIGHT_KINDS` Point / Spot (cone) / Area (size, faces its direction) / Laser (raycast end, analytic glow); R
+  cycles `LIGHT_COLORS`; the fifth option places a fog box (`FOG_SIZE` 4×3×4 m, `FOG_DENSITY` 0.3 /m) on the surface aimed at.
+  Lamps are drawn as small lit cubes; max 24.
+- The yard (`level::sandbox_yard`, north of the plaza): a sand cone, the veg crate and balls, and the "Fog shed" — 2-cell concrete
+  shell with a doorway, roof slits every 8 cells (sun bars), dark-wood slats, a spot light, a green laser and a blue point light,
+  all inside one fog box.
+- Small bodies (< `SMALL_BODY` 120 voxels: limbs, vegetables, chunks) never block the player; tiny bodies are kicked aside.
+
+## [grain] Loose grains (Built, Tested)
+Class `GRAIN` (sand). Grains keep their mass: a sand voxel knocked out by any tool, bullet or blast leaves as a particle of its
+`loose` fluid kind (thrown outward) that lands and sets back into sand (2000 pool slots stay reserved). Falling-sand rule at 30 Hz over `world.grain_wake`: a grain with air below falls, else slides diagonally
+(span 2) if a side-below cell is free. `clear_cell` wakes grain neighbours above and beside, so digging under a pile makes it
+slump. Detached components skip grain cells (they fall as grains, not as a rigid body).
+
+## [melt] Melting into mixed metal (Built, Tested)
+Metal the torch/lance melts (`heat::melt_cell`, also on bodies) no longer vanishes: each cell pours one MOLTEN fluid particle
+(`pour_melt`). Hot fluids carry `temp`: they cool (`FluidDef.cool`, twice as fast touching a surface), get stiffer as they cool
+(`damp + stiff·(1 − temp/heat0)`), glow (`FluidLook.emit/glow`, also a dynamic light per hot cluster), heat and ignite what they
+touch (`hot`), and quench water into steam. Once at rest and below `FREEZE_T` they set into their `freeze` material: molten →
+MIXED_METAL, lava → BASALT, radioactive goo → RADIOACTIVE_WASTE crust. Mixed metal is collectable (E floods up to 64 connected
+cells into the inventory as item MIXED_METAL, stack 999) and has `pass` so the player walks through small lumps.
+
+## [vitals] Wound stages (Built, Tested)
+`RoleDef.vitals` (fractions of blood): below `limp` (guard .82) they limp (`LIMP` clip, 45 % speed); below `down` (.52) or with a
+leg lost they drop to their knees but stay awake — crawl on along their route (`CRAWL`, 0.3 m/s), kneel (`KNEEL`), and on a threat
+face it with `down_threat_clip` (guard aims from the knees with the pistol drawn, civilian pleads); below `out` (.34) they pass
+out (ragdoll); below `dead` (.24) the heart stops. Losing an arm no longer drops them. Head loss, sledge to the body and blasts
+still knock them down.
+
+## [burn] Burning people (Built, Tested)
+Torch and lance raycast characters before the world. `gore::heat_char` adds heat per tissue cell: past `char_at` the colour
+chars toward soot, past `burn_at` the cell burns away (wound cauterised: rate ×0.25, never arterial); `flammable` tissue (cloth,
+hair) ignites and fire creeps to nearby flammable cells (upward bias) for 7 s; water within 0.25 m puts it out with steam; pain
+reactions every 0.35 s. Hot fluids (lava, molten metal) burn people through the same function.
+
+## [thermo] Heat rules: one path for every heat source (Built, Tested)
+`heat.rs` + `fire.rs`. Every source — beam tools, flames, hot fluids, blasts, debug fires — calls `heat_world(k, add, max)` or
+`heat_body(bi, k, add, max)`. The material row decides: heat ≥ `ignite` → it catches fire (`fuel` seconds); heat ≥ `melt` → it
+becomes its `phase`: `Gone`, `Fluid(kind)` (metal → molten metal, glass → molten glass, stone/basalt → lava) or `Solid(mat)`
+(sand → glass, keeping 90 % of its new melting heat, so more heat runs it as molten glass). Melt enters the fluid at its own
+melting heat (`melt / hot`), so it can melt anything that melts lower but never chain-melts its own material. Heat leaks at
+`0.8 + 0.35 × heat` per second; burning voxels stay at least at `ignite`.
+Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours up to `FLAME_T` 2.0 (above 4.0/s,
+beside 2.2/s, below 0.5/s), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 % and do not spread) and
+is gone when its fuel is spent (the structure rule then drops what it held). Flame points heat loose bodies (0.5 m bins), people
+(`heat_char`) and, from bodies, the world. `douse` on a fluid row puts fire out where its particles touch (water 1, sand 0.8,
+ice cream 0.6, honey 0.5); blasts ignite flammable voxels near the centre (30 %). Flames, soot, crackle and up to 4 fire lights
+per frame. Heat and fire ride along when pieces break off (`Cell.heat/fire`). Values: wood 1.2 / 7 s, velvet 0.7 / 3 s,
+vegetables 1.8 / 3 s, rubber 1.6 / 12 s. Hot fluids: lava `hot` 8, molten metal 8.5, molten glass 6; each cell they melt costs
+the particle 0.12 temperature.
+Char is a surface layer, not a whole-object state: neighbours of a burning cell char by ⅔ of its char, a cell that burns out
+leaves `SCORCH_LAYER` (9) on its 6 neighbours, and flammables brown (`scorch_of(ignite, heat)`) before they catch. `color_of`
+turns charred flammables brown → cracked black and gives everything else a soot film.
+Cast solids (`cast.rs`): every cell a process forms (fluid `freeze` rows, `Phase::Solid` melts) goes into `game.cast` with the
+time it formed. Every 0.5 s connected cast cells (6-neighbours) are checked: all older than `CURE_T` 1.5 s and no setting fluid in
+or beside them → the component leaves the world as one loose body (keeping heat/fire/char), if it has `CAST_MIN` 4 to
+`CAST_MAX` 30 000 cells; smaller stays as spatter, larger as ground. E collects collectable cells from bodies too.
+
+## [fog] Fog volumes and light shafts (Built, headless shots)
+`fog.rs` + `fog_cs.wgsl` + `fog.wgsl`. Up to 4 boxes. Per box a 64×48×64 in-scatter grid (Rgba16Float, boxes stacked along z),
+filled every frame by `cs_fog`: rgb = GI ambient (up + down probes averaged) + every dynamic light in reach × falloff × cone /
+area facing × visibility, where visibility is a DDA through a full-resolution R8Uint occupancy texture (0 air, 1 glass ×0.7,
+2 solid; texel order x, z, y; re-uploaded per changed chunk) — so slats, bars and doorways cut sharp shafts; a = sun visibility
+from the shadow map. In-scatter × 0.5 (sphere vs hemisphere). `fs_fog` marches each box the view ray crosses up to scene depth
+(0.06 m steps, 6–72, jittered start), adds the sun with a Henyey-Greenstein phase (g 0.45), lasers analytically as thin
+glowing cylinders (≥1.5 px wide; clean air scatters too, `AIR_SIG` 0.08, so a laser is a thin line without fog), and blends
+premultiplied in the main pass after smoke. Stacked lights in one fog cell roll off past `FOG_KNEE` 2.0 (`light /= 1 + max(m − knee, 0)/knee`) so crossing spots stay a bright core, not a white wall. Step length from settings (0.06 / 0.11 m). The compute pass runs only with fog boxes; the screen pass with boxes or lasers.
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.
 
 ## [ui] UI
-HUD (egui, Built): money with bump, mode pill, crosshair states (hit/bad/grab), look text, hint, tool bar 1-8, key help, "+$" pops,
-exhibit labels projected from the world with an occlusion raycast and fog (font sizes snap to a 7% ladder so egui's text caches hit),
+HUD (egui, Built): money with bump, mode pill, crosshair states (hit/bad/grab), look text, hint, quick bar of 10 icon slots
+(icons drawn from each item's model boxes: 3/4 view, back faces culled, painter-sorted) with the held item's name, Tab inventory
+panel with drag and drop, key help, "+$" pops, exhibit labels projected from the world with an occlusion raycast and fog
+(they fade out within ~3 m so they never cover what they name) (font sizes snap to a 7% ladder so egui's text caches hit),
 start/pause card, tool shop.
 Debug (`debug.rs`, Built): **F3** perf overlay (fps, min/max, 1% low, spikes, frame graph, CPU per system, GPU per pass, worst frame
 breakdown, counts); **` / F1** console with history (`help`, `perf`, `vsync`, `fpscap`, `timescale`, `shadows`, `smokeres`, `sandbox`,
@@ -200,7 +429,11 @@ breakdown, counts); **` / F1** console with history (`help`, `perf`, `vsync`, `f
 (Bahnschrift display, Segoe UI body). Later: shop at the van, editor panels.
 
 ## [testing] Testing
-`cargo test -p smokesteel_core`: unit/integration tests that lock prototype numbers (hash, loot totals, support, regional = global).
+`cargo test -p smokesteel_core`: unit/integration tests that lock prototype numbers (hash, loot totals, support, regional = global),
+plus fluid kinds (pile height and spread per kind) and people (walk and stand, body shot bleeds into decals, head shot kills and the
+body lands on the floor, bomb tears limbs), and the museum (door swings out keeping every voxel; chest stays locked without the
+key; the key cannot be reached through the bars; torch sweeps cut a panel of bars free; key goes to the quick bar; chest unlocks,
+lid stands open; gold looted): 31 tests. Headless script commands added: `freeze [off]` (people hold still).
 Every ported system gets a headless test first. App changes are checked headlessly, never by opening windows on the user's screen:
 `smokesteel --shot out.png [--size WxH] [--script "sandbox; pos 4.8 6.3; aim 4.8 1 7.2; tool 2; down 0; wait 1; shot a.png"]`
 renders offscreen at a fixed 60 Hz (commands listed in `headless.rs`; `bench N` times N frames). `smokesteel --selftest` runs

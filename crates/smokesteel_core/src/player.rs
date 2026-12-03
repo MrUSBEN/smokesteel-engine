@@ -36,6 +36,12 @@ impl Player {
 }
 
 impl Game {
+    /// A voxel the player bumps into or stands on (materials marked `pass`, small lumps, do neither).
+    #[inline]
+    fn blocks_player(&self, x: i32, y: i32, z: i32) -> bool {
+        let m = self.world.get(x, y, z);
+        m != 0 && !crate::material::material(m).pass
+    }
     fn box_world(&self, px: f32, y0: f32, y1: f32, pz: f32) -> bool {
         let x0 = ((px - PW) / VS).floor() as i32;
         let x1 = ((px + PW - 1e-4) / VS).floor() as i32;
@@ -46,7 +52,7 @@ impl Game {
         for y in ya..=yb {
             for z in z0..=z1 {
                 for x in x0..=x1 {
-                    if self.world.solid(x, y, z) {
+                    if self.blocks_player(x, y, z) {
                         return true;
                     }
                 }
@@ -57,7 +63,7 @@ impl Game {
     fn box_bodies(&self, px: f32, y0: f32, y1: f32, pz: f32) -> bool {
         let held = self.held.as_ref().map(|h| h.body);
         for b in &self.bodies {
-            if Some(b.id) == held {
+            if Some(b.id) == held || b.m < crate::sandbox::SMALL_BODY {
                 continue;
             }
             let (dx, dy, dz) = (b.pos.x - px, b.pos.y - (y0 + y1) / 2.0, b.pos.z - pz);
@@ -91,7 +97,7 @@ impl Game {
             let z = ((pz + oz) / VS).floor() as i32;
             let mut cy = (top / VS).floor() as i32;
             while cy >= (bot / VS).floor() as i32 {
-                if self.world.solid(x, cy, z) {
+                if self.blocks_player(x, cy, z) {
                     best = best.max((cy + 1) as f32 * VS);
                     break;
                 }
@@ -100,7 +106,7 @@ impl Game {
         }
         let held = self.held.as_ref().map(|h| h.body);
         for b in &self.bodies {
-            if Some(b.id) == held {
+            if Some(b.id) == held || b.m < crate::sandbox::SMALL_BODY {
                 continue;
             }
             let (dx, dz) = (b.pos.x - px, b.pos.z - pz);

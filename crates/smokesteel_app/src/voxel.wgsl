@@ -1,7 +1,9 @@
 // Smokesteel shaders, matched to the three.js r128 prototype (no output encoding): every colour is an sRGB-space
 // number, lighting is Lambert on those numbers and the framebuffer is a plain UNORM target, so what is computed is
 // what is shown (and additive blending adds the same numbers three.js adds).
-//   lit:      hemisphere + sun (PCF shadow map) + 3 point lights, AO in vertex alpha, linear fog
+//   lit:      GI irradiance volume (sky + bounce + emissive, see gi.wgsl) + sun (PCF shadow map) + dynamic point and
+//             spot lights; per-pixel surface from the material table (roughness, metalness, glow, grain, veins);
+//             AO in vertex alpha, linear fog
 //   add:      unlit additive (sparks, fire, hot voxels, beams, tracers)
 //   sprite:   camera-facing quad vertex shader; water is drawn by fluid.wgsl, smoke by smoke.wgsl
 //   shadow:   depth-only from the sun
@@ -15,9 +17,8 @@ struct Globals {
     cam_up: vec4<f32>,
     sun_dir: vec4<f32>,     // xyz towards the sun, w = shadows on
     fog: vec4<f32>,         // rgb fog colour, w = fog start
-    fog_far: vec4<f32>,     // x = fog end
-    light_pos: array<vec4<f32>, 3>,  // xyz, w = range
-    light_col: array<vec4<f32>, 3>,  // rgb * intensity
+    fog_far: vec4<f32>,     // x = fog end, y = reflection quality (0 probes only, 1 short trace, 2 full)
+    misc: vec4<f32>,        // x = dynamic light count, y = GI on, z = GI strength, w = exposure (eye adaptation)
     cam_fwd: vec4<f32>,
     proj: vec4<f32>,        // P00, P11, width, height
     smoke_min: vec4<f32>,   // box holding smoke, w = any smoke
@@ -26,6 +27,71 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_smp: sampler_comparison;
+
+// Material surfaces, one row per `MATERIALS` entry: a = rough, metal, emit, grain; b = vein rgb, vein strength;
+// c = vein frequency (1/m), grain texels per voxel.
+struct Surf {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+};
+@group(0) @binding(3) var<storage, read> mats: array<Surf>;
+// Dynamic lights: p = xyz + range, c = rgb * intensity + spot cone cosine (0 = point), d = spot direction + area
+// light size (0 = not an area light: an area light is a glowing square facing d, lighting the half space in front).
+struct GLight {
+    p: vec4<f32>,
+    c: vec4<f32>,
+    d: vec4<f32>,
+};
+@group(0) @binding(4) var<storage, read> lights: array<GLight>;
+// GI irradiance volume: 20 cm probes, six directional bins (+x -x +y -y +z -z) stacked along y, premultiplied by
+// probe validity in alpha; a seventh slab holds each cell's sun visibility (GI tracing only).
+@group(0) @binding(5) var gi_tex: texture_3d<f32>;
+@group(0) @binding(6) var gi_smp: sampler;
+
+// Reflection tracing: the full-resolution occupancy (5 cm; texel (x, z, y); 0 empty, 1 glass, 2 solid) for sharp
+// detail near the surface, then the GI's coarse 20 cm summary (rgb average colour, a packed coverage per axis) and
+// its glow/glass grid for the far field.
+@group(0) @binding(7) var r_fine: texture_3d<u32>;
+@group(0) @binding(8) var r_occ: texture_3d<f32>;
+@group(0) @binding(9) var r_emi: texture_3d<f32>;
+
+const GI_DIM: vec3<f32> = vec3<f32>(120.0, 20.0, 80.0);
+const GI_CELL: f32 = 0.2;
+const VS_M: f32 = 0.05;
+const SKY_AMB: vec3<f32> = vec3<f32>(0.564, 0.583, 0.62);     // 0xe8f0ff * 0.62: the open-sky ambient
+const GROUND_AMB: vec3<f32> = vec3<f32>(0.219, 0.185, 0.151);  // 0x5a4c3e * 0.62
+const SUN_COL: vec3<f32> = vec3<f32>(0.85, 0.8, 0.72);         // 0xfff0d8 * 0.85
+
+fn gi_slab(p: vec3<f32>, slab: f32) -> vec4<f32> {
+    let c = clamp(p / GI_CELL - 0.5, vec3<f32>(0.0), GI_DIM - 1.0);
+    let uvw = vec3<f32>((c.x + 0.5) / GI_DIM.x, (c.y + 0.5 + slab * GI_DIM.y) / (GI_DIM.y * 7.0), (c.z + 0.5) / GI_DIM.z);
+    return textureSampleLevel(gi_tex, gi_smp, uvw, 0.0);
+}
+/// Light arriving at `p` from around normal `n` (sky, bounce and glow), from the irradiance volume.
+fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (g.misc.y < 0.5) {
+        return mix(GROUND_AMB, SKY_AMB, n.y * 0.5 + 0.5) * g.misc.w;
+    }
+    let q = p + n * 0.1;
+    let n2 = n * n;
+    var s = n2.x * gi_slab(q, select(1.0, 0.0, n.x > 0.0));
+    s += n2.y * gi_slab(q, select(3.0, 2.0, n.y > 0.0));
+    s += n2.z * gi_slab(q, select(5.0, 4.0, n.z > 0.0));
+    return s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w);
+}
+
+fn vh3(p: vec3<f32>) -> f32 {
+    return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
+}
+fn vnoise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(mix(vh3(i), vh3(i + vec3<f32>(1.0, 0.0, 0.0)), u.x), mix(vh3(i + vec3<f32>(0.0, 1.0, 0.0)), vh3(i + vec3<f32>(1.0, 1.0, 0.0)), u.x), u.y);
+    let b = mix(mix(vh3(i + vec3<f32>(0.0, 0.0, 1.0)), vh3(i + vec3<f32>(1.0, 0.0, 1.0)), u.x), mix(vh3(i + vec3<f32>(0.0, 1.0, 1.0)), vh3(i + vec3<f32>(1.0, 1.0, 1.0)), u.x), u.y);
+    return mix(a, b, u.z);
+}
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -37,6 +103,7 @@ struct VIn {
     @location(6) m3: vec4<f32>,
     @location(7) icol: vec4<f32>,
     @location(8) emis: vec4<f32>,
+    @location(9) surf: f32,
 };
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -44,6 +111,7 @@ struct VOut {
     @location(1) col: vec4<f32>,
     @location(2) wpos: vec3<f32>,
     @location(3) emis: vec4<f32>,
+    @location(4) @interpolate(flat) surf: u32,
 };
 
 @vertex
@@ -58,6 +126,7 @@ fn vs_main(v: VIn) -> VOut {
     o.col = vec4<f32>(v.col.rgb * v.icol.rgb, v.col.a * v.icol.a);
     o.wpos = wp.xyz;
     o.emis = v.emis;
+    o.surf = u32(v.surf + 0.5);
     var c = g.view_proj * vec4<f32>(wp.xyz, 1.0);
     if (v.emis.w > 0.5) {
         c.z = c.z * 0.01;
@@ -73,7 +142,7 @@ fn shadow(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || p.z > 1.0) {
         return 1.0;
     }
-    let texel = 1.0 / 3072.0;
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     var s = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -89,41 +158,252 @@ fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     return mix(c, g.fog.rgb, f);
 }
 
+/// Light leaving a surface hit by a reflected ray: what lights a diffuse surface there (GI, the real shadow-mapped
+/// sun, glow), on the coarse cell's average colour.
+fn rfl_hit(hp: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
+    let k = clamp(cc, vec3<i32>(0), vec3<i32>(GI_DIM) - 1);
+    let alb = textureLoad(r_occ, k, 0).rgb;
+    let em = textureLoad(r_emi, k, 0).rgb;
+    var light = gi_irr(hp, n);
+    let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
+    if (ndl > 0.0) {
+        var sh = 1.0;
+        if (g.sun_dir.w > 0.5) {
+            sh = shadow(hp, n);
+        }
+        light += SUN_COL * g.misc.w * ndl * sh;
+    }
+    return alb * light + em;
+}
+
+fn r_fine_at(c: vec3<i32>) -> u32 {
+    if (any(c < vec3<i32>(0)) || c.x >= 480 || c.y >= 80 || c.z >= 320) {
+        return 0u;
+    }
+    return textureLoad(r_fine, vec3<i32>(c.x, c.z, c.y), 0).r;
+}
+
+/// What a mirror at `p` sees along `d`: a 5 cm march for the first `nf` cells (contact detail: a bar on a polished
+/// floor), then the coarse grid composited by coverage, then the sky. Quality 0 skips it (returns w = 0).
+fn reflect_trace(p: vec3<f32>, d: vec3<f32>, nf: i32) -> vec4<f32> {
+    // fine march
+    let o = p / VS_M;
+    var cell = vec3<i32>(floor(o));
+    let stp = vec3<i32>(sign(d));
+    let inv = 1.0 / max(abs(d), vec3<f32>(1e-6));
+    var tmax = (select(vec3<f32>(cell) - o, vec3<f32>(cell) + 1.0 - o, d > vec3<f32>(0.0))) * sign(d) * inv;
+    tmax = select(vec3<f32>(1e30), max(tmax, vec3<f32>(0.0)), d != vec3<f32>(0.0));
+    var thru = 1.0;
+    var t = 0.0;
+    for (var k = 0; k < nf; k++) {
+        var axis = 0;
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            t = tmax.x;
+            cell.x += stp.x;
+            tmax.x += inv.x;
+        } else if (tmax.y < tmax.z) {
+            t = tmax.y;
+            cell.y += stp.y;
+            tmax.y += inv.y;
+            axis = 1;
+        } else {
+            t = tmax.z;
+            cell.z += stp.z;
+            tmax.z += inv.z;
+            axis = 2;
+        }
+        let m = r_fine_at(cell);
+        if (m == 2u) {
+            var n = vec3<f32>(0.0);
+            n[axis] = -f32(stp[axis]);
+            let hp = (o + d * t) * VS_M;
+            return vec4<f32>(thru * rfl_hit(hp + n * 0.01, n, cell / 4), 1.0);
+        }
+        if (m == 1u) {
+            thru *= 0.85;
+        }
+    }
+    // coarse march from where the fine one stopped
+    let oc = (o + d * t) / 4.0;
+    var cc = vec3<i32>(floor(oc));
+    var tm = (select(vec3<f32>(cc) - oc, vec3<f32>(cc) + 1.0 - oc, d > vec3<f32>(0.0))) * sign(d) * inv;
+    tm = select(vec3<f32>(1e30), max(tm, vec3<f32>(0.0)), d != vec3<f32>(0.0));
+    var acc = vec3<f32>(0.0);
+    var tc = 0.0;
+    for (var k = 0; k < 64; k++) {
+        var axis = 0;
+        if (tm.x < tm.y && tm.x < tm.z) {
+            tc = tm.x;
+            cc.x += stp.x;
+            tm.x += inv.x;
+        } else if (tm.y < tm.z) {
+            tc = tm.y;
+            cc.y += stp.y;
+            tm.y += inv.y;
+            axis = 1;
+        } else {
+            tc = tm.z;
+            cc.z += stp.z;
+            tm.z += inv.z;
+            axis = 2;
+        }
+        if (any(cc < vec3<i32>(0)) || any(cc >= vec3<i32>(GI_DIM))) {
+            break;
+        }
+        let ocv = textureLoad(r_occ, cc, 0);
+        let em = textureLoad(r_emi, cc, 0);
+        thru *= 1.0 - 0.22 * em.a;
+        let p32 = u32(ocv.a);
+        let cv = f32((p32 >> (5u * u32(axis))) & 31u) / 16.0;
+        if (cv > 0.0) {
+            var n = vec3<f32>(0.0);
+            n[axis] = -f32(stp[axis]);
+            let hp = (oc + d * tc) * GI_CELL;
+            acc += thru * cv * rfl_hit(hp + n * 0.02, n, cc);
+            thru *= 1.0 - cv;
+            if (thru < 0.03) {
+                return vec4<f32>(acc, 1.0);
+            }
+        }
+    }
+    return vec4<f32>(acc + thru * g.fog.rgb, 1.0);
+}
+
+/// Diffuse and specular from the dynamic lights at a point.
+fn dyn_lights(n: vec3<f32>, v: vec3<f32>, wpos: vec3<f32>, shin: f32) -> array<vec3<f32>, 2> {
+    var dif = vec3<f32>(0.0);
+    var spec = vec3<f32>(0.0);
+    let count = u32(g.misc.x);
+    for (var i = 0u; i < count; i++) {
+        let l = lights[i];
+        let lv = l.p.xyz - wpos;
+        let d = length(lv);
+        if (d >= l.p.w) {
+            continue;
+        }
+        let ld = lv / max(d, 1e-4);
+        var a = clamp(1.0 - d / l.p.w, 0.0, 1.0);
+        a = a * a;
+        if (l.c.w > 0.0) {
+            a *= smoothstep(l.c.w, mix(l.c.w, 1.0, 0.35), dot(-ld, l.d.xyz));
+        }
+        var ndl = max(dot(n, ld), 0.0);
+        if (l.d.w > 0.0) {
+            // area light: Lambert emitter, and a panel this wide does not pinpoint its light up close
+            a *= max(dot(-ld, l.d.xyz), 0.0) * 1.6;
+            ndl = mix(ndl, max(dot(n, ld) * 0.5 + 0.5, 0.0), clamp(l.d.w / max(d, 0.05) * 0.5, 0.0, 0.7));
+        }
+        dif += l.c.rgb * a * ndl;
+        let h = normalize(ld + v);
+        spec += l.c.rgb * a * ndl * pow(max(dot(n, h), 0.0), shin);
+    }
+    return array<vec3<f32>, 2>(dif, spec);
+}
+
+/// Plain diffuse lighting (decals, glass, effects): GI ambient + shadowed sun + dynamic lights.
 fn lambert(n: vec3<f32>, albedo: vec3<f32>, wpos: vec3<f32>, shadows: bool) -> vec3<f32> {
-    let sky = vec3<f32>(0.910, 0.941, 1.0);     // 0xe8f0ff
-    let ground = vec3<f32>(0.353, 0.298, 0.243); // 0x5a4c3e
-    var light = mix(ground, sky, n.y * 0.5 + 0.5) * 0.62;
+    var light = gi_irr(wpos, n);
     let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
     var sh = 1.0;
     if (ndl > 0.0 && shadows && g.sun_dir.w > 0.5) {
         sh = shadow(wpos, n);
     }
-    light += ndl * sh * vec3<f32>(1.0, 0.941, 0.847) * 0.85; // 0xfff0d8
-    for (var i = 0; i < 3; i++) {
-        let lc = g.light_col[i].rgb;
-        if (dot(lc, lc) > 0.0) {
-            let lv = g.light_pos[i].xyz - wpos;
-            let d = length(lv);
-            let a = clamp(1.0 - d / g.light_pos[i].w, 0.0, 1.0);
-            light += lc * (a * a) * max(dot(n, lv / max(d, 1e-4)), 0.0);
-        }
-    }
+    light += ndl * sh * SUN_COL * g.misc.w;
+    let v = normalize(g.cam_pos.xyz - wpos);
+    light += dyn_lights(n, v, wpos, 8.0)[0];
     return albedo * light;
+}
+
+/// Full surface shading from material row `id`: grain and veins on the albedo, metal/dielectric split, GI ambient
+/// and reflections, sun and dynamic lights with Blinn-Phong highlights, glow. `ao` scales the ambient terms.
+fn surface(n: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, shadows: bool) -> vec3<f32> {
+    let s = mats[id];
+    let rough = s.a.x;
+    let metal = s.a.y;
+    var alb = base;
+    // sub-voxel grain (texels locked to the voxel grid) and veins wandering through the volume
+    if (s.a.w > 0.0) {
+        let gp = floor(wpos / VS_M * s.c.y + n * 0.01);
+        alb *= 1.0 + s.a.w * (vh3(gp) - 0.5) * 2.0;
+    }
+    if (s.b.w > 0.0) {
+        let q = wpos * s.c.x;
+        let w = vnoise3(q * 0.7) * 2.0 + vnoise3(q * 1.9) * 0.6;
+        let band = abs(sin(dot(q, vec3<f32>(0.6, 0.35, 0.8)) + w * 3.0));
+        let k = (1.0 - smoothstep(0.0, 0.12, band)) * (0.55 + 0.45 * vnoise3(q * 3.1));
+        alb = mix(alb, s.b.rgb, k * s.b.w);
+    }
+    let v = normalize(g.cam_pos.xyz - wpos);
+    let ndv = max(dot(n, v), 0.0);
+    let f0 = mix(vec3<f32>(0.04), alb, metal);
+    let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 5.0);
+    let gloss = (1.0 - rough) * (1.0 - rough);
+    let shin = exp2(1.0 + 11.0 * (1.0 - rough));
+    let norm_k = (shin + 8.0) / 25.0;
+    let dif_alb = alb * (1.0 - metal);
+    // ambient: GI, plus its reflection for glossy surfaces
+    let amb = gi_irr(wpos, n) * ao;
+    var c = dif_alb * amb;
+    let r = reflect(-v, n);
+    // environment reflection: rough surfaces see the blurred light around them (probes), smooth ones a traced
+    // mirror image; the split goes by roughness, the strength by Fresnel (metals reflect in their own colour)
+    let env_rough = gi_irr(wpos, normalize(mix(r, n, rough * rough)));
+    var env = env_rough;
+    let q = g.fog_far.y;
+    let sharp = 1.0 - smoothstep(0.12, 0.62, rough);
+    // (rough surfaces lose most of the grazing boost: their micro-facets shadow it)
+    let fres_r = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0) * (1.0 - rough);
+    let wgt = max(fres_r.r, max(fres_r.g, fres_r.b));
+    if (q > 0.5 && sharp > 0.01 && wgt > 0.03 && shadows) {
+        let tr = reflect_trace(wpos + n * 0.02, r, select(16, 48, q > 1.5));
+        env = mix(env_rough, tr.rgb, sharp);
+    }
+    c += env * fres_r * mix(ao, 1.0, 0.5);
+    // sun
+    let ndl = max(dot(n, g.sun_dir.xyz), 0.0);
+    if (ndl > 0.0) {
+        var sh = 1.0;
+        if (shadows && g.sun_dir.w > 0.5) {
+            sh = shadow(wpos, n);
+        }
+        let h = normalize(g.sun_dir.xyz + v);
+        c += SUN_COL * g.misc.w * sh * ndl * (dif_alb + fres * pow(max(dot(n, h), 0.0), shin) * norm_k * gloss);
+    }
+    let dl = dyn_lights(n, v, wpos, shin);
+    c += dl[0] * dif_alb + dl[1] * fres * norm_k * gloss;
+    return c + alb * s.a.z;
 }
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
-    let albedo = i.col.rgb * i.col.a;
-    let c = min(lambert(n, albedo, i.wpos, i.emis.w < 0.1) + i.emis.rgb, vec3<f32>(1.0));
+    let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + i.emis.rgb;
     return vec4<f32>(fog_mix(c, i.wpos), 1.0);
 }
 
 @fragment
 fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
+    // a pane: a faint tint of what lights it, a mirror image by Fresnel, a sun glint; the rest of what is behind
+    // shows through (alpha). Reflection and glint are added at full strength (premultiplied over the tint).
     let n = normalize(i.nrm);
-    let c = min(lambert(n, i.col.rgb, i.wpos, true), vec3<f32>(1.0));
-    return vec4<f32>(fog_mix(c, i.wpos), 0.36);
+    let v = normalize(g.cam_pos.xyz - i.wpos);
+    let ndv = max(dot(n, v), 0.0);
+    let fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    let r = reflect(-v, n);
+    var env = gi_irr(i.wpos, r);
+    if (g.fog_far.y > 0.5) {
+        env = reflect_trace(i.wpos + n * 0.03, r, select(16, 40, g.fog_far.y > 1.5)).rgb;
+    }
+    let tint = lambert(n, i.col.rgb, i.wpos, true) * 0.35;
+    let h = normalize(g.sun_dir.xyz + v);
+    var glint = vec3<f32>(0.0);
+    if (dot(n, g.sun_dir.xyz) > 0.0) {
+        glint = SUN_COL * g.misc.w * pow(max(dot(n, h), 0.0), 400.0) * 6.0 * shadow(i.wpos, n);
+    }
+    let a = clamp(0.18 + 0.75 * fres, 0.0, 0.95);
+    // blended with src-alpha: scale the reflection up so it arrives at its full Fresnel weight
+    let c = (tint * (1.0 - fres) + env * fres + glint) / a;
+    return vec4<f32>(fog_mix(c, i.wpos), a);
 }
 
 // unlit additive: instance alpha scales the colour
@@ -167,3 +447,74 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
     let wp = v.m0 * v.pos.x + v.m1 * v.pos.y + v.m2 * v.pos.z + v.m3;
     return g.sun_vp * vec4<f32>(wp.xyz, 1.0);
 }
+
+// ---------------- blood decals ----------------
+// Instance: matrix maps the unit quad onto the surface (x = stretch axis, z = normal), icol = unused,
+// emis = (seed, age seconds, litres, -).
+struct DecalOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) nrm: vec3<f32>,
+    @location(1) wpos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) data: vec4<f32>,
+};
+
+@vertex
+fn vs_decal(v: VIn) -> DecalOut {
+    var o: DecalOut;
+    let wp = v.m0 * v.pos.x + v.m1 * v.pos.y + v.m2 * v.pos.z + v.m3;
+    o.nrm = normalize(v.m2.xyz);
+    o.wpos = wp.xyz;
+    o.uv = v.pos.xy;
+    o.data = v.emis;
+    o.clip = g.view_proj * vec4<f32>(wp.xyz, 1.0);
+    return o;
+}
+
+fn dh21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn dnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(dh21(i), dh21(i + vec2<f32>(1.0, 0.0)), u.x);
+    let b = mix(dh21(i + vec2<f32>(0.0, 1.0)), dh21(i + vec2<f32>(1.0, 1.0)), u.x);
+    return mix(a, b, u.y);
+}
+
+@fragment
+fn fs_decal(i: DecalOut) -> @location(0) vec4<f32> {
+    let seed = i.data.x;
+    let r = length(i.uv);
+    let a = atan2(i.uv.y, i.uv.x);
+    let dir = vec2<f32>(cos(a), sin(a));
+    let s = vec2<f32>(seed * 17.0, seed * 5.3);
+    // ragged rim: the edge radius wanders with angle (broad lobes plus fine crenellation)
+    let rim = 0.66 + 0.2 * dnoise(dir * 1.7 + s) + 0.1 * dnoise(dir * 6.0 + s.yx);
+    var cover = smoothstep(rim + 0.03, rim - 0.03, r);
+    // satellite droplets thrown past the rim
+    for (var k = 0; k < 6; k++) {
+        let fk = f32(k);
+        let ang = dh21(vec2<f32>(seed, fk)) * 6.2832;
+        let dist = 0.78 + 0.16 * dh21(vec2<f32>(fk, seed));
+        let c = vec2<f32>(cos(ang), sin(ang)) * dist;
+        let rr = 0.03 + 0.05 * dh21(vec2<f32>(seed + fk, 3.0));
+        cover = max(cover, smoothstep(rr, rr * 0.55, length(i.uv - c)));
+    }
+    if (cover < 0.02) {
+        discard;
+    }
+    // fresh blood is bright and wet, it dries to a dark brown; pooled centres are deeper
+    let dry = clamp(i.data.y / 45.0, 0.0, 1.0);
+    let depth = smoothstep(rim, rim * 0.3, r);
+    var alb = mix(vec3<f32>(0.46, 0.025, 0.03), vec3<f32>(0.22, 0.045, 0.03), dry);
+    alb = alb * (0.85 - 0.25 * depth) * (0.9 + 0.2 * dnoise(i.uv * 7.0 + s));
+    let n = normalize(i.nrm);
+    var c = lambert(n, alb, i.wpos, true);
+    let vdir = normalize(g.cam_pos.xyz - i.wpos);
+    let hv = normalize(vdir + g.sun_dir.xyz);
+    c += vec3<f32>(0.4, 0.33, 0.33) * pow(max(dot(n, hv), 0.0), 70.0) * (1.0 - dry) * (0.4 + depth);
+    return vec4<f32>(fog_mix(c, i.wpos), cover * 0.96);
+}
+

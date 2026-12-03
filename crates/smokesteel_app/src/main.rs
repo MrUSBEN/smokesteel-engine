@@ -5,10 +5,14 @@
 
 mod audio;
 mod debug;
+mod fog;
+mod gi;
 mod headless;
 mod hud;
 mod mesh;
+mod post;
 mod render;
+mod settings;
 mod smoke_vol;
 
 use std::sync::Arc;
@@ -49,6 +53,10 @@ fn map_key(c: KeyCode) -> Option<Key> {
         KeyCode::Digit6 => Key::Digit(6),
         KeyCode::Digit7 => Key::Digit(7),
         KeyCode::Digit8 => Key::Digit(8),
+        KeyCode::Digit9 => Key::Digit(9),
+        KeyCode::Digit0 => Key::Digit(0),
+        KeyCode::Tab => Key::Tab,
+        KeyCode::KeyQ => Key::Q,
         _ => return None,
     })
 }
@@ -126,6 +134,9 @@ impl State {
         let input = self.egui_state.take_egui_input(&self.window);
         let counts = debug::Counts {
             water: self.game.water.n,
+            people: (self.game.chars.iter().filter(|c| !c.ragdoll).count(), self.game.chars.iter().filter(|c| c.ragdoll).count()),
+            drops: self.game.blood.live(),
+            decals: self.game.blood.decals.len(),
             smoke: self.game.smoke.live(),
             plumes: self.game.smoke.plumes.iter().filter(|p| p.alive).count(),
             bodies: self.game.bodies.len(),
@@ -146,6 +157,10 @@ impl State {
             match a {
                 hud::Action::Start { sandbox } => self.game.start(sandbox),
                 hud::Action::CloseShop => self.game.close_shop(),
+                hud::Action::Settings => {
+                    self.hud.settings.apply(&mut self.renderer, Some(&self.audio), &mut self.game);
+                    self.hud.settings.save();
+                }
             }
         }
         self.sync_grab();
@@ -295,7 +310,10 @@ impl ApplicationHandler for App {
         let mut renderer = render::Renderer::new_window(window.clone());
         renderer.load_world(&mut game);
         println!("smokesteel: GPU {} | {} triangles", renderer.adapter_name, renderer.triangle_count());
-        let hud = hud::Hud::new();
+        let mut hud = hud::Hud::new();
+        let audio = audio::Audio::new();
+        hud.settings = settings::Settings::load();
+        hud.settings.apply(&mut renderer, Some(&audio), &mut game);
         let egui_state = egui_winit::State::new(hud.ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
         let egui = hud::EguiPainter::new(&renderer.device, renderer.format);
         self.state = Some(State {
@@ -305,7 +323,7 @@ impl ApplicationHandler for App {
             hud,
             egui_state,
             egui,
-            audio: audio::Audio::new(),
+            audio,
             grabbed: false,
             no_grab: self.selftest.is_some(),
             last: Instant::now(),
@@ -404,6 +422,10 @@ impl ApplicationHandler for App {
                         if k == Key::Esc {
                             if st.game.shop_open {
                                 st.game.close_shop();
+                            } else if st.game.inv_open {
+                                st.game.toggle_inventory();
+                            } else if st.hud.settings_open {
+                                st.hud.settings_open = false;
                             } else if st.game.playing {
                                 st.game.pause();
                             }

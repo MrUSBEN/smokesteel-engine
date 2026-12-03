@@ -27,7 +27,22 @@ Beyond the prototype: volumetric smoke, position-based water with a screen-space
 
 ## [M4] Feel — Planned
 Juice tuning on top of the ported prototype feel, first editor tools (paint voxels, place sheets).
-Built early: F3 perf overlay + console (`debug.rs`). Perf items for M4–M6 are ordered in `docs/PERFORMANCE.md` `[plan]`.
+Built early: F3 perf overlay + console (`debug.rs`); voxel people (guard, civilian) with animation, wounds, bleeding, blood decals,
+limb tearing and XPBD ragdolls; property-driven fluid kinds (honey, tar, ice cream) with a fluid lab of taps and draining basins. Perf items for M4–M6 are ordered in `docs/PERFORMANCE.md` `[plan]`.
+
+Built early (2026-12-03): material surfaces (roughness, metal, glow, grain, veins, patterns) and 11 building materials; voxel GI
+with bounce, skylight and eye adaptation; dynamic point/spot lights and a flashlight; hinged doors and lids with locks and keys;
+items with icons, a 30-slot inventory and a swappable quick bar; the museum test room.
+
+Built early (2026-12-03, sandbox round): sandbox tools — particle gun with a Q radial menu (9 emitters incl. glowing lava, molten
+metal, radioactive goo, sand), object gun (balls, crates, vegetables), remover, light tool (point/spot/area/laser + fog box);
+volumetric fog with light shafts; falling sand; torch/lance burn people; melted metal pours, cools and sets into collectable
+mixed metal; bullets wear through masonry by rule; deterministic GI (no crawling splotches). F = flashlight.
+
+Built early (2026-12-03, interaction round): one heat path for every source with material heat rules (ignite/fuel, melt into
+a phase: fluid or another material); spreading fire in the world and in loose objects, put out by water; lava and molten metal
+melt metal and set things alight; sand fuses to glass, glass melts and sets again, rock melts to lava under the lance; knocked-
+out sand keeps its mass as grains; lasers visible in clean air; wound stages (limp, kneel and fight back, out, dead).
 
 ## [M5] First level — Planned
 Sparse world storage, `.vox` import, a small city block, van + shop, saves of progress, the first real heist.

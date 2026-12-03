@@ -20,6 +20,10 @@ pub struct Cell {
     pub s: u8,
     pub cr: u8,
     pub bu: u8,
+    /// Heat and fire (fuel left, 0 = not burning) it carries into its new body: a burning plank that breaks
+    /// off keeps burning.
+    pub heat: f32,
+    pub fire: f32,
 }
 
 /// Where cells come from: the world (identity) or another body.
@@ -57,9 +61,13 @@ pub struct Body {
     pub inv: [f32; 3],
     pub samp: Vec<V3>,
     pub heat: HashMap<usize, f32>,
+    /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
+    pub fire: HashMap<usize, f32>,
     /// Bumped whenever the voxels change, so the app knows to remesh.
     pub rev: u32,
     pub hits: i32,
+    /// Restitution (mass-weighted from its materials' `bounce`).
+    pub e: f32,
 }
 
 impl Body {
@@ -160,7 +168,7 @@ pub fn exit_normal(sol: &dyn Fn(i32, i32, i32) -> bool, cx: i32, cy: i32, cz: i3
 
 const NB6: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
 const FACES: [(i32, i32, i32); 6] = NB6;
-pub const MAX_BODIES: usize = 150;
+pub const MAX_BODIES: usize = 250;
 pub const GRAB_MAX: f32 = 2800.0;
 pub const GRAB_F: f32 = GRAB_MAX * 9.8 * 1.7;
 
@@ -213,6 +221,15 @@ impl Game {
             }
             return None;
         }
+        self.build_body(cells, f, v, w)
+    }
+
+    /// Turn cells into a new body whatever its size (spawned objects: a tomato is a handful of voxels).
+    pub fn build_body(&mut self, cells: &[Cell], f: Frame, v: Option<V3>, w: Option<V3>) -> Option<u32> {
+        let n = cells.len();
+        if n == 0 {
+            return None;
+        }
         let (mut i0, mut j0, mut k0, mut i1, mut j1, mut k1) = (i32::MAX, i32::MAX, i32::MAX, i32::MIN, i32::MIN, i32::MIN);
         let (mut sx, mut sy, mut sz) = (0f64, 0f64, 0f64);
         for c in cells {
@@ -260,8 +277,10 @@ impl Game {
             inv: [1.0; 3],
             samp: Vec::new(),
             heat: HashMap::new(),
+            fire: HashMap::new(),
             rev: 0,
             hits: 0,
+            e: 0.2,
         };
         for c in cells {
             let k = ((c.i - i0) + bw * ((c.k - k0) + bd * (c.j - j0))) as usize;
@@ -269,6 +288,12 @@ impl Game {
             b.gs[k] = c.s;
             b.gc[k] = c.cr;
             b.gb[k] = c.bu;
+            if c.heat > 0.0 {
+                b.heat.insert(k, c.heat);
+            }
+            if c.fire > 0.0 {
+                b.fire.insert(k, c.fire);
+            }
         }
         let nf = n as f64;
         let cf = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
@@ -311,6 +336,13 @@ impl Game {
             return;
         }
         let nf = n as f64;
+        let mut es = 0.0;
+        for &m in &b.gm {
+            if m != 0 {
+                es += material(m).bounce;
+            }
+        }
+        b.e = es / n as f32;
         let cn = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
         b.pos += b.q.rot(cn - b.c);
         b.c = cn;
@@ -415,7 +447,9 @@ impl Game {
                         .iter()
                         .map(|&k| {
                             let (i, j, kk) = b.cell_of(k);
-                            Cell { i, j, k: kk, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k] }
+                            let heat = b.heat.remove(&k).unwrap_or(0.0);
+                            let fire = b.fire.remove(&k).unwrap_or(0.0);
+                            Cell { i, j, k: kk, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k], heat, fire }
                         })
                         .collect();
                     for &k in c {
@@ -496,7 +530,8 @@ impl Game {
                 }
                 let a = b.iw(r.cross(n));
                 let kn = 1.0 / b.m + a.cross(r).dot(n);
-                let jn = -(if vn < -1.5 { 1.2 } else { 1.0 }) * vn / kn;
+                // bounce by the material's restitution once the hit is fast enough to rebound
+                let jn = -(1.0 + if vn < -(if b.e > 0.3 { 0.4 } else { 1.5 }) { b.e } else { 0.0 }) * vn / kn;
                 b.impulse(n, jn, r);
                 let mut t = b.wv.cross(r) + b.v;
                 t = t - n * t.dot(n);
@@ -692,9 +727,14 @@ impl Game {
         let mut cells = Vec::with_capacity(c.len());
         for &i in &c {
             let i = i as usize;
+            // grains never ride along in a rigid piece: they stay voxels and fall by the grain rule
+            if material(self.world.mat[i]).class & class::GRAIN != 0 {
+                self.world.grain_wake.push(i as u32);
+                continue;
+            }
             let (x, y, z) = xyz(i);
             let w = &self.world;
-            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i] });
+            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(0.0), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
             self.sheet_loss(i);
             self.world.mat[i] = 0;
             self.world.crack[i] = 0;
@@ -715,6 +755,9 @@ impl Game {
                     w = Some(v3(r.r(3.0), r.r(3.0), r.r(3.0)));
                 }
             }
+        }
+        if cells.is_empty() {
+            return;
         }
         let m0 = cells[0].m;
         if let Some(id) = self.create_body(&cells, WORLD_FRAME, v, w) {

@@ -13,6 +13,8 @@ pub struct Vertex {
     pub nrm: [f32; 3],
     /// sRGB colour plus ambient occlusion (0..1) in w.
     pub col: [f32; 4],
+    /// Material row whose `Surface` shades this vertex (0 = plain: tools, props, people).
+    pub surf: f32,
 }
 
 #[derive(Default)]
@@ -56,6 +58,7 @@ pub fn mesh_grid(
     y1: i32,
     z1: i32,
     offset: [f32; 3],
+    plain: bool,
     opaque_out: &mut MeshData,
     glass_out: &mut MeshData,
     mut bed_out: Option<&mut MeshData>,
@@ -109,6 +112,7 @@ pub fn mesh_grid(
                             pos: [p[0] as f32 * VS + offset[0], p[1] as f32 * VS + offset[1], p[2] as f32 * VS + offset[2]],
                             nrm: [n[0] as f32, n[1] as f32, n[2] as f32],
                             col: [lin[0], lin[1], lin[2], AOF[ao[k] as usize]],
+                            surf: if plain { 0.0 } else { m as f32 },
                         });
                     }
                     // flip the diagonal so AO interpolates without the usual anisotropy
@@ -133,7 +137,7 @@ pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
         let i = idx(x, y, z);
         color_of(m, w.shade[i], w.crack[i], w.burn[i])
     };
-    mesh_grid(&get, &col, cx * CS, cy * CS, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    mesh_grid(&get, &col, cx * CS, cy * CS, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
     out
 }
 
@@ -155,13 +159,49 @@ pub fn mesh_all(w: &World) -> Vec<ChunkMesh> {
     mesh_chunks(w, &all)
 }
 
+/// Mesh a hinged part (door, lid) in its own frame: cells at their closed-pose offsets from the pivot.
+pub fn mesh_hinge(h: &smokesteel_core::interact::Hinge) -> (MeshData, MeshData) {
+    let (mut o, mut g) = (MeshData::default(), MeshData::default());
+    if h.cells.is_empty() {
+        return (o, g);
+    }
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    let mut map = std::collections::HashMap::new();
+    for c in &h.cells {
+        for a in 0..3 {
+            lo[a] = lo[a].min(c.o[a]);
+            hi[a] = hi[a].max(c.o[a] + 1);
+        }
+        map.insert((c.o[0], c.o[1], c.o[2]), *c);
+    }
+    let get = |x: i32, y: i32, z: i32| map.get(&(x, y, z)).map_or(0, |c| c.m);
+    let col = |x: i32, y: i32, z: i32, _m: u8| {
+        let c = map[&(x, y, z)];
+        color_of(c.m, c.s, c.c, c.b)
+    };
+    mesh_grid(&get, &col, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], [0.0; 3], false, &mut o, &mut g, None);
+    (o, g)
+}
+
 /// Mesh a loose body in its own space, centred on its centre of mass.
 pub fn mesh_body(b: &Body) -> (MeshData, MeshData) {
     let (mut o, mut g) = (MeshData::default(), MeshData::default());
     let get = |x: i32, y: i32, z: i32| b.get(x, y, z);
     let col = |x: i32, y: i32, z: i32, _m: u8| b.color(b.idx(x, y, z));
-    mesh_grid(&get, &col, 0, 0, 0, b.w, b.h, b.d, [-b.c.x, -b.c.y, -b.c.z], &mut o, &mut g, None);
+    mesh_grid(&get, &col, 0, 0, 0, b.w, b.h, b.d, [-b.c.x, -b.c.y, -b.c.z], false, &mut o, &mut g, None);
     (o, g)
+}
+
+/// Mesh one character part in its own frame (pivot at the origin). Tissue ids are not world materials, so every
+/// filled cell meshes as a plain opaque solid and takes its colour (with soaked blood) from the part.
+pub fn mesh_part(p: &smokesteel_core::character::Part) -> MeshData {
+    let (mut o, mut g) = (MeshData::default(), MeshData::default());
+    let get = |x: i32, y: i32, z: i32| if p.get(x, y, z) != 0 { smokesteel_core::material::id::WOOD } else { 0 };
+    let col = |x: i32, y: i32, z: i32, _m: u8| p.color(p.idx(x, y, z));
+    let off = [p.o[0] as f32 * VS, p.o[1] as f32 * VS, p.o[2] as f32 * VS];
+    mesh_grid(&get, &col, 0, 0, 0, p.gw, p.gh, p.gd, off, true, &mut o, &mut g, None);
+    o
 }
 
 // ---------------- primitives (white, unit AO; colour comes from the instance) ----------------
@@ -169,7 +209,7 @@ pub fn mesh_body(b: &Body) -> (MeshData, MeshData) {
 fn push_quad(m: &mut MeshData, p: [[f32; 3]; 4], n: [f32; 3]) {
     let base = m.verts.len() as u32;
     for q in p {
-        m.verts.push(Vertex { pos: q, nrm: n, col: [1.0; 4] });
+        m.verts.push(Vertex { pos: q, nrm: n, col: [1.0; 4], surf: 0.0 });
     }
     m.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
@@ -200,10 +240,10 @@ pub fn cylinder(rt: f32, rb: f32, h: f32, seg: u32, caps: bool) -> MeshData {
         let n0 = norm([s0, slope, c0]);
         let n1 = norm([s1, slope, c1]);
         let base = m.verts.len() as u32;
-        m.verts.push(Vertex { pos: [rb * s0, -hy, rb * c0], nrm: n0, col: [1.0; 4] });
-        m.verts.push(Vertex { pos: [rb * s1, -hy, rb * c1], nrm: n1, col: [1.0; 4] });
-        m.verts.push(Vertex { pos: [rt * s1, hy, rt * c1], nrm: n1, col: [1.0; 4] });
-        m.verts.push(Vertex { pos: [rt * s0, hy, rt * c0], nrm: n0, col: [1.0; 4] });
+        m.verts.push(Vertex { pos: [rb * s0, -hy, rb * c0], nrm: n0, col: [1.0; 4], surf: 0.0 });
+        m.verts.push(Vertex { pos: [rb * s1, -hy, rb * c1], nrm: n1, col: [1.0; 4], surf: 0.0 });
+        m.verts.push(Vertex { pos: [rt * s1, hy, rt * c1], nrm: n1, col: [1.0; 4], surf: 0.0 });
+        m.verts.push(Vertex { pos: [rt * s0, hy, rt * c0], nrm: n0, col: [1.0; 4], surf: 0.0 });
         m.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         if caps {
             for (r, y, ny) in [(rt, hy, 1.0f32), (rb, -hy, -1.0)] {
@@ -211,9 +251,9 @@ pub fn cylinder(rt: f32, rb: f32, h: f32, seg: u32, caps: bool) -> MeshData {
                     continue;
                 }
                 let b = m.verts.len() as u32;
-                m.verts.push(Vertex { pos: [0.0, y, 0.0], nrm: [0.0, ny, 0.0], col: [1.0; 4] });
-                m.verts.push(Vertex { pos: [r * s0, y, r * c0], nrm: [0.0, ny, 0.0], col: [1.0; 4] });
-                m.verts.push(Vertex { pos: [r * s1, y, r * c1], nrm: [0.0, ny, 0.0], col: [1.0; 4] });
+                m.verts.push(Vertex { pos: [0.0, y, 0.0], nrm: [0.0, ny, 0.0], col: [1.0; 4], surf: 0.0 });
+                m.verts.push(Vertex { pos: [r * s0, y, r * c0], nrm: [0.0, ny, 0.0], col: [1.0; 4], surf: 0.0 });
+                m.verts.push(Vertex { pos: [r * s1, y, r * c1], nrm: [0.0, ny, 0.0], col: [1.0; 4], surf: 0.0 });
                 if ny > 0.0 {
                     m.idx.extend_from_slice(&[b, b + 1, b + 2]);
                 } else {
@@ -234,7 +274,7 @@ pub fn sphere(r: f32, ws: u32, hs: u32) -> MeshData {
             let u = i as f32 / ws as f32;
             let ph = u * std::f32::consts::TAU;
             let n = [-ph.cos() * th.sin(), th.cos(), ph.sin() * th.sin()];
-            m.verts.push(Vertex { pos: [n[0] * r, n[1] * r, n[2] * r], nrm: n, col: [1.0; 4] });
+            m.verts.push(Vertex { pos: [n[0] * r, n[1] * r, n[2] * r], nrm: n, col: [1.0; 4], surf: 0.0 });
         }
     }
     for j in 0..hs {

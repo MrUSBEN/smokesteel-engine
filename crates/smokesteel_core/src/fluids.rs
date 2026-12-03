@@ -302,9 +302,6 @@ const SUBHZ: f32 = 60.0;
 /// Constraint relaxation (keeps the solve soft enough to stay stable).
 const EPS: f32 = 60.0;
 /// XSPH viscosity: low, so water runs and sloshes instead of oozing.
-const VISC: f32 = 0.04;
-/// Seconds for a spilled one-particle-deep film to dry.
-const EVAP_T: f32 = 8.0;
 /// Artificial pressure (tensile instability fix + a little surface tension).
 const SCORR_K: f32 = 0.0;
 const MAXN: usize = 48;
@@ -373,7 +370,299 @@ fn sweep(w: &World, p: V3, d: V3) -> V3 {
     q
 }
 
-/// Water as position-based fluid particles (Macklin & Müller 2013): an incompressibility constraint per particle solved
+/// How a fluid behaves and looks. Every fluid runs through the same solver; only these numbers differ.
+#[derive(Clone, Copy, Debug)]
+pub struct FluidDef {
+    pub name: &'static str,
+    /// XSPH viscosity: how much a particle takes on its neighbours' velocity per substep (0.04 runny .. 0.8 paste).
+    pub visc: f32,
+    /// Yield speed (m/s): a supported particle moving slower than this stops dead (Bingham plastic). 0 = always
+    /// flows and levels out; higher = holds the shape it was piled in.
+    pub yield_v: f32,
+    /// Fraction of sliding speed lost per substep while touching a surface (wall/floor drag).
+    pub drag: f32,
+    /// Bulk damping (1/s): how fast motion dies inside a body of this fluid. High = it heaps where it lands and
+    /// creeps outward over seconds; 0 = it runs freely.
+    pub damp: f32,
+    /// Seconds a one-particle-deep film takes to dry (0 = never).
+    pub evap: f32,
+    /// Seconds a lone droplet lives (0 = forever).
+    pub lone_life: f32,
+    /// Boils off hot metal as steam (and cools it).
+    pub boils: bool,
+    /// Temperature it leaves the emitter at (0 = cold fluid, 1 = fully molten) and how fast it cools (/s; twice
+    /// as fast lying on a surface, much faster in water, which it boils off).
+    pub heat0: f32,
+    pub cool: f32,
+    /// Material it freezes into (0 = never): a particle colder than `FREEZE_T` that has come to rest becomes one
+    /// voxel of it, so a pour sets into a heap of the shape it flowed into.
+    pub freeze: u8,
+    /// Extra bulk damping as it cools (thickens before it sets).
+    pub stiff: f32,
+    /// Heat it can give what it touches (same units as beam heat; 0 = none): burns wood, softens and melts metal.
+    pub hot: f32,
+    /// How well it puts out fire it touches (0 = not at all, 1 = water): smothers and cools burning voxels and people.
+    pub douse: f32,
+    pub look: FluidLook,
+}
+
+/// How a fluid is drawn. Every fluid goes through the same screen-space surface pass (particles splatted as spheres,
+/// depth smoothed into one surface, then shaded); only these numbers differ. The renderer uploads one row per fluid.
+#[derive(Clone, Copy, Debug)]
+pub struct FluidLook {
+    /// Body colour (sRGB): what light scattered inside the fluid looks like. With `tex`, the texture's two colours
+    /// replace it, mixed by each particle's material coordinate (which moves with the fluid).
+    pub col: u32,
+    pub tex: Option<crate::material::VolTex>,
+    /// Drawn particle diameter (m). Particles sit 5 cm apart, so ~0.08+ overlaps into one body.
+    pub size: f32,
+    /// Surface smoothing radius (m): how much the particle bumps are blurred away.
+    pub smooth: f32,
+    /// Beer-Lambert absorption per metre of fluid (r, g, b): low = clear, ~300+ = opaque.
+    pub absorb: [f32; 3],
+    /// How far the background bends through the surface (0 = none).
+    pub refract: f32,
+    /// Reflectance looking straight at it (0.02 water .. 0.05 oil) and how much of the room it mirrors (0 matte .. 1).
+    pub f0: f32,
+    pub mirror: f32,
+    /// Sun highlight: sharpness (Phong exponent) and strength.
+    pub spec_pow: f32,
+    pub spec: f32,
+    /// Wrapped diffuse: light bleeding round the shape (0 hard .. 1 soft, like cream).
+    pub wrap: f32,
+    /// Fast or splashing fluid whitens into foam (0 = never).
+    pub foam: f32,
+    /// Seconds of motion each moving particle is smeared over (extra splats back along its velocity), so a falling
+    /// stream whose particles have pulled apart still draws as one rope (0 = droplets stay round).
+    pub trail: f32,
+    /// Light given off (multiple of `glow`, scaled by temperature for hot fluids) and its colour (sRGB).
+    pub emit: f32,
+    pub glow: u32,
+}
+
+pub mod fluid {
+    pub const WATER: u8 = 0;
+    pub const HONEY: u8 = 1;
+    pub const TAR: u8 = 2;
+    pub const ICE_CREAM: u8 = 3;
+    pub const LAVA: u8 = 4;
+    pub const MOLTEN: u8 = 5;
+    pub const RADIOACTIVE: u8 = 6;
+    pub const SAND: u8 = 7;
+    pub const MOLTEN_GLASS: u8 = 8;
+}
+
+/// Temperature below which a fluid with a `freeze` material sets once it has come to rest.
+pub const FREEZE_T: f32 = 0.35;
+
+pub static FLUIDS: [FluidDef; 9] = [
+    FluidDef {
+        name: "Water",
+        visc: 0.04,
+        yield_v: 0.0,
+        drag: 0.005,
+        damp: 0.0,
+        evap: 8.0,
+        lone_life: 3.0,
+        boils: true,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: 0,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 1.0,
+        look: FluidLook { col: 0x0f384c, tex: None, size: 0.085, smooth: 0.04, absorb: [3.2, 1.25, 0.75], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        name: "Honey",
+        visc: 0.6,
+        yield_v: 0.012,
+        drag: 0.2,
+        damp: 80.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: 0,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.5,
+        look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        name: "Tar",
+        visc: 0.3,
+        yield_v: 0.0,
+        drag: 0.03,
+        damp: 2.5,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: 0,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.0,
+        look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        name: "Ice cream",
+        visc: 0.75,
+        yield_v: 0.3,
+        drag: 0.7,
+        damp: 6.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: 0,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.6,
+        look: FluidLook {
+            col: 0xf4a6c6,
+            tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
+            size: 0.1,
+            smooth: 0.06,
+            absorb: [400.0, 400.0, 400.0],
+            refract: 0.0,
+            f0: 0.02,
+            mirror: 0.08,
+            spec_pow: 14.0,
+            spec: 0.2,
+            wrap: 0.6,
+            foam: 0.0,
+            trail: 0.04,
+            emit: 0.0,
+            glow: 0,
+        },
+    },
+    FluidDef {
+        name: "Lava",
+        visc: 0.5,
+        yield_v: 0.02,
+        drag: 0.3,
+        damp: 5.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 1.0,
+        cool: 0.035,
+        freeze: crate::material::id::BASALT,
+        stiff: 18.0,
+        hot: 8.0,
+        douse: 0.0,
+        look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
+    },
+    FluidDef {
+        name: "Molten metal",
+        visc: 0.12,
+        yield_v: 0.0,
+        drag: 0.12,
+        damp: 2.5,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 1.0,
+        cool: 0.045,
+        freeze: crate::material::id::MIXED_METAL,
+        stiff: 30.0,
+        hot: 8.5,
+        douse: 0.0,
+        look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
+    },
+    FluidDef {
+        name: "Radioactive goo",
+        visc: 0.25,
+        yield_v: 0.0,
+        drag: 0.05,
+        damp: 1.2,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 1.0,
+        cool: 0.008,
+        freeze: crate::material::id::RADIOACTIVE_WASTE,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.3,
+        look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
+    },
+    FluidDef {
+        name: "Sand",
+        visc: 0.1,
+        yield_v: 0.0,
+        drag: 0.5,
+        damp: 8.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: crate::material::id::SAND,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.8,
+        look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        // glass past its melting point: thick, glowing orange, sets back into clear glass where it comes to rest
+        name: "Molten glass",
+        visc: 0.55,
+        yield_v: 0.0,
+        drag: 0.6,
+        damp: 3.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 1.0,
+        cool: 0.07,
+        freeze: crate::material::id::GLASS,
+        stiff: 14.0,
+        hot: 6.0,
+        douse: 0.0,
+        look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
+    },
+];
+#[inline]
+pub fn fluid_def(k: u8) -> &'static FluidDef {
+    &FLUIDS[k as usize]
+}
+
+/// A tap: emits fluid `kind` from `p` along `dir` at `speed`, `rate` particles a second (which sets the stream's
+/// width: particles leave in layers at rest spacing). The nozzle can sit `radius` off the axis and turn at `spin`
+/// rad/s (a soft-serve machine); its mouth is split into `ring` sectors recorded in each particle's material
+/// coordinate, so a volumetric texture stripes the flow. Runs only while the player is within `range` metres.
+#[derive(Clone, Copy, Debug)]
+pub struct Tap {
+    pub p: V3,
+    pub dir: V3,
+    pub speed: f32,
+    /// Particles per second.
+    pub rate: f32,
+    pub kind: u8,
+    pub ring: u8,
+    pub radius: f32,
+    pub spin: f32,
+    pub range: f32,
+    pub on: bool,
+    pub acc: f32,
+    pub t: f32,
+}
+
+/// A drain: fluid that stays inside the box for `delay` seconds is removed, so a basin fills, holds a while and
+/// keeps the particle count flat.
+#[derive(Clone, Copy, Debug)]
+pub struct Drain {
+    pub lo: V3,
+    pub hi: V3,
+    pub delay: f32,
+}
+
+/// Fluids as position-based fluid particles (Macklin & Müller 2013): an incompressibility constraint per particle solved
 /// with a few Jacobi iterations, artificial pressure for clean splashes, light XSPH viscosity, swept voxel collision so
 /// a jet never tunnels through a 5 cm wall. Lone droplets (spray, splatter) evaporate after a while.
 pub struct Water {
@@ -384,6 +673,17 @@ pub struct Water {
     lone: Vec<f32>,
     /// Water left in a particle (1 = full). Spilled water lying as a thin film on a surface evaporates.
     pub mass: Vec<f32>,
+    /// Fluid kind (index into `FLUIDS`), material coordinate (for volumetric textures), grounded this step (resting
+    /// on a surface or on grounded fluid: damping and yield act only there), seconds spent inside a drain.
+    pub kind: Vec<u8>,
+    pub tex: Vec<V3>,
+    /// Temperature (0..1 of molten; see `FluidDef::heat0`).
+    pub temp: Vec<f32>,
+    pub(crate) set: Vec<bool>,
+    /// Where hot fluid met water this step (steam puffs for the game to spawn).
+    pub quench: Vec<V3>,
+    sink_t: Vec<f32>,
+    pub drains: Vec<Drain>,
     lam: Vec<f32>,
     dp: Vec<V3>,
     nb: Vec<Nb>,
@@ -394,6 +694,7 @@ pub struct Water {
     rho0: f32,
     scorr_w: f32,
     scan: usize,
+    pub(crate) scan2: usize,
 }
 
 impl Default for Water {
@@ -430,6 +731,13 @@ impl Water {
             v: vec![V3::ZERO; WMAX],
             lone: vec![0.0; WMAX],
             mass: vec![1.0; WMAX],
+            kind: vec![0; WMAX],
+            tex: vec![V3::ZERO; WMAX],
+            temp: vec![0.0; WMAX],
+            set: vec![false; WMAX],
+            quench: Vec::new(),
+            sink_t: vec![0.0; WMAX],
+            drains: Vec::new(),
             lam: vec![0.0; WMAX],
             dp: vec![V3::ZERO; WMAX],
             nb: vec![Nb { n: 0, j: [0; MAXN] }; WMAX],
@@ -440,27 +748,100 @@ impl Water {
             rho0,
             scorr_w: poly6((0.2 * H) * (0.2 * H)),
             scan: 0,
+            scan2: 0,
         }
     }
     pub fn full(&self) -> bool {
         self.n >= WMAX
     }
     pub fn add(&mut self, p: V3, v: V3) {
+        self.add_kind(p, v, fluid::WATER, V3::ZERO);
+    }
+    /// Add a particle of fluid `kind` with material coordinate `tex`.
+    pub fn add_kind(&mut self, p: V3, v: V3, kind: u8, tex: V3) {
         if self.n >= WMAX {
             return;
         }
-        self.p[self.n] = p;
-        self.v[self.n] = v;
-        self.lone[self.n] = 0.0;
-        self.mass[self.n] = 1.0;
+        let n = self.n;
+        self.p[n] = p;
+        self.v[n] = v;
+        self.lone[n] = 0.0;
+        self.mass[n] = 1.0;
+        self.kind[n] = kind;
+        self.tex[n] = tex;
+        self.temp[n] = FLUIDS[kind as usize].heat0;
+        self.set[n] = false;
+        self.sink_t[n] = 0.0;
         self.n += 1;
     }
-    fn del(&mut self, i: usize) {
+    pub(crate) fn del(&mut self, i: usize) {
         self.n -= 1;
-        self.p[i] = self.p[self.n];
-        self.v[i] = self.v[self.n];
-        self.lone[i] = self.lone[self.n];
-        self.mass[i] = self.mass[self.n];
+        let n = self.n;
+        self.p[i] = self.p[n];
+        self.v[i] = self.v[n];
+        self.lone[i] = self.lone[n];
+        self.mass[i] = self.mass[n];
+        self.kind[i] = self.kind[n];
+        self.tex[i] = self.tex[n];
+        self.temp[i] = self.temp[n];
+        self.set[i] = self.set[n];
+        self.sink_t[i] = self.sink_t[n];
+    }
+    /// Particles of each kind.
+    pub fn count(&self, kind: u8) -> usize {
+        self.kind[..self.n].iter().filter(|&&k| k == kind).count()
+    }
+    /// Run taps (near the player) and drains for one frame.
+    pub fn taps_and_drains(&mut self, taps: &mut [Tap], player: V3, dt: f32) {
+        for t in taps.iter_mut() {
+            t.t += dt;
+            if !t.on || t.p.dist(player) > t.range {
+                t.acc = 0.0;
+                continue;
+            }
+            // The tap emits whole layers one rest spacing apart, each a sunflower disc of `m` particles at rest
+            // spacing, so the stream starts at rest density (no overlap to explode apart) and `rate` sets its width.
+            let sp = VS * 0.95;
+            let layers_per_s = (t.speed / sp).max(1.0);
+            let m = (t.rate / layers_per_s).round().max(1.0) as usize;
+            let disc = sp * 0.56 * (m as f32).sqrt();
+            t.acc += dt * layers_per_s;
+            let a = if t.dir.y.abs() > 0.9 { v3(1.0, 0.0, 0.0) } else { V3::Y };
+            let u = t.dir.cross(a).norm();
+            let w = t.dir.cross(u);
+            while t.acc >= 1.0 {
+                t.acc -= 1.0;
+                // the whole nozzle turns at `spin`; a ring offsets it from the axis (soft-serve swirl)
+                let turn = t.spin * t.t;
+                let ring_off = (u * turn.cos() + w * turn.sin()) * t.radius;
+                for k in 0..m {
+                    let r = if m == 1 { 0.0 } else { disc * ((k as f32 + 0.5) / m as f32).sqrt() };
+                    let th = k as f32 * 2.399_963;
+                    let ang = th + turn;
+                    let off = ring_off + (u * ang.cos() + w * ang.sin()) * r;
+                    // material coordinate: where in the nozzle (sector of `ring`) and when it came out, so a
+                    // volumetric texture stripes the flow and the stripes twist as the nozzle turns
+                    let sector = ((th / std::f32::consts::TAU).fract() * t.ring.max(1) as f32).floor();
+                    let sa = (sector + 0.5) / t.ring.max(1) as f32 * std::f32::consts::TAU;
+                    let tex = v3(sa.cos(), sa.sin(), t.t * 0.35);
+                    self.add_kind(t.p + off, t.dir * t.speed, t.kind, tex);
+                }
+            }
+        }
+        if self.drains.is_empty() {
+            return;
+        }
+        let mut i = self.n;
+        while i > 0 {
+            i -= 1;
+            let p = self.p[i];
+            if let Some(d) = self.drains.iter().find(|d| p.x >= d.lo.x && p.y >= d.lo.y && p.z >= d.lo.z && p.x <= d.hi.x && p.y <= d.hi.y && p.z <= d.hi.z) {
+                self.sink_t[i] += dt;
+                if self.sink_t[i] > d.delay {
+                    self.del(i);
+                }
+            }
+        }
     }
     /// One water particle per empty cell in the box.
     #[allow(clippy::too_many_arguments)]
@@ -647,7 +1028,7 @@ impl Water {
             self.dp[i] = v;
         }
         {
-            let (p, nb, vel) = (&self.p[..n], &self.nb[..n], &self.dp[..n]);
+            let (p, nb, vel, kind) = (&self.p[..n], &self.nb[..n], &self.dp[..n], &self.kind[..n]);
             par_for(&mut self.v[..n], |i, v| {
                 let pi = p[i];
                 let vi = vel[i];
@@ -657,45 +1038,113 @@ impl Water {
                     let wgt = poly6((pi - p[j as usize]).len_sq()) / rho0;
                     acc += (vel[j as usize] - vi) * wgt;
                 }
-                *v = vi + acc * VISC;
+                *v = vi + acc * FLUIDS[kind[i] as usize].visc;
             });
         }
-        // floor drag only where resting on something (tiny: water slides)
+        // surface drag where touching something (per fluid: tiny for water, strong for paste)
+        let was_set = self.set.clone();
         for i in 0..n {
             let p = self.p[i];
-            let (cx, _, cz) = p.cell();
+            let fd = &FLUIDS[self.kind[i] as usize];
+            let (cx, cy, cz) = p.cell();
             let fy = ((p.y - WR - 0.004) / VS).floor() as i32;
             let on_surface = w.solid(cx, fy, cz);
+            let touching = on_surface || w.solid(cx + 1, cy, cz) || w.solid(cx - 1, cy, cz) || w.solid(cx, cy, cz + 1) || w.solid(cx, cy, cz - 1);
+            // grounded: resting on a surface, or on fluid that is itself grounded (falling streams are not)
+            let nbi = &self.nb[i];
+            let grounded = self.v[i].y > -1.0 && (on_surface || nbi.j[..nbi.n as usize].iter().any(|&j| was_set[j as usize] && self.p[j as usize].y < p.y - 0.02));
+            self.set[i] = grounded;
+            // hot fluids cool (faster on a surface) and thicken as they do; water they touch flashes to steam and
+            // takes heat with it
+            let mut damp = fd.damp;
+            if fd.heat0 > 0.0 {
+                let mut t = self.temp[i] - fd.cool * dt * if on_surface { 2.0 } else { 1.0 };
+                if t > 0.3 && fd.hot > 0.0 {
+                    let nb_i = self.nb[i];
+                    for &j in &nb_i.j[..nb_i.n as usize] {
+                        let j = j as usize;
+                        if FLUIDS[self.kind[j] as usize].boils && self.mass[j] > 0.0 {
+                            self.mass[j] = 0.0;
+                            t -= 0.06;
+                            if self.quench.len() < 64 {
+                                self.quench.push(self.p[j]);
+                            }
+                        }
+                    }
+                }
+                self.temp[i] = t.max(0.0);
+                damp += fd.stiff * (1.0 - self.temp[i] / fd.heat0).clamp(0.0, 1.0);
+            }
+            if damp > 0.0 && grounded {
+                self.v[i] *= (-damp * dt).exp();
+            }
             if on_surface {
-                self.v[i].x *= 0.995;
-                self.v[i].z *= 0.995;
+                self.v[i].x *= 1.0 - fd.drag;
+                self.v[i].z *= 1.0 - fd.drag;
+            } else if touching {
+                self.v[i] *= 1.0 - fd.drag * 0.5;
+            }
+            // yield: a grounded particle moving slower than the fluid's yield speed stops dead and holds its place
+            // (the substep is undone)
+            if fd.yield_v > 0.0 && grounded && self.v[i].len() < fd.yield_v {
+                self.v[i] = V3::ZERO;
+                self.p[i] = self.pp[i];
             }
             self.lone[i] = if self.nb[i].n < 3 { self.lone[i] + dt } else { 0.0 };
             // a film one particle deep lying on a surface (spilled water, never a filled container: those have water
-            // below or above every particle) dries out over ~8 s
-            if on_surface && self.v[i].len_sq() < 0.25 {
+            // below or above every particle) dries out
+            if fd.evap > 0.0 && on_surface && self.v[i].len_sq() < 0.25 {
                 let nbi = &self.nb[i];
                 let deep = nbi.j[..nbi.n as usize].iter().any(|&j| (self.p[j as usize].y - p.y).abs() > 0.03);
                 if !deep {
-                    self.mass[i] -= dt / EVAP_T;
+                    self.mass[i] -= dt / fd.evap;
                 }
             }
         }
         let mut i = self.n;
         while i > 0 {
             i -= 1;
-            if self.p[i].y < -1.0 || !self.p[i].y.is_finite() || self.lone[i] > 3.0 || self.mass[i] <= 0.0 {
+            let ll = FLUIDS[self.kind[i] as usize].lone_life;
+            if self.p[i].y < -1.0 || !self.p[i].y.is_finite() || (ll > 0.0 && self.lone[i] > ll) || self.mass[i] <= 0.0 {
                 self.del(i);
             }
         }
     }
 
-    /// Live particles as (position, size, data): data.r = speed / WVMAX (the renderer turns fast water into foam),
-    /// data.g = 1 for a lone droplet, data.b = water left (evaporating films shrink).
+    /// How strongly particle `i` glows (0..1): hot fluids by temperature, fading out well before they set.
+    pub fn glow_of(&self, i: usize) -> f32 {
+        let fd = &FLUIDS[self.kind[i] as usize];
+        if fd.look.emit <= 0.0 {
+            return 0.0;
+        }
+        if fd.heat0 > 0.0 && fd.hot > 0.0 {
+            ((self.temp[i] / fd.heat0 - 0.2) / 0.8).clamp(0.0, 1.0)
+        } else {
+            0.5 + 0.5 * self.temp[i].min(1.0)
+        }
+    }
+
+    /// Live particles of every fluid as (position, diameter, data): data.r = speed / WVMAX scaled by the fluid's
+    /// `foam`, data.g = lone droplet (also scaled by `foam`), data.b = fluid left (evaporating films shrink),
+    /// data.a = fluid kind + 0.99 * texture mix (which look row shades it, and where it is between its two colours).
     pub fn sprites(&self, out: &mut Vec<(V3, f32, [f32; 4])>) {
         for i in 0..self.n {
+            let lk = &FLUIDS[self.kind[i] as usize].look;
             let sp = (self.v[i].len() / WVMAX).min(1.0);
-            out.push((self.p[i], 0.075, [sp, if self.nb[i].n < 3 { 1.0 } else { 0.0 }, self.mass[i], 1.0]));
+            let lone = if self.nb[i].n < 3 { 1.0 } else { 0.0 };
+            let left = self.mass[i].min(1.0);
+            // lone droplets (spray, splashes) draw smaller so they read as droplets, not marbles
+            let d = lk.size * (1.0 - 0.45 * lone) * (0.35 + 0.65 * left);
+            // glowing fluids carry their glow (temperature) where textured ones carry their colour mix
+            let mix = if lk.emit > 0.0 { self.glow_of(i) } else { lk.tex.map_or(0.0, |t| t.mix(self.tex[i])) };
+            let data = [sp * lk.foam, lone * lk.foam, left, self.kind[i] as f32 + 0.99 * mix];
+            out.push((self.p[i], d, data));
+            // smear along the motion: splats every half diameter back over `trail` seconds (at most 4)
+            let back = self.v[i] * lk.trail;
+            let n = ((back.len() / (d * 0.5)) as usize).min(4);
+            for k in 1..=n {
+                out.push((self.p[i] - back * (k as f32 / n as f32), d, data));
+            }
         }
     }
 }
@@ -752,6 +1201,8 @@ impl Game {
     }
 
     pub fn update_water(&mut self, dt: f32) {
+        let pp = self.pl.p;
+        self.water.taps_and_drains(&mut self.taps, pp, dt);
         if self.water.n == 0 {
             return;
         }
@@ -769,6 +1220,10 @@ impl Game {
                 }
                 let i = (self.water.scan + s) % self.water.n;
                 let p = self.water.p[i];
+                if !FLUIDS[self.water.kind[i] as usize].boils {
+                    s += 1;
+                    continue;
+                }
                 let (cx, cy, cz) = p.cell();
                 let mut hit = false;
                 for (a, b, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
@@ -798,5 +1253,229 @@ impl Game {
             }
             self.water.scan = (self.water.scan + m) % self.water.n.max(1);
         }
+    }
+}
+
+// ---------------- blood ----------------
+// Blood leaves a wound as ballistic droplets that use the water's swept voxel collision (they can never tunnel
+// through a wall). A droplet that touches the world is gone at once and leaves its volume as a splat decal; splats
+// that land on top of each other merge into one growing pool. Cost stays flat however long a body bleeds: a few
+// hundred live droplets at most, and decals are just quads.
+
+/// Live droplets at most (oldest dropped first when full).
+pub const BMAX: usize = 3000;
+/// Decals at most (oldest replaced).
+pub const DMAX: usize = 900;
+/// Litres per droplet.
+pub const DROP_L: f32 = 0.004;
+/// Splat area per litre (m²): a 4 ml drop makes a ~2.5 cm splat, a litre a ~40 cm pool.
+const AREA_PER_L: f32 = 0.5;
+/// Biggest splat radius on a floor / on a wall or ceiling.
+const POOL_MAX: f32 = 0.5;
+const WALL_MAX: f32 = 0.16;
+
+/// A blood splat on a world surface.
+#[derive(Clone, Copy, Debug)]
+pub struct Decal {
+    /// Centre, just off the surface.
+    pub p: V3,
+    /// Surface normal (axis aligned).
+    pub n: V3,
+    /// Radius (m) across the stretch axis.
+    pub r: f32,
+    /// Elongation along `dir` (1 = round): drops that land skidding make streaks.
+    pub stretch: f32,
+    /// In-plane stretch direction.
+    pub dir: V3,
+    /// Litres in it.
+    pub vol: f32,
+    /// Seconds since it was last wetted (fresh blood is bright, old blood dark).
+    pub age: f32,
+    pub seed: f32,
+}
+
+pub struct Blood {
+    pub p: Vec<V3>,
+    pub v: Vec<V3>,
+    pub vol: Vec<f32>,
+    pub life: Vec<f32>,
+    pub decals: Vec<Decal>,
+    /// Round-robin cursor for checking that a decal's surface still exists.
+    check: usize,
+    seed: u32,
+    /// Droplets that landed this frame (for the perf overlay).
+    pub landed: u32,
+}
+
+impl Default for Blood {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blood {
+    pub fn new() -> Self {
+        Blood { p: Vec::new(), v: Vec::new(), vol: Vec::new(), life: Vec::new(), decals: Vec::new(), check: 0, seed: 0x2545f491, landed: 0 }
+    }
+    pub fn live(&self) -> usize {
+        self.p.len()
+    }
+    pub fn clear(&mut self) {
+        self.p.clear();
+        self.v.clear();
+        self.vol.clear();
+        self.life.clear();
+        self.decals.clear();
+    }
+    /// Add a droplet of `vol` litres.
+    pub fn add(&mut self, p: V3, v: V3, vol: f32) {
+        if self.p.len() >= BMAX {
+            self.del(0);
+        }
+        self.p.push(p);
+        self.v.push(v);
+        self.vol.push(vol);
+        self.life.push(6.0);
+    }
+    fn del(&mut self, i: usize) {
+        self.p.swap_remove(i);
+        self.v.swap_remove(i);
+        self.vol.swap_remove(i);
+        self.life.swap_remove(i);
+    }
+    fn rnd(&mut self) -> f32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        (self.seed >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    /// Move droplets; any that touch the world become (or feed) a decal. `body_at` says whether a point is inside a
+    /// loose body (droplets that hit moving debris are simply gone).
+    pub fn step(&mut self, dt: f32, w: &World, body_at: &dyn Fn(V3) -> bool) {
+        self.landed = 0;
+        let mut i = 0;
+        while i < self.p.len() {
+            self.life[i] -= dt;
+            let v = &mut self.v[i];
+            v.y -= 9.8 * dt;
+            *v *= 1.0 - 0.25 * dt;
+            let want = self.p[i] + *v * dt;
+            let q = sweep(w, self.p[i], *v * dt);
+            // blocked on the axis that lost the most of its move
+            let mut ax = 3;
+            let mut lost = 1e-5;
+            for a in 0..3 {
+                let l = (want.get(a) - q.get(a)).abs();
+                if l > lost {
+                    lost = l;
+                    ax = a;
+                }
+            }
+            if ax < 3 {
+                let vel = self.v[i];
+                let (vol, p) = (self.vol[i], q);
+                self.del(i);
+                self.land(w, p, vel, ax, vol);
+                self.landed += 1;
+                continue;
+            }
+            self.p[i] = q;
+            if body_at(q) || q.y < -1.0 || self.life[i] <= 0.0 || !q.y.is_finite() {
+                self.del(i);
+                continue;
+            }
+            i += 1;
+        }
+        // a few decals per frame: drop the ones whose surface was destroyed, age the rest
+        let n = self.decals.len();
+        for d in &mut self.decals {
+            d.age += dt;
+        }
+        for _ in 0..n.min(48) {
+            if self.decals.is_empty() {
+                break;
+            }
+            self.check %= self.decals.len();
+            let d = self.decals[self.check];
+            let (x, y, z) = (d.p - d.n * (VS * 0.5)).cell();
+            if !w.solid(x, y, z) {
+                self.decals.swap_remove(self.check);
+            } else {
+                self.check += 1;
+            }
+        }
+    }
+
+    /// A droplet at `p` moving `vel` stopped on axis `ax`: put its blood on that face.
+    fn land(&mut self, w: &World, p: V3, vel: V3, ax: usize, vol: f32) {
+        let sg = vel.get(ax).signum();
+        let (mut c, mut plane) = ([0i32; 3], None);
+        let (x, y, z) = p.cell();
+        c[0] = x;
+        c[1] = y;
+        c[2] = z;
+        for _ in 0..3 {
+            c[ax] += sg as i32;
+            if w.solid(c[0], c[1], c[2]) {
+                plane = Some(if sg > 0.0 { c[ax] as f32 * VS } else { (c[ax] + 1) as f32 * VS });
+                break;
+            }
+        }
+        let Some(plane) = plane else { return };
+        let mut n = V3::ZERO;
+        n.set(ax, -sg);
+        let mut at = p;
+        at.set(ax, plane - sg * 0.0015);
+        // skid: the velocity along the surface stretches the splat
+        let vt = vel - n * vel.dot(n);
+        self.deposit(at, n, vol, vt);
+    }
+
+    /// Add `vol` litres of blood to the surface at `p` (normal `n`), merging into a splat it lands on.
+    pub fn deposit(&mut self, p: V3, n: V3, vol: f32, vt: V3) {
+        let cap = if n.y > 0.5 { POOL_MAX } else { WALL_MAX };
+        let r_new = (vol * AREA_PER_L / std::f32::consts::PI).sqrt();
+        let mut best = None;
+        let mut bd = f32::MAX;
+        for (k, d) in self.decals.iter().enumerate() {
+            if d.n.dot(n) < 0.9 || (d.p - p).dot(n).abs() > 0.01 {
+                continue;
+            }
+            let dist = d.p.dist(p);
+            if dist < d.r * 0.85 + r_new && dist < bd {
+                bd = dist;
+                best = Some(k);
+            }
+        }
+        if let Some(k) = best {
+            let d = &mut self.decals[k];
+            let total = d.vol + vol;
+            // the pool creeps towards where new blood keeps landing
+            if d.r < cap {
+                d.p = d.p.lerp(p, (vol / total) * 0.5);
+            }
+            d.vol = total;
+            d.r = (total * AREA_PER_L / std::f32::consts::PI).sqrt().min(cap);
+            d.stretch = 1.0 + (d.stretch - 1.0) * 0.97;
+            d.age *= 0.5;
+            return;
+        }
+        let sp = vt.len();
+        let dir = if sp > 0.05 { vt / sp } else if n.y.abs() > 0.5 { v3(1.0, 0.0, 0.0) } else { V3::Y };
+        let seed = self.rnd() * 100.0;
+        let dc = Decal { p, n, r: r_new.min(cap), stretch: 1.0 + (sp * 0.35).min(1.6), dir, vol, age: 0.0, seed };
+        if self.decals.len() >= DMAX {
+            // replace the oldest
+            let (k, _) = self.decals.iter().enumerate().max_by(|a, b| a.1.age.total_cmp(&b.1.age)).unwrap();
+            self.decals[k] = dc;
+        } else {
+            self.decals.push(dc);
+        }
+    }
+
+    /// Droplets as (position, velocity) for drawing.
+    pub fn drops(&self) -> impl Iterator<Item = (V3, V3, f32)> + '_ {
+        (0..self.p.len()).map(|i| (self.p[i], self.v[i], self.vol[i]))
     }
 }

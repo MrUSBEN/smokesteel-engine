@@ -1,12 +1,12 @@
 //! The voxel world: a dense grid of 5 cm cells with per-voxel material, shade, crack, burn and sheet owner.
-//! Dense grids are fine for the 16 m test room (8.2 M cells, ~41 MB). Larger levels move to sparse chunks
+//! Dense grids are fine for the 24 x 16 m test room (12.3 M cells, ~62 MB). Larger levels move to sparse chunks
 //! (see docs/ENGINE-SPEC.md, `[voxel]`).
 
-use crate::material::{self, id, class};
+use crate::material::{self, id};
 
 /// Voxel edge in metres.
 pub const VS: f32 = 0.05;
-pub const NX: i32 = 320;
+pub const NX: i32 = 480;
 pub const NY: i32 = 80;
 pub const NZ: i32 = 320;
 pub const N: usize = (NX * NY * NZ) as usize;
@@ -50,29 +50,42 @@ pub fn hash(x: i32, y: i32, z: i32) -> f32 {
     (u ^ (u >> 16)) as f32 / 4294967296.0
 }
 
-/// Per-voxel colour variation: brick courses and mortar, wood planks, vault panel lines, metal mottling.
+/// Per-voxel colour variation from the material's `Pattern` (brick courses and mortar, planks, panel seams,
+/// metal mottling, cut blocks).
 pub fn shade_for(m: u8, x: i32, y: i32, z: i32) -> u8 {
+    use material::Pattern::*;
     let r = hash(x, y, z);
-    let v = if m == id::BRICK {
-        let c = y.div_euclid(3);
-        let u = x + z + (c & 1) * 3;
-        if y.rem_euclid(3) == 2 || u.rem_euclid(6) == 5 {
-            10.0 + r * 20.0
-        } else {
-            70.0 + hash(u.div_euclid(6), c, 5) * 120.0 + r * 35.0
+    let v = match material::material(m).pattern {
+        Noise { base, var } => base as f32 + r * var as f32,
+        Courses { h, len, .. } => {
+            let c = y.div_euclid(h);
+            let u = x + z + (c & 1) * (len / 2);
+            if y.rem_euclid(h) == h - 1 || u.rem_euclid(len) == len - 1 {
+                10.0 + r * 20.0
+            } else {
+                70.0 + hash(u.div_euclid(len), c, 5) * 120.0 + r * 35.0
+            }
         }
-    } else if m == id::WOOD {
-        60.0 + hash(y.div_euclid(3), (x + z).div_euclid(18), 3) * 130.0 + r * 35.0
-    } else if m == id::VAULT_STEEL {
-        if x % 20 == 0 || y % 20 == 0 || z % 20 == 0 { 60.0 } else { 150.0 + r * 45.0 }
-    } else if m == id::GLASS {
-        200.0
-    } else if material::material(m).class & class::LOOT != 0 {
-        110.0 + r * 130.0
-    } else if material::material(m).class & class::METAL != 0 {
-        120.0 + hash(x >> 2, y >> 2, z >> 2) * 60.0 + r * 45.0
-    } else {
-        80.0 + r * 110.0
+        Planks { h, len } => 60.0 + hash(y.div_euclid(h), (x + z).div_euclid(len), 3) * 130.0 + r * 35.0,
+        Panels { grid } => {
+            if x % grid == 0 || y % grid == 0 || z % grid == 0 {
+                60.0
+            } else {
+                150.0 + r * 45.0
+            }
+        }
+        Mottle { shift } => 120.0 + hash(x >> shift, y >> shift, z >> shift) * 60.0 + r * 45.0,
+        Blocks { size, .. } => {
+            // running bond on the rows so the blocks read as laid, not a grid
+            let row = y.div_euclid(size);
+            let off = (row & 1) * (size / 2);
+            let (bx, bz) = ((x + off).div_euclid(size), (z + off).div_euclid(size));
+            if y.rem_euclid(size) == size - 1 || (x + off).rem_euclid(size) == size - 1 || (z + off).rem_euclid(size) == size - 1 {
+                12.0 + r * 18.0
+            } else {
+                90.0 + hash(bx, row, bz) * 90.0 + r * 30.0
+            }
+        }
     };
     v as u8
 }
@@ -91,6 +104,8 @@ pub struct World {
     dirty: Vec<usize>,
     /// Box (x0, x1, z0, z1) of cells edited since the last stability run.
     pub stab_box: Option<[i32; 4]>,
+    /// Grain cells (sand) that may move: next to a cell that was just emptied, or just placed.
+    pub grain_wake: Vec<u32>,
 }
 
 impl Default for World {
@@ -110,6 +125,7 @@ impl World {
             dirty_flag: vec![false; CHUNKS],
             dirty: Vec::new(),
             stab_box: None,
+            grain_wake: Vec::new(),
         }
     }
     /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
@@ -172,6 +188,17 @@ impl World {
         let (x, y, z) = xyz(i);
         self.mark_dirty(x, y, z);
         self.mark_stab(x, z);
+        // grains above or beside the hole may now fall into it
+        for (a, b, c) in [(0, 1, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+            let (nx, ny, nz) = (x + a, y + b, z + c);
+            if in_bounds(nx, ny, nz) {
+                let j = idx(nx, ny, nz);
+                let m = self.mat[j];
+                if m != 0 && material::material(m).class & material::class::GRAIN != 0 {
+                    self.grain_wake.push(j as u32);
+                }
+            }
+        }
     }
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {

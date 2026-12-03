@@ -357,12 +357,19 @@ impl Game {
                         self.world.crack[i] += 1;
                         self.world.mark_dirty(x, y, z);
                     }
+                    // worn past its chip limit, an exposed voxel comes off, whatever is behind it: repeated hits on one
+                    // spot dig a crater and, given enough of them, a hole
                     let w = self.wear.get(&i).copied().unwrap_or(0.0) + gain * f;
-                    let (mut b1, mut b2) = ([x, y, z], [x, y, z]);
-                    b1[ax] -= sg;
-                    b2[ax] -= 2 * sg;
-                    if w >= chip_at(m) && self.world.solid(b1[0], b1[1], b1[2]) && self.world.solid(b2[0], b2[1], b2[2]) {
+                    if w >= chip_at(m) {
                         let p = cell_center(x, y, z);
+                        if material(m).loose > 0 {
+                            let v = v3(n[0] as f32, n[1] as f32, n[2] as f32) * 1.2;
+                            if !self.knock_loose(i, p, m, v) {
+                                continue;
+                            }
+                            chips += 1;
+                            continue;
+                        }
                         let col = color_of(m, self.world.shade[i], 3, self.world.burn[i]);
                         self.fx.chunk(p, col, n[0] as f32, n[1] as f32, n[2] as f32, 1.2);
                         self.fx.dust(p, mat_rgb(m), 2, 0.03, 0.3);
@@ -465,6 +472,17 @@ impl Game {
                     }
                     let pw = if o.expl && d2 > r2 * 0.3 { p.saturating_sub(1) } else { p };
                     if d2 <= r2 && can_break(t, m, pw) {
+                        if material(m).loose > 0 {
+                            // grains keep their mass: thrown out as particles that land and settle again
+                            let l = d2.sqrt().max(1e-6);
+                            let dir = v3(dx / l, dy / l, dz / l);
+                            let sp = if o.expl { 1.0 + 4.0 * (1.0 - l / r.max(1e-3)) } else { 0.6 + o.push };
+                            if self.knock_loose(i, cell_center(x, y, z), m, dir * sp + v3(0.0, if o.expl { 1.5 } else { 0.4 }, 0.0)) {
+                                res.n += 1;
+                                res.last_m = m;
+                            }
+                            continue;
+                        }
                         if material(m).glass {
                             glass.push(i);
                         } else if self.fx.rng.f() < (if o.chunks > 0.0 { o.chunks } else { 0.5 }) * CHP {
@@ -633,9 +651,10 @@ impl Game {
                     continue;
                 }
                 let j = idx(nx, ny, nz);
-                if self.world.mat[j] == id::GLASS && !all.contains(&j) {
+                let mj = self.world.mat[j];
+                if mj != 0 && material(mj).glass && !all.contains(&j) {
                     let w = &self.world;
-                    for k in self.flood(j, |q| w.mat[q] == id::GLASS, 8000) {
+                    for k in self.flood(j, |q| w.mat[q] == mj, 8000) {
                         all.insert(k);
                     }
                 }
@@ -734,6 +753,9 @@ impl Game {
         let tl = TOOLS[t];
         let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0 };
         self.carve_world(p, tl.r, t, tl.p, &o);
+        self.blast_chars(p, tl.r);
+        self.blast_ignite(p, tl.r * 1.1);
+        self.alert(p, 25.0);
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
         for (id, pos, rad) in ids {
             if pos.dist(p) < rad + tl.r + 0.4 {
@@ -781,6 +803,27 @@ impl Game {
         }
     }
 }
+
+impl Game {
+    /// A loose-grain voxel knocked out keeps its mass: it leaves the world as one particle of its `loose` fluid kind
+    /// (which lands, comes to rest and settles back into a voxel). Returns false, leaving the voxel, when the fluid
+    /// pool is too full to take it.
+    pub(crate) fn knock_loose(&mut self, i: usize, p: V3, m: u8, v: V3) -> bool {
+        if self.water.n + LOOSE_RESERVE >= crate::fluids::WMAX {
+            return false;
+        }
+        let r = &mut self.fx.rng;
+        let j = v3(r.r(0.3), r.r(0.3), r.r(0.3));
+        self.world.clear_cell(i);
+        self.wear.remove(&i);
+        self.heat.remove(&i);
+        self.water.add_kind(p, v + j, material(m).loose - 1, V3::ZERO);
+        true
+    }
+}
+
+/// Fluid slots kept free when grains are knocked loose (a blast in a sand pile can't fill the pool).
+const LOOSE_RESERVE: usize = 2000;
 
 pub fn cell_center(x: i32, y: i32, z: i32) -> V3 {
     v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)

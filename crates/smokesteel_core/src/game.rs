@@ -31,6 +31,12 @@ pub enum Key {
     R,
     B,
     Esc,
+    /// Inventory.
+    Tab,
+    /// Hold: radial menu of the held tool's options.
+    Q,
+    /// Legacy flashlight key (now F).
+    L,
     Digit(u8),
     Left,
     Right,
@@ -100,13 +106,18 @@ pub struct Held {
     pub far: f32,
 }
 
-/// A point light (prototype flash, torch and muzzle lights).
+/// A dynamic light: a point light, or a spot light when `cone` > 0 (cosine of its half angle) along `dir`.
+/// `kind` 1 is an area light: a glowing square `size` across facing `dir`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Light {
     pub pos: V3,
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    pub dir: V3,
+    pub cone: f32,
+    pub kind: u8,
+    pub size: f32,
 }
 
 /// "+$120 gold" pop-ups.
@@ -128,6 +139,10 @@ pub struct Prof {
     pub smoke: f32,
     pub stability: f32,
     pub fx: f32,
+    /// People: animation, ragdolls, bleeding.
+    pub chars: f32,
+    /// Blood droplets and decals.
+    pub blood: f32,
 }
 
 pub struct Game {
@@ -142,6 +157,20 @@ pub struct Game {
     pub fx: Fx,
     pub smoke: Smoke,
     pub water: Water,
+    /// Fluid sources (the fluid lab's taps); drains live on `water`.
+    pub taps: Vec<crate::fluids::Tap>,
+    /// People in the level, blood droplets and splats.
+    pub chars: Vec<crate::character::Character>,
+    pub next_char: u32,
+    pub blood: crate::fluids::Blood,
+    /// Inventory and quick bar; items lying in the world; doors and lids.
+    pub inv: crate::interact::Inventory,
+    pub items: Vec<crate::interact::WorldItem>,
+    pub hinges: Vec<crate::interact::Hinge>,
+    /// The selected quick-bar slot holds a tool (false: an item such as a key, or nothing).
+    pub armed: bool,
+    pub inv_open: bool,
+    pub flashlight: bool,
     pub pl: Player,
     pub keys: std::collections::HashSet<Key>,
 
@@ -159,6 +188,15 @@ pub struct Game {
     pub spray_on: bool,
     /// Debug fires (position, seconds left): flames and a soot column, from the console or test scripts.
     pub debug_fires: Vec<(V3, f32)>,
+    /// Burning world voxels (cell -> fuel seconds left), see `fire.rs`.
+    pub fires: std::collections::HashMap<usize, f32>,
+    /// World cells formed by a process (see `cast.rs`) and when.
+    pub cast: std::collections::HashMap<usize, f32>,
+    pub cast_t: f32,
+    pub fire_t: f32,
+    pub fire_scan: usize,
+    pub fire_lights: Vec<(V3, f32)>,
+    pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
     pub prof: Prof,
     pub(crate) spray_acc: f32,
@@ -168,7 +206,14 @@ pub struct Game {
     pub sandbox: bool,
     pub ap_owned: bool,
     pub ammo_ap: bool,
-    pub owned: [bool; 8],
+    pub owned: [bool; crate::tools::NTOOLS],
+    /// Sandbox: each tool's radial-menu choice, the open menu, the light tool's colour, placed lights and fog.
+    pub opt: [usize; crate::tools::NTOOLS],
+    pub radial: Option<crate::sandbox::Radial>,
+    pub light_col: usize,
+    pub lamps: Vec<crate::sandbox::Lamp>,
+    pub fogs: Vec<crate::sandbox::FogBox>,
+    pub(crate) sand_t: f32,
     pub bombs: Vec<Bomb>,
     pub charges: Vec<Charge>,
     pub tracers: Vec<Tracer>,
@@ -206,6 +251,10 @@ pub struct Game {
     pub cam_dir: V3,
     pub cam_q: Quat,
     pub fov: f32,
+    /// Mouse look sensitivity multiplier (settings).
+    pub mouse_k: f32,
+    /// Field of view before kicks and zoom (settings).
+    pub base_fov: f32,
     /// View-model transform relative to the camera (position, rotation).
     pub vm_pos: V3,
     pub vm_q: Quat,
@@ -241,6 +290,16 @@ impl Game {
             fx: Fx::new(seed),
             smoke: Smoke::new(),
             water: Water::new(),
+            taps: Vec::new(),
+            chars: Vec::new(),
+            next_char: 1,
+            blood: crate::fluids::Blood::new(),
+            inv: crate::interact::Inventory::default(),
+            items: Vec::new(),
+            hinges: Vec::new(),
+            armed: true,
+            inv_open: false,
+            flashlight: false,
             pl: Player::new(),
             keys: Default::default(),
             now: 0.0,
@@ -254,6 +313,13 @@ impl Game {
             beam_on: false,
             spray_on: false,
             debug_fires: Vec::new(),
+            fires: Default::default(),
+            fire_t: 0.0,
+            cast: std::collections::HashMap::new(),
+            cast_t: 0.0,
+            fire_scan: 0,
+            fire_lights: Vec::new(),
+            crackle_t: 0.0,
             prof: Prof::default(),
             spray_acc: 0.0,
             money: 0,
@@ -262,7 +328,13 @@ impl Game {
             sandbox: false,
             ap_owned: false,
             ammo_ap: false,
-            owned: [true, false, false, false, false, false, false, false],
+            owned: [false; crate::tools::NTOOLS],
+            opt: crate::sandbox::NO_OPTS,
+            radial: None,
+            light_col: 0,
+            lamps: Vec::new(),
+            fogs: Vec::new(),
+            sand_t: 0.0,
             bombs: Vec::new(),
             charges: Vec::new(),
             tracers: Vec::new(),
@@ -296,6 +368,8 @@ impl Game {
             cam_dir: v3(0.0, 0.0, -1.0),
             cam_q: Quat::IDENTITY,
             fov: FOV,
+            mouse_k: 1.0,
+            base_fov: FOV,
             vm_pos: v3(REST[0], REST[1], REST[2]),
             vm_q: Quat::IDENTITY,
             playing: false,
@@ -305,6 +379,24 @@ impl Game {
         };
         g.water.fill(&g.world, 21, 4, 31, 31, 16, 41, &mut g.fx.rng);
         g.water.fill(&g.world, 41, 4, 31, 51, 20, 41, &mut g.fx.rng);
+        let (taps, drains) = crate::level::fluid_lab();
+        g.taps = taps;
+        g.water.drains = drains;
+        g.spawn_people();
+        let (hinges, items) = crate::level::museum_parts(&g.world);
+        g.hinges = hinges;
+        g.items = items;
+        let (objs, lamps, fogs) = crate::level::sandbox_props();
+        for (k, p, yaw) in objs {
+            let o = crate::sandbox::OBJECTS[k];
+            g.spawn_object(&o, p, yaw, None);
+        }
+        for (k, p, d, c) in lamps {
+            g.place_lamp(k, p, d, crate::fx::hex(c));
+        }
+        g.fogs = fogs;
+        g.inv.add(crate::interact::item::CROWBAR);
+        g.refresh_hand();
         g.update_camera(0.0);
         g
     }
@@ -313,8 +405,13 @@ impl Game {
     pub fn start(&mut self, sandbox: bool) {
         if sandbox {
             self.sandbox = true;
-            self.owned = [true; 8];
+            for t in 0..TOOLS.len() as u16 {
+                if !self.inv.has(t) {
+                    self.inv.add(t);
+                }
+            }
             self.ap_owned = true;
+            self.refresh_hand();
         }
         self.started = true;
         self.playing = true;
@@ -359,9 +456,14 @@ impl Game {
             self.fx.deny();
             return false;
         }
+        if self.inv.add(i as u16).is_none() {
+            self.set_hint("Inventory full", HintKind::Bad);
+            self.fx.deny();
+            return false;
+        }
         self.money -= TOOLS[i].price;
-        self.owned[i] = true;
         self.fx.buy();
+        self.refresh_hand();
         self.select(i);
         true
     }
@@ -378,7 +480,15 @@ impl Game {
 
     // ---------------- input ----------------
     pub fn key_down(&mut self, k: Key) {
-        if k == Key::B && self.started {
+        if k == Key::Tab && self.started && !self.shop_open {
+            self.toggle_inventory();
+            return;
+        }
+        if k == Key::Esc && self.inv_open {
+            self.toggle_inventory();
+            return;
+        }
+        if k == Key::B && self.started && !self.inv_open {
             if self.shop_open {
                 self.close_shop();
             } else {
@@ -391,15 +501,14 @@ impl Game {
         }
         self.keys.insert(k);
         match k {
-            Key::Digit(n) if (1..=8).contains(&n) => self.select(n as usize - 1),
-            Key::E => self.grab_loot(),
+            Key::Digit(n) if n <= 9 => self.select_slot((n as usize + 9) % 10),
+            Key::E => self.interact(),
             Key::F => {
-                if self.held.is_some() {
-                    self.release()
-                } else {
-                    self.try_grab()
-                }
+                self.flashlight = !self.flashlight;
+                self.fx.tone(1800.0, 1500.0, 0.03, 0.05, crate::fx::Wave::Square);
             }
+            Key::Q => self.radial_open(),
+            Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
             Key::R if self.cur == crate::tools::RIFLE => {
                 if self.ap_owned {
                     self.ammo_ap = !self.ammo_ap;
@@ -415,10 +524,17 @@ impl Game {
     }
     pub fn key_up(&mut self, k: Key) {
         self.keys.remove(&k);
+        if k == Key::Q {
+            self.radial_close();
+        }
     }
     /// Mouse buttons: 0 left, 2 right.
     pub fn mouse_down(&mut self, b: u8) {
         if !self.playing {
+            return;
+        }
+        if b == 0 && self.radial.is_some() {
+            self.radial_close();
             return;
         }
         if b == 0 {
@@ -444,8 +560,12 @@ impl Game {
         if !self.playing {
             return;
         }
+        if self.radial.is_some() {
+            self.radial_move(dx, dy);
+            return;
+        }
         let lance = self.cur == crate::tools::LANCE;
-        let k = 0.0022 * if lance && self.beam_on { 0.33 } else { 1.0 };
+        let k = 0.0022 * self.mouse_k * if lance && self.beam_on { 0.33 } else { 1.0 };
         let sw = if lance { 0.0009 } else { 0.0004 };
         self.pl.yaw -= dx * k;
         self.pl.pitch = (self.pl.pitch - dy * k).clamp(-1.5, 1.5);
@@ -461,36 +581,48 @@ impl Game {
             h.dist = (h.dist - d as f32 * 0.2).clamp(0.8, 3.0);
             return;
         }
-        let n = TOOLS.len() as i32;
+        let n = crate::interact::BAR as i32;
         for k in 1..=n {
-            let i = ((self.cur as i32 + d * k + n * 2) % n) as usize;
-            if self.owned[i] {
-                self.select(i);
+            let i = ((self.inv.sel as i32 + d * k + n * 2) % n) as usize;
+            if self.inv.slots[i].is_some() {
+                self.select_slot(i);
                 break;
             }
         }
     }
     pub fn focus_lost(&mut self) {
         self.keys.clear();
+        self.radial = None;
         self.firing = false;
         self.release();
     }
 
+    /// Wield tool `i` (by tool index): selects the quick-bar slot holding it.
     pub fn select(&mut self, i: usize) {
         if i >= TOOLS.len() {
             return;
         }
-        if !self.owned[i] {
-            self.set_hint(format!("{} is locked — buy it in the shop (B) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad);
-            return;
+        match self.inv.find(i as u16) {
+            Some(k) if k < crate::interact::BAR => self.select_slot(k),
+            Some(_) => self.set_hint(format!("{} is in your backpack — Tab, then drag it to the quick bar", TOOLS[i].name), HintKind::Bad),
+            None => self.set_hint(format!("{} is locked — buy it in the shop (B) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad),
         }
-        if i != self.cur {
-            self.cur = i;
-            self.swing = None;
-            self.recoil = 0.0;
-            self.pose[1] -= 0.25;
-            self.fx.tone(500.0, 700.0, 0.05, 0.04, crate::fx::Wave::Triangle);
+    }
+
+    /// Every dynamic light this frame: flash, torch flame, muzzle, flashlight, fires.
+    pub fn lights(&self) -> Vec<Light> {
+        let mut v: Vec<Light> = [self.flash, self.torch, self.muzzle].into_iter().filter(|l| l.intensity > 0.001).collect();
+        if self.flashlight {
+            let d = self.cam_dir;
+            v.push(Light { pos: self.cam_to_world(v3(0.12, -0.12, 0.0)), color: [1.0, 0.96, 0.88], intensity: 1.0, range: 14.0, dir: d, cone: 0.88, ..Default::default() });
         }
+        for &(p, t) in &self.debug_fires {
+            let f = 0.8 + 0.2 * ((self.now * 23.0 + p.x * 7.0).sin() * (self.now * 31.0).cos());
+            v.push(Light { pos: p + v3(0.0, 0.25, 0.0), color: [1.0, 0.55, 0.2], intensity: 1.2 * f * t.min(1.0), range: 4.5, ..Default::default() });
+        }
+        self.fire_light_list(&mut v);
+        self.sandbox_lights(&mut v);
+        v
     }
 
     // ---------------- frame ----------------
@@ -516,7 +648,7 @@ impl Game {
             self.beam_on = false;
             self.spray_on = false;
             let t = TOOLS[self.cur];
-            if self.firing && self.held.is_none() {
+            if self.firing && self.held.is_none() && self.armed {
                 match t.kind {
                     Kind::Beam => {
                         self.beam_on = true;
@@ -528,7 +660,21 @@ impl Game {
                     }
                     Kind::Spray => {
                         self.spray_on = true;
-                        self.spray_tick(dt);
+                        self.emit_tick(dt);
+                    }
+                    Kind::Spawn | Kind::Remove | Kind::Build => {
+                        if self.cd <= 0.0 {
+                            match t.kind {
+                                Kind::Spawn => self.spawn_tick(),
+                                Kind::Remove => self.remove_tick(),
+                                _ => {
+                                    self.build_tick();
+                                    // one placement per click
+                                    self.firing = false;
+                                }
+                            }
+                            self.cd = t.cd;
+                        }
                     }
                     Kind::Gun => {
                         if self.cd <= 0.0 {
@@ -575,13 +721,31 @@ impl Game {
         self.update_bodies(dt);
         self.prof.bodies = lap(&mut t);
         self.update_heat(dt);
+        self.update_fires(dt);
         self.prof.heat = lap(&mut t);
         self.update_tracers(raw);
+        self.update_hinges(dt);
         self.update_water(dt);
         self.prof.water = lap(&mut t);
+        self.settle_fluids(dt);
+        self.update_casts(dt);
+        self.update_sand(dt);
+        self.update_char_heat(dt);
+        self.update_lamps();
+        self.kick_small_bodies();
+        self.prof.water += lap(&mut t);
+        self.update_chars(dt);
+        let _ = lap(&mut t);
         if !self.debug_fires.is_empty() {
             let fires = std::mem::take(&mut self.debug_fires);
             for &(p, _) in &fires {
+                // a debug fire is a flame like any other: it heats what it touches
+                let (x, y, z) = p.cell();
+                for (a, b, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+                    if crate::world::in_bounds(x + a, y + b, z + c) {
+                        self.heat_world(crate::world::idx(x + a, y + b, z + c), crate::fire::SPREAD_UP * dt, crate::fire::FLAME_T);
+                    }
+                }
                 self.fx.fire(p, 2, 1.0, false);
                 self.fx_smoke(p + v3(0.0, 0.08, 0.0), 1, 0.06, crate::fluids::SmokeKind::Soot);
             }
@@ -720,7 +884,7 @@ impl Game {
             sh * 0.6 * (n * 31.0 + 2.0).sin(),
         );
         self.cam_dir = self.cam_q.rot(v3(0.0, 0.0, -1.0));
-        self.fov = FOV + self.fov_k;
+        self.fov = self.base_fov + self.fov_k;
     }
 
     /// A point given in view-model space (relative to the held tool) in world space.

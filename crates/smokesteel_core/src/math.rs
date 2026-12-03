@@ -243,6 +243,21 @@ impl Quat {
     }
 }
 
+/// Smooth 3D value noise in 0..1.
+pub fn noise3(p: V3) -> f32 {
+    let (x0, y0, z0) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (fx, fy, fz) = (p.x - x0, p.y - y0, p.z - z0);
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (ux, uy, uz) = (s(fx), s(fy), s(fz));
+    let h = |a: i32, b: i32, c: i32| crate::world::hash(x0 as i32 + a, y0 as i32 + b, z0 as i32 + c);
+    let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x00 = l(h(0, 0, 0), h(1, 0, 0), ux);
+    let x10 = l(h(0, 1, 0), h(1, 1, 0), ux);
+    let x01 = l(h(0, 0, 1), h(1, 0, 1), ux);
+    let x11 = l(h(0, 1, 1), h(1, 1, 1), ux);
+    l(l(x00, x10, uy), l(x01, x11, uy), uz)
+}
+
 /// Small fast RNG (xorshift64*), stands in for the prototype's `Math.random()`.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);

@@ -28,8 +28,8 @@ struct Globals {
     sun_dir: [f32; 4],
     fog: [f32; 4],
     fog_far: [f32; 4],
-    light_pos: [[f32; 4]; 3],
-    light_col: [[f32; 4]; 3],
+    /// x = dynamic light count, y = GI on, z = GI strength.
+    misc: [f32; 4],
     cam_fwd: [f32; 4],
     /// Projection x/y scale (P00, P11) for view-space reconstruction.
     proj: [f32; 4],
@@ -64,8 +64,6 @@ const FOG_FAR: f32 = 42.0;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_SIZE: u32 = 3072;
 const MSAA: u32 = 4;
-/// Water particle sphere diameter (particles sit 5 cm apart, so neighbours overlap into one surface).
-const WATER_D: f32 = 0.085;
 
 struct GpuMesh {
     vbuf: wgpu::Buffer,
@@ -105,6 +103,13 @@ enum MeshRef {
     ChunkGlass(usize),
     BodyOpaque(u32),
     BodyGlass(u32),
+    /// Character part (character id, part index).
+    CharPart(u32, usize),
+    /// A hinged part (door, lid) while it swings, by hinge index.
+    HingeOpaque(usize),
+    HingeGlass(usize),
+    /// The unit sprite quad (decals).
+    Quad,
     Prim(Prim),
 }
 
@@ -112,6 +117,7 @@ enum MeshRef {
 enum Pipe {
     Lit,
     Glass,
+    Decal,
     Add,
     Flat,
 }
@@ -206,6 +212,17 @@ fn gq(q: Quat) -> GQuat {
 fn inst(m: Mat4, col: [f32; 3], a: f32, emis: [f32; 3], flag: f32) -> Inst {
     Inst { m: m.to_cols_array_2d(), col: [col[0], col[1], col[2], a], emis: [emis[0], emis[1], emis[2], flag] }
 }
+/// An item's model boxes as cube instances under `base` (glowing boxes get emission); returns how many.
+fn push_model(insts: &mut Vec<Inst>, base: Mat4, item: u16, flag: f32) -> u32 {
+    let model = smokesteel_core::interact::ITEMS[item as usize].model;
+    for b in model {
+        let size = Vec3::new(b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]);
+        let c = Vec3::new(b.hi[0] + b.lo[0], b.hi[1] + b.lo[1], b.hi[2] + b.lo[2]) * 0.5;
+        let col = hex(b.col);
+        insts.push(inst(base * Mat4::from_scale_rotation_translation(size, GQuat::IDENTITY, c), col, 1.0, col.map(|v| v * b.emit), flag));
+    }
+    model.len() as u32
+}
 /// Rotation taking +Y to `d` (three.js `setFromUnitVectors(up, d)`).
 fn y_to(d: Vec3) -> GQuat {
     GQuat::from_rotation_arc(Vec3::Y, d.normalize_or_zero())
@@ -260,7 +277,7 @@ struct Post {
     scene: wgpu::TextureView,
     /// Linear eye depth of the opaque scene.
     zbuf: wgpu::TextureView,
-    /// Nearest water surface depth, its depth buffer, thickness+foam, and two blur buffers.
+    /// Nearest fluid surface depth + look code, its depth buffer, thickness+foam, and two blur buffers.
     wd: wgpu::TextureView,
     wdd: wgpu::TextureView,
     thick: wgpu::TextureView,
@@ -283,6 +300,44 @@ struct PostShared {
     dummy_f: wgpu::TextureView,
     dummy_u: wgpu::TextureView,
     dummy_msd: wgpu::TextureView,
+    /// One shading row per fluid (`FLUIDS[k].look`), read by the fluid composite.
+    looks: wgpu::Buffer,
+}
+
+/// Fluid look rows for the GPU: 5 vec4s each, matching `Look` in fluid.wgsl.
+const MAX_LOOKS: usize = 12;
+/// Dynamic lights the shaders see (nearest first).
+const MAX_LIGHTS: usize = 64;
+
+/// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
+/// c = vein frequency, grain texels per voxel.
+fn surf_rows() -> Vec<[f32; 12]> {
+    smokesteel_core::material::MATERIALS
+        .iter()
+        .map(|m| {
+            let f = m.surf;
+            let v = hex(f.vein);
+            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, 0.0, 0.0]
+        })
+        .collect()
+}
+fn fluid_looks() -> Vec<[f32; 4]> {
+    use smokesteel_core::fluids::FLUIDS;
+    let mut v = vec![[0.0f32; 4]; MAX_LOOKS * 5];
+    for (k, f) in FLUIDS.iter().enumerate().take(MAX_LOOKS) {
+        let l = &f.look;
+        let (a, b) = match l.tex {
+            Some(t) => (hex(t.a), hex(t.b)),
+            None => (hex(l.col), hex(l.col)),
+        };
+        let e = hex(l.glow);
+        v[k * 5] = [a[0], a[1], a[2], l.refract];
+        v[k * 5 + 1] = [b[0], b[1], b[2], l.smooth];
+        v[k * 5 + 2] = [l.absorb[0], l.absorb[1], l.absorb[2], l.f0];
+        v[k * 5 + 3] = [l.spec_pow, l.spec, l.wrap, l.mirror];
+        v[k * 5 + 4] = [e[0] * l.emit, e[1] * l.emit, e[2] * l.emit, if l.emit > 0.0 { 1.0 } else { 0.0 }];
+    }
+    v
 }
 
 fn tex2(device: &wgpu::Device, w: u32, h: u32, samples: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
@@ -317,6 +372,12 @@ impl PostShared {
                 tex(2, T::Float { filterable: false }, false),
                 tex(3, T::Depth, true),
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: B::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: B::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
             ],
         });
         let smp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -326,7 +387,13 @@ impl PostShared {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let looks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid looks"),
+            contents: bytemuck::cast_slice(&fluid_looks()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         PostShared {
+            looks,
             dummy_f: tex2(device, 1, 1, 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING),
             dummy_u: tex2(device, 1, 1, 1, wgpu::TextureFormat::R32Float, U::TEXTURE_BINDING),
             dummy_msd: tex2(device, 1, 1, MSAA, DEPTH, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT),
@@ -344,7 +411,7 @@ impl Post {
         let depth = tex2(device, w, h, MSAA, DEPTH, rt);
         let scene = tex2(device, w, h, 1, format, rt);
         let zbuf = tex2(device, w, h, 1, F::R32Float, rt);
-        let wd = tex2(device, w, h, 1, F::R32Float, rt);
+        let wd = tex2(device, w, h, 1, F::Rg32Float, rt);
         let wdd = tex2(device, w, h, 1, DEPTH, U::RENDER_ATTACHMENT);
         let thick = tex2(device, w, h, 1, F::Rg16Float, rt);
         let fa = tex2(device, w, h, 1, F::Rgba32Float, rt);
@@ -362,6 +429,7 @@ impl Post {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(c) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(d) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&ps.smp) },
+                    wgpu::BindGroupEntry { binding: 5, resource: ps.looks.as_entire_binding() },
                 ],
             })
         };
@@ -389,8 +457,8 @@ impl Post {
 }
 
 /// GPU timestamps between the frame's passes, read back a few frames later (needs timestamp-query support).
-const TS_N: u32 = 6;
-pub const GPU_SEGMENTS: [&str; 5] = ["shadow", "opaque", "water", "main+smoke", "hud"];
+const TS_N: u32 = 7;
+pub const GPU_SEGMENTS: [&str; 6] = ["shadow", "gi", "opaque", "water", "main+smoke", "hud"];
 struct GpuTimer {
     qs: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -442,6 +510,8 @@ pub struct RenderStats {
     pub bodies_remeshed: u32,
     /// Building the smoke volume (ms).
     pub smoke_vol_ms: f32,
+    /// Building people, props and blood instances (ms).
+    pub chars_ms: f32,
     /// Building instance lists and recording commands (ms).
     pub record_ms: f32,
     /// Waiting for a swapchain image (ms): high when GPU-bound or vsync-limited.
@@ -455,7 +525,13 @@ pub struct RenderStats {
     pub chunks_culled: u32,
     pub instances: u32,
     /// GPU ms per segment (GPU_SEGMENTS) and total, from a few frames ago; None if unsupported.
-    pub gpu: Option<[f32; 6]>,
+    pub gpu: Option<[f32; 7]>,
+    /// Dynamic lights sent to the GPU this frame.
+    pub lights: u32,
+    /// GI probes re-traced this frame.
+    pub gi_probes: u32,
+    /// Eye adaptation in use.
+    pub exposure: f32,
 }
 
 /// Tiny xorshift for render-only flicker.
@@ -466,6 +542,55 @@ impl Flicker {
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+}
+
+fn shadow_tex(device: &wgpu::Device, size: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+/// What the main bind group is made of that never changes (it is rebuilt when the shadow map is resized).
+struct MainBinds {
+    bgl: wgpu::BindGroupLayout,
+    shadow_smp: wgpu::Sampler,
+    mats_buf: wgpu::Buffer,
+    gi_smp: wgpu::Sampler,
+    fine: wgpu::TextureView,
+    cocc: wgpu::TextureView,
+    cemi: wgpu::TextureView,
+}
+
+impl MainBinds {
+    fn make(&self, device: &wgpu::Device, globals: &wgpu::Buffer, shadow_view: &wgpu::TextureView, lights_buf: &wgpu::Buffer, gi: &crate::gi::Gi) -> [wgpu::BindGroup; 2] {
+        std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("main"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.shadow_smp) },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.mats_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: lights_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi.views[i]) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.gi_smp) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.fine) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.cocc) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.cemi) },
+                ],
+            })
+        })
     }
 }
 
@@ -481,6 +606,8 @@ pub struct Renderer {
     /// Headless render target (read back after each frame).
     target: Option<wgpu::Texture>,
     post: Post,
+    /// HDR target, metering, bloom and tone mapping.
+    pub postfx: crate::post::PostFx,
     post_shared: PostShared,
     p_zres: wgpu::RenderPipeline,
     p_wdepth: wgpu::RenderPipeline,
@@ -490,13 +617,19 @@ pub struct Renderer {
     p_wcomp: wgpu::RenderPipeline,
     shadow_view: wgpu::TextureView,
     globals: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    /// Main bind group per GI texture (`gi.cur` picks the one holding the latest probes).
+    bind: [wgpu::BindGroup; 2],
+    lights_buf: wgpu::Buffer,
+    pub gi: crate::gi::Gi,
     shadow_bind: wgpu::BindGroup,
     lit: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     flat: wgpu::RenderPipeline,
+    decal: wgpu::RenderPipeline,
     p_smoke: wgpu::RenderPipeline,
+    p_fog: wgpu::RenderPipeline,
+    fog: crate::fog::Fog,
     p_smoke_half: wgpu::RenderPipeline,
     p_smoke_up: wgpu::RenderPipeline,
     /// Raymarch the smoke at half resolution and upsample (default); false = full-res reference.
@@ -506,6 +639,10 @@ pub struct Renderer {
     shadow: wgpu::RenderPipeline,
     chunks: Vec<GpuChunk>,
     bodies: HashMap<u32, GpuBody>,
+    /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
+    parts: HashMap<(u32, usize), GpuBody>,
+    /// Swinging hinged parts by hinge index, remeshed when the hinge's `rev` changes.
+    hinges: HashMap<usize, GpuBody>,
     prims: Vec<GpuMesh>,
     quad: GpuMesh,
     inst_buf: wgpu::Buffer,
@@ -515,12 +652,20 @@ pub struct Renderer {
     vms: Vec<Vec<Part>>,
     flicker: Flicker,
     pub shadows: bool,
+    /// Reflection quality: 0 probes only, 1 short trace, 2 full trace.
+    pub reflections: u32,
+    /// Fog march: 0 coarse steps, 1 fine.
+    pub fog_quality: u32,
+    shadow_res: u32,
+    mb: MainBinds,
     pub vsync: bool,
     pub stats: RenderStats,
     gpu_timer: Option<GpuTimer>,
     // scratch
     tmp_mats: Vec<([[f32; 4]; 4], [f32; 3])>,
     tmp_sprites: Vec<(V3, f32, [f32; 4])>,
+    tmp_props: Vec<(V3, Quat, V3, [f32; 3])>,
+    tmp_dots: Vec<Inst>,
 }
 
 impl Renderer {
@@ -569,7 +714,9 @@ impl Renderer {
         r
     }
 
-    fn build(adapter: &wgpu::Adapter, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
+    fn build(adapter: &wgpu::Adapter, surf_format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
+        // the scene renders into a float target; only the tone pass (post.rs) writes the surface format
+        let format = crate::post::HDR;
         let adapter_name = adapter.get_info().name;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -588,18 +735,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shadow_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("shadow"),
-                size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let shadow_view = shadow_tex(&device, SHADOW_SIZE);
         let shadow_smp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -609,38 +745,76 @@ impl Renderer {
         });
         let ubo = wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
+        let fc = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+        let storage = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("main"),
             entries: &[
                 ubo,
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: fc,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: fc, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: fc, ty: storage, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: fc, ty: storage, count: None },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    binding: 5,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: fc, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                // reflection tracing: fine occupancy, coarse colour/coverage, coarse glow/glass
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
                     count: None,
                 },
             ],
         });
         let bgl_shadow = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo] });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("main"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadow_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
-            ],
+        // material surfaces (fixed) and the dynamic lights (rewritten each frame)
+        let mats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("materials"), contents: bytemuck::cast_slice(&surf_rows()), usage: wgpu::BufferUsages::STORAGE });
+        let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lights"),
+            size: (MAX_LIGHTS * 48) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        let gi = crate::gi::Gi::new(&device);
+        let gi_smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gi"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let fog = crate::fog::Fog::new(&device);
+        let (fine_v, cocc_v, cemi_v) = (fog.occ.create_view(&Default::default()), gi.occ.create_view(&Default::default()), gi.emi.create_view(&Default::default()));
+        let mb = MainBinds { bgl, shadow_smp, mats_buf, gi_smp, fine: fine_v, cocc: cocc_v, cemi: cemi_v };
+        let bind = mb.make(&device, &globals, &shadow_view, &lights_buf, &gi);
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
             layout: &bgl_shadow,
@@ -650,11 +824,11 @@ impl Renderer {
             label: Some("voxel"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "\n", include_str!("fluid.wgsl"), "\n", include_str!("smoke.wgsl")).into()),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("main"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("main"), bind_group_layouts: &[&mb.bgl], push_constant_ranges: &[] });
         let layout_shadow =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[&bgl_shadow], push_constant_ranges: &[] });
 
-        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
+        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 9 => Float32];
         let iattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
         let sattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4];
         let vlayout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs };
@@ -695,11 +869,12 @@ impl Renderer {
         let glass = make("vs_main", "fs_glass", false, alpha, false, Less, Some(wgpu::Face::Back));
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
+        let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
         // screen-space water
         let post_shared = PostShared::new(&device);
         let layout_post = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post"),
-            bind_group_layouts: &[&bgl, &post_shared.bgl],
+            bind_group_layouts: &[&mb.bgl, &post_shared.bgl],
             push_constant_ranges: &[],
         });
         let make_post = |vs: &str, fs: &str, sprite: bool, fmt: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: Option<wgpu::DepthStencilState>, samples: u32| {
@@ -724,7 +899,7 @@ impl Renderer {
         let ds = |write: bool, cmp: wgpu::CompareFunction| Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: write, depth_compare: cmp, stencil: Default::default(), bias: Default::default() });
         use wgpu::TextureFormat as F;
         let p_zres = make_post("vs_full", "fs_zres", false, F::R32Float, None, None, 1);
-        let p_wdepth = make_post("vs_wsphere", "fs_wdepth", true, F::R32Float, None, ds(true, Less), 1);
+        let p_wdepth = make_post("vs_wsphere", "fs_wdepth", true, F::Rg32Float, None, ds(true, Less), 1);
         let p_wthick = make_post("vs_wsphere", "fs_wthick", true, F::Rg16Float, Some(additive), None, 1);
         let p_blur_h = make_post("vs_full", "fs_blur_h", false, F::Rgba32Float, None, None, 1);
         let p_blur_v = make_post("vs_full", "fs_blur_v", false, F::Rgba32Float, None, None, 1);
@@ -760,7 +935,7 @@ impl Renderer {
         });
         let layout_smoke = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("smoke"),
-            bind_group_layouts: &[&bgl, &post_shared.bgl, &bgl_smoke],
+            bind_group_layouts: &[&mb.bgl, &post_shared.bgl, &bgl_smoke],
             push_constant_ranges: &[],
         });
         let premul = wgpu::BlendState {
@@ -822,6 +997,62 @@ impl Renderer {
             cache: None,
         });
 
+        // GI: the probe tracer shares voxel.wgsl's globals and helpers
+        let mut gi = gi;
+        let gi_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gi"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "\n", include_str!("gi.wgsl")).into()),
+        });
+        let gi_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gi"), bind_group_layouts: &[&mb.bgl, &gi.bgl], push_constant_ranges: &[] });
+        gi.set_pipeline(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gi"),
+            layout: Some(&gi_layout),
+            module: &gi_shader,
+            entry_point: "cs_gi",
+            compilation_options: Default::default(),
+            cache: None,
+        }));
+
+        // fog volumes: in-scatter compute (voxel.wgsl globals) and the screen march (after fluid.wgsl's helpers)
+        let mut fog = fog;
+        let fog_cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fog cs"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "
+", include_str!("fog_cs.wgsl")).into()),
+        });
+        let fog_cs_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fog cs"), bind_group_layouts: &[&mb.bgl, &fog.bgl_cs], push_constant_ranges: &[] });
+        fog.set_pipeline(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fog"),
+            layout: Some(&fog_cs_layout),
+            module: &fog_cs,
+            entry_point: "cs_fog",
+            compilation_options: Default::default(),
+            cache: None,
+        }));
+        let fog_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fog"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "
+", include_str!("fluid.wgsl"), "
+", include_str!("fog.wgsl")).into()),
+        });
+        let fog_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fog"), bind_group_layouts: &[&mb.bgl, &post_shared.bgl, &fog.bgl_fs], push_constant_ranges: &[] });
+        let p_fog = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fog"),
+            layout: Some(&fog_layout),
+            vertex: wgpu::VertexState { module: &fog_fs, entry_point: "vs_full", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &fog_fs,
+                entry_point: "fs_fog",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(premul), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: ds(false, wgpu::CompareFunction::Always),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
+
         let upload = |m: &MeshData| -> GpuMesh {
             GpuMesh {
                 vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX }),
@@ -859,16 +1090,19 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let post = Post::new(&device, &post_shared, w, h, format);
+        let postfx = crate::post::PostFx::new(&device, surf_format, w, h);
         let ts = device.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let gpu_timer = ts.then(|| GpuTimer::new(&device, &queue));
         let mut r = Renderer {
             chunks: (0..(CX * CY * CZ) as usize).map(|_| GpuChunk::default()).collect(),
             bodies: HashMap::new(),
+            parts: HashMap::new(),
+            hinges: HashMap::new(),
             prims,
             quad,
             device,
             queue,
-            format,
+            format: surf_format,
             width: w.max(1),
             height: h.max(1),
             adapter_name,
@@ -876,6 +1110,7 @@ impl Renderer {
             surface: None,
             target: None,
             post,
+            postfx,
             post_shared,
             p_zres,
             p_wdepth,
@@ -886,12 +1121,17 @@ impl Renderer {
             shadow_view,
             globals,
             bind,
+            lights_buf,
+            gi,
             shadow_bind,
             lit,
             glass,
             add,
             flat,
+            decal,
             p_smoke,
+            p_fog,
+            fog,
             p_smoke_half,
             p_smoke_up,
             smoke_half: true,
@@ -905,11 +1145,17 @@ impl Renderer {
             vms: view_models(),
             flicker: Flicker(0x9e3779b9),
             shadows: true,
+            reflections: 2,
+            fog_quality: 1,
+            shadow_res: SHADOW_SIZE,
+            mb,
             vsync: true,
             stats: RenderStats::default(),
             gpu_timer: None,
             tmp_mats: Vec::new(),
             tmp_sprites: Vec::new(),
+            tmp_props: Vec::new(),
+            tmp_dots: Vec::new(),
         };
         r.gpu_timer = gpu_timer;
         r
@@ -929,7 +1175,19 @@ impl Renderer {
         if self.target.is_some() {
             self.target = Some(color_tex(&self.device, w, h, 1, self.format, wgpu::TextureUsages::COPY_SRC));
         }
-        self.post = Post::new(&self.device, &self.post_shared, w, h, self.format);
+        self.post = Post::new(&self.device, &self.post_shared, w, h, crate::post::HDR);
+        self.postfx.resize(&self.device, w, h);
+    }
+
+    /// Resize the sun's shadow map (pixels per side) and rebuild what samples it.
+    pub fn set_shadow_res(&mut self, n: u32) {
+        let n = n.clamp(512, 8192);
+        if n == self.shadow_res {
+            return;
+        }
+        self.shadow_res = n;
+        self.shadow_view = shadow_tex(&self.device, n);
+        self.bind = self.mb.make(&self.device, &self.globals, &self.shadow_view, &self.lights_buf, &self.gi);
     }
 
     /// Switch vsync (window only).
@@ -967,6 +1225,18 @@ impl Renderer {
         let meshes = mesh::mesh_all(&game.world);
         self.set_chunks(&meshes);
         game.world.take_dirty();
+        self.gi.load(&self.queue, &game.world);
+        self.fog.load(&self.queue, &game.world);
+    }
+
+    /// Headless: make sure GI is baked (one throwaway frame) and the exposure fully adapted to where the camera is.
+    pub fn settle_exposure(&mut self, game: &Game) {
+        if !self.gi.baked() {
+            self.render(game, &mut |_, _, _, _| {});
+            self.device.poll(wgpu::Maintain::Wait);
+        }
+        let c = game.cam_pos;
+        self.gi.eye_settle(&self.device, &self.queue, [c.x, c.y, c.z]);
     }
 
     pub fn triangle_count(&self) -> u64 {
@@ -981,6 +1251,8 @@ impl Renderer {
         self.stats.bodies_remeshed = 0;
         if game.world.has_dirty() {
             let list = game.world.take_dirty();
+            self.gi.chunks_changed(&self.queue, &game.world, &list);
+            self.fog.chunks_changed(&self.queue, &game.world, &list);
             let meshes = mesh::mesh_chunks(&game.world, &list);
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
@@ -997,6 +1269,29 @@ impl Renderer {
             }
         }
         self.bodies.retain(|id, _| seen.contains(id));
+        let mut seen_p = std::collections::HashSet::new();
+        for c in &game.chars {
+            for (i, p) in c.parts.iter().enumerate() {
+                if p.n == 0 {
+                    continue;
+                }
+                seen_p.insert((c.id, i));
+                let stale = self.parts.get(&(c.id, i)).map_or(true, |g| g.rev != p.rev);
+                if stale {
+                    let o = mesh::mesh_part(p);
+                    self.parts.insert((c.id, i), GpuBody { rev: p.rev, opaque: self.upload(&o), glass: None });
+                    self.stats.bodies_remeshed += 1;
+                }
+            }
+        }
+        self.parts.retain(|k, _| seen_p.contains(k));
+        for (k, h) in game.hinges.iter().enumerate() {
+            if h.moving && self.hinges.get(&k).map_or(true, |g| g.rev != h.rev) {
+                let (o, gl) = mesh::mesh_hinge(h);
+                self.hinges.insert(k, GpuBody { rev: h.rev, opaque: self.upload(&o), glass: self.upload(&gl) });
+                self.stats.bodies_remeshed += 1;
+            }
+        }
         self.stats.sync_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -1007,6 +1302,10 @@ impl Renderer {
             MeshRef::ChunkGlass(i) => self.chunks[i].glass.as_ref(),
             MeshRef::BodyOpaque(id) => self.bodies.get(&id).and_then(|b| b.opaque.as_ref()),
             MeshRef::BodyGlass(id) => self.bodies.get(&id).and_then(|b| b.glass.as_ref()),
+            MeshRef::CharPart(c, i) => self.parts.get(&(c, i)).and_then(|b| b.opaque.as_ref()),
+            MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
+            MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
+            MeshRef::Quad => Some(&self.quad),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
         }
     }
@@ -1021,6 +1320,7 @@ impl Renderer {
     pub fn render(&mut self, game: &Game, overlay: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView)) {
         let t_rec = std::time::Instant::now();
         self.poll_gpu_timer();
+        self.postfx.update();
         // ---------- globals ----------
         let vp = self.view_proj(game);
         let cq = gq(game.cam_q);
@@ -1030,20 +1330,38 @@ impl Renderer {
         let (cxm, czm) = (NX as f32 * VS / 2.0, NZ as f32 * VS / 2.0);
         let sun_pos = Vec3::new(cxm + 4.0, 14.0, czm - 5.0);
         let sun_tgt = Vec3::new(cxm, 0.0, czm);
-        let sun_vp = Mat4::orthographic_rh(-11.0, 11.0, -11.0, 11.0, 1.0, 40.0) * Mat4::look_at_rh(sun_pos, sun_tgt, Vec3::Y);
+        // the shadow box is fitted around the whole level (anything outside it would count as sunlit: light leaks)
+        let sun_view = Mat4::look_at_rh(sun_pos, sun_tgt, Vec3::Y);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for k in 0..8 {
+            let c = Vec3::new(if k & 1 == 0 { 0.0 } else { cxm * 2.0 }, if k & 2 == 0 { 0.0 } else { smokesteel_core::world::NY as f32 * VS }, if k & 4 == 0 { 0.0 } else { czm * 2.0 });
+            let v = sun_view.transform_point3(c);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let sun_vp = Mat4::orthographic_rh(lo.x - 0.2, hi.x + 0.2, lo.y - 0.2, hi.y + 0.2, 1.0, 44.0) * sun_view;
         let sd = (sun_pos - sun_tgt).normalize();
         let t_sv = std::time::Instant::now();
         let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z));
         self.stats.smoke_vol_ms = t_sv.elapsed().as_secs_f32() * 1000.0;
         let sky = hex(SKY);
-        let mut lp = [[0.0; 4]; 3];
-        let mut lc = [[0.0; 4]; 3];
-        for (k, l) in [game.flash, game.torch, game.muzzle].iter().enumerate() {
-            if l.intensity > 0.001 {
-                lp[k] = [l.pos.x, l.pos.y, l.pos.z, l.range];
-                lc[k] = [l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, 0.0];
-            }
+        // dynamic lights, nearest first
+        let cp = game.cam_pos;
+        let mut ls = game.lights();
+        ls.sort_by(|a, b| (a.pos - cp).len().total_cmp(&(b.pos - cp).len()));
+        ls.truncate(MAX_LIGHTS);
+        let rows: Vec<[f32; 12]> = ls
+            .iter()
+            .map(|l| {
+                let i = l.intensity;
+                [l.pos.x, l.pos.y, l.pos.z, l.range, l.color[0] * i, l.color[1] * i, l.color[2] * i, l.cone, l.dir.x, l.dir.y, l.dir.z, if l.kind == 1 { l.size } else { 0.0 }]
+            })
+            .collect();
+        if !rows.is_empty() {
+            self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&rows));
         }
+        self.stats.lights = rows.len() as u32;
+        let has_fog = self.fog.update(&self.queue, game, rows.len());
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             sun_vp: sun_vp.to_cols_array_2d(),
@@ -1052,9 +1370,8 @@ impl Renderer {
             cam_up: [up.x, up.y, up.z, 0.0],
             sun_dir: [sd.x, sd.y, sd.z, if self.shadows { 1.0 } else { 0.0 }],
             fog: [sky[0], sky[1], sky[2], FOG_NEAR],
-            fog_far: [FOG_FAR, 0.0, 0.0, 0.0],
-            light_pos: lp,
-            light_col: lc,
+            fog_far: [FOG_FAR, self.reflections as f32, if self.fog_quality == 0 { 0.11 } else { 0.06 }, 0.0],
+            misc: [rows.len() as f32, if self.gi.on { 1.0 } else { 0.0 }, self.gi.strength, self.gi.eye_update()],
             cam_fwd: { let f = cq * Vec3::NEG_Z; [f.x, f.y, f.z, 0.0] },
             proj: [proj_x, proj_y, self.width as f32, self.height as f32],
             smoke_min: smoke_box.map_or([0.0; 4], |(a, _)| [a.x, a.y, a.z, 1.0]),
@@ -1117,6 +1434,108 @@ impl Renderer {
                 }
             }
         }
+        // hinged parts mid-swing (at rest their voxels are in the world)
+        for (k, h) in game.hinges.iter().enumerate() {
+            let Some(gb) = self.hinges.get(&k).filter(|_| h.moving) else { continue };
+            let axis = [Vec3::X, Vec3::Y, Vec3::Z][h.axis];
+            let first = insts.len() as u32;
+            insts.push(inst(Mat4::from_rotation_translation(GQuat::from_axis_angle(axis, h.angle()), gv(h.pivot_m())), [1.0; 3], 1.0, [0.0; 3], RECV));
+            if gb.opaque.is_some() {
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::HingeOpaque(k), first, count: 1 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::HingeOpaque(k), first, count: 1 });
+            }
+            if gb.glass.is_some() {
+                body_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::HingeGlass(k), first, count: 1 });
+            }
+        }
+        // items lying in the world: their model boxes
+        for it in &game.items {
+            let base = Mat4::from_rotation_translation(GQuat::from_rotation_y(it.yaw), gv(it.p));
+            let first = insts.len() as u32;
+            let n = push_model(&mut insts, base, it.item, RECV);
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+        }
+        // placed lights: a small housing with a glowing face (an area light is its whole glowing panel)
+        if !game.lamps.is_empty() {
+            use smokesteel_core::sandbox::{LKind, LIGHT_KINDS};
+            let first = insts.len() as u32;
+            let mut dots = Vec::new();
+            for l in &game.lamps {
+                let def = &LIGHT_KINDS[l.def];
+                let q = z_to(gv(l.dir));
+                let p = gv(l.pos);
+                let glow = l.color.map(|c| c * 1.4);
+                match def.kind {
+                    LKind::Point => insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(0.07), q, p), l.color, 1.0, glow, NO_RECV)),
+                    LKind::Area => {
+                        insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(def.size, def.size, 0.03), q, p - gv(l.dir) * 0.02), [0.15; 3], 1.0, [0.0; 3], NO_RECV));
+                        insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(def.size * 0.94, def.size * 0.94, 0.01), q, p), l.color, 1.0, glow, NO_RECV));
+                    }
+                    _ => {
+                        let w = if def.kind == LKind::Laser { 0.05 } else { 0.12 };
+                        insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(w, w, w * 1.6), q, p - gv(l.dir) * w * 0.5), [0.12; 3], 1.0, [0.0; 3], NO_RECV));
+                        insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(w * 0.8, w * 0.8, 0.01), q, p + gv(l.dir) * w * 0.32), l.color, 1.0, glow, NO_RECV));
+                        if def.kind == LKind::Laser {
+                            dots.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(0.018), q, gv(l.end) - gv(l.dir) * 0.01), l.color.map(|c| c * 2.0), 1.0, [0.0; 3], 0.0));
+                        }
+                    }
+                }
+            }
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: insts.len() as u32 - first });
+            self.tmp_dots = dots;
+        } else {
+            self.tmp_dots.clear();
+        }
+        // people: one mesh per part, plus their props (pistol, phone, radio) as boxes
+        let t_ch = std::time::Instant::now();
+        self.tmp_props.clear();
+        for c in &game.chars {
+            for (i, p) in c.parts.iter().enumerate() {
+                if p.n == 0 || !self.parts.contains_key(&(c.id, i)) {
+                    continue;
+                }
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_rotation_translation(gq(p.q), gv(p.pos)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                let d = Draw { pipe: Pipe::Lit, mesh: MeshRef::CharPart(c.id, i), first, count: 1 };
+                shadow_draws.push(Draw { ..d });
+                draws.push(d);
+            }
+            c.props(&mut self.tmp_props);
+        }
+        if !self.tmp_props.is_empty() {
+            let first = insts.len() as u32;
+            for (p, q, sz, col) in &self.tmp_props {
+                insts.push(inst(Mat4::from_scale_rotation_translation(gv(*sz), gq(*q), gv(*p)), *col, 1.0, [0.0; 3], RECV));
+            }
+            let n = self.tmp_props.len() as u32;
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+        }
+        // blood in flight: short dark-red streaks along the velocity
+        let first = insts.len() as u32;
+        for (p, v, vol) in game.blood.drops() {
+            let s = 0.011 * (vol / smokesteel_core::fluids::DROP_L).cbrt().clamp(0.6, 1.6);
+            let len = s + v.len() * 0.012;
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s, s, len), z_to(gv(v)), gv(p)), [0.45, 0.02, 0.025], 1.0, [0.0; 3], NO_RECV));
+        }
+        let n = insts.len() as u32 - first;
+        if n > 0 {
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+        }
+        // blood on surfaces: procedural splat decals
+        let first = insts.len() as u32;
+        for d in &game.blood.decals {
+            let n = gv(d.n);
+            let x = gv(d.dir).normalize_or(if n.y.abs() > 0.9 { Vec3::X } else { Vec3::Y });
+            let y = n.cross(x);
+            let rot = GQuat::from_mat3(&glam::Mat3::from_cols(x, y, n));
+            let m = Mat4::from_scale_rotation_translation(Vec3::new(d.r * d.stretch, d.r, 1.0), rot, gv(d.p) + n * 0.003);
+            insts.push(Inst { m: m.to_cols_array_2d(), col: [1.0; 4], emis: [d.seed, d.age, d.vol, 0.0] });
+        }
+        let n_dec = insts.len() as u32 - first;
+        let decal_draw = (n_dec > 0).then(|| Draw { pipe: Pipe::Decal, mesh: MeshRef::Quad, first, count: n_dec });
+        self.stats.chars_ms = t_ch.elapsed().as_secs_f32() * 1000.0;
         // lit debris particles
         self.tmp_mats.clear();
         game.fx.chunks.instances(&mut self.tmp_mats);
@@ -1149,7 +1568,15 @@ impl Renderer {
         // first-person tool
         let cam_m = Mat4::from_rotation_translation(cq, gv(game.cam_pos));
         let vm_m = cam_m * Mat4::from_rotation_translation(gq(game.vm_q), gv(game.vm_pos));
-        {
+        if !game.armed {
+            // holding an item that is not a tool (a key): its model, pointing forward, low right
+            if let Some(st) = game.inv.selected() {
+                let hold = Mat4::from_rotation_translation(GQuat::from_rotation_y(1.35) * GQuat::from_rotation_z(0.25), Vec3::new(0.2, -0.17, -0.38));
+                let first = insts.len() as u32;
+                let n = push_model(&mut insts, cam_m * hold, st.item, VIEW_MODEL);
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            }
+        } else {
             let beam_vis = game.beam_on && (game.cur == TORCH || game.cur == LANCE);
             let parts = &self.vms[game.cur.min(self.vms.len() - 1)];
             for p in parts {
@@ -1168,14 +1595,20 @@ impl Renderer {
         }
         let _ = BOMB;
 
-        // water particles (screen-space fluid passes)
+        // every fluid's particles (screen-space fluid passes; each pixel is shaded by its fluid's look row)
         self.tmp_sprites.clear();
         game.water.sprites(&mut self.tmp_sprites);
-        let water_range = (0u32, self.tmp_sprites.len() as u32);
-        for (p, _, c) in &self.tmp_sprites {
-            // lone droplets (spray, splashes) draw smaller so they read as droplets, not marbles
-            sprites.push(SpriteInst { center: [p.x, p.y, p.z, WATER_D * (1.0 - 0.45 * c[1]) * (0.35 + 0.65 * c[2])], col: *c });
+        // fluid wholly off screen: skip the fluid passes (full-screen blurs) altogether
+        let on_screen = self.tmp_sprites.iter().any(|(p, d, _)| {
+            let c = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
+            let m = d * 4.0 + 0.1;
+            c.w > -m && c.x.abs() <= c.w + m && c.y.abs() <= c.w + m
+        });
+        let water_range = (sprites.len() as u32, if on_screen { self.tmp_sprites.len() as u32 } else { 0 });
+        for (p, d, c) in &self.tmp_sprites {
+            sprites.push(SpriteInst { center: [p.x, p.y, p.z, *d], col: *c });
         }
+        draws.extend(decal_draw);
         // glass: world then bodies
         for i in 0..self.chunks.len() {
             if self.chunks[i].glass.is_some() && seen[i] {
@@ -1187,6 +1620,9 @@ impl Renderer {
         self.tmp_mats.clear();
         game.hot_instances(&mut self.tmp_mats);
         game.fx.glow.instances(&mut self.tmp_mats);
+        for d in &self.tmp_dots {
+            self.tmp_mats.push((d.m, [d.col[0], d.col[1], d.col[2]]));
+        }
         if !self.tmp_mats.is_empty() {
             let first = insts.len() as u32;
             for (m, c) in &self.tmp_mats {
@@ -1328,8 +1764,16 @@ impl Renderer {
                 }
             }
         }
+        ts(&mut enc, 1, &self.gpu_timer);
+        // GI probe updates (read the shadow pass's output; the passes below sample the result)
+        self.gi.encode(&self.queue, &mut enc, &self.bind);
+        self.gi.eye_record(&mut enc, [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z]);
+        self.fog.encode(&mut enc, &self.bind[self.gi.cur]);
+        self.stats.gi_probes = self.gi.probes;
+        self.stats.exposure = self.gi.exposure;
+        ts(&mut enc, 2, &self.gpu_timer);
         // glass goes in with the opaque scene so the water refracts it too
-        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Glass)).count();
+        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Glass | Pipe::Decal)).count();
         let draw_list = |pass: &mut wgpu::RenderPass, list: &[Draw]| {
             let mut cur: Option<Pipe> = None;
             for d in list {
@@ -1337,6 +1781,7 @@ impl Renderer {
                     pass.set_pipeline(match d.pipe {
                         Pipe::Lit => &self.lit,
                         Pipe::Glass => &self.glass,
+                        Pipe::Decal => &self.decal,
                         Pipe::Add => &self.add,
                         Pipe::Flat => &self.flat,
                     });
@@ -1351,7 +1796,6 @@ impl Renderer {
             }
         };
         let pp = &self.post;
-        ts(&mut enc, 1, &self.gpu_timer);
         // 1. opaque scene + glass (MSAA), resolved for refraction; depth kept for the passes that follow
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1372,10 +1816,10 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
             draw_list(&mut pass, &draws[..n_lit]);
         }
-        ts(&mut enc, 2, &self.gpu_timer);
+        ts(&mut enc, 3, &self.gpu_timer);
         // 2. screen-space water
         let has_water = water_range.1 > 0;
         let full = |enc: &mut wgpu::CommandEncoder, label: &str, target: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup| {
@@ -1391,12 +1835,12 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
             pass.set_bind_group(1, bg, &[]);
             pass.draw(0..3, 0..1);
         };
         let has_smoke = smoke_box.is_some();
-        if has_water || has_smoke {
+        if has_water || has_smoke || has_fog {
             full(&mut enc, "zres", &pp.zbuf, &self.p_zres, &pp.bg_zres);
         }
         if has_water {
@@ -1417,7 +1861,7 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &self.bind, &[]);
+                pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
                 pass.set_bind_group(1, &pp.bg_w, &[]);
                 pass.set_vertex_buffer(0, self.quad.vbuf.slice(..));
                 pass.set_vertex_buffer(1, self.sprite_buf.slice(..));
@@ -1427,7 +1871,7 @@ impl Renderer {
             full(&mut enc, "blur h", &pp.fa, &self.p_blur_h, &pp.bg_bh);
             full(&mut enc, "blur v", &pp.fb, &self.p_blur_v, &pp.bg_bv);
         }
-        ts(&mut enc, 3, &self.gpu_timer);
+        ts(&mut enc, 4, &self.gpu_timer);
         if has_smoke && self.smoke_half {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smoke half"),
@@ -1443,7 +1887,7 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.p_smoke_half);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
             pass.set_bind_group(1, &pp.bg_w, &[]);
             pass.set_bind_group(2, &self.smoke_bind, &[]);
             pass.draw(0..3, 0..1);
@@ -1454,7 +1898,7 @@ impl Renderer {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &pp.msaa,
-                    resolve_target: Some(&view),
+                    resolve_target: Some(self.postfx.hdr()),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1465,7 +1909,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
             if has_water {
                 pass.set_pipeline(&self.p_wcomp);
                 pass.set_bind_group(1, &pp.bg_comp, &[]);
@@ -1484,15 +1928,23 @@ impl Renderer {
                 pass.set_bind_group(2, &self.smoke_bind, &[]);
                 pass.draw(0..3, 0..1);
             }
+            if has_fog {
+                pass.set_pipeline(&self.p_fog);
+                pass.set_bind_group(1, &pp.bg_comp, &[]);
+                pass.set_bind_group(2, &self.fog.bind_fs, &[]);
+                pass.draw(0..3, 0..1);
+            }
             draw_list(&mut pass, &rest[n_before_smoke..]);
         }
-        ts(&mut enc, 4, &self.gpu_timer);
+        // 4. meter, bloom and tone map onto the screen
+        self.postfx.encode(&self.queue, &mut enc, &view);
+        ts(&mut enc, 5, &self.gpu_timer);
         let rec = t_rec.elapsed().as_secs_f32() * 1000.0 - acquire_ms;
         let t_hud = std::time::Instant::now();
         overlay(&self.device, &self.queue, &mut enc, &view);
         self.stats.hud_ms = t_hud.elapsed().as_secs_f32() * 1000.0;
         self.stats.record_ms = rec;
-        ts(&mut enc, 5, &self.gpu_timer);
+        ts(&mut enc, 6, &self.gpu_timer);
         // resolve timestamps into a free readback slot (skipped if all are still in flight)
         let mut mapped_slot = None;
         if let Some(g) = &mut self.gpu_timer {
@@ -1506,6 +1958,8 @@ impl Renderer {
         }
         let t_pr = std::time::Instant::now();
         self.queue.submit(Some(enc.finish()));
+        self.gi.eye_after_submit();
+        self.postfx.after_submit();
         if let (Some(slot), Some(g)) = (mapped_slot, &self.gpu_timer) {
             let flag = g.read[slot].1.clone();
             flag.store(RB_MAPPING, std::sync::atomic::Ordering::Release);
@@ -1537,8 +1991,8 @@ impl Renderer {
                 let data = buf.slice(..).get_mapped_range();
                 let t: &[u64] = bytemuck::cast_slice(&data);
                 let ms = |a: usize, b: usize| (t[b].wrapping_sub(t[a])) as f32 * g.period_ns / 1e6;
-                if t[5] > t[0] {
-                    let seg = [ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(0, 5)];
+                if t[6] > t[0] {
+                    let seg = [ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(0, 6)];
                     if seg.iter().all(|v| v.is_finite() && *v < 1000.0) {
                         self.stats.gpu = Some(seg);
                     }

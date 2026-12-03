@@ -78,6 +78,9 @@ struct Synth {
     hiss_target: f32,
     hiss_freq: f32,
     master: f32,
+    /// Volume of one-shot effects and of the looping tool sound (pause menu).
+    fx: f32,
+    tools: f32,
 }
 
 impl Synth {
@@ -151,7 +154,7 @@ impl Synth {
                     }
                 }
             };
-            out += x * g;
+            out += x * g * self.fx;
             v.n += 1;
             i += 1;
         }
@@ -160,7 +163,7 @@ impl Synth {
         self.hiss_g += (self.hiss_target - self.hiss_g) * a;
         if self.hiss_g > 1e-4 {
             let wn = self.noise();
-            out += self.hiss_f.run(wn) * self.hiss_g;
+            out += self.hiss_f.run(wn) * self.hiss_g * self.tools;
         }
         let x = out * self.master;
         // gentle limiter so stacked explosions do not hard-clip
@@ -189,12 +192,23 @@ impl Audio {
             hiss_target: 0.0,
             hiss_freq: 2400.0,
             master: 1.0,
+            fx: 1.0,
+            tools: 1.0,
         }));
         let stream = Self::open(synth.clone());
         if stream.is_none() {
             eprintln!("smokesteel: no audio output, running silent");
         }
         Audio { synth, _stream: stream }
+    }
+
+    /// Master, effects and tool-loop volumes (0..1).
+    pub fn set_volumes(&self, master: f32, fx: f32, tools: f32) {
+        if let Ok(mut s) = self.synth.lock() {
+            s.master = master;
+            s.fx = fx;
+            s.tools = tools;
+        }
     }
 
     fn open(synth: Arc<Mutex<Synth>>) -> Option<cpal::Stream> {

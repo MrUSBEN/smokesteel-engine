@@ -7,7 +7,7 @@
 @group(2) @binding(1) var s_smoke: sampler;
 
 const SIGMA_MAX: f32 = 60.0;
-const ROOM: vec3<f32> = vec3<f32>(16.0, 4.0, 16.0);
+const ROOM: vec3<f32> = vec3<f32>(24.0, 4.0, 16.0);
 
 fn hash13(p: vec3<f32>) -> f32 {
     var q = fract(p * 0.1031);
@@ -73,15 +73,21 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             let nz = vnoise(q * 0.3 + 3.7) * 0.5 + vnoise(q) * 0.32 + vnoise(q * 2.3 + 7.1) * 0.18;
             sig *= 0.25 + 1.35 * nz;
             if (sig > 0.0) {
-                var light = amb * (0.55 + 0.45 * s.b) + sun_col * s.b * shadow1(wp) * 1.1;
-                for (var l = 0; l < 3; l++) {
-                    let lc = g.light_col[l].rgb;
-                    if (dot(lc, lc) > 0.0) {
-                        let d = distance(g.light_pos[l].xyz, wp);
-                        let a = clamp(1.0 - d / g.light_pos[l].w, 0.0, 1.0);
-                        light += lc * (a * a) * 0.8;
-                    }
+                // ambient from the GI volume (sky through openings, bounce, glow), so smoke indoors is dark too
+                var gamb = amb;
+                if (g.misc.y > 0.5) {
+                    let gu = gi_slab(wp, 2.0);
+                    gamb = gu.rgb / max(gu.a, 0.02) * g.misc.z;
                 }
+                var light = gamb * (0.55 + 0.45 * s.b) + sun_col * s.b * shadow1(wp) * 1.1;
+                let nl = min(u32(g.misc.x), 8u);
+                for (var l = 0u; l < nl; l++) {
+                    let gl = lights[l];
+                    let d = distance(gl.p.xyz, wp);
+                    let a = clamp(1.0 - d / gl.p.w, 0.0, 1.0);
+                    light += gl.c.rgb * (a * a) * 0.8;
+                }
+                light *= g.misc.w;
                 let ts = exp(-sig * dt);
                 acc += tr * (1.0 - ts) * s.g * light;
                 tr *= ts;
@@ -89,7 +95,7 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
         }
         t += dt;
     }
-    return vec4<f32>(min(acc, vec3<f32>(1.0)), 1.0 - tr);
+    return vec4<f32>(acc, 1.0 - tr);
 }
 
 // Full resolution (reference path, `smokeres full`).

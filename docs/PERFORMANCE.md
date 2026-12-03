@@ -24,8 +24,34 @@ Scene: `sandbox; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.
 | smoke volume (CPU splat + sun march + upload) | ~1.2 | scales with puffs × puff volume |
 | render record | ~1.6 | ~1 600 draws; instance + sprite upload |
 | HUD | ~0.1 | was 2.6 ms while moving past labels |
+| people + blood sim | <0.1 | 2 people, ~40 drops; F3 `people · blood` |
+| people/blood instances | <0.1 | per-part meshes cached by rev; F3 `people/blood inst` |
 | GPU total | ~2.1 | shadow .17, opaque .47, water+zres .6, main+smoke .9 |
 | **frame** | **~5.9 (170 fps)** | 1% low limited by first-frame font atlas only |
+
+Fluid lab (2026-12-03, `pos 20.0 2.6; aim 20.0 0.3 5.0; wait 8; bench 120`): 4 200 particles (lab ~1 200 + tanks), water sim 2.4 ms,
+GPU 1.3 ms, frame 4.6 ms (216 fps). Shot + bomb on both people (225 decals, 2 ragdolls): frame 4.3 ms (232 fps).
+After moving all fluids to the screen-space surface (same bench, 1600×900): frame 4.1 ms (244 fps), GPU 0.95 ms, fluid pass 0.52 ms
+(blur radius cap 32 px; trail splats add ~1–4 per falling particle).
+
+Museum + GI (2026-12-03, 2560×1369, `start; eye 20.3 1.7 14.6; aim 20 1.0 9.5; bench 240`): frame 5.6 ms (178 fps), GPU 2.9 ms
+(shadow .23, gi .42, opaque 1.04, water 1.1 — fluid lab in the frustum behind walls, main .09). GI was 2.5 ms before: per-hit sun
+marches replaced by a per-probe cached sun visibility, background refresh slowed to 1/40 of the grid per frame at 24 rays.
+Fluid passes are skipped when no fluid particle is in the view frustum. Load-time GI bake: ~150 ms in the first frame.
+
+Sandbox round (2026-12-03, 1920×1080, `bench 300`): fog shed interior frame 15.0 ms / GPU 7.45 ms (gi 2.44, water+fog cs 1.62,
+main+smoke+fog 1.80); yard with lava/molten/goo pools 11.5 / 4.2 ms; museum 10.2 / 3.0 ms. Fog costs ~2.5 ms GPU when a box fills the
+screen (per-pixel march + 196 k-cell in-scatter with 16 light DDAs). CPU avg ~10 ms here includes the blocking GPU poll per bench
+frame. Next fog items: skip `cs_fog` when no box is in the frustum, half-res `fs_fog` with depth-aware upsample, update the grid at
+half rate with temporal reprojection.
+
+Fire (2026-12-03, 1920×1080, crate + vegetables burning, ~300 burning voxels): frame 9.9 ms (101 fps) vs 6.7 ms before
+lighting it; GPU 3.9 ms. The extra CPU is the fire step (neighbour heating through `heat_world`, HashMap lookups) plus soot
+puffs in the smoke volume. Next fire items: fire step on a worker, a dense heat array per active chunk instead of HashMaps.
+
+Round 5 (2026-12-03, 2560×1369, start view, `bench 120`): GPU 4.51 ms with reflections high (opaque 1.28) vs 4.04 ms off
+(opaque 0.90) — reflections cost ~0.4 ms; HDR post (metering + 5-mip bloom + tone) is folded into `hud`/frame time and is small.
+Casts under 4 cells stay in the world: a splash used to become ~250 one-voxel bodies.
 
 Target: 144 fps (6.9 ms) on this machine, 60 fps on a mid GPU at 1080p — keep each new system's steady cost visible in F3.
 
