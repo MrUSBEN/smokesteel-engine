@@ -6,6 +6,7 @@
 mod audio;
 mod debug;
 mod fog;
+mod lshadow;
 mod gi;
 mod headless;
 mod hud;

@@ -9,6 +9,9 @@
 const SIGMA_MAX: f32 = 60.0;
 const ROOM: vec3<f32> = vec3<f32>(24.0, 4.0, 16.0);
 
+/// Light level in smoke above which more light adds less.
+const SMOKE_KNEE: f32 = 1.2;
+
 fn hash13(p: vec3<f32>) -> f32 {
     var q = fract(p * 0.1031);
     q += dot(q, q.zyx + 31.32);
@@ -83,11 +86,25 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                 let nl = min(u32(g.misc.x), 8u);
                 for (var l = 0u; l < nl; l++) {
                     let gl = lights[l];
-                    let d = distance(gl.p.xyz, wp);
-                    let a = clamp(1.0 - d / gl.p.w, 0.0, 1.0);
-                    light += gl.c.rgb * (a * a) * 0.8;
+                    let lv = gl.p.xyz - wp;
+                    let d = length(lv);
+                    var a = clamp(1.0 - d / gl.p.w, 0.0, 1.0);
+                    a = a * a;
+                    if (gl.c.w > 0.0) {
+                        a *= smoothstep(gl.c.w, mix(gl.c.w, 1.0, 0.35), dot(-lv / max(d, 1e-4), gl.d.xyz));
+                    }
+                    if (gl.d.w > 0.0) {
+                        a *= max(dot(-lv / max(d, 1e-4), gl.d.xyz), 0.0) * 1.6;
+                    }
+                    if (a > 0.002) {
+                        light += gl.c.rgb * a * 0.8 * light_vis(l, wp, vec3<f32>(0.0));
+                    }
                 }
                 light *= g.misc.w;
+                // smoke scatters what reaches it, but stacked sources (lava glow + lamps + sun) roll off past a knee,
+                // as fog does, so a lit cloud stays a shaded cloud instead of a white blot
+                let lm = max(light.r, max(light.g, light.b));
+                light *= 1.0 / (1.0 + max(lm - SMOKE_KNEE, 0.0) / SMOKE_KNEE);
                 let ts = exp(-sig * dt);
                 acc += tr * (1.0 - ts) * s.g * light;
                 tr *= ts;

@@ -53,6 +53,13 @@ Round 5 (2026-12-03, 2560×1369, start view, `bench 120`): GPU 4.51 ms with refl
 (opaque 0.90) — reflections cost ~0.4 ms; HDR post (metering + 5-mip bloom + tone) is folded into `hud`/frame time and is small.
 Casts under 4 cells stay in the world: a splash used to become ~250 one-voxel bodies.
 
+Round 6 (2026-12-03, 1280×720, sand heap blast `sandbox; pos 10.5 2.5; aim 12.5 0.3 2.5; bench 10; boom 12.5 0.4 2.5; bench 30`):
+before, 60 ms avg / 133 ms worst (GPU 46 ms: GI hot boxes re-traced the whole grid several times a frame as sand landed
+everywhere; CPU stab 45 ms: one support box around the whole spray). After: 13.5 ms avg / 17 ms worst, GPU ~4 ms. Fixes: GI edit
+boxes merged per area and traced within a 14 k probe budget a frame (big boxes in z slices); support boxes per edit cluster;
+settling grains skip the support check; lamp grids re-trace at most once a frame (and point lights no longer re-trace every frame
+from a direction mismatch). Lamp shadows: ~0.2 ms in the museum A/B. First frame still pays the ~300 ms GI bake.
+
 Target: 144 fps (6.9 ms) on this machine, 60 fps on a mid GPU at 1080p — keep each new system's steady cost visible in F3.
 
 ## [fixed] Fixed in the perf round (2026-12-02)

@@ -14,6 +14,8 @@ pub struct Settings {
     /// Index into `PRESETS` the options came from (they may have been changed since).
     pub preset: usize,
     pub shadows: bool,
+    /// Dynamic lights stopped by walls (per-light shadow grids).
+    pub light_shadows: bool,
     /// Sun shadow map size (pixels per side).
     pub shadow_res: u32,
     /// 0 off (flat ambient), 1 low (fewer rays, slower refresh), 2 high.
@@ -43,6 +45,7 @@ impl Default for Settings {
         let mut s = Settings {
             preset: 2,
             shadows: true,
+            light_shadows: true,
             shadow_res: 3072,
             gi: 2,
             reflections: 2,
@@ -76,6 +79,7 @@ impl Settings {
             _ => (true, 4096, 2, 2, 1, false, 0.06),
         };
         self.shadows = shadows;
+        self.light_shadows = self.preset > 0;
         self.shadow_res = res;
         self.gi = gi;
         self.reflections = refl;
@@ -99,6 +103,7 @@ impl Settings {
             match k {
                 "preset" => s.preset = f.map_or(2, |x| (x as usize).min(PRESETS.len() - 1)),
                 "shadows" => s.shadows = b,
+                "light_shadows" => s.light_shadows = b,
                 "shadow_res" => s.shadow_res = f.map_or(3072, |x| (x as u32).clamp(512, 8192)),
                 "gi" => s.gi = f.map_or(2, |x| (x as u32).min(2)),
                 "reflections" => s.reflections = f.map_or(2, |x| (x as u32).min(2)),
@@ -124,8 +129,8 @@ impl Settings {
     pub fn save(&self) {
         let s = self;
         let text = format!(
-            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nshadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\n",
-            s.preset, s.shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse
+            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nshadows = {}\nlight_shadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\n",
+            s.preset, s.shadows, s.light_shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse
         );
         let _ = std::fs::write(Self::path(), text);
     }
@@ -133,6 +138,7 @@ impl Settings {
     /// Push every setting to where it acts.
     pub fn apply(&self, r: &mut Renderer, audio: Option<&Audio>, game: &mut Game) {
         r.shadows = self.shadows;
+        r.lshadow.on = self.light_shadows;
         r.set_shadow_res(self.shadow_res);
         r.gi.on = self.gi > 0;
         r.gi.set_quality(self.gi);

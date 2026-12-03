@@ -158,7 +158,7 @@ impl Smoke {
     pub fn update(&mut self, dt: f32, t: f32, w: &World, rng: &mut Rng) {
         let solid = |p: V3| {
             let (x, y, z) = p.cell();
-            w.solid(x, y, z)
+            w.fsolid(x, y, z)
         };
         // plumes
         for k in 0..PMAX {
@@ -338,9 +338,9 @@ struct Gh {
 }
 
 #[derive(Clone, Copy)]
-struct Nb {
-    n: u32,
-    j: [u32; MAXN],
+pub(crate) struct Nb {
+    pub(crate) n: u32,
+    pub(crate) j: [u32; MAXN],
 }
 
 /// Move from `p` by `d` one axis at a time in small steps, stopping each axis at the first solid cell, and keep the
@@ -361,7 +361,7 @@ fn sweep(w: &World, p: V3, d: V3) -> V3 {
             let mut c = t;
             c.set(a, probe);
             let (x, y, z) = c.cell();
-            if w.solid(x, y, z) {
+            if w.fsolid(x, y, z) {
                 break;
             }
             q = t;
@@ -403,6 +403,10 @@ pub struct FluidDef {
     pub hot: f32,
     /// How well it puts out fire it touches (0 = not at all, 1 = water): smothers and cools burning voxels and people.
     pub douse: f32,
+    /// Cold it gives the fluid it touches (/s): liquid nitrogen freezes water around it.
+    pub chill: f32,
+    /// Material it freezes into when chilled below `ICE_T` (0 = never): water → ice.
+    pub ice: u8,
     pub look: FluidLook,
 }
 
@@ -450,12 +454,18 @@ pub mod fluid {
     pub const RADIOACTIVE: u8 = 6;
     pub const SAND: u8 = 7;
     pub const MOLTEN_GLASS: u8 = 8;
+    pub const SLAG: u8 = 9;
+    pub const NITROGEN: u8 = 10;
+    pub const SNOW: u8 = 11;
 }
+
+/// Temperature (below 0 = cold) under which a fluid with an `ice` material freezes once it has come to rest.
+pub const ICE_T: f32 = -0.3;
 
 /// Temperature below which a fluid with a `freeze` material sets once it has come to rest.
 pub const FREEZE_T: f32 = 0.35;
 
-pub static FLUIDS: [FluidDef; 9] = [
+pub static FLUIDS: [FluidDef; 12] = [
     FluidDef {
         name: "Water",
         visc: 0.04,
@@ -471,6 +481,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 1.0,
+        chill: 0.0,
+        ice: crate::material::id::ICE,
         look: FluidLook { col: 0x0f384c, tex: None, size: 0.085, smooth: 0.04, absorb: [3.2, 1.25, 0.75], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -488,6 +500,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 0.5,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -505,6 +519,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 0.0,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -522,6 +538,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 0.6,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook {
             col: 0xf4a6c6,
             tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
@@ -555,6 +573,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 18.0,
         hot: 8.0,
         douse: 0.0,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
     },
     FluidDef {
@@ -572,6 +592,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 30.0,
         hot: 8.5,
         douse: 0.0,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
     },
     FluidDef {
@@ -589,6 +611,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 0.3,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
     },
     FluidDef {
@@ -606,6 +630,8 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 0.0,
         hot: 0.0,
         douse: 0.8,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -624,7 +650,69 @@ pub static FLUIDS: [FluidDef; 9] = [
         stiff: 14.0,
         hot: 6.0,
         douse: 0.0,
+        chill: 0.0,
+        ice: 0,
         look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
+    },
+    FluidDef {
+        // masonry, stone boards and tile past their melting point: a thick glowing melt that sets into slag
+        name: "Molten slag",
+        visc: 0.6,
+        yield_v: 0.015,
+        drag: 0.5,
+        damp: 5.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 1.0,
+        cool: 0.06,
+        freeze: crate::material::id::SLAG,
+        stiff: 16.0,
+        hot: 6.5,
+        douse: 0.0,
+        chill: 0.0,
+        ice: 0,
+        look: FluidLook { col: 0x2a1a12, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.3, spec_pow: 70.0, spec: 0.6, wrap: 0.2, foam: 0.0, trail: 0.04, emit: 2.0, glow: 0xff6a20 },
+    },
+    FluidDef {
+        // liquid nitrogen: runs like water, boils away in seconds, freezes the water it touches
+        name: "Liquid nitrogen",
+        visc: 0.03,
+        yield_v: 0.0,
+        drag: 0.05,
+        damp: 0.5,
+        evap: 2.0,
+        lone_life: 2.5,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: 0,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.6,
+        chill: 2.5,
+        ice: 0,
+        look: FluidLook { col: 0xdde9f2, tex: None, size: 0.08, smooth: 0.05, absorb: [1.0, 0.8, 0.6], refract: 0.03, f0: 0.02, mirror: 0.7, spec_pow: 240.0, spec: 1.2, wrap: 0.0, foam: 0.3, trail: 0.05, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        // snowflakes: drift down slowly and settle as loose snow (grains)
+        name: "Snow",
+        visc: 0.1,
+        yield_v: 0.0,
+        drag: 0.6,
+        damp: 9.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        boils: false,
+        heat0: 0.0,
+        cool: 0.0,
+        freeze: crate::material::id::SNOW,
+        stiff: 0.0,
+        hot: 0.0,
+        douse: 0.5,
+        chill: 0.0,
+        ice: 0,
+        look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
 ];
 #[inline]
@@ -686,7 +774,7 @@ pub struct Water {
     pub drains: Vec<Drain>,
     lam: Vec<f32>,
     dp: Vec<V3>,
-    nb: Vec<Nb>,
+    pub(crate) nb: Vec<Nb>,
     gh: Vec<Gh>,
     cnt: Vec<u32>,
     sort: Vec<u32>,
@@ -907,7 +995,7 @@ impl Water {
             for y in cy - 2..=cy + 2 {
                 for z in cz - 2..=cz + 2 {
                     for x in cx - 2..=cx + 2 {
-                        if (g.n as usize) < MAXG && w.solid(x, y, z) {
+                        if (g.n as usize) < MAXG && w.fsolid(x, y, z) {
                             let c = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                             if (c - pi).len_sq() < r2 {
                                 g.p[g.n as usize] = c;
@@ -922,17 +1010,17 @@ impl Water {
 
     /// Push a particle out of solid cells; `floor_fric` damps sliding on contact.
     fn resolve(&mut self, i: usize, w: &World) {
-        let sol = |x: i32, y: i32, z: i32| w.solid(x, y, z);
+        let sol = |x: i32, y: i32, z: i32| w.fsolid(x, y, z);
         for _ in 0..3 {
             let p = self.p[i];
             let (cx, cy, cz) = p.cell();
-            if w.solid(cx, cy, cz) {
+            if w.fsolid(cx, cy, cz) {
                 let (dep, nrm) = exit_normal(&sol, cx, cy, cz, p.x / VS - cx as f32, p.y / VS - cy as f32, p.z / VS - cz as f32);
                 self.p[i] += nrm * (dep + 0.001);
                 continue;
             }
             let fy = ((p.y - WR) / VS).floor() as i32;
-            if fy != cy && w.solid(cx, fy, cz) {
+            if fy != cy && w.fsolid(cx, fy, cz) {
                 self.p[i].y = (fy + 1) as f32 * VS + WR;
             }
             break;
@@ -947,7 +1035,7 @@ impl Water {
         // predict, then sweep from the last free point so fast jets stop at walls
         let solid_at = |p: V3| {
             let (x, y, z) = p.cell();
-            w.solid(x, y, z)
+            w.fsolid(x, y, z)
         };
         for i in 0..n {
             self.v[i].y -= 9.8 * dt;
@@ -1048,8 +1136,8 @@ impl Water {
             let fd = &FLUIDS[self.kind[i] as usize];
             let (cx, cy, cz) = p.cell();
             let fy = ((p.y - WR - 0.004) / VS).floor() as i32;
-            let on_surface = w.solid(cx, fy, cz);
-            let touching = on_surface || w.solid(cx + 1, cy, cz) || w.solid(cx - 1, cy, cz) || w.solid(cx, cy, cz + 1) || w.solid(cx, cy, cz - 1);
+            let on_surface = w.fsolid(cx, fy, cz);
+            let touching = on_surface || w.fsolid(cx + 1, cy, cz) || w.fsolid(cx - 1, cy, cz) || w.fsolid(cx, cy, cz + 1) || w.fsolid(cx, cy, cz - 1);
             // grounded: resting on a surface, or on fluid that is itself grounded (falling streams are not)
             let nbi = &self.nb[i];
             let grounded = self.v[i].y > -1.0 && (on_surface || nbi.j[..nbi.n as usize].iter().any(|&j| was_set[j as usize] && self.p[j as usize].y < p.y - 0.02));
@@ -1200,12 +1288,50 @@ impl Game {
         }
     }
 
+    /// Mark the cells loose bodies fill near the fluid, so particles collide with crates, balls and debris (cells
+    /// sampled at their corners, so a turned thin wall stays watertight).
+    fn mask_bodies_for_fluids(&mut self) {
+        self.world.fmask_clear();
+        let n = self.water.n;
+        if n == 0 || self.bodies.is_empty() {
+            return;
+        }
+        let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+        for p in &self.water.p[..n] {
+            lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let m = 0.2;
+        for b in &self.bodies {
+            let r = b.rad + m;
+            if b.pos.x + r < lo.x || b.pos.x - r > hi.x || b.pos.y + r < lo.y || b.pos.y - r > hi.y || b.pos.z + r < lo.z || b.pos.z - r > hi.z {
+                continue;
+            }
+            for k in 0..b.gm.len() {
+                if b.gm[k] == 0 {
+                    continue;
+                }
+                let (x, y, z) = b.cell_of(k);
+                for o in [0.15f32, 0.85] {
+                    for oy in [0.15f32, 0.85] {
+                        for oz in [0.15f32, 0.85] {
+                            let p = b.to_world(v3((x as f32 + o) * VS, (y as f32 + oy) * VS, (z as f32 + oz) * VS));
+                            let (cx, cy, cz) = p.cell();
+                            self.world.fmask_set(cx, cy, cz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn update_water(&mut self, dt: f32) {
         let pp = self.pl.p;
         self.water.taps_and_drains(&mut self.taps, pp, dt);
         if self.water.n == 0 {
             return;
         }
+        self.mask_bodies_for_fluids();
         let sub = ((dt / (1.0 / SUBHZ) - 0.01).ceil() as i32).clamp(1, 6);
         for _ in 0..sub {
             self.water.step(dt / sub as f32, &self.world);

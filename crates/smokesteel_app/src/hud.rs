@@ -736,6 +736,7 @@ fn settings_card(ctx: &egui::Context, st: &mut Settings, actions: &mut Vec<Actio
             }
             choice(ui, "Sun shadows", &mut st.shadows, &[(false, "Off"), (true, "On")]);
             choice(ui, "Shadow detail", &mut st.shadow_res, &[(1024, "1K"), (2048, "2K"), (3072, "3K"), (4096, "4K")]);
+            choice(ui, "Lamp shadows", &mut st.light_shadows, &[(false, "Off"), (true, "On")]);
             choice(ui, "Global light", &mut st.gi, &[(0, "Off"), (1, "Low"), (2, "High")]);
             choice(ui, "Reflections", &mut st.reflections, &[(0, "Soft only"), (1, "Low"), (2, "High")]);
             choice(ui, "Fog volumes", &mut st.fog, &[(0, "Low"), (1, "High")]);

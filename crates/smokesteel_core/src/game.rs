@@ -277,7 +277,7 @@ impl Game {
         let loose = stab.run(&world, Region::whole());
         debug_assert!(loose.is_empty());
         world.take_dirty();
-        world.stab_box = None;
+        world.stab_boxes.clear();
         let mut g = Game {
             world,
             sheets,
@@ -763,7 +763,7 @@ impl Game {
             }
         }
         self.stab_t += dt;
-        if self.world.stab_box.is_some() && self.stab_t > 0.09 {
+        if !self.world.stab_boxes.is_empty() && self.stab_t > 0.09 {
             self.stab_t = 0.0;
             self.run_stability();
         }
@@ -897,10 +897,17 @@ impl Game {
     }
 
     fn run_stability(&mut self) {
-        let Some(b) = self.world.stab_box.take() else { return };
-        let comps = self.stab.run(&self.world, Region::around(b[0], b[1], b[2], b[3]));
-        for c in comps {
-            self.detach_component(c);
+        let boxes = std::mem::take(&mut self.world.stab_boxes);
+        for b in boxes {
+            let comps = self.stab.run(&self.world, Region::around(b[0], b[1], b[2], b[3]));
+            for c in comps {
+                // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
+                // forming against; the cast rule lifts it out whole once it has set
+                if c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
+                    continue;
+                }
+                self.detach_component(c);
+            }
         }
     }
 }

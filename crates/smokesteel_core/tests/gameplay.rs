@@ -179,8 +179,11 @@ fn knocking_out_a_pillar_drops_the_slab_as_a_body() {
     }
     run(&mut g, 0.3);
     assert!(!g.bodies.is_empty(), "overhanging slab became a loose body");
+    // it breaks into chunks by the concrete's `frag` size: big pieces, all of the slab
+    let total: f32 = g.bodies.iter().map(|b| b.m).sum();
+    assert!(total > 500.0, "slab pieces mass {total}");
     let big = g.bodies.iter().map(|b| b.m).fold(0.0, f32::max);
-    assert!(big > 500.0, "slab body mass {big}");
+    assert!(big > 60.0, "chunks, not gravel: biggest {big}");
     let y0 = g.bodies.iter().find(|b| b.m == big).unwrap().pos.y;
     run(&mut g, 1.5);
     let y1 = g.bodies.iter().find(|b| b.m == big).map_or(-9.0, |b| b.pos.y);
@@ -817,4 +820,96 @@ fn wounded_people_limp_kneel_then_pass_out() {
     g.chars[ci].blood = b0 * (vit.dead - 0.02);
     run(&mut g, 0.5);
     assert!(!g.chars[ci].beating, "dead");
+}
+
+/// A wall that loses its footing comes down as chunks about its material's `frag` size, not as one flat panel.
+#[test]
+fn a_falling_brick_wall_breaks_into_chunks() {
+    let mut g = game();
+    let (x0, z0) = (270, 100);
+    g.world.clear_box(x0 - 4, 4, z0 - 4, x0 + 44, 60, z0 + 6);
+    g.world.fill(x0, 4, z0, x0 + 40, 44, z0 + 2, BRICK, None);
+    run(&mut g, 0.3);
+    let before = g.bodies.len();
+    for x in x0..x0 + 40 {
+        for z in z0..z0 + 2 {
+            for y in 4..6 {
+                g.world.clear_cell(idx(x, y, z));
+            }
+        }
+    }
+    run(&mut g, 0.5);
+    let pieces = g.bodies.len() - before;
+    assert!(count_box(&g, BRICK, x0, x0 + 40, 6, 44, z0, z0 + 2) == 0, "the wall came loose");
+    assert!(pieces >= 8, "the wall broke into chunks, got {pieces}");
+    assert!(pieces <= 20, "chunks, not gravel: {pieces}");
+}
+
+/// Water and a ball in a crate, liquid nitrogen poured over: the water freezes through (fresh ice keeps freezing the
+/// water it touches), and once it has set the ice, the ball and the crate come out as one piece.
+#[test]
+fn freezing_a_crate_of_water_makes_one_ice_block_with_the_ball_in_it() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::sandbox::OBJECTS;
+    let mut g = game();
+    let c = v3(15.2, 0.0, 2.6);
+    let crate_id = g.spawn_object(&OBJECTS[3], v3(c.x, 0.25, c.z), 0.0, None).expect("crate");
+    run(&mut g, 1.0);
+    let b = g.body(crate_id).unwrap();
+    let (cp, crad) = (b.pos, b.rad);
+    g.spawn_object(&OBJECTS[5], v3(cp.x, cp.y + 0.05, cp.z), 0.0, None).expect("ball");
+    for y in 0..4 {
+        for z in -3..=3 {
+            for x in -4..=4 {
+                g.water.add_kind(v3(cp.x + x as f32 * 0.05, cp.y + 0.02 + y as f32 * 0.05, cp.z + z as f32 * 0.05), V3::ZERO, fluid::WATER, V3::ZERO);
+            }
+        }
+    }
+    run(&mut g, 2.0);
+    let near = |g: &Game| (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::WATER && g.water.p[i].dist(cp) < 0.8).count();
+    let water0 = near(&g);
+    for z in -2..=2 {
+        for x in -3..=3 {
+            g.water.add_kind(v3(cp.x + x as f32 * 0.05, cp.y + 0.3, cp.z + z as f32 * 0.05), V3::ZERO, fluid::NITROGEN, V3::ZERO);
+        }
+    }
+    run(&mut g, 30.0);
+    let water1 = near(&g);
+    assert!(water1 * 3 < water0, "most of the water froze: {water0} -> {water1}");
+    let block = g.bodies.iter().find(|b| b.gm.iter().any(|&m| m == ICE));
+    let block = block.expect("an ice block came loose");
+    assert!(block.gm.iter().any(|&m| m == TOMATO), "the ball is frozen into it");
+    assert!(block.gm.iter().any(|&m| m == WOOD), "so is the crate");
+    assert!(block.pos.dist(cp) < crad + 0.5, "where the crate was");
+}
+
+/// Masonry melted past its melting heat runs off as molten slag and sets into slag (a lump you can lift).
+#[test]
+fn melted_concrete_runs_off_as_slag() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    for y in 4..10 {
+        for z in 60..66 {
+            for x in 300..306 {
+                g.world.set(x, y, z, CONCRETE);
+            }
+        }
+    }
+    let mut made = 0;
+    for _ in 0..240 {
+        for y in 7..10 {
+            for z in 61..65 {
+                for x in 301..305 {
+                    if g.world.mat[idx(x, y, z)] == CONCRETE {
+                        g.heat_world(idx(x, y, z), 1.0, 20.0);
+                    }
+                }
+            }
+        }
+        g.step(DT);
+        made = made.max(g.water.count(fluid::SLAG));
+    }
+    assert!(made > 5, "the melt ran as slag: {made}");
+    run(&mut g, 40.0);
+    assert!(count_all(&g, SLAG) > 5, "it set into slag: {}", count_all(&g, SLAG));
 }

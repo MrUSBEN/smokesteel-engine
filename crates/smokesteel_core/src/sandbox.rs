@@ -7,7 +7,8 @@
 //! Also here: the falling-grain rule (sand) and voxel placement for fluids that set (`place_voxel`).
 
 use crate::bodies::{Cell, Frame};
-use crate::fluids::{fluid, FLUIDS, FREEZE_T};
+use crate::cast::ICE_FRESH;
+use crate::fluids::{fluid, FLUIDS, FREEZE_T, ICE_T};
 use crate::fx::hex;
 use crate::game::{Game, HintKind, Light};
 use crate::material::{class, id, material};
@@ -36,7 +37,7 @@ pub struct Emitter {
     pub icon: u32,
 }
 
-pub static EMITTERS: [Emitter; 10] = [
+pub static EMITTERS: [Emitter; 13] = [
     Emitter { name: "Water", emit: Emit::Fluid(fluid::WATER), rate: 450.0, speed: 10.0, icon: 0x3b8fd0 },
     Emitter { name: "Honey", emit: Emit::Fluid(fluid::HONEY), rate: 220.0, speed: 6.0, icon: 0xd08a20 },
     Emitter { name: "Tar", emit: Emit::Fluid(fluid::TAR), rate: 220.0, speed: 6.0, icon: 0x1a1714 },
@@ -46,6 +47,9 @@ pub static EMITTERS: [Emitter; 10] = [
     Emitter { name: "Radioactive goo", emit: Emit::Fluid(fluid::RADIOACTIVE), rate: 300.0, speed: 7.0, icon: 0x5cff3a },
     Emitter { name: "Sand", emit: Emit::Fluid(fluid::SAND), rate: 350.0, speed: 7.0, icon: 0xd6bd86 },
     Emitter { name: "Molten glass", emit: Emit::Fluid(fluid::MOLTEN_GLASS), rate: 220.0, speed: 6.0, icon: 0xffa848 },
+    Emitter { name: "Molten slag", emit: Emit::Fluid(fluid::SLAG), rate: 220.0, speed: 6.0, icon: 0xff6a20 },
+    Emitter { name: "Liquid nitrogen", emit: Emit::Fluid(fluid::NITROGEN), rate: 380.0, speed: 8.0, icon: 0xdde9f2 },
+    Emitter { name: "Snow", emit: Emit::Fluid(fluid::SNOW), rate: 260.0, speed: 3.0, icon: 0xf4f7fb },
     Emitter { name: "Smoke", emit: Emit::Smoke, rate: 40.0, speed: 2.5, icon: 0x8a8a8c },
 ];
 
@@ -113,8 +117,8 @@ pub struct LightDef {
 
 pub static LIGHT_KINDS: [LightDef; 4] = [
     LightDef { name: "Point light", kind: LKind::Point, intensity: 1.2, range: 5.0, cone: 0.0, size: 0.08 },
-    LightDef { name: "Spot light", kind: LKind::Spot, intensity: 5.0, range: 16.0, cone: 0.95, size: 0.12 },
-    LightDef { name: "Area light", kind: LKind::Area, intensity: 2.0, range: 9.0, cone: 0.0, size: 0.6 },
+    LightDef { name: "Spot light", kind: LKind::Spot, intensity: 3.0, range: 16.0, cone: 0.95, size: 0.12 },
+    LightDef { name: "Area light", kind: LKind::Area, intensity: 1.5, range: 9.0, cone: 0.0, size: 0.6 },
     LightDef { name: "Laser", kind: LKind::Laser, intensity: 40.0, range: 40.0, cone: 0.0, size: 0.012 },
 ];
 /// The light tool's last radial option: a fog volume instead of a light.
@@ -537,7 +541,10 @@ impl Game {
         }
         self.world.set(x, y, z, m);
         self.world.mark_dirty(x, y, z);
-        self.world.mark_stab(x, z);
+        // a grain landing never takes support away (it is loose itself)
+        if material(m).class & class::GRAIN == 0 {
+            self.world.mark_stab(x, z);
+        }
         if material(m).class & class::GRAIN != 0 {
             self.world.grain_wake.push(idx(x, y, z) as u32);
         }
@@ -589,11 +596,12 @@ impl Game {
         let mut body_heat: Vec<(usize, usize, f32, f32, usize)> = Vec::new();
         let mut cooled: Vec<(usize, f32)> = Vec::new();
         let mut boiled: Vec<usize> = Vec::new();
+        let mut chilled: Vec<(usize, f32)> = Vec::new();
         for s in 0..budget {
             let i = (self.water.scan2 + s) % n;
             let fd = &FLUIDS[self.water.kind[i] as usize];
             let dousing = fire_on && fd.douse > 0.0;
-            if fd.freeze == 0 && fd.hot <= 0.0 && !dousing {
+            if fd.freeze == 0 && fd.hot <= 0.0 && !dousing && fd.chill <= 0.0 && fd.ice == 0 {
                 continue;
             }
             let p = self.water.p[i];
@@ -633,6 +641,48 @@ impl Game {
                     }
                 }
             }
+            // cold: a cryogenic fluid chills the fluid around it; ice that just formed chills the water touching it
+            if fd.chill > 0.0 {
+                let nb = self.water.nb[i];
+                for &j in &nb.j[..nb.n as usize] {
+                    let j = j as usize;
+                    if FLUIDS[self.water.kind[j] as usize].chill <= 0.0 {
+                        chilled.push((j, fd.chill * dt * span));
+                    }
+                }
+            }
+            if fd.ice != 0 {
+                let mut c = 0.0f32;
+                for (a, b, d) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+                    let (x, y, z) = (cx + a, cy + b, cz + d);
+                    if in_bounds(x, y, z) {
+                        let k = idx(x, y, z);
+                        let mc = material(self.world.mat[k]).chill;
+                        if mc > 0.0 && self.cast.get(&k).map_or(false, |&t0| self.now - t0 < ICE_FRESH) {
+                            c = c.max(mc);
+                        }
+                    }
+                }
+                if c > 0.0 {
+                    chilled.push((i, c * dt * span));
+                } else if t < 0.0 {
+                    // nothing cold near: it slowly warms back
+                    chilled.push((i, -0.05 * dt * span));
+                }
+                if t <= ICE_T && self.water.set[i] && self.water.v[i].len_sq() < 0.36 {
+                    let mut y = cy;
+                    while y < cy + 4 && self.world.solid(cx, y, cz) {
+                        y += 1;
+                    }
+                    if self.place_voxel(cx, y, cz, fd.ice) {
+                        if in_bounds(cx, y, cz) {
+                            self.mark_cast(idx(cx, y, cz));
+                        }
+                        gone.push(i);
+                        continue;
+                    }
+                }
+            }
             if fd.freeze != 0 && t <= FREEZE_T && self.water.set[i] && self.water.v[i].len_sq() < 0.36 {
                 let mut y = cy;
                 while y < cy + 4 && self.world.solid(cx, y, cz) {
@@ -647,6 +697,11 @@ impl Game {
             }
         }
         self.water.scan2 = (self.water.scan2 + budget) % n.max(1);
+        for (j, c) in chilled {
+            if j < self.water.n {
+                self.water.temp[j] = (self.water.temp[j] - c).clamp(-1.0, 1.0f32.max(self.water.temp[j]));
+            }
+        }
         let mut split: Vec<u32> = Vec::new();
         for (bi, k, add, max, i) in body_heat {
             if bi < self.bodies.len() && self.heat_body(bi, k, add, max) == crate::heat::Heated::Changed {
@@ -729,7 +784,6 @@ impl Game {
             self.world.mat[j] = m;
             self.world.shade[j] = shade;
             self.world.mark_dirty(nx, ny, nz);
-            self.world.mark_stab(nx, nz);
             next.push(j as u32);
         }
         next.extend_from_slice(&act[budget..]);

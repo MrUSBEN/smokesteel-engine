@@ -305,7 +305,7 @@ struct PostShared {
 }
 
 /// Fluid look rows for the GPU: 5 vec4s each, matching `Look` in fluid.wgsl.
-const MAX_LOOKS: usize = 12;
+const MAX_LOOKS: usize = 16;
 /// Dynamic lights the shaders see (nearest first).
 const MAX_LIGHTS: usize = 64;
 
@@ -572,7 +572,8 @@ struct MainBinds {
 }
 
 impl MainBinds {
-    fn make(&self, device: &wgpu::Device, globals: &wgpu::Buffer, shadow_view: &wgpu::TextureView, lights_buf: &wgpu::Buffer, gi: &crate::gi::Gi) -> [wgpu::BindGroup; 2] {
+    fn make(&self, device: &wgpu::Device, globals: &wgpu::Buffer, shadow_view: &wgpu::TextureView, lights_buf: &wgpu::Buffer, gi: &crate::gi::Gi, lsh: &crate::lshadow::LShadow) -> [wgpu::BindGroup; 2] {
+        let lsh_view = lsh.tex.create_view(&Default::default());
         std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("main"),
@@ -588,6 +589,8 @@ impl MainBinds {
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.fine) },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.cocc) },
                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.cemi) },
+                    wgpu::BindGroupEntry { binding: 10, resource: lsh.info.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&lsh_view) },
                 ],
             })
         })
@@ -630,6 +633,8 @@ pub struct Renderer {
     p_smoke: wgpu::RenderPipeline,
     p_fog: wgpu::RenderPipeline,
     fog: crate::fog::Fog,
+    /// Per-light shadow grids (no light through walls).
+    pub lshadow: crate::lshadow::LShadow,
     p_smoke_half: wgpu::RenderPipeline,
     p_smoke_up: wgpu::RenderPipeline,
     /// Raymarch the smoke at half resolution and upsample (default); false = full-res reference.
@@ -790,6 +795,14 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
                     count: None,
                 },
+                // light shadow grids: per-light info and the atlas
+                wgpu::BindGroupLayoutEntry { binding: 10, visibility: fc, ty: storage, count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let bgl_shadow = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo] });
@@ -813,8 +826,9 @@ impl Renderer {
         });
         let fog = crate::fog::Fog::new(&device);
         let (fine_v, cocc_v, cemi_v) = (fog.occ.create_view(&Default::default()), gi.occ.create_view(&Default::default()), gi.emi.create_view(&Default::default()));
+        let lshadow = crate::lshadow::LShadow::new(&device, MAX_LIGHTS);
         let mb = MainBinds { bgl, shadow_smp, mats_buf, gi_smp, fine: fine_v, cocc: cocc_v, cemi: cemi_v };
-        let bind = mb.make(&device, &globals, &shadow_view, &lights_buf, &gi);
+        let bind = mb.make(&device, &globals, &shadow_view, &lights_buf, &gi, &lshadow);
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
             layout: &bgl_shadow,
@@ -1013,6 +1027,23 @@ impl Renderer {
             cache: None,
         }));
 
+        // light shadow grids: traced through the fine occupancy with voxel.wgsl's helpers
+        let mut lshadow = lshadow;
+        let lsh_cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light shadows"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "
+", include_str!("lshadow.wgsl")).into()),
+        });
+        let lsh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("light shadows"), bind_group_layouts: &[&mb.bgl, lshadow.bgl()], push_constant_ranges: &[] });
+        lshadow.set_pipeline(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("light shadows"),
+            layout: Some(&lsh_layout),
+            module: &lsh_cs,
+            entry_point: "cs_lvis",
+            compilation_options: Default::default(),
+            cache: None,
+        }));
+
         // fog volumes: in-scatter compute (voxel.wgsl globals) and the screen march (after fluid.wgsl's helpers)
         let mut fog = fog;
         let fog_cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1132,6 +1163,7 @@ impl Renderer {
             p_smoke,
             p_fog,
             fog,
+            lshadow,
             p_smoke_half,
             p_smoke_up,
             smoke_half: true,
@@ -1187,7 +1219,7 @@ impl Renderer {
         }
         self.shadow_res = n;
         self.shadow_view = shadow_tex(&self.device, n);
-        self.bind = self.mb.make(&self.device, &self.globals, &self.shadow_view, &self.lights_buf, &self.gi);
+        self.bind = self.mb.make(&self.device, &self.globals, &self.shadow_view, &self.lights_buf, &self.gi, &self.lshadow);
     }
 
     /// Switch vsync (window only).
@@ -1253,6 +1285,7 @@ impl Renderer {
             let list = game.world.take_dirty();
             self.gi.chunks_changed(&self.queue, &game.world, &list);
             self.fog.chunks_changed(&self.queue, &game.world, &list);
+            self.lshadow.chunks_changed(&list);
             let meshes = mesh::mesh_chunks(&game.world, &list);
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
@@ -1361,6 +1394,7 @@ impl Renderer {
             self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&rows));
         }
         self.stats.lights = rows.len() as u32;
+        self.lshadow.update(&self.queue, &rows);
         let has_fog = self.fog.update(&self.queue, game, rows.len());
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
@@ -1768,6 +1802,7 @@ impl Renderer {
         // GI probe updates (read the shadow pass's output; the passes below sample the result)
         self.gi.encode(&self.queue, &mut enc, &self.bind);
         self.gi.eye_record(&mut enc, [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z]);
+        self.lshadow.encode(&mut enc, &self.bind[self.gi.cur]);
         self.fog.encode(&mut enc, &self.bind[self.gi.cur]);
         self.stats.gi_probes = self.gi.probes;
         self.stats.exposure = self.gi.exposure;

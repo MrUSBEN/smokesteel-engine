@@ -281,6 +281,17 @@ Dynamic lights: storage buffer of up to 64 (`Game::lights()`: flash, torch, muzz
 point or spot (cone cosine + direction), attenuation (1−d/range)². They cast no shadows, so glowing voxels light only through GI.
 Planned (M6): sparse brick ray marching for far detail, SSAO.
 
+## [lshadow] Lamp shadows (Built, headless shots)
+`lshadow.rs` + `lshadow.wgsl`. Each dynamic light (range ≥ 1 m) gets a 64³ R8 grid over its reach clipped to the world (a spot:
+its cone's box), slots in a 24-grid atlas (64×64×1536). `cs_lvis` marches the 5 cm occupancy from each cell centre to the light
+(solid stops, glass ×0.7; a cell starting in solid is dark), 4 cells per thread into a 256-byte-row staging buffer copied into the
+atlas. `light_vis(i, p, n)` samples it trilinearly at `p + n · cell` (one cell off the surface, per axis, so the filter never reaches
+behind a wall); smoke samples with n = 0 and now also honours spot cones and area facing. Caching: a light matches the nearest grid
+of the same range (±30 %), cone and kind (direction only for spots/areas); re-traced when moved > 0.1 m or its range changed (≥ 2
+frames apart) or a voxel edit touched its box (≥ 10 frames apart); new lights first, ≤ 4 traces a frame of which ≤ 1 refresh;
+more lights than grids stay unshadowed rather than evicting each other. Setting "Lamp shadows" (off on Low). Fog keeps its own
+per-cell DDA (sharper shafts).
+
 ## [post] HDR, metering, bloom, tone (Built, headless shots)
 `post.rs` + `post.wgsl` + `meter.wgsl`. Every scene pass renders into `Rgba16Float` (`post::HDR`); values above 1 survive.
 Metering compute (one 16×16 group, 64×36 centre-weighted samples, 3-slot readback): log-average + the share of the view above
@@ -403,6 +414,27 @@ time it formed. Every 0.5 s connected cast cells (6-neighbours) are checked: all
 or beside them → the component leaves the world as one loose body (keeping heat/fire/char), if it has `CAST_MIN` 4 to
 `CAST_MAX` 30 000 cells; smaller stays as spatter, larger as ground. E collects collectable cells from bodies too.
 
+## [cold] Cold, ice and snow (Built, Tested)
+Temperature is one signed number per fluid particle (`Water.temp`; hot fluids start at `heat0` 1, water 0). Fluid rows: `chill`
+— cold given to touching particles per second (liquid nitrogen 2.5, boils off in ~2 s); `ice` — material it freezes into below
+`ICE_T` −0.3 once at rest (water → ice). Material row `chill`: fresh ice (a cast cell younger than `ICE_FRESH` 8 s) chills the water
+touching it, so a pool freezes through from where the cold started; water with nothing cold near warms back slowly. Ice is a glass
+material (clear, Fresnel), `melt` 0.8 → water. Snow (fluid row → grain material) settles like sand and melts at 0.4. Ice is a cast:
+it stays put while water still touches it fresh, then lifts out whole — with every loose body frozen into or against it (cells
+transformed into the cast: a ball in a crate of water becomes one block of ice, ball and crate).
+
+## [slag] Slag (Built, Tested)
+Masonry rows default to `phase: Fluid(SLAG)`: molten slag (hot 6.5, thick, glowing) sets into slag — dark, glassy, `Pores` pattern,
+`frag` 4, remelts. Stone and basalt keep lava; glass and sand keep molten glass; metals molten metal; flammables burn.
+
+## [fracture] Breaking into chunks (Built, Tested)
+Material row `frag` (cells; 0 = stays whole). `detach_component` → `fracture`: seeds about `frag` apart (area-sized for thin
+walls, 2–16 pieces), each cell to its nearest seed with a per-cell jitter (cracks wander), chunks split into connected parts,
+1–2 cell crumbs merged into a neighbour; each chunk is its own body with its own blast push. Brick 5, drywall/plaster 5, concrete 7,
+reinforced 9, marble 8, stone 7, tile 4, basalt 6, slag 4. Support boxes (`world.stab_boxes`) are kept per edit cluster (joined
+within 16 cells), and grains moving never mark support unless a non-grain rests on them. Cast cells still forming are skipped by
+the support rule (the cast rule lifts them out).
+
 ## [fog] Fog volumes and light shafts (Built, headless shots)
 `fog.rs` + `fog_cs.wgsl` + `fog.wgsl`. Up to 4 boxes. Per box a 64×48×64 in-scatter grid (Rgba16Float, boxes stacked along z),
 filled every frame by `cs_fog`: rgb = GI ambient (up + down probes averaged) + every dynamic light in reach × falloff × cone /
@@ -411,7 +443,8 @@ area facing × visibility, where visibility is a DDA through a full-resolution R
 from the shadow map. In-scatter × 0.5 (sphere vs hemisphere). `fs_fog` marches each box the view ray crosses up to scene depth
 (0.06 m steps, 6–72, jittered start), adds the sun with a Henyey-Greenstein phase (g 0.45), lasers analytically as thin
 glowing cylinders (≥1.5 px wide; clean air scatters too, `AIR_SIG` 0.08, so a laser is a thin line without fog), and blends
-premultiplied in the main pass after smoke. Stacked lights in one fog cell roll off past `FOG_KNEE` 2.0 (`light /= 1 + max(m − knee, 0)/knee`) so crossing spots stay a bright core, not a white wall. Step length from settings (0.06 / 0.11 m). The compute pass runs only with fog boxes; the screen pass with boxes or lasers.
+premultiplied in the main pass after smoke. Fluids collide with loose bodies: each frame the cells bodies near the fluid fill
+(each body cell sampled at 8 sub-points) go into `world.fmask`; the fluid solver's `fsolid` reads voxels or that mask. Stacked lights in one fog cell roll off past `FOG_KNEE` 2.0 (`light /= 1 + max(m − knee, 0)/knee`) so crossing spots stay a bright core, not a white wall. Step length from settings (0.06 / 0.11 m). The compute pass runs only with fog boxes; the screen pass with boxes or lasers.
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,

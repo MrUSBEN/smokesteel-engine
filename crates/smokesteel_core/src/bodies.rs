@@ -742,34 +742,146 @@ impl Game {
             self.heat.remove(&i);
             self.world.mark_dirty(x, y, z);
         }
-        let (mut v, mut w) = (None, None);
-        if let Some((bp, bt, br)) = self.last_boom {
-            if self.now - bt < 0.5 {
-                let n = cells.len() as f32;
-                let (sx, sy, sz) = cells.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.i as f32, a.1 + r.j as f32, a.2 + r.k as f32));
-                let p = v3((sx / n + 0.5) * VS, (sy / n + 0.5) * VS, (sz / n + 0.5) * VS) - bp;
-                let d = p.len();
-                if d < br * 2.5 {
-                    v = Some(p.norm() * (5.5 * (1.0 - d / (br * 2.5)) / (n / 8.0).powf(0.18)));
-                    let r = &mut self.fx.rng;
-                    w = Some(v3(r.r(3.0), r.r(3.0), r.r(3.0)));
-                }
-            }
-        }
         if cells.is_empty() {
             return;
         }
         let m0 = cells[0].m;
-        if let Some(id) = self.create_body(&cells, WORLD_FRAME, v, w) {
-            let (pos, rad, m) = {
+        let total = cells.len();
+        let pieces = fracture(cells, &mut self.fx.rng);
+        let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
+        for piece in pieces {
+            let (v, w) = self.blast_push(&piece);
+            if let Some(id) = self.create_body(&piece, WORLD_FRAME, v, w) {
                 let b = self.body(id).unwrap();
-                (b.pos, b.rad, b.m)
-            };
-            self.wake_near(pos, rad + 0.2);
-            if m > 300.0 {
-                self.fx.crumble((m / 4000.0).min(1.0));
-                self.fx.dust(pos, mat_rgb(m0), ((m / 240.0) as usize).min(30), rad, 0.3);
+                let (pos, rad, m) = (b.pos, b.rad, b.m);
+                self.wake_near(pos, rad + 0.2);
+                if m > big_m {
+                    (big_pos, big_rad, big_m) = (pos, rad, m);
+                }
             }
         }
+        let m = total as f32 * 2.0;
+        if big_m > 0.0 && m > 300.0 {
+            self.fx.crumble((m / 4000.0).min(1.0));
+            self.fx.dust(big_pos, mat_rgb(m0), ((m / 240.0) as usize).min(30), big_rad.max(0.3), 0.3);
+        }
     }
+
+    /// The push a piece gets from a blast in the last half second (away from it, falling off with distance).
+    fn blast_push(&mut self, cells: &[Cell]) -> (Option<V3>, Option<V3>) {
+        let Some((bp, bt, br)) = self.last_boom else { return (None, None) };
+        if self.now - bt >= 0.5 {
+            return (None, None);
+        }
+        let n = cells.len() as f32;
+        let (sx, sy, sz) = cells.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.i as f32, a.1 + r.j as f32, a.2 + r.k as f32));
+        let p = v3((sx / n + 0.5) * VS, (sy / n + 0.5) * VS, (sz / n + 0.5) * VS) - bp;
+        let d = p.len();
+        if d >= br * 2.5 {
+            return (None, None);
+        }
+        let r = &mut self.fx.rng;
+        (Some(p.norm() * (5.5 * (1.0 - d / (br * 2.5)) / (n / 8.0).powf(0.18))), Some(v3(r.r(3.0), r.r(3.0), r.r(3.0))))
+    }
+}
+
+/// Cut a broken-off piece into chunks by its materials' `frag` sizes: random seeds about `frag` apart, every cell
+/// goes to its nearest seed (distance jittered per cell, so the cracks wander), then each chunk is split into its
+/// connected parts. Metal, wood and anything with `frag` 0 stay whole (rebar rides with the chunk around it).
+fn fracture(cells: Vec<Cell>, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
+    let fr = cells.iter().map(|c| material(c.m).frag).max().unwrap_or(0) as f32;
+    let n = cells.len();
+    if fr < 1.0 || (n as f32) < fr * fr * fr * 1.5 {
+        return vec![cells];
+    }
+    // a wall is thin: size chunks by area there, not volume
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for c in &cells {
+        for (a, v) in [c.i, c.j, c.k].into_iter().enumerate() {
+            lo[a] = lo[a].min(v);
+            hi[a] = hi[a].max(v);
+        }
+    }
+    let thin = (0..3).map(|a| hi[a] - lo[a] + 1).min().unwrap() as f32;
+    let per = fr * fr * fr.min(thin.max(1.0));
+    // a big collapse breaks into big chunks, not gravel: at most 16 pieces
+    let k = ((n as f32 / per).round() as usize).clamp(2, 16);
+    let seeds: Vec<[f32; 3]> = (0..k)
+        .map(|_| {
+            let c = &cells[(rng.f() * n as f32) as usize % n];
+            [c.i as f32 + rng.r(0.5), c.j as f32 + rng.r(0.5), c.k as f32 + rng.r(0.5)]
+        })
+        .collect();
+    let mut owner = vec![0usize; n];
+    for (ci, c) in cells.iter().enumerate() {
+        let j = crate::world::hash(c.i, c.j, c.k) * fr * 0.9;
+        let mut best = (f32::MAX, 0);
+        for (si, s) in seeds.iter().enumerate() {
+            let d = ((c.i as f32 - s[0]).powi(2) + (c.j as f32 - s[1]).powi(2) + (c.k as f32 - s[2]).powi(2)).sqrt() + j * (((si * 7 + 3) % 5) as f32 / 4.0);
+            if d < best.0 {
+                best = (d, si);
+            }
+        }
+        owner[ci] = best.1;
+    }
+    // connected parts of each chunk
+    let mut at: std::collections::HashMap<(i32, i32, i32), usize> = std::collections::HashMap::with_capacity(n);
+    for (ci, c) in cells.iter().enumerate() {
+        at.insert((c.i, c.j, c.k), ci);
+    }
+    let mut done = vec![false; n];
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for start in 0..n {
+        if done[start] {
+            continue;
+        }
+        done[start] = true;
+        let mut part = vec![start];
+        let mut q = 0;
+        while q < part.len() {
+            let c = &cells[part[q]];
+            q += 1;
+            for (a, b, d) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                if let Some(&j) = at.get(&(c.i + a, c.j + b, c.k + d)) {
+                    if !done[j] && owner[j] == owner[start] {
+                        done[j] = true;
+                        part.push(j);
+                    }
+                }
+            }
+        }
+        parts.push(part);
+    }
+    // crumbs (1–2 cells cut off by the cracks) join a neighbouring chunk instead of flying as pebbles
+    let mut part_of = vec![0usize; n];
+    for (pi, p) in parts.iter().enumerate() {
+        for &j in p {
+            part_of[j] = pi;
+        }
+    }
+    for pi in 0..parts.len() {
+        if parts[pi].len() >= 3 {
+            continue;
+        }
+        let mut to = None;
+        'find: for &j in &parts[pi] {
+            let c = &cells[j];
+            for (a, b, d) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                if let Some(&o) = at.get(&(c.i + a, c.j + b, c.k + d)) {
+                    if part_of[o] != pi && parts[part_of[o]].len() >= 3 {
+                        to = Some(part_of[o]);
+                        break 'find;
+                    }
+                }
+            }
+        }
+        if let Some(t) = to {
+            let moved = std::mem::take(&mut parts[pi]);
+            for &j in &moved {
+                part_of[j] = t;
+            }
+            parts[t].extend(moved);
+        }
+    }
+    parts.into_iter().filter(|p| !p.is_empty()).map(|p| p.into_iter().map(|j| cells[j]).collect()).collect()
 }

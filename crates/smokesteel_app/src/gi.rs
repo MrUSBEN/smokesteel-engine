@@ -29,6 +29,8 @@ const RAYS_ROLL: f32 = 32.0;
 const SLABS: u32 = 40;
 /// Dispatches per frame at most (each needs its own uniform slot).
 const MAX_JOBS: usize = 16;
+/// Probes re-traced around edits per frame (the whole grid is 192 k).
+const HOT_BUDGET: u32 = 14_000;
 const SLOT: u64 = 256;
 /// Average probe brightness (all six bins) under open sky: exposure 1 there.
 const EYE_REF: f32 = 0.42;
@@ -52,7 +54,10 @@ struct Job {
 struct Hot {
     lo: [u32; 3],
     size: [u32; 3],
-    left: u32,
+    /// Full passes still to do (a box bigger than the budget is traced in z slices: a pass takes several frames).
+    left: f32,
+    /// Next z slice.
+    cur: u32,
 }
 
 pub struct Gi {
@@ -308,27 +313,37 @@ impl Gi {
             return;
         }
         let k = (CS / 4) as u32;
-        let (mut lo, mut hi) = ([u32::MAX; 3], [0u32; 3]);
+        let dims = [GX, GY, GZ];
+        // light reaches a couple of metres around a change; a far-reaching change is picked up by the rolling slab
+        let pad = 8;
         for &ci in list {
             let c = [ci as u32 % CX as u32, ci as u32 / (CX * CZ) as u32, (ci as u32 / CX as u32) % CZ as u32];
             let l = [c[0] * k, c[1] * k, c[2] * k];
             self.summarise_box(w, l, [k; 3]);
             self.upload_box(queue, l, [k; 3]);
-            for a in 0..3 {
-                lo[a] = lo[a].min(l[a]);
-                hi[a] = hi[a].max(l[a] + k);
+            let lo = [l[0].saturating_sub(pad), l[1].saturating_sub(pad), l[2].saturating_sub(pad)];
+            let hi = [(l[0] + k + pad).min(dims[0]), (l[1] + k + pad).min(dims[1]), (l[2] + k + pad).min(dims[2])];
+            // edits close together (a blast, settling sand) share one box; scattered ones keep their own
+            let mut merged = false;
+            for h in &mut self.hot {
+                let hh = [h.lo[0] + h.size[0], h.lo[1] + h.size[1], h.lo[2] + h.size[2]];
+                if (0..3).all(|a| lo[a] <= hh[a] && hi[a] >= h.lo[a]) {
+                    let nlo = [h.lo[0].min(lo[0]), h.lo[1].min(lo[1]), h.lo[2].min(lo[2])];
+                    let nhi = [hh[0].max(hi[0]), hh[1].max(hi[1]), hh[2].max(hi[2])];
+                    h.lo = nlo;
+                    h.size = [nhi[0] - nlo[0], nhi[1] - nlo[1], nhi[2] - nlo[2]];
+                    h.left = 40.0;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                self.hot.push(Hot { lo, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], left: 40.0, cur: 0 });
             }
         }
-        // light reaches a few metres around a change; a far-reaching change is picked up by the rolling slab
-        let dims = [GX, GY, GZ];
-        let pad = 10;
-        let lo2 = [lo[0].saturating_sub(pad), lo[1].saturating_sub(pad), lo[2].saturating_sub(pad)];
-        let hi2 = [(hi[0] + pad).min(dims[0]), (hi[1] + pad).min(dims[1]), (hi[2] + pad).min(dims[2])];
-        let size = [hi2[0] - lo2[0], hi2[1] - lo2[1], hi2[2] - lo2[2]];
-        self.hot.retain(|h| !(h.lo == lo2 && h.size == size));
-        self.hot.push(Hot { lo: lo2, size, left: 40 });
-        if self.hot.len() > 6 {
-            self.hot.remove(0);
+        if self.hot.len() > 8 {
+            let n = self.hot.len() - 8;
+            self.hot.drain(0..n);
         }
     }
 
@@ -349,15 +364,26 @@ impl Gi {
             }
             self.bake_left = 0;
         } else {
+            // a probe budget per frame: boxes past it wait their turn (a blast that scatters sand across the yard
+            // would otherwise re-trace the whole grid several times a frame)
+            let mut budget = HOT_BUDGET;
+            self.hot.sort_by(|a, b| b.left.total_cmp(&a.left));
             for h in &mut self.hot {
-                let fresh = h.left > 36;
-                h.left -= 1;
+                let area = h.size[0] * h.size[1];
+                if budget < area {
+                    break;
+                }
+                let dz = (budget / area).clamp(1, h.size[2] - h.cur);
+                budget -= dz * area;
+                let fresh = h.left > 36.0;
                 // right after the edit follow it quickly, then settle into a slow average (a fast blend keeps the ray
                 // noise on screen)
-                let blend = if fresh { 0.6 } else { (0.2 * h.left as f32 / 36.0).max(0.06) };
-                jobs.push(Job { lo: h.lo, size: h.size, blend, rays: self.rays, accel: if fresh { 1.0 } else { 0.3 } });
+                let blend = if fresh { 0.6 } else { (0.2 * h.left / 36.0).max(0.06) };
+                jobs.push(Job { lo: [h.lo[0], h.lo[1], h.lo[2] + h.cur], size: [h.size[0], h.size[1], dz], blend, rays: self.rays, accel: if fresh { 1.0 } else { 0.3 } });
+                h.left -= dz as f32 / h.size[2] as f32;
+                h.cur = (h.cur + dz) % h.size[2];
             }
-            self.hot.retain(|h| h.left > 0);
+            self.hot.retain(|h| h.left > 0.0);
             let dz = GZ / SLABS;
             jobs.push(Job { lo: [0, 0, self.slab * dz], size: [GX, GY, dz], blend: 0.06, rays: self.rays_roll, accel: 0.0 });
             self.slab = (self.slab + 1) % SLABS;

@@ -238,7 +238,7 @@ impl Ctx {
             "pour" => {
                 // pour NAME x y z N: N particles of the fluid whose name starts with NAME (lava, molten, glass...)
                 let name = parts.get(1).copied().unwrap_or("water").to_lowercase();
-                let kind = smokesteel_core::fluids::FLUIDS.iter().position(|d| d.name.to_lowercase().starts_with(&name)).ok_or("no such fluid")?;
+                let kind = smokesteel_core::fluids::FLUIDS.iter().position(|d| d.name.to_lowercase().contains(&name)).ok_or("no such fluid")?;
                 let n = f(5)? as usize;
                 for i in 0..n {
                     let o = v3((i % 7) as f32 * 0.045 - 0.135, (i / 49) as f32 * 0.045, ((i / 7) % 7) as f32 * 0.045 - 0.135);
@@ -253,6 +253,12 @@ impl Ctx {
             "shop" => g.open_shop(),
             "close" => g.close_shop(),
             "pause" => g.pause(),
+            "obj" => {
+                // obj ROW x y z: an object from the object gun's table
+                let k = parts.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(smokesteel_core::sandbox::OBJECTS.len() - 1);
+                let p = smokesteel_core::math::v3(f(2)?, f(3)?, f(4)?);
+                self.game.spawn_object(&smokesteel_core::sandbox::OBJECTS[k], p, 0.0, None);
+            }
             "lamp" => {
                 // lamp KIND x y z dx dy dz: place a light (row of LIGHT_KINDS), white
                 let k = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -271,6 +277,7 @@ impl Ctx {
             "shadows" => self.r.shadows = parts.get(1) != Some(&"off"),
             "exposure" => self.r.gi.auto_exposure = parts.get(1) != Some(&"off"),
             "reflections" => self.r.reflections = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(2),
+            "lshadow" => self.r.lshadow.on = parts.get(1) != Some(&"off"),
             "meter" => self.r.postfx.settings.view_metering = parts.get(1) != Some(&"off"),
             "bloom" => self.r.postfx.settings.bloom = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.05),
             "gi" => match parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
@@ -292,6 +299,7 @@ impl Ctx {
                 let n = f(1)? as usize;
                 let (w, h) = (self.r.width, self.r.height);
                 let t0 = std::time::Instant::now();
+                let lsh0 = self.r.lshadow.traced_total;
                 let mut worst = 0f64;
                 let (mut gsum, mut gn) = ([0f32; 7], 0);
                 for _ in 0..n {
@@ -326,7 +334,7 @@ impl Ctx {
                 } else {
                     String::new()
                 };
-                self.log.push(format!("bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms{gpu}", avg * 1e3, 1.0 / avg, worst * 1e3));
+                self.log.push(format!("bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms{gpu} · lamp grids traced {}", avg * 1e3, 1.0 / avg, worst * 1e3, self.r.lshadow.traced_total - lsh0));
             }
             "shot" => {
                 let p = parts.get(1).map(PathBuf::from).unwrap_or_else(|| default_shot.to_path_buf());

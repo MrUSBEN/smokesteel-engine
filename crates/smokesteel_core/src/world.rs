@@ -86,6 +86,15 @@ pub fn shade_for(m: u8, x: i32, y: i32, z: i32) -> u8 {
                 90.0 + hash(bx, row, bz) * 90.0 + r * 30.0
             }
         }
+        Pores { size } => {
+            // a pore where a jittered point of a coarse lattice falls in this cell's neighbourhood
+            let (cx, cy, cz) = (x.div_euclid(size), y.div_euclid(size), z.div_euclid(size));
+            if hash(cx, cy, cz + 11) < 0.55 && hash(x, y + 7, z) < 0.45 {
+                14.0 + r * 16.0
+            } else {
+                95.0 + hash(cx, cy, cz) * 80.0 + r * 50.0
+            }
+        }
     };
     v as u8
 }
@@ -101,9 +110,15 @@ pub struct World {
     pub owner: Vec<u8>,
     /// Chunks whose mesh is stale (flag per chunk plus a list without duplicates).
     dirty_flag: Vec<bool>,
+    /// Cells loose bodies fill this frame, as fluids see them (a crate holds water, a ball displaces it). Only the
+    /// fluid solver reads it (`fsolid`); everything else collides with bodies its own way.
+    pub fmask: Vec<u8>,
+    fmask_list: Vec<u32>,
     dirty: Vec<usize>,
     /// Box (x0, x1, z0, z1) of cells edited since the last stability run.
-    pub stab_box: Option<[i32; 4]>,
+    /// Column boxes (x0, x1, z0, z1) whose support must be recomputed; edits close together share a box, scattered
+    /// ones keep their own (one box around a whole blast spray would recompute the whole level).
+    pub stab_boxes: Vec<[i32; 4]>,
     /// Grain cells (sand) that may move: next to a cell that was just emptied, or just placed.
     pub grain_wake: Vec<u32>,
 }
@@ -123,8 +138,10 @@ impl World {
             burn: vec![0; N],
             owner: vec![0; N],
             dirty_flag: vec![false; CHUNKS],
+            fmask: vec![0; N],
+            fmask_list: Vec::new(),
             dirty: Vec::new(),
-            stab_box: None,
+            stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
         }
     }
@@ -158,15 +175,17 @@ impl World {
     }
     /// Grow the box that the next stability run must cover.
     pub fn mark_stab(&mut self, x: i32, z: i32) {
-        match &mut self.stab_box {
-            None => self.stab_box = Some([x, x, z, z]),
-            Some(b) => {
+        const JOIN: i32 = 16;
+        for b in &mut self.stab_boxes {
+            if x >= b[0] - JOIN && x <= b[1] + JOIN && z >= b[2] - JOIN && z <= b[3] + JOIN {
                 b[0] = b[0].min(x);
                 b[1] = b[1].max(x);
                 b[2] = b[2].min(z);
                 b[3] = b[3].max(z);
+                return;
             }
         }
+        self.stab_boxes.push([x, x, z, z]);
     }
     /// Take the list of chunks to remesh.
     pub fn take_dirty(&mut self) -> Vec<usize> {
@@ -181,13 +200,18 @@ impl World {
     /// Remove a voxel completely (material, crack, burn, owner) and mark it for remesh and stability.
     #[inline]
     pub fn clear_cell(&mut self, i: usize) {
+        // a grain leaving only matters for support if something that is not a grain rested on it
+        let was_grain = self.mat[i] > 1 && crate::material::material(self.mat[i]).class & crate::material::class::GRAIN != 0;
         self.mat[i] = 0;
         self.crack[i] = 0;
         self.burn[i] = 0;
         self.owner[i] = 0;
         let (x, y, z) = xyz(i);
         self.mark_dirty(x, y, z);
-        self.mark_stab(x, z);
+        let above = if y + 1 < NY { self.mat[idx(x, y + 1, z)] } else { 0 };
+        if !was_grain || (above > 1 && crate::material::material(above).class & crate::material::class::GRAIN == 0) {
+            self.mark_stab(x, z);
+        }
         // grains above or beside the hole may now fall into it
         for (a, b, c) in [(0, 1, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
             let (nx, ny, nz) = (x + a, y + b, z + c);
@@ -213,6 +237,27 @@ impl World {
     #[inline]
     pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
         self.get(x, y, z) != 0
+    }
+    /// Solid to fluids: a voxel, or a cell a loose body fills.
+    #[inline]
+    pub fn fsolid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get(x, y, z) != 0 || (in_bounds(x, y, z) && self.fmask[idx(x, y, z)] != 0)
+    }
+    /// Forget last frame's body cells.
+    pub fn fmask_clear(&mut self) {
+        for &i in &self.fmask_list {
+            self.fmask[i as usize] = 0;
+        }
+        self.fmask_list.clear();
+    }
+    pub fn fmask_set(&mut self, x: i32, y: i32, z: i32) {
+        if in_bounds(x, y, z) {
+            let i = idx(x, y, z);
+            if self.fmask[i] == 0 {
+                self.fmask[i] = 1;
+                self.fmask_list.push(i as u32);
+            }
+        }
     }
     /// Place a voxel (material 0 clears it) with its patterned shade.
     pub fn set(&mut self, x: i32, y: i32, z: i32, m: u8) {

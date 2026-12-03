@@ -44,6 +44,14 @@ struct GLight {
     d: vec4<f32>,
 };
 @group(0) @binding(4) var<storage, read> lights: array<GLight>;
+// Light shadow grids (lshadow.rs): per light the grid's corner + slot (−1 = none) and its extent; the atlas stacks
+// the 64³ grids along z.
+struct LShInfo {
+    lo: vec4<f32>,
+    size: vec4<f32>,
+};
+@group(0) @binding(10) var<storage, read> lsh: array<LShInfo>;
+@group(0) @binding(11) var lsh_tex: texture_3d<f32>;
 // GI irradiance volume: 20 cm probes, six directional bins (+x -x +y -y +z -z) stacked along y, premultiplied by
 // probe validity in alpha; a seventh slab holds each cell's sun visibility (GI tracing only).
 @group(0) @binding(5) var gi_tex: texture_3d<f32>;
@@ -59,6 +67,7 @@ struct GLight {
 const GI_DIM: vec3<f32> = vec3<f32>(120.0, 20.0, 80.0);
 const GI_CELL: f32 = 0.2;
 const VS_M: f32 = 0.05;
+const LSH_SLOTS: u32 = 24u;
 const SKY_AMB: vec3<f32> = vec3<f32>(0.564, 0.583, 0.62);     // 0xe8f0ff * 0.62: the open-sky ambient
 const GROUND_AMB: vec3<f32> = vec3<f32>(0.219, 0.185, 0.151);  // 0x5a4c3e * 0.62
 const SUN_COL: vec3<f32> = vec3<f32>(0.85, 0.8, 0.72);         // 0xfff0d8 * 0.85
@@ -269,6 +278,24 @@ fn reflect_trace(p: vec3<f32>, d: vec3<f32>, nf: i32) -> vec4<f32> {
     return vec4<f32>(acc + thru * g.fog.rgb, 1.0);
 }
 
+/// How much of light `i` reaches `p` (a surface with normal `n`, or a point in a volume with n = 0): its shadow grid,
+/// read one grid cell off the surface so the filter never reaches behind it (no light through walls).
+fn light_vis(i: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let s = lsh[i];
+    if (s.lo.w < 0.0) {
+        return 1.0;
+    }
+    let cell = s.size.xyz / 64.0;
+    let q = p + n * cell * 1.05;
+    var uvw = (q - s.lo.xyz) / s.size.xyz;
+    if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
+        return 0.0;
+    }
+    uvw = clamp(uvw, vec3<f32>(0.5 / 64.0), vec3<f32>(1.0 - 0.5 / 64.0));
+    uvw.z = (uvw.z + s.lo.w) / f32(LSH_SLOTS);
+    return textureSampleLevel(lsh_tex, gi_smp, uvw, 0.0).r;
+}
+
 /// Diffuse and specular from the dynamic lights at a point.
 fn dyn_lights(n: vec3<f32>, v: vec3<f32>, wpos: vec3<f32>, shin: f32) -> array<vec3<f32>, 2> {
     var dif = vec3<f32>(0.0);
@@ -287,6 +314,10 @@ fn dyn_lights(n: vec3<f32>, v: vec3<f32>, wpos: vec3<f32>, shin: f32) -> array<v
         if (l.c.w > 0.0) {
             a *= smoothstep(l.c.w, mix(l.c.w, 1.0, 0.35), dot(-ld, l.d.xyz));
         }
+        if (a < 0.001) {
+            continue;
+        }
+        a *= light_vis(i, wpos, n);
         var ndl = max(dot(n, ld), 0.0);
         if (l.d.w > 0.0) {
             // area light: Lambert emitter, and a panel this wide does not pinpoint its light up close

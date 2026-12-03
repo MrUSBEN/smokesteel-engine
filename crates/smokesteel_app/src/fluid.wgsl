@@ -25,10 +25,10 @@ struct Look {
     p: vec4<f32>,
     e: vec4<f32>,
 };
-@group(1) @binding(5) var<uniform> looks: array<Look, 12>;
+@group(1) @binding(5) var<uniform> looks: array<Look, 16>;
 // Look code = kind + 0.99 * texture mix.
 fn code_kind(c: f32) -> u32 {
-    return min(u32(max(c, 0.0) + 0.001), 11u);
+    return min(u32(max(c, 0.0) + 0.001), 15u);
 }
 fn code_mix(c: f32) -> f32 {
     return clamp(fract(c + 0.0005) / 0.99, 0.0, 1.0);
