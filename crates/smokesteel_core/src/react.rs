@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 
 use crate::game::Game;
+use crate::fluids::fluid;
+use crate::gas::{gas, NO_GAS};
 use crate::heat::Heated;
 use crate::material::{chem, material, Phase};
 use crate::probe::{cell_pos, CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, View};
@@ -49,28 +51,33 @@ pub struct Reaction {
     /// Heat given per cell reacted, as kelvin of the target's own heat capacity (negative takes heat).
     pub heat_k: f32,
     pub product: Product,
+    /// Gas given off (`gas::GASES` species, `gas::NO_GAS` = none) in litres per cell reacted.
+    pub gas: u8,
+    pub gas_l: f32,
+    /// Agent used up per cell reacted: strength (`Water::conc`) a fluid particle loses.
+    pub uses: f32,
 }
 
 /// Every reaction. Iron burning in oxygen gives about 4.8 MJ per kilogram of steel: 10 000 K of steel's heat
 /// capacity per cell, far more than melting it takes, which is why an oxy-fuel torch cuts steel it could never melt
 /// with its flame alone.
-pub static REACTIONS: crate::live::LiveTable<Reaction, 1> = crate::live::LiveTable::new([Reaction {
-    name: "Iron burns in an oxygen jet",
-    agent: Agent::Jet,
-    target: chem::IRON,
-    min_t: 870.0,
-    rate: 1.0,
-    heat_k: 10000.0,
-    product: Product::Phase,
-}]);
+/// Acid on iron: about 400 litres of hydrogen per 5 cm cell of steel; on lime, about 80 litres of carbon dioxide.
+pub static REACTIONS: crate::live::LiveTable<Reaction, 4> = crate::live::LiveTable::new([
+    Reaction { name: "Iron burns in an oxygen jet", agent: Agent::Jet, target: chem::IRON, min_t: 870.0, rate: 1.0, heat_k: 10000.0, product: Product::Phase, gas: NO_GAS, gas_l: 0.0, uses: 0.0 },
+    Reaction { name: "Acid eats iron", agent: Agent::Fluid(fluid::ACID), target: chem::IRON, min_t: -30.0, rate: 0.08, heat_k: 60.0, product: Product::Gone, gas: gas::H2, gas_l: 400.0, uses: 2.0 },
+    Reaction { name: "Acid fizzes through lime", agent: Agent::Fluid(fluid::ACID), target: chem::CARBONATE, min_t: -30.0, rate: 0.15, heat_k: 20.0, product: Product::Gone, gas: gas::CO2, gas_l: 80.0, uses: 1.5 },
+    Reaction { name: "Acid chars organics", agent: Agent::Fluid(fluid::ACID), target: chem::ORGANIC, min_t: -30.0, rate: 0.02, heat_k: 30.0, product: Product::Gone, gas: gas::STEAM, gas_l: 20.0, uses: 3.0 },
+]);
 
 /// Editable columns of `REACTIONS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Reaction>; 3] = {
+pub static KNOBS: [crate::live::Knob<Reaction>; 5] = {
     use crate::live::Knob;
     [
         Knob { name: "min_t", get: |r| r.min_t, set: |r, v| r.min_t = v },
         Knob { name: "rate", get: |r| r.rate, set: |r, v| r.rate = v },
         Knob { name: "heat_k", get: |r| r.heat_k, set: |r, v| r.heat_k = v },
+        Knob { name: "gas_l", get: |r| r.gas_l, set: |r, v| r.gas_l = v },
+        Knob { name: "uses", get: |r| r.uses, set: |r, v| r.uses = v },
     ]
 };
 
@@ -95,15 +102,21 @@ impl Game {
     /// Agent `a` with supply `s` acts on cell `at` for `dt` seconds: every row it drives that matches the cell's
     /// material and temperature runs. Returns what the heat did.
     pub fn react(&mut self, at: Cell, a: Agent, s: f32, dt: f32) -> Heated {
+        self.react_use(at, a, s, dt).0
+    }
+
+    /// `react`, also returning how much agent the reactions used up (see `Reaction::uses`).
+    pub fn react_use(&mut self, at: Cell, a: Agent, s: f32, dt: f32) -> (Heated, f32) {
+        let mut used = 0.0;
         if s <= 0.0 || self.is_frozen(crate::probe::sys::REACTIONS) {
-            return Heated::Nothing;
+            return (Heated::Nothing, used);
         }
         let (m, t, key) = match at {
             Cell::World(k) => (self.world.mat[k], self.cell_temp(k), (0, k)),
             Cell::Body(bi, k) => (self.bodies[bi].gm[k], self.body_temp(bi, k), (self.bodies[bi].id + 1, k)),
         };
         if m == 0 {
-            return Heated::Nothing;
+            return (Heated::Nothing, used);
         }
         let mt = material(m);
         let mut out = Heated::Nothing;
@@ -119,6 +132,11 @@ impl Game {
             e.1 += d;
             let done = e.1 >= 1.0;
             self.reacting.total += d;
+            used += d * r.uses;
+            if r.gas != NO_GAS && d > 0.0 {
+                let p = self.cell_at(at);
+                self.emit_gas(p, r.gas, d * r.gas_l, r.heat_k.max(0.0) * 0.2);
+            }
             let j = d * r.heat_k * mt.therm.c();
             let h = match at {
                 Cell::World(k) => self.add_heat_world(k, j),
@@ -136,7 +154,7 @@ impl Game {
                 self.reacting.map.remove(&key);
                 self.react_product(at, m, r.product);
                 self.events.log(self.now, "React", "react", self.cell_at(at), || format!("{}: {} fully reacted", r.name, mt.name));
-                return Heated::Changed;
+                return (Heated::Changed, used);
             }
         }
         if self.reacting.map.len() > 8192 {
@@ -144,7 +162,7 @@ impl Game {
             let bodies = &self.bodies;
             self.reacting.map.retain(|&(b, k), &mut (m, _)| if b == 0 { w.mat[k] == m } else { bodies.iter().any(|x| x.id + 1 == b && x.gm.get(k) == Some(&m)) });
         }
-        out
+        (out, used)
     }
 
     fn cell_at(&self, at: Cell) -> crate::math::V3 {

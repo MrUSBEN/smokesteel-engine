@@ -1216,3 +1216,47 @@ fn hydrogen_burns_at_a_flame() {
     run(&mut g, 1.0);
     assert!(g.gas.burnt[gas::H2 as usize] > 5.0, "hydrogen burned: {:.1} L", g.gas.burnt[gas::H2 as usize]);
 }
+
+// ---------------- round 9: acid ----------------
+
+/// Acid is a fluid row plus reaction rows: pooled on a steel floor it eats cells away and gives off hydrogen, on concrete it
+/// fizzes carbon dioxide, on stainless armor nothing happens; working, it is spent into water.
+#[test]
+fn acid_eats_iron_and_lime_and_is_spent() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::gas::gas;
+    let mut out = Vec::new();
+    for m in [STEEL_PLATE, CONCRETE, ARMOR] {
+        let mut g = game();
+        // a 30 cm basin floored with the material, rimmed with stainless (which acid leaves alone)
+        for z in 46..54 {
+            for x in 302..310 {
+                g.world.set(x, 4, z, m);
+                g.world.set(x, 3, z, m);
+                if x == 302 || x == 309 || z == 46 || z == 53 {
+                    for y in 5..9 {
+                        g.world.set(x, y, z, ARMOR);
+                    }
+                }
+            }
+        }
+        let m0 = count(&g, m);
+        for y in 0..2 {
+            for z in 47..53 {
+                for x in 303..309 {
+                    g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.27 + y as f32 * 0.05, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::ACID, V3::ZERO);
+                }
+            }
+        }
+        run(&mut g, 25.0);
+        out.push((m0 - count(&g, m), g.gas.total[gas::H2 as usize] + g.gas.burnt[gas::H2 as usize], g.gas.total[gas::CO2 as usize], g.water.count(fluid::WATER), g.water.count(fluid::ACID)));
+    }
+    let (steel, h2, _, water, _) = out[0];
+    assert!(steel > 0 && h2 > 10.0, "acid ate steel ({steel} cells) and gave hydrogen ({h2:.0} L)");
+    assert!(water > 0, "spent acid became water: {water}");
+    let (lime, _, co2, _, _) = out[1];
+    assert!(lime > 0 && co2 > 5.0, "acid ate concrete ({lime} cells) and fizzed CO2 ({co2:.0} L)");
+    let (armor, _, _, _, acid_left) = out[2];
+    assert_eq!(armor, 0, "stainless armor shrugs it off");
+    assert!(acid_left > 40, "and the acid stays strong: {acid_left}");
+}

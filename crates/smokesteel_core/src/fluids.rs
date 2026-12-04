@@ -419,6 +419,9 @@ pub struct FluidDef {
     pub gas_l: f32,
     /// Water one particle carries (kg) and soaks into what it lies on (see `moisture`).
     pub water: f32,
+    /// What it becomes once its strength is used up by reactions (`NO_FLUID` = it never runs out): spent acid is
+    /// just water. Each particle's strength is `Water::conc`.
+    pub spent: u8,
     pub look: FluidLook,
 }
 
@@ -469,12 +472,13 @@ pub mod fluid {
     pub const SLAG: u8 = 9;
     pub const NITROGEN: u8 = 10;
     pub const SNOW: u8 = 11;
+    pub const ACID: u8 = 12;
 }
 
 /// `FluidDef::thaw` of a fluid that melts into nothing else.
 pub const NO_FLUID: u8 = 255;
 
-pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable::new([
+pub static FLUIDS: crate::live::LiveTable<FluidDef, 13> = crate::live::LiveTable::new([
     FluidDef {
         name: "Water",
         visc: 0.04,
@@ -497,6 +501,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::gas::STEAM,
         gas_l: 208.0,
         water: 0.125,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x0f384c, tex: None, size: 0.085, smooth: 0.04, absorb: [3.2, 1.25, 0.75], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -521,6 +526,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -545,6 +551,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -569,6 +576,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook {
             col: 0xf4a6c6,
             tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
@@ -609,6 +617,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
     },
     FluidDef {
@@ -633,6 +642,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
     },
     FluidDef {
@@ -657,6 +667,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
     },
     FluidDef {
@@ -681,6 +692,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -706,6 +718,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
     },
     FluidDef {
@@ -731,6 +744,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0x2a1a12, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.3, spec_pow: 70.0, spec: 0.6, wrap: 0.2, foam: 0.0, trail: 0.04, emit: 2.0, glow: 0xff6a20 },
     },
     FluidDef {
@@ -756,6 +770,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::gas::N2,
         gas_l: 87.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0xdde9f2, tex: None, size: 0.08, smooth: 0.05, absorb: [1.0, 0.8, 0.6], refract: 0.03, f0: 0.02, mirror: 0.7, spec_pow: 240.0, spec: 1.2, wrap: 0.0, foam: 0.3, trail: 0.05, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -781,7 +796,35 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         gas: crate::gas::NO_GAS,
         gas_l: 0.0,
         water: 0.0,
+        spent: NO_FLUID,
         look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
+    },
+    // strong acid (hydrochloric-like): runs like water, eats iron (giving hydrogen) and lime (fizzing carbon dioxide)
+    // through `react::REACTIONS`, and is spent into water as it works
+    FluidDef {
+        name: "Acid",
+        visc: 0.04,
+        yield_v: 0.0,
+        drag: 0.005,
+        damp: 0.0,
+        evap: 8.0,
+        lone_life: 3.0,
+        freeze: 0,
+        melt: -30.0,
+        t0: 15.0,
+        therm: Therm { cap: 4.18, cond: 0.6, latent: 334.0, emis: 0.95 },
+        contact: 500.0,
+        boil: 110.0,
+        vap: 2260.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
+        stiff: 0.0,
+        douse: 0.3,
+        gas: crate::gas::gas::STEAM,
+        gas_l: 208.0,
+        water: 0.0,
+        spent: fluid::WATER,
+        look: FluidLook { col: 0x5a7a10, tex: None, size: 0.085, smooth: 0.04, absorb: [6.0, 1.4, 9.0], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.6, trail: 0.0, emit: 0.0, glow: 0 },
     },
 ]);
 #[inline]
@@ -830,6 +873,8 @@ pub struct Water {
     lone: Vec<f32>,
     /// Water left in a particle (1 = full). Spilled water lying as a thin film on a surface evaporates.
     pub mass: Vec<f32>,
+    /// Strength of a reactive fluid (1 = fresh; see `FluidDef::spent`).
+    pub conc: Vec<f32>,
     /// Fluid kind (index into `FLUIDS`), material coordinate (for volumetric textures), grounded this step (resting
     /// on a surface or on grounded fluid: damping and yield act only there), seconds spent inside a drain.
     pub kind: Vec<u8>,
@@ -895,6 +940,7 @@ impl Water {
             tex: vec![V3::ZERO; WMAX],
             temp: vec![20.0; WMAX],
             age: vec![0.0; WMAX],
+            conc: vec![1.0; WMAX],
             ambient: 20.0,
             set: vec![false; WMAX],
             quench: Vec::new(),
@@ -936,6 +982,7 @@ impl Water {
         let t = if fd.t0.is_nan() { self.ambient } else { fd.t0 };
         self.temp[n] = liquid_e(t, fd.melt, fd.therm.lk());
         self.age[n] = 0.0;
+        self.conc[n] = 1.0;
         self.set[n] = false;
         self.sink_t[n] = 0.0;
         self.n += 1;
@@ -951,6 +998,7 @@ impl Water {
         self.tex[i] = self.tex[n];
         self.temp[i] = self.temp[n];
         self.age[i] = self.age[n];
+        self.conc[i] = self.conc[n];
         self.set[i] = self.set[n];
         self.sink_t[i] = self.sink_t[n];
     }

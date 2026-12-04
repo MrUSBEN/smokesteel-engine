@@ -41,7 +41,7 @@ pub struct Emitter {
     pub icon: u32,
 }
 
-pub static EMITTERS: [Emitter; 13] = [
+pub static EMITTERS: [Emitter; 14] = [
     Emitter { name: "Water", emit: Emit::Fluid(fluid::WATER), rate: 450.0, speed: 10.0, icon: 0x3b8fd0 },
     Emitter { name: "Honey", emit: Emit::Fluid(fluid::HONEY), rate: 220.0, speed: 6.0, icon: 0xd08a20 },
     Emitter { name: "Tar", emit: Emit::Fluid(fluid::TAR), rate: 220.0, speed: 6.0, icon: 0x1a1714 },
@@ -54,6 +54,7 @@ pub static EMITTERS: [Emitter; 13] = [
     Emitter { name: "Molten slag", emit: Emit::Fluid(fluid::SLAG), rate: 220.0, speed: 6.0, icon: 0xff6a20 },
     Emitter { name: "Liquid nitrogen", emit: Emit::Fluid(fluid::NITROGEN), rate: 380.0, speed: 8.0, icon: 0xdde9f2 },
     Emitter { name: "Snow", emit: Emit::Fluid(fluid::SNOW), rate: 260.0, speed: 3.0, icon: 0xf4f7fb },
+    Emitter { name: "Acid", emit: Emit::Fluid(fluid::ACID), rate: 300.0, speed: 7.0, icon: 0xa8d020 },
     Emitter { name: "Smoke", emit: Emit::Smoke, rate: 40.0, speed: 2.5, icon: 0x8a8a8c },
 ];
 
@@ -618,6 +619,18 @@ impl Game {
         let mut boiled: Vec<usize> = Vec::new();
         // water soaking into porous solids: (particle, cell)
         let mut soaks: Vec<(usize, usize)> = Vec::new();
+        // reactive fluids (acid) touching solids: (particle, cell)
+        let mut reacts: Vec<(usize, usize)> = Vec::new();
+        let mut reactive = [false; 32];
+        let mut corrosive = [false; 32];
+        for r in crate::react::REACTIONS.iter() {
+            if let crate::react::Agent::Fluid(k) = r.agent {
+                reactive[k as usize & 31] = true;
+                if r.target & crate::material::chem::ORGANIC != 0 {
+                    corrosive[k as usize & 31] = true;
+                }
+            }
+        }
         for s in 0..budget {
             let i = (scan + s) % n;
             let fd = &FLUIDS[self.water.kind[i] as usize];
@@ -647,6 +660,9 @@ impl Game {
                 }
                 faces += 1.0;
                 let mt = material(m);
+                if reactive[self.water.kind[i] as usize & 31] && mt.chem != 0 && self.water.conc[i] > 0.0 {
+                    reacts.push((i, k));
+                }
                 if fd.water > 0.0 && mt.absorb >= SOAK_MIN && self.water.age[i] > 0.5 && self.water.v[i].len_sq() < 0.25 && soaks.last().map_or(true, |l| l.0 != i) {
                     soaks.push((i, k));
                 }
@@ -717,6 +733,15 @@ impl Game {
             let open = (6.0 - faces - nb.n as f32 * 0.5).clamp(0.3, 5.0);
             q -= open * air_loss_dt(t, amb, fd.therm.emis, ci, dth);
             part_q.push((i, q * dth));
+            if corrosive[self.water.kind[i] as usize & 31] && self.water.conc[i] > 0.1 {
+                // a corrosive fluid burns the skin it touches
+                let hu = 4.0 * self.water.conc[i];
+                for &(ci, cc) in &chars {
+                    if cc.dist_sq(p) < 0.6 * 0.6 {
+                        burns.push((ci, p, hu * dts, hu));
+                    }
+                }
+            }
             if t > 70.0 {
                 let hu = (t - 40.0) / 125.0;
                 for &(ci, cc) in &chars {
@@ -763,6 +788,33 @@ impl Game {
             self.split_body(id);
         }
         // phase changes: boil off, thaw into another fluid, or set into voxels
+        // acid and its like work on what they touch, and are used up doing it
+        let mut fizz: Vec<V3> = Vec::new();
+        for (i, k) in reacts {
+            if i >= self.water.n {
+                continue;
+            }
+            let kind = self.water.kind[i];
+            let (h, used) = self.react_use(crate::react::Cell::World(k), crate::react::Agent::Fluid(kind), self.water.conc[i], dts);
+            if used > 0.0 {
+                self.water.conc[i] -= used;
+                if fizz.len() < 8 && self.fx.rng.f() < 0.1 {
+                    fizz.push(self.water.p[i]);
+                }
+                let spent = FLUIDS[kind as usize].spent;
+                if self.water.conc[i] <= 0.05 && spent != NO_FLUID {
+                    self.water.kind[i] = spent;
+                    self.water.conc[i] = 1.0;
+                }
+            }
+            if h == crate::heat::Heated::Changed {
+                let p = crate::probe::cell_pos(k);
+                self.wake_near(p, 0.4);
+            }
+        }
+        for p in fizz {
+            self.fx_smoke(p + v3(0.0, 0.03, 0.0), 1, 0.02, crate::fluids::SmokeKind::Steam);
+        }
         // porous things drink the water lying on them (as far as they and the cells they wick into hold it)
         for (i, k) in soaks {
             let kg = FLUIDS[self.water.kind[i] as usize].water;
