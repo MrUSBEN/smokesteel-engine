@@ -120,6 +120,8 @@ enum Pipe {
     Decal,
     Add,
     Flat,
+    /// Debug overlay: alpha-blended, depth-tested, no depth write.
+    Tint,
 }
 
 struct Draw {
@@ -629,6 +631,9 @@ pub struct Renderer {
     glass: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     flat: wgpu::RenderPipeline,
+    tint: wgpu::RenderPipeline,
+    /// Debug-layer instances to draw this frame (filled by the app's `dbgview`).
+    pub debug: Vec<crate::dbgview::DbgInst>,
     decal: wgpu::RenderPipeline,
     p_smoke: wgpu::RenderPipeline,
     p_fog: wgpu::RenderPipeline,
@@ -882,6 +887,7 @@ impl Renderer {
         let lit = make("vs_main", "fs_main", false, None, true, Less, None);
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
+        let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
         let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
         // screen-space water
         let post_shared = PostShared::new(&device);
@@ -1175,6 +1181,8 @@ impl Renderer {
             glass,
             add,
             flat,
+            tint,
+            debug: Vec::new(),
             decal,
             p_smoke,
             p_fog,
@@ -1735,6 +1743,18 @@ impl Renderer {
             draws.push(Draw { pipe: Pipe::Flat, mesh: MeshRef::Prim(Prim::Sph108), first, count: 1 });
         }
 
+        // debug overlays last, grouped by (x-ray, ball)
+        for (xr, ball) in [(false, false), (false, true), (true, false), (true, true)] {
+            let first = insts.len() as u32;
+            for d in self.debug.iter().filter(|d| d.xray == xr && d.ball == ball) {
+                insts.push(Inst { m: d.m, col: d.col, emis: [0.0; 4] });
+            }
+            let count = insts.len() as u32 - first;
+            if count > 0 {
+                draws.push(Draw { pipe: if xr { Pipe::Flat } else { Pipe::Tint }, mesh: MeshRef::Prim(if ball { Prim::Sph86 } else { Prim::Cube }), first, count });
+            }
+        }
+
         // ---------- upload ----------
         if insts.len() > self.inst_cap {
             self.inst_cap = insts.len().next_power_of_two();
@@ -1837,6 +1857,7 @@ impl Renderer {
                         Pipe::Decal => &self.decal,
                         Pipe::Add => &self.add,
                         Pipe::Flat => &self.flat,
+                        Pipe::Tint => &self.tint,
                     });
                     cur = Some(d.pipe);
                     pass.set_vertex_buffer(1, self.inst_buf.slice(..));

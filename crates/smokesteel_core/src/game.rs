@@ -245,6 +245,9 @@ pub struct Game {
     pub beam_end: V3,
     /// Velocity a beam's gas jet gives the melt it makes (zero outside `heat_at`): the melt is blown out of the kerf.
     pub(crate) melt_push: V3,
+    /// Debug: systems held still (`probe::sys` bits) and the event log.
+    pub frozen: u32,
+    pub events: crate::probe::Events,
     pub beam_hint_t: f32,
     pub flash: Light,
     pub torch: Light,
@@ -367,6 +370,8 @@ impl Game {
             lance_spool: 0.0,
             beam_end: V3::ZERO,
             melt_push: V3::ZERO,
+            frozen: 0,
+            events: crate::probe::Events::default(),
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
             torch: Light { color: [1.0, 0.541, 0.188], range: 3.5, ..Default::default() },
@@ -736,23 +741,40 @@ impl Game {
         self.prof.tools = lap(&mut t);
         self.update_explosives(dt);
         self.prof.explosives = lap(&mut t);
-        self.update_bodies(dt);
+        use crate::probe::sys;
+        if !self.is_frozen(sys::BODIES) {
+            self.update_bodies(dt);
+        }
         self.prof.bodies = lap(&mut t);
-        self.update_thermal(dt);
-        self.update_fires(dt);
+        if !self.is_frozen(sys::THERMAL) {
+            self.update_thermal(dt);
+        }
+        if !self.is_frozen(sys::FIRE) {
+            self.update_fires(dt);
+        }
         self.prof.heat = lap(&mut t);
         self.update_tracers(raw);
         self.update_hinges(dt);
-        self.update_water(dt);
+        if !self.is_frozen(sys::FLUIDS) {
+            self.update_water(dt);
+        }
         self.prof.water = lap(&mut t);
-        self.settle_fluids(dt);
-        self.update_casts(dt);
-        self.update_sand(dt);
+        if !self.is_frozen(sys::FLUIDS) {
+            self.settle_fluids(dt);
+        }
+        if !self.is_frozen(sys::CASTS) {
+            self.update_casts(dt);
+        }
+        if !self.is_frozen(sys::SAND) {
+            self.update_sand(dt);
+        }
         self.update_char_heat(dt);
         self.update_lamps();
         self.kick_small_bodies();
         self.prof.water += lap(&mut t);
-        self.update_chars(dt);
+        if !self.is_frozen(sys::PEOPLE) {
+            self.update_chars(dt);
+        }
         let _ = lap(&mut t);
         if !self.debug_fires.is_empty() {
             let fires = std::mem::take(&mut self.debug_fires);
@@ -769,7 +791,9 @@ impl Game {
             }
             self.debug_fires = fires.into_iter().map(|(p, t)| (p, t - dt)).filter(|f| f.1 > 0.0).collect();
         }
-        self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
+        if !self.is_frozen(sys::SMOKE) {
+            self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
+        }
         self.prof.smoke = lap(&mut t);
         if self.playing && self.keys.contains(&Key::V) {
             let (p, d) = (self.cam_pos, self.cam_dir);
@@ -781,7 +805,7 @@ impl Game {
             }
         }
         self.stab_t += dt;
-        if !self.world.stab_boxes.is_empty() && self.stab_t > 0.09 {
+        if !self.world.stab_boxes.is_empty() && self.stab_t > 0.09 && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
             self.run_stability();
         }

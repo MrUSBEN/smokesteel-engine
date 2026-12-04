@@ -72,7 +72,7 @@ pub const LIGHTER: usize = 10;
 pub const AP_SHOP: usize = 11;
 pub const NTOOLS: usize = 11;
 
-pub static TOOLS: [Tool; NTOOLS] = [
+pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
     Tool { range: 1.7, cd: 0.05, r: 0.12, rate: 6000.0, max_t: 1550.0, heats: class::METAL | class::SOFT | class::GRAIN, desc: "Hold to heat metal until it melts (flame tops out at 1550 °C): sheet, mesh, rebar, steel plate. Armor (1650 °C) and vault steel (2400 °C) melt higher. Burns wood.", ..t("Blowtorch", 400, Kind::Beam) },
@@ -84,7 +84,7 @@ pub static TOOLS: [Tool; NTOOLS] = [
     Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
     Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold right mouse (or Q) for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
-];
+]);
 
 pub const AP_PRICE: i64 = 1500;
 
@@ -155,3 +155,16 @@ mod tests {
         assert!(can_break(LANCE, VAULT_STEEL, 0) && !can_break(LANCE, GOLD, 0) && !can_break(LANCE, BEDROCK, 0));
     }
 }
+
+/// Editable columns of `TOOLS` (see `live`).
+pub static KNOBS: [crate::live::Knob<Tool>; 6] = {
+    use crate::live::Knob;
+    [
+        Knob { name: "range", get: |t| t.range, set: |t, v| t.range = v },
+        Knob { name: "cooldown", get: |t| t.cd, set: |t, v| t.cd = v },
+        Knob { name: "radius", get: |t| t.r, set: |t, v| t.r = v },
+        Knob { name: "rate", get: |t| t.rate, set: |t, v| t.rate = v },
+        Knob { name: "max_t", get: |t| t.max_t, set: |t, v| t.max_t = v },
+        Knob { name: "fuse", get: |t| t.fuse, set: |t, v| t.fuse = v },
+    ]
+};

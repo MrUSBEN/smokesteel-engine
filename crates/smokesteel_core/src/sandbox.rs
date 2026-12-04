@@ -764,6 +764,8 @@ impl Game {
             let lk = fd.therm.lk();
             let e = self.water.temp[i];
             if fd.boil.is_finite() && fd.vap > 0.0 && e >= liquid_e(fd.boil, fd.melt, lk) + fd.vap / fd.therm.cap {
+                let name = fd.name;
+                self.events.log(self.now, "Fluids", "boil", self.water.p[i], || format!("{name} boiled off"));
                 gone.push(i);
                 if steam.len() < 24 {
                     steam.push(self.water.p[i]);
@@ -772,6 +774,8 @@ impl Game {
             }
             if fd.thaw != NO_FLUID && fd.melt.is_finite() && e >= fd.melt + lk {
                 let to = &FLUIDS[fd.thaw as usize];
+                let (a, b) = (fd.name, to.name);
+                self.events.log(self.now, "Fluids", "thaw", self.water.p[i], || format!("{a} thawed into {b}"));
                 self.water.kind[i] = fd.thaw;
                 self.water.temp[i] = liquid_e(fd.melt.max(to.melt), to.melt, to.therm.lk());
                 continue;
@@ -797,6 +801,10 @@ impl Game {
                 y += 1;
             }
             if self.place_voxel(cx, y, cz, fd.freeze) {
+                if !grain {
+                    let (a, b, t) = (fd.name, material(fd.freeze).name, self.water.temp_of(i));
+                    self.events.log(self.now, "Fluids", "set", self.water.p[i], || format!("{a} set into {b} at {t:.0} °C"));
+                }
                 if in_bounds(cx, y, cz) {
                     let k = idx(cx, y, cz);
                     self.mark_cast(k);

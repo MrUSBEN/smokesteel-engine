@@ -217,3 +217,45 @@ impl Stability {
         comps
     }
 }
+
+// ---------- debug ----------
+
+use crate::probe::{box_edges, cell_pos, world_mark, CounterDef, FieldDef, Mark, Ramp, Shape, ShapeDef, SystemDebug, Target, View};
+
+fn dbg_boxes(g: &crate::game::Game, _: &View, out: &mut Vec<Shape>) {
+    let s = crate::world::VS;
+    let top = crate::world::NY as f32 * s;
+    for b in &g.world.stab_boxes {
+        let (x0, x1, z0, z1) = (b[0] as f32 * s, (b[1] + 1) as f32 * s, b[2] as f32 * s, (b[3] + 1) as f32 * s);
+        let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::math::v3(if i & 1 != 0 { x1 } else { x0 }, if i & 2 != 0 { top } else { 0.0 }, if i & 4 != 0 { z1 } else { z0 }));
+        box_edges(c, [1.0, 0.3, 0.8], out);
+    }
+}
+fn dbg_wear(g: &crate::game::Game, v: &View, out: &mut Vec<Mark>) {
+    for (&k, &w) in g.wear.iter() {
+        if g.world.mat[k] != 0 && out.len() < v.budget && v.sees(cell_pos(k)) {
+            out.push(world_mark(k, w));
+        }
+    }
+}
+fn dbg_inspect(g: &crate::game::Game, t: Target, out: &mut Vec<(String, String)>) {
+    if let Target::World(k) = t {
+        let mt = crate::material::material(g.world.mat[k]);
+        out.push(("material".into(), format!("{} (#{}) · tier {} · span {} · frag {}", mt.name, g.world.mat[k], mt.tier, mt.span, mt.frag)));
+        if let Some(w) = g.wear.get(&k) {
+            out.push(("wear".into(), format!("{w:.2}")));
+        }
+        if g.world.crack[k] > 0 {
+            out.push(("crack".into(), format!("{}", g.world.crack[k])));
+        }
+    }
+}
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Structure",
+    bit: crate::probe::sys::STRUCTURE,
+    fields: &[FieldDef { id: "wear", name: "Surface wear", unit: "", lo: 0.0, hi: 1.0, ramp: Ramp::Seq, sample: dbg_wear }],
+    vectors: &[],
+    shapes: &[ShapeDef { id: "support", name: "Pending support checks", collect: dbg_boxes }],
+    counters: &[CounterDef { name: "pending support boxes", unit: "", get: |g| g.world.stab_boxes.len() as f32 }],
+    inspect: dbg_inspect,
+};

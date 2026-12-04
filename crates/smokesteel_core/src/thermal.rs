@@ -329,3 +329,136 @@ impl Game {
         }
     }
 }
+
+// ---------- debug ----------
+
+use crate::probe::{body_mark, cell_pos, world_mark, Arrow, CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, VectorDef, View};
+
+fn dbg_temp(g: &Game, v: &View, out: &mut Vec<Mark>) {
+    for (&k, _) in g.heat.iter() {
+        if out.len() >= v.budget {
+            return;
+        }
+        if g.world.mat[k] != 0 && v.sees(cell_pos(k)) {
+            out.push(world_mark(k, g.cell_temp(k)));
+        }
+    }
+    for (bi, b) in g.bodies.iter().enumerate() {
+        if b.pos.dist(v.c) > v.r + b.rad {
+            continue;
+        }
+        for &k in b.heat.keys() {
+            let m = body_mark(b, k, g.body_temp(bi, k));
+            if out.len() < v.budget && b.gm[k] != 0 && v.sees(m.p) {
+                out.push(m);
+            }
+        }
+    }
+    for i in 0..g.water.n {
+        let p = g.water.p[i];
+        if out.len() < v.budget && v.sees(p) && (g.water.temp_of(i) - g.ambient).abs() > 0.5 {
+            out.push(Mark { p, q: crate::math::Quat::IDENTITY, s: 0.04, v: g.water.temp_of(i) });
+        }
+    }
+}
+
+/// How far through melting (0 = at its melting point, 1 = fully liquid); only what is inside its latent band.
+fn dbg_melt(g: &Game, v: &View, out: &mut Vec<Mark>) {
+    for (&k, &e) in g.heat.iter() {
+        let mt = material(g.world.mat[k]);
+        let lk = mt.therm.lk();
+        if g.world.mat[k] != 0 && mt.melts() && lk > 0.0 && e > mt.melt && out.len() < v.budget && v.sees(cell_pos(k)) {
+            out.push(world_mark(k, ((e - mt.melt) / lk).min(1.0)));
+        }
+    }
+    for i in 0..g.water.n {
+        let fd = &crate::fluids::FLUIDS[g.water.kind[i] as usize];
+        let lk = fd.therm.lk();
+        let e = g.water.temp[i];
+        if fd.melt.is_finite() && lk > 0.0 && e < fd.melt + lk && e > fd.melt - 1.0 && out.len() < v.budget && v.sees(g.water.p[i]) {
+            out.push(Mark { p: g.water.p[i], q: crate::math::Quat::IDENTITY, s: 0.04, v: ((e - fd.melt) / lk).clamp(0.0, 1.0) });
+        }
+    }
+}
+
+/// Net conductive heat flow out of each listed world cell (W), pointing where it goes.
+fn dbg_flow(g: &Game, v: &View, out: &mut Vec<Arrow>) {
+    for (&k, _) in g.heat.iter() {
+        let m = g.world.mat[k];
+        if m == 0 || out.len() >= v.budget || !v.sees(cell_pos(k)) {
+            continue;
+        }
+        let mt = material(m);
+        let t = g.cell_temp(k);
+        let (x, y, z) = xyz(k);
+        let mut q = crate::math::V3::ZERO;
+        for &(a, b, c) in &NB6 {
+            let (nx, ny, nz) = (x + a, y + b, z + c);
+            if !in_bounds(nx, ny, nz) {
+                continue;
+            }
+            let j = idx(nx, ny, nz);
+            let mj = g.world.mat[j];
+            if mj == 0 {
+                continue;
+            }
+            let f = cond_between(&mt.therm, &material(mj).therm) * (t - g.cell_temp(j));
+            q = q + crate::math::v3(a as f32, b as f32, c as f32) * f;
+        }
+        let w = q.len();
+        if w > 0.5 {
+            out.push(Arrow { p: cell_pos(k), d: q * (0.03 * (1.0 + w).log10() / w), v: w });
+        }
+    }
+}
+
+fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
+    let line = |out: &mut Vec<(String, String)>, a: &str, b: String| out.push((a.to_string(), b));
+    match t {
+        Target::World(k) => {
+            let mt = material(g.world.mat[k]);
+            line(out, "temperature", format!("{:.1} °C", g.cell_temp(k)));
+            line(out, "heat content", format!("{:.1} (listed: {})", g.cell_e(k), g.heat.contains_key(&k)));
+            if mt.melts() {
+                line(out, "melts at", format!("{:.0} °C + {:.0} K latent", mt.melt, mt.therm.lk()));
+            }
+            line(out, "therm", format!("cap {} MJ/m³K · cond {} W/mK · emis {}", mt.therm.cap, mt.therm.cond, mt.therm.emis));
+        }
+        Target::Body(bi, k) => {
+            let b = &g.bodies[bi];
+            let mt = material(b.gm[k]);
+            line(out, "temperature", format!("{:.1} °C", g.body_temp(bi, k)));
+            if mt.melts() {
+                line(out, "melts at", format!("{:.0} °C + {:.0} K latent", mt.melt, mt.therm.lk()));
+            }
+        }
+        Target::Particle(i) => {
+            let fd = &crate::fluids::FLUIDS[g.water.kind[i] as usize];
+            line(out, "temperature", format!("{:.1} °C (content {:.1})", g.water.temp_of(i), g.water.temp[i]));
+            if fd.melt.is_finite() {
+                line(out, "sets at", format!("{:.0} °C, {:.0} K latent", fd.melt, fd.therm.lk()));
+            }
+            if fd.boil.is_finite() {
+                line(out, "boils at", format!("{:.0} °C, {:.0} K to boil off", fd.boil, fd.vap / fd.therm.cap.max(0.01)));
+            }
+        }
+    }
+}
+
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Heat",
+    bit: crate::probe::sys::THERMAL,
+    fields: &[
+        FieldDef { id: "temp", name: "Temperature", unit: "°C", lo: -200.0, hi: 1600.0, ramp: Ramp::Thermal, sample: dbg_temp },
+        FieldDef { id: "melt", name: "Melting progress", unit: "0..1", lo: 0.0, hi: 1.0, ramp: Ramp::Seq, sample: dbg_melt },
+    ],
+    vectors: &[VectorDef { id: "heatflow", name: "Heat flow (conduction)", unit: "W", lo: 0.0, hi: 500.0, sample: dbg_flow }],
+    shapes: &[],
+    counters: &[
+        CounterDef { name: "hot/cold world cells", unit: "", get: |g| g.heat.len() as f32 },
+        CounterDef { name: "hot/cold body cells", unit: "", get: |g| g.bodies.iter().map(|b| b.heat.len()).sum::<usize>() as f32 },
+        CounterDef { name: "world temperature", unit: "°C", get: |g| g.ambient },
+        CounterDef { name: "time scale", unit: "×", get: |_| THERM_SPEED },
+    ],
+    inspect: dbg_inspect,
+};

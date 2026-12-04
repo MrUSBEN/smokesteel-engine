@@ -131,7 +131,7 @@ impl Hud {
 
     /// Lay out one frame of HUD/menus. `vp` is the camera view-projection (for world labels), `px` the window size
     /// in physical pixels. Returns the menu actions clicked this frame.
-    pub fn run(&mut self, raw: egui::RawInput, game: &mut Game, vp: Mat4, px: (u32, u32), show_hud: bool, extra: &mut dyn FnMut(&egui::Context)) -> (egui::FullOutput, Vec<Action>) {
+    pub fn run(&mut self, raw: egui::RawInput, game: &mut Game, vp: Mat4, px: (u32, u32), show_hud: bool, extra: &mut dyn FnMut(&egui::Context, &mut Game)) -> (egui::FullOutput, Vec<Action>) {
         let mut actions = Vec::new();
         let out = self.ctx.clone().run(raw, |ctx| {
             if show_hud {
@@ -151,7 +151,7 @@ impl Hud {
                     self.settings_open = true;
                 }
             }
-            extra(ctx);
+            extra(ctx, game);
         });
         (out, actions)
     }

@@ -469,7 +469,7 @@ pub mod fluid {
 /// `FluidDef::thaw` of a fluid that melts into nothing else.
 pub const NO_FLUID: u8 = 255;
 
-pub static FLUIDS: [FluidDef; 12] = [
+pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable::new([
     FluidDef {
         name: "Water",
         visc: 0.04,
@@ -742,7 +742,7 @@ pub static FLUIDS: [FluidDef; 12] = [
         douse: 0.5,
         look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
-];
+]);
 #[inline]
 pub fn fluid_def(k: u8) -> &'static FluidDef {
     &FLUIDS[k as usize]
@@ -1615,3 +1615,105 @@ impl Blood {
         (0..self.p.len()).map(|i| (self.p[i], self.v[i], self.vol[i]))
     }
 }
+
+// ---------- debug ----------
+
+use crate::probe::{Arrow, CounterDef, FieldDef, Mark as PMark, Ramp, Shape, ShapeDef, SystemDebug, Target, VectorDef, View};
+
+fn dbg_kind(g: &crate::game::Game, v: &View, out: &mut Vec<PMark>) {
+    let w = &g.water;
+    for i in 0..w.n {
+        if out.len() < v.budget && v.sees(w.p[i]) {
+            out.push(PMark { p: w.p[i], q: crate::math::Quat::IDENTITY, s: 0.04, v: w.kind[i] as f32 });
+        }
+    }
+}
+fn dbg_age(g: &crate::game::Game, v: &View, out: &mut Vec<PMark>) {
+    let w = &g.water;
+    for i in 0..w.n {
+        if out.len() < v.budget && v.sees(w.p[i]) {
+            out.push(PMark { p: w.p[i], q: crate::math::Quat::IDENTITY, s: 0.04, v: w.age[i] });
+        }
+    }
+}
+fn dbg_fluidity(g: &crate::game::Game, v: &View, out: &mut Vec<PMark>) {
+    let w = &g.water;
+    for i in 0..w.n {
+        if out.len() < v.budget && v.sees(w.p[i]) {
+            out.push(PMark { p: w.p[i], q: crate::math::Quat::IDENTITY, s: 0.04, v: w.fluidity(i) });
+        }
+    }
+}
+fn dbg_vel(g: &crate::game::Game, v: &View, out: &mut Vec<Arrow>) {
+    let w = &g.water;
+    for i in 0..w.n {
+        let s = w.v[i].len();
+        if s > 0.05 && out.len() < v.budget && v.sees(w.p[i]) {
+            out.push(Arrow { p: w.p[i], d: w.v[i] * 0.05, v: s });
+        }
+    }
+}
+fn dbg_drains(g: &crate::game::Game, _: &View, out: &mut Vec<Shape>) {
+    for t in &g.taps {
+        out.push(Shape::Dot { c: t.p, r: 0.04, col: [0.3, 0.7, 1.0] });
+        out.push(Shape::Line { a: t.p, b: t.p + t.dir * 0.3, col: [0.3, 0.7, 1.0] });
+    }
+    for d in &g.water.drains {
+        let (l, h) = (d.lo, d.hi);
+        let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::math::v3(if i & 1 != 0 { h.x } else { l.x }, if i & 2 != 0 { h.y } else { l.y }, if i & 4 != 0 { h.z } else { l.z }));
+        crate::probe::box_edges(c, [1.0, 0.5, 0.2], out);
+    }
+}
+fn dbg_inspect(g: &crate::game::Game, t: Target, out: &mut Vec<(String, String)>) {
+    if let Target::Particle(i) = t {
+        let w = &g.water;
+        let fd = &FLUIDS[w.kind[i] as usize];
+        out.push(("fluid".into(), format!("{} (#{i})", fd.name)));
+        out.push(("speed".into(), format!("{:.2} m/s · at rest: {}", w.v[i].len(), w.set[i])));
+        out.push(("age".into(), format!("{:.1} s", w.age[i])));
+        out.push(("fluidity".into(), format!("{:.2}", w.fluidity(i))));
+        out.push(("row".into(), format!("visc {} · yield {} · drag {} · contact {} W/m²K", fd.visc, fd.yield_v, fd.drag, fd.contact)));
+    }
+}
+
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Fluids",
+    bit: crate::probe::sys::FLUIDS,
+    fields: &[
+        FieldDef { id: "fluid", name: "Fluid kind", unit: "row", lo: 0.0, hi: 1.0, ramp: Ramp::Kind, sample: dbg_kind },
+        FieldDef { id: "fage", name: "Fluid age", unit: "s", lo: 0.0, hi: 30.0, ramp: Ramp::Seq, sample: dbg_age },
+        FieldDef { id: "fluidity", name: "Fluidity", unit: "0..1", lo: 0.0, hi: 1.0, ramp: Ramp::Seq, sample: dbg_fluidity },
+    ],
+    vectors: &[VectorDef { id: "fvel", name: "Fluid velocity", unit: "m/s", lo: 0.0, hi: 4.0, sample: dbg_vel }],
+    shapes: &[ShapeDef { id: "taps", name: "Taps and drains", collect: dbg_drains }],
+    counters: &[
+        CounterDef { name: "particles", unit: "", get: |g| g.water.n as f32 },
+        CounterDef { name: "pour slots left", unit: "", get: |g| (WMAX - GRAIN_RESERVE).saturating_sub(g.water.n) as f32 },
+        CounterDef { name: "pool capacity", unit: "", get: |_| WMAX as f32 },
+    ],
+    inspect: dbg_inspect,
+};
+
+/// Editable columns of `FLUIDS` (see `live`).
+pub static KNOBS: [crate::live::Knob<FluidDef>; 17] = {
+    use crate::live::Knob;
+    [
+        Knob { name: "visc", get: |f| f.visc, set: |f, v| f.visc = v },
+        Knob { name: "yield", get: |f| f.yield_v, set: |f, v| f.yield_v = v },
+        Knob { name: "drag", get: |f| f.drag, set: |f, v| f.drag = v },
+        Knob { name: "damp", get: |f| f.damp, set: |f, v| f.damp = v },
+        Knob { name: "evap", get: |f| f.evap, set: |f, v| f.evap = v },
+        Knob { name: "melt", get: |f| f.melt, set: |f, v| f.melt = v },
+        Knob { name: "t0", get: |f| f.t0, set: |f, v| f.t0 = v },
+        Knob { name: "cap", get: |f| f.therm.cap, set: |f, v| f.therm.cap = v },
+        Knob { name: "cond", get: |f| f.therm.cond, set: |f, v| f.therm.cond = v },
+        Knob { name: "latent", get: |f| f.therm.latent, set: |f, v| f.therm.latent = v },
+        Knob { name: "emis", get: |f| f.therm.emis, set: |f, v| f.therm.emis = v },
+        Knob { name: "contact", get: |f| f.contact, set: |f, v| f.contact = v },
+        Knob { name: "boil", get: |f| f.boil, set: |f, v| f.boil = v },
+        Knob { name: "vap", get: |f| f.vap, set: |f, v| f.vap = v },
+        Knob { name: "stiff", get: |f| f.stiff, set: |f, v| f.stiff = v },
+        Knob { name: "douse", get: |f| f.douse, set: |f, v| f.douse = v },
+        Knob { name: "dry", get: |f| f.dry, set: |f, v| f.dry = v },
+    ]
+};

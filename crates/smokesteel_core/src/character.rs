@@ -1398,3 +1398,35 @@ impl Character {
         })
     }
 }
+
+// ---------- debug ----------
+
+use crate::probe::{box_edges, CounterDef, Shape, ShapeDef, SystemDebug, View};
+
+fn dbg_parts(g: &crate::game::Game, v: &View, out: &mut Vec<Shape>) {
+    for c in &g.chars {
+        if c.pos.dist(v.c) > v.r + 2.0 {
+            continue;
+        }
+        let col = if c.dead() { [0.5, 0.5, 0.5] } else if !c.conscious { [0.9, 0.6, 0.2] } else { [0.3, 0.9, 1.0] };
+        for p in &c.parts {
+            let corner = |i: usize| {
+                let (a, b, c) = (if i & 1 != 0 { p.gw } else { 0 }, if i & 2 != 0 { p.gh } else { 0 }, if i & 4 != 0 { p.gd } else { 0 });
+                p.to_world(v3((p.o[0] + a) as f32 * VS, (p.o[1] + b) as f32 * VS, (p.o[2] + c) as f32 * VS))
+            };
+            box_edges([0, 1, 2, 3, 4, 5, 6, 7].map(corner), col, out);
+        }
+    }
+}
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "People",
+    bit: crate::probe::sys::PEOPLE,
+    fields: &[],
+    vectors: &[],
+    shapes: &[ShapeDef { id: "people", name: "Body parts (cyan, orange out, grey dead)", collect: dbg_parts }],
+    counters: &[
+        CounterDef { name: "people", unit: "", get: |g| g.chars.len() as f32 },
+        CounterDef { name: "conscious", unit: "", get: |g| g.chars.iter().filter(|c| c.conscious).count() as f32 },
+    ],
+    inspect: crate::probe::no_inspect,
+};

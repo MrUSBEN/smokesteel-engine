@@ -724,6 +724,10 @@ impl Game {
 
     /// Unsupported world component -> loose body (thrown outward by a recent blast).
     pub fn detach_component(&mut self, c: Vec<u32>) {
+        if let Some(&k0) = c.first() {
+            let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
+            self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
+        }
         let mut cells = Vec::with_capacity(c.len());
         for &i in &c {
             let i = i as usize;
@@ -885,3 +889,72 @@ fn fracture(cells: Vec<Cell>, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
     }
     parts.into_iter().filter(|p| !p.is_empty()).map(|p| p.into_iter().map(|j| cells[j]).collect()).collect()
 }
+
+// ---------- debug ----------
+
+use crate::probe::{box_edges, CounterDef, Shape, ShapeDef, SystemDebug, Target, View};
+
+fn body_corners(b: &Body) -> [V3; 8] {
+    let s = VS;
+    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+        b.to_world(crate::math::v3(
+            if i & 1 != 0 { b.w as f32 * s } else { 0.0 },
+            if i & 2 != 0 { b.h as f32 * s } else { 0.0 },
+            if i & 4 != 0 { b.d as f32 * s } else { 0.0 },
+        ))
+    })
+}
+
+fn dbg_bounds(g: &Game, v: &View, out: &mut Vec<Shape>) {
+    for b in &g.bodies {
+        if b.pos.dist(v.c) > v.r + b.rad {
+            continue;
+        }
+        let col = if !b.heat.is_empty() { [1.0, 0.5, 0.1] } else if b.sleep { [0.45, 0.45, 0.5] } else { [0.2, 1.0, 0.4] };
+        box_edges(body_corners(b), col, out);
+        out.push(Shape::Dot { c: b.to_world(b.c), r: 0.02, col });
+        if !b.sleep && b.v.len() > 0.05 {
+            out.push(Shape::Line { a: b.pos, b: b.pos + b.v * 0.2, col: [1.0, 1.0, 0.3] });
+        }
+    }
+}
+
+/// Cells loose bodies fill as the fluid solver sees them (`world.fmask`), within 3 m.
+fn dbg_fmask(g: &Game, v: &View, out: &mut Vec<Shape>) {
+    let r = ((v.r.min(3.0)) / VS).ceil() as i32;
+    let (cx, cy, cz) = v.c.cell();
+    for y in (cy - r).max(0)..(cy + r).min(crate::world::NY) {
+        for z in (cz - r).max(0)..(cz + r).min(crate::world::NZ) {
+            for x in (cx - r).max(0)..(cx + r).min(crate::world::NX) {
+                if g.world.fmask[crate::world::idx(x, y, z)] != 0 && out.len() < 20000 {
+                    let c = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                    out.push(Shape::Dot { c, r: VS * 0.25, col: [0.3, 0.6, 1.0] });
+                }
+            }
+        }
+    }
+}
+
+fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
+    if let Target::Body(bi, _) = t {
+        let b = &g.bodies[bi];
+        out.push(("body".into(), format!("#{} · {}×{}×{} cells · {:.1} kg", b.id, b.w, b.h, b.d, b.m)));
+        out.push(("motion".into(), format!("{:.2} m/s · spin {:.2} rad/s · {}", b.v.len(), b.wv.len(), if b.sleep { "asleep" } else { "awake" })));
+    }
+}
+
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Bodies",
+    bit: crate::probe::sys::BODIES,
+    fields: &[],
+    vectors: &[],
+    shapes: &[
+        ShapeDef { id: "bodies", name: "Body bounds (green awake, grey asleep, orange hot)", collect: dbg_bounds },
+        ShapeDef { id: "fmask", name: "Body cells fluids collide with", collect: dbg_fmask },
+    ],
+    counters: &[
+        CounterDef { name: "bodies", unit: "", get: |g| g.bodies.len() as f32 },
+        CounterDef { name: "awake", unit: "", get: |g| g.bodies.iter().filter(|b| !b.sleep).count() as f32 },
+    ],
+    inspect: dbg_inspect,
+};

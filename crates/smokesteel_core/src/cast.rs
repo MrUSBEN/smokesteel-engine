@@ -112,6 +112,10 @@ impl Game {
     /// are frozen into it and come along as part of the same body; what it only set against (the crate the water was
     /// in) stays its own piece, so the block can be lifted out.
     fn release_cast(&mut self, comp: Vec<usize>) {
+        if let Some(&k0) = comp.first() {
+            let (n, name) = (comp.len(), material(self.world.mat[k0]).name);
+            self.events.log(self.now, "Casts", "loose", crate::probe::cell_pos(k0), || format!("{n} cells of {name} came loose as a body"));
+        }
         let mut cells = Vec::with_capacity(comp.len());
         let inside: HashSet<usize> = comp.iter().copied().collect();
         let mut taken: Vec<u32> = Vec::new();
@@ -221,3 +225,31 @@ fn cast_component(cast: &HashMap<usize, f32>, k: usize, done: &mut HashSet<usize
     }
     out
 }
+
+// ---------- debug ----------
+
+use crate::probe::{cell_pos, world_mark, CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, View};
+
+fn dbg_age(g: &Game, v: &View, out: &mut Vec<Mark>) {
+    for (&k, &t0) in g.cast.iter() {
+        if out.len() < v.budget && v.sees(cell_pos(k)) {
+            out.push(world_mark(k, g.now - t0));
+        }
+    }
+}
+fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
+    if let Target::World(k) = t {
+        if let Some(t0) = g.cast.get(&k) {
+            out.push(("cast".into(), format!("formed {:.1} s ago (cures at {CURE_T} s)", g.now - t0)));
+        }
+    }
+}
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Casts",
+    bit: crate::probe::sys::CASTS,
+    fields: &[FieldDef { id: "cast", name: "Cast age (forming solids)", unit: "s", lo: 0.0, hi: 3.0, ramp: Ramp::Seq, sample: dbg_age }],
+    vectors: &[],
+    shapes: &[],
+    counters: &[CounterDef { name: "forming cast cells", unit: "", get: |g| g.cast.len() as f32 }],
+    inspect: dbg_inspect,
+};

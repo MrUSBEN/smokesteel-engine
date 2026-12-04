@@ -353,7 +353,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: [Material; 44] = [
+pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08),
     {
@@ -467,7 +467,7 @@ pub static MATERIALS: [Material; 44] = [
     th(pat(phase(glazed(sf(m("Opal glass", 1, SOFT, 4, 0xf2efe6, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.35, 0.0, 0.0), 0.96, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 235, var: 6 }), 2.0, 1.0, 0.0, 0.9),
     // rolled (cathedral) glass: clear but uneven, bends what is behind it
     th(pat(phase(glazed(sf(m("Rolled glass", 1, SOFT, 4, 0xbfe3d8, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.3, 9.0), MOLTEN_GLASS), Pattern::Noise { base: 205, var: 14 }), 2.0, 1.0, 0.0, 0.9),
-];
+]);
 
 /// Largest span of any material; bounds how far a structural change can reach.
 pub const MAX_SPAN: u8 = 48;
@@ -572,3 +572,21 @@ impl VolTex {
         [(a[0] + (b[0] - a[0]) * k) * g, (a[1] + (b[1] - a[1]) * k) * g, (a[2] + (b[2] - a[2]) * k) * g]
     }
 }
+
+/// Editable columns of `MATERIALS` (see `live`).
+pub static KNOBS: [crate::live::Knob<Material>; 11] = {
+    use crate::live::Knob;
+    [
+        Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
+        Knob { name: "ignite", get: |m| m.ignite, set: |m, v| m.ignite = v },
+        Knob { name: "fuel", get: |m| m.fuel, set: |m, v| m.fuel = v },
+        Knob { name: "cap", get: |m| m.therm.cap, set: |m, v| m.therm.cap = v },
+        Knob { name: "cond", get: |m| m.therm.cond, set: |m, v| m.therm.cond = v },
+        Knob { name: "latent", get: |m| m.therm.latent, set: |m, v| m.therm.latent = v },
+        Knob { name: "emis", get: |m| m.therm.emis, set: |m, v| m.therm.emis = v },
+        Knob { name: "tier", get: |m| m.tier as f32, set: |m, v| m.tier = v.clamp(0.0, 255.0) as u8 },
+        Knob { name: "frag", get: |m| m.frag as f32, set: |m, v| m.frag = v.clamp(0.0, 255.0) as u8 },
+        Knob { name: "bounce", get: |m| m.bounce, set: |m, v| m.bounce = v },
+        Knob { name: "tough", get: |m| m.tough, set: |m, v| m.tough = v },
+    ]
+};

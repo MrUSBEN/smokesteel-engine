@@ -458,3 +458,79 @@ impl Game {
         }
     }
 }
+
+// ---------- debug ----------
+
+use crate::probe::{body_mark, cell_pos, world_mark, CounterDef, FieldDef, Mark as PMark, Ramp, SystemDebug, Target, View};
+
+fn dbg_fuel(g: &Game, v: &View, out: &mut Vec<PMark>) {
+    for (&k, &f) in g.fires.iter() {
+        if out.len() < v.budget && v.sees(cell_pos(k)) {
+            out.push(world_mark(k, f));
+        }
+    }
+    for b in &g.bodies {
+        for (&k, &f) in b.fire.iter() {
+            let m = body_mark(b, k, f);
+            if out.len() < v.budget && v.sees(m.p) {
+                out.push(m);
+            }
+        }
+    }
+}
+
+fn dbg_char(g: &Game, v: &View, out: &mut Vec<PMark>) {
+    let r = (v.r / VS).ceil() as i32;
+    let (cx, cy, cz) = v.c.cell();
+    let r = r.min(80);
+    for y in (cy - r).max(0)..(cy + r).min(crate::world::NY) {
+        for z in (cz - r).max(0)..(cz + r).min(crate::world::NZ) {
+            for x in (cx - r).max(0)..(cx + r).min(crate::world::NX) {
+                let k = idx(x, y, z);
+                let b = g.world.burn[k];
+                if b > 0 && g.world.mat[k] != 0 && out.len() < v.budget && v.sees(cell_pos(k)) {
+                    out.push(world_mark(k, b as f32));
+                }
+            }
+        }
+    }
+}
+
+fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
+    match t {
+        Target::World(k) => {
+            let mt = material(g.world.mat[k]);
+            if mt.ignite > 0.0 {
+                out.push(("ignites at".into(), format!("{:.0} °C · {:.0} s of fuel per voxel", mt.ignite, mt.fuel)));
+            }
+            if let Some(f) = g.fires.get(&k) {
+                out.push(("burning".into(), format!("{f:.1} s of fuel left")));
+            }
+            if g.world.burn[k] > 0 {
+                out.push(("char".into(), format!("{}/15", g.world.burn[k])));
+            }
+        }
+        Target::Body(bi, k) => {
+            if let Some(f) = g.bodies[bi].fire.get(&k) {
+                out.push(("burning".into(), format!("{f:.1} s of fuel left")));
+            }
+        }
+        Target::Particle(_) => {}
+    }
+}
+
+pub static DEBUG: SystemDebug = SystemDebug {
+    name: "Fire",
+    bit: crate::probe::sys::FIRE,
+    fields: &[
+        FieldDef { id: "fuel", name: "Burning (fuel left)", unit: "s", lo: 0.0, hi: 10.0, ramp: Ramp::Seq, sample: dbg_fuel },
+        FieldDef { id: "char", name: "Char / soot", unit: "0..15", lo: 0.0, hi: 15.0, ramp: Ramp::Seq, sample: dbg_char },
+    ],
+    vectors: &[],
+    shapes: &[],
+    counters: &[
+        CounterDef { name: "burning world voxels", unit: "", get: |g| g.fires.len() as f32 },
+        CounterDef { name: "burning body cells", unit: "", get: |g| g.bodies.iter().map(|b| b.fire.len()).sum::<usize>() as f32 },
+    ],
+    inspect: dbg_inspect,
+};

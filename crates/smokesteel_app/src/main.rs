@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod dbgview;
 mod debug;
 mod fog;
 mod lshadow;
@@ -75,6 +76,7 @@ struct State {
     no_grab: bool,
     last: Instant,
     debug: debug::Debug,
+    dbg: dbgview::DbgView,
     fps_cap: Option<f32>,
     timescale: f32,
     quit: bool,
@@ -101,7 +103,7 @@ impl State {
 
     /// Keep mouse capture in step with the game's menus.
     fn sync_grab(&mut self) {
-        let want = self.game.playing && !self.debug.console;
+        let want = self.game.playing && !self.debug.console && !self.dbg.wants_mouse();
         if want != self.grabbed {
             self.set_grab(want);
         }
@@ -127,7 +129,12 @@ impl State {
         let real = (now - self.last).as_secs_f32();
         let raw = real.min(0.05);
         self.last = now;
-        self.game.step(raw * self.timescale);
+        if !self.dbg.paused {
+            self.game.step(raw * self.timescale);
+        } else if self.dbg.step_req > 0 {
+            self.dbg.step_req -= 1;
+            self.game.step(1.0 / 60.0);
+        }
         self.audio.feed(&mut self.game.fx.sounds, self.game.hiss);
         self.renderer.sync(&mut self.game);
         let size = (self.renderer.width, self.renderer.height);
@@ -149,8 +156,12 @@ impl State {
             gpu: self.renderer.adapter_name.clone(),
         };
         let dbg = &mut self.debug;
+        let dv = &mut self.dbg;
         let mut cmd = None;
-        let (out, actions) = self.hud.run(input, &mut self.game, vp, size, true, &mut |ctx| cmd = dbg.ui(ctx, &counts));
+        let (out, actions) = self.hud.run(input, &mut self.game, vp, size, true, &mut |ctx, game| {
+            dv.ui(ctx, game);
+            cmd = dbg.ui(ctx, &counts);
+        });
         if let Some(line) = cmd {
             self.exec(&line, &counts);
         }
@@ -167,6 +178,8 @@ impl State {
         self.sync_grab();
         self.egui_state.handle_platform_output(&self.window, out.platform_output.clone());
         let ctx = self.hud.ctx.clone();
+        self.dbg.build(&self.game);
+        std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
         let egui = &mut self.egui;
         self.renderer.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, size));
         self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work: now.elapsed().as_secs_f32() * 1000.0 });
@@ -329,6 +342,7 @@ impl ApplicationHandler for App {
             no_grab: self.selftest.is_some(),
             last: Instant::now(),
             debug: debug::Debug::new(),
+            dbg: dbgview::DbgView::new(),
             fps_cap: None,
             timescale: 1.0,
             quit: false,
@@ -390,6 +404,35 @@ impl ApplicationHandler for App {
                     match code {
                         KeyCode::F3 => {
                             st.debug.perf = !st.debug.perf;
+                            return;
+                        }
+                        KeyCode::F4 => {
+                            st.dbg.open = !st.dbg.open;
+                            st.game.keys.clear();
+                            st.game.mouse_up(0);
+                            st.game.mouse_up(2);
+                            st.sync_grab();
+                            return;
+                        }
+                        KeyCode::F5 => {
+                            st.dbg.on = !st.dbg.on;
+                            return;
+                        }
+                        KeyCode::F6 => {
+                            st.dbg.paused = !st.dbg.paused;
+                            return;
+                        }
+                        KeyCode::F7 => {
+                            st.dbg.step_req += 1;
+                            return;
+                        }
+                        KeyCode::F8 => {
+                            st.dbg.inspect = !st.dbg.inspect;
+                            return;
+                        }
+                        KeyCode::Escape if st.dbg.open => {
+                            st.dbg.open = false;
+                            st.sync_grab();
                             return;
                         }
                         KeyCode::Backquote | KeyCode::F1 => {

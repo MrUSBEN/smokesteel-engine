@@ -66,6 +66,7 @@ struct Ctx {
     log: Vec<String>,
     shots: usize,
     debug: crate::debug::Debug,
+    dbg: crate::dbgview::DbgView,
 }
 
 impl Ctx {
@@ -98,6 +99,9 @@ impl Ctx {
 
     fn shot(&mut self, path: &Path) {
         let (w, h) = (self.r.width, self.r.height);
+        self.game.events.on = self.dbg.open || self.dbg.on || self.game.events.on;
+        self.dbg.build(&self.game);
+        self.r.debug = self.dbg.insts.clone();
         self.r.sync(&mut self.game);
         self.r.settle_exposure(&self.game);
         // one throwaway frame for the view meter, then adapt to it fully
@@ -112,10 +116,11 @@ impl Ctx {
         // run egui twice so first-frame layout (areas measure themselves) settles
         let counts = self.counts();
         let dbg = &mut self.debug;
-        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
-        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
+        let dv = &mut self.dbg;
+        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
+        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
         first.textures_delta.append(o2.textures_delta);
-        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c| drop(dbg.ui(c, &counts)));
+        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
         // keep texture uploads (the font atlas) from the settling pass
         first.textures_delta.append(std::mem::take(&mut out.textures_delta));
         out.textures_delta = first.textures_delta;
@@ -295,6 +300,97 @@ impl Ctx {
                 self.log.extend(lines);
             }
             "say" => self.debug.print(parts[1..].join(" ")),
+            // debug layer (see dbgview): overlay FIELD|off, vectors ID|off, shapes ID..|off, slice x|y|z V|off,
+            // xray on|off, range LO HI, radius R, dalpha A, dbgpanel views|events|inspect|systems|tables|off,
+            // dinspect on|off, hold SYS..|none (freeze systems by name), inspect, events [N], tune LINE, record
+            "overlay" => {
+                let id = parts.get(1).copied().unwrap_or("off");
+                self.dbg.on = id != "off";
+                self.dbg.field = smokesteel_core::probe::find_field(id).map(|f| f.id);
+                self.dbg.range = None;
+            }
+            "vectors" => {
+                let id = parts.get(1).copied().unwrap_or("off");
+                self.dbg.vector = smokesteel_core::probe::find_vector(id).map(|f| f.id);
+                if self.dbg.vector.is_some() {
+                    self.dbg.on = true;
+                }
+            }
+            "shapes" => {
+                self.dbg.shapes = parts[1..].iter().filter_map(|id| smokesteel_core::probe::find_shape(id).map(|s| s.id)).collect();
+                if !self.dbg.shapes.is_empty() {
+                    self.dbg.on = true;
+                }
+            }
+            "slice" => {
+                self.dbg.slice = match parts.get(1).copied() {
+                    Some("x") => Some((0, f(2)?)),
+                    Some("y") => Some((1, f(2)?)),
+                    Some("z") => Some((2, f(2)?)),
+                    _ => None,
+                }
+            }
+            "xray" => self.dbg.xray = parts.get(1) != Some(&"off"),
+            "range" => self.dbg.range = Some((f(1)?, f(2)?)),
+            "radius" => self.dbg.radius = f(1)?,
+            "dalpha" => self.dbg.alpha = f(1)?,
+            "dinspect" => self.dbg.inspect = parts.get(1) != Some(&"off"),
+            "record" => {
+                self.dbg.record = true;
+                self.game.events.on = true;
+            }
+            "dbgpanel" => {
+                use crate::dbgview::Tab;
+                let t = parts.get(1).copied().unwrap_or("views");
+                self.dbg.open = t != "off";
+                self.dbg.tab = match t {
+                    "events" => Tab::Events,
+                    "inspect" => Tab::Inspect,
+                    "systems" => Tab::Systems,
+                    "tables" => Tab::Tables,
+                    _ => Tab::Views,
+                };
+            }
+            "hold" => {
+                self.game.frozen = 0;
+                for n in &parts[1..] {
+                    for s in smokesteel_core::probe::systems() {
+                        if s.name.eq_ignore_ascii_case(n) {
+                            self.game.frozen |= s.bit;
+                        }
+                    }
+                }
+            }
+            "inspect" => match self.game.debug_target() {
+                Some((t, p)) => {
+                    self.log.push(format!("inspect {t:?} at ({:.2}, {:.2}, {:.2})", p.x, p.y, p.z));
+                    for (sys, lines) in self.game.inspect(t) {
+                        for (a, b) in lines {
+                            self.log.push(format!("  [{sys}] {a}: {b}"));
+                        }
+                    }
+                }
+                None => self.log.push("inspect: nothing under the crosshair".into()),
+            },
+            "events" => {
+                let n = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(30usize);
+                let k = self.game.events.buf.len().saturating_sub(n);
+                let lines: Vec<String> = self.game.events.buf.iter().skip(k).map(|e| format!("  ev {:7.2} {:<9} {:<8} {} ×{}", e.t, e.sys, e.kind, e.msg, e.n)).collect();
+                self.log.push(format!("events: {} total", self.game.events.total));
+                self.log.extend(lines);
+            }
+            "counters" => {
+                for s in smokesteel_core::probe::systems() {
+                    for c in s.counters {
+                        let v = (c.get)(&self.game);
+                        self.log.push(format!("  [{}] {}: {:.1} {}", s.name, c.name, v, c.unit));
+                    }
+                }
+            }
+            "tune" => {
+                let (n, bad) = smokesteel_core::live::apply(&parts[1..].join(" "));
+                self.log.push(format!("tune: {n} applied {bad:?}"));
+            }
             "clearsmoke" => self.game.smoke.clear(),
             "bench" => {
                 // simulate + render N frames (with HUD), report CPU+GPU frame time
@@ -316,7 +412,7 @@ impl Ctx {
                         time: Some(self.t),
                         ..Default::default()
                     };
-                    let (out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |_| {});
+                    let (out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |_, _| {});
                     let ctx = self.hud.ctx.clone();
                     let egui = &mut self.egui;
                     self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
@@ -383,7 +479,9 @@ pub fn main(args: &[String]) {
     let mut r = Renderer::new_headless(w, h);
     r.load_world(&mut game);
     let egui = EguiPainter::new(&r.device, r.format);
-    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new() };
+    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new() };
+    // no fade-in animations in still shots
+    c.hud.ctx.style_mut(|s| s.animation_time = 0.0);
     c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));
     for cmd in script.split([';', '\n']) {
         if let Err(e) = c.run(cmd.trim(), &shot) {

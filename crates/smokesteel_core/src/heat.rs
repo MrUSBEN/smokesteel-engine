@@ -220,11 +220,13 @@ impl Game {
         let mut out = Heated::Nothing;
         if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) {
             self.fires.insert(k, mt.fuel);
+            self.events.log(self.now, "Fire", "ignite", crate::probe::cell_pos(k), || format!("{} caught fire at {t:.0} °C", mt.name));
             out = Heated::Ignited;
         }
         if mt.melts() && e >= mt.melt + mt.therm.lk() {
             let (x, y, z) = xyz(k);
             let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+            self.events.log(self.now, "Heat", "melt", p, || format!("{} reached its melting heat ({:.0} °C)", mt.name, mt.melt));
             self.melt_cell(k, p, m);
             self.wake_near(p, 0.4);
             out = Heated::Changed;
@@ -277,6 +279,9 @@ impl Game {
         let mut out = Heated::Nothing;
         if mt.ignite > 0.0 && t >= mt.ignite && !b.fire.contains_key(&k) {
             b.fire.insert(k, mt.fuel);
+            let (x, y, z) = b.cell_of(k);
+            let p = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
+            self.events.log(self.now, "Fire", "ignite", p, || format!("{} (loose piece) caught fire at {t:.0} °C", mt.name));
             out = Heated::Ignited;
         }
         if mt.melts() && e >= mt.melt + mt.therm.lk() {
