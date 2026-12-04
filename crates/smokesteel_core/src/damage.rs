@@ -753,6 +753,7 @@ impl Game {
         let tl = TOOLS[t];
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
         let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0 };
+        self.blast_softs(p, tl.r * 3.0, 18.0);
         self.carve_world(p, tl.r, t, tl.p, &o);
         self.blast_chars(p, tl.r);
         self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h);

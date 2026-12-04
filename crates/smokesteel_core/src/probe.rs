@@ -27,6 +27,7 @@ pub mod sys {
     pub const MOISTURE: u32 = 1 << 11;
     pub const RADIATION: u32 = 1 << 12;
     pub const ELECTRIC: u32 = 1 << 13;
+    pub const SOFT: u32 = 1 << 14;
 }
 
 /// How a scalar maps to colour (0..1 after the field's range).
@@ -188,7 +189,7 @@ pub struct SystemDebug {
 
 /// Every system's table, in display order.
 pub fn systems() -> &'static [&'static SystemDebug] {
-    static S: [&SystemDebug; 12] = [
+    static S: [&SystemDebug; 13] = [
         &crate::thermal::DEBUG,
         &crate::fire::DEBUG,
         &crate::fluids::DEBUG,
@@ -201,6 +202,7 @@ pub fn systems() -> &'static [&'static SystemDebug] {
         &crate::moisture::DEBUG,
         &crate::radiation::DEBUG,
         &crate::electric::DEBUG,
+        &crate::soft::DEBUG,
     ];
     &S
 }

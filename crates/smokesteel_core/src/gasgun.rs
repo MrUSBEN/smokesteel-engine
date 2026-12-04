@@ -107,6 +107,8 @@ impl Game {
                 b.sleep = false;
             }
         }
+        // ropes and cloth
+        self.blow_softs(o, d, len, |t| Self::jet_speed(v0, t), |t| R0 + SPREAD * t, dt);
         // fluid particles: carried towards the jet's speed
         for i in 0..self.water.n {
             let p = self.water.p[i];

@@ -270,6 +270,7 @@ pub struct Game {
     pub moist: crate::moisture::Moisture,
     pub rad: crate::radiation::Radiation,
     pub elec: crate::electric::Electric,
+    pub softs: crate::soft::Softs,
     /// Partly reacted cells (see `react`).
     pub reacting: crate::react::Progress,
     /// Beam stall watch: when the aimed cell's temperature was last sampled, and what it was (see `beam_tick`).
@@ -411,6 +412,7 @@ impl Game {
             moist: Default::default(),
             rad: Default::default(),
             elec: Default::default(),
+            softs: Default::default(),
             beam_watch: (0.0, 0.0),
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
@@ -601,6 +603,10 @@ impl Game {
             self.radial_close();
             return;
         }
+        if b == 0 && self.softs.held.is_some() {
+            self.release_soft(V3::ZERO);
+            return;
+        }
         if b == 0 {
             if self.held.is_some() {
                 // a tool flicks it away; bare hands set it down
@@ -613,12 +619,16 @@ impl Game {
                 self.firing = true;
             }
         }
-        if b == 2 && self.held.is_none() {
-            // a tool with options: right button held opens its radial menu (Q too); otherwise it grabs
+        if b == 2 && self.held.is_none() && self.softs.held.is_none() {
+            // a tool with options: right button held opens its radial menu (Q too); otherwise it grabs (a rope or
+            // cloth first if the crosshair is on one, nearer than any loose piece)
             if self.armed && !crate::sandbox::radial_options(self.cur).is_empty() {
                 self.radial_open();
             } else {
-                self.try_grab();
+                let body_t = self.raycast(self.cam_pos, self.cam_dir, 3.2, None).map_or(3.2, |h| h.t);
+                if !self.grab_soft(body_t) {
+                    self.try_grab();
+                }
             }
         }
     }
@@ -629,6 +639,9 @@ impl Game {
         if b == 2 {
             if self.radial.is_some() {
                 self.radial_close();
+            } else if self.softs.held.is_some() {
+                let v = if self.armed { V3::ZERO } else { self.cam_dir * (12.0 * (self.throw_charge / crate::hands::THROW_FULL).clamp(0.0, 1.0)) };
+                self.release_soft(v);
             } else if !self.armed && self.held.is_some() {
                 self.throw_charged();
             } else {
@@ -729,12 +742,12 @@ impl Game {
             self.spray_on = false;
             let t = TOOLS[self.cur];
             self.punch_t = (self.punch_t - dt).max(0.0);
-            if self.held.is_some() {
+            if self.held.is_some() || self.softs.held.is_some() {
                 self.throw_charge += dt;
             } else {
                 self.throw_charge = 0.0;
             }
-            if self.firing && self.held.is_none() && self.bare_fist() {
+            if self.firing && self.held.is_none() && self.softs.held.is_none() && self.bare_fist() {
                 self.punch();
             }
             if self.firing && self.held.is_none() && self.armed {
@@ -886,6 +899,9 @@ impl Game {
         if !self.is_frozen(sys::ELECTRIC) {
             self.update_electric(dt);
         }
+        if !self.is_frozen(sys::SOFT) {
+            self.update_softs(dt);
+        }
         self.prof.smoke = lap(&mut t);
         if self.playing && self.keys.contains(&Key::V) {
             let (p, d) = (self.cam_pos, self.cam_dir);
@@ -1011,7 +1027,11 @@ impl Game {
             let tip_len = tl.tip.len().max(0.05);
             let rest_noz = rest + v3(0.0, 0.0, -tip_len);
             let far = -rest_noz.z + tl.reach + tl.flame_len;
-            let aim_t = self.raycast(self.cam_pos, self.cam_dir, far, None).map_or(far, |h| h.t);
+            let mut aim_t = self.raycast(self.cam_pos, self.cam_dir, far, None).map_or(far, |h| h.t);
+            // a rope or cloth in the way is what is aimed at
+            if let Some((_, _, t)) = self.ray_soft(self.cam_pos, self.cam_dir, aim_t, 0.04) {
+                aim_t = t;
+            }
             self.flame_aim_t = aim_t;
             let a = v3(0.0, 0.0, -aim_t);
             let noz = a + (rest_noz - a).norm() * (tl.flame_len * 0.5);

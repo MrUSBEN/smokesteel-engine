@@ -1655,6 +1655,30 @@ impl Renderer {
             insts.push(inst(base * Mat4::from_scale_rotation_translation(Vec3::new(0.05, 0.03, 0.02), GQuat::IDENTITY, Vec3::new(0.0, 0.0, 0.04)), hex(0x220000), 1.0, hex(led), NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
         }
+        // ropes, chains, cloth and blobs: one instance per piece, grouped by shape
+        {
+            let mut pieces = Vec::new();
+            game.soft_pieces(&mut pieces);
+            for (shape, prim) in [(0u8, Prim::Cube), (1, Prim::Cyl), (2, Prim::Sph108)] {
+                let first = insts.len() as u32;
+                for p in pieces.iter().filter(|p| p.shape == shape) {
+                    // cubes are full extents, cylinders and spheres radii
+                    let k = if shape == 2 { 0.5 } else { 1.0 };
+                    let m = Mat4::from_cols(
+                        (gv(p.ax[0]) * k).extend(0.0),
+                        (gv(p.ax[1]) * if shape == 0 { 1.0 } else if shape == 1 { 1.0 } else { k }).extend(0.0),
+                        (gv(p.ax[2]) * k).extend(0.0),
+                        gv(p.c).extend(1.0),
+                    );
+                    insts.push(inst(m, hex(p.col), 1.0, [0.0; 3], 0.0));
+                }
+                let count = insts.len() as u32 - first;
+                if count > 0 {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count });
+                    shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count });
+                }
+            }
+        }
         // first-person tool
         let cam_m = Mat4::from_rotation_translation(cq, gv(game.cam_pos));
         let vm_m = cam_m * Mat4::from_rotation_translation(gq(game.vm_q), gv(game.vm_pos));

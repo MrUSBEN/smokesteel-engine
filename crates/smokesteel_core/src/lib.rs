@@ -31,6 +31,7 @@ pub mod radiation;
 pub mod electric;
 pub mod hands;
 pub mod gasgun;
+pub mod soft;
 pub mod ragdoll;
 pub mod raycast;
 pub mod sandbox;

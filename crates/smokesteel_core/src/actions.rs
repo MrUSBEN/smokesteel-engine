@@ -202,6 +202,14 @@ impl Game {
         self.torch.intensity = 0.0;
         self.beam_end = cp + cd * h.map_or(tip_t, |h| h.t);
         self.flame_contact = h.is_some();
+        // ropes and cloth in the flame take its heat and burn through
+        if spool >= 0.35 {
+            if let Some((si, i, t)) = self.ray_soft(cp, cd, h.as_ref().map_or(tip_t, |h| h.t), tl.r * 0.5) {
+                let p = self.softs.list[si].x[i];
+                self.heat_softs(p, tl.r * 0.6, tl.power * el * contact(t));
+                self.flame_contact = true;
+            }
+        }
         if tl.spool > 0.0 && self.lance_spool < 0.35 {
             if self.fx.rng.f() < 0.5 {
                 self.fx.sparks(self.beam_end, 1, 0xffe0a0, 1.0, V3::ZERO);

@@ -1540,3 +1540,72 @@ fn gas_gun_wind_pushes_and_gas_sprays() {
     }
     assert!(ahead > behind, "blown ahead: {ahead:.3} vs {behind:.3}");
 }
+
+// ---------------- round 9: ropes, cloth, blobs ----------------
+
+use smokesteel_core::soft::soft as sk;
+
+/// A rope pinned at the top hangs straight down and keeps its length; a crate tied to its end hangs from it instead
+/// of falling to the floor.
+#[test]
+fn rope_hangs_and_holds_a_crate() {
+    let mut g = game();
+    clear_patch(&mut g);
+    let top = v3(14.0, 1.8, 2.5);
+    let r = g.spawn_strand(sk::ROPE, top, top + v3(0.8, 0.0, 0.0), 1.0).unwrap();
+    g.pin_soft(r, 0);
+    run(&mut g, 3.0);
+    let s = &g.softs.list[r];
+    let end = *s.x.last().unwrap();
+    // it was let go held out sideways, so it is still swinging: below the pin, within its length
+    assert!(end.y < top.y - 0.5 && end.dist(top) < 0.9, "hangs down: {end:?}");
+    // a crate (wood block) tied to the end
+    let o = smokesteel_core::sandbox::ObjDef { name: "Block", mat: WOOD, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.08, 0.08, 0.08], fill: 0 };
+    let n = g.softs.list[r].x.len();
+    let at = g.softs.list[r].x[n - 1] - v3(0.0, 0.1, 0.0);
+    let id = g.spawn_object(&o, at, 0.0, None).unwrap();
+    g.tie_soft(r, n - 1, id);
+    run(&mut g, 3.0);
+    let b = &g.bodies[g.body_index(id).unwrap()];
+    assert!(b.pos.y > 0.6, "the crate hangs from the rope: {:?}", b.pos);
+}
+
+/// The torch's flame burns through a rope where it touches.
+#[test]
+fn torch_burns_through_a_rope() {
+    let mut g = game();
+    clear_patch(&mut g);
+    let top = v3(14.25, 1.9, 2.6);
+    let r = g.spawn_strand(sk::ROPE, top, top - v3(0.0, 1.2, 0.0), 1.0).unwrap();
+    g.pin_soft(r, 0);
+    run(&mut g, 1.0);
+    let links0 = g.softs.list[r].links.len();
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.25, 1.5, v3(14.25, 1.3, 2.6));
+    g.mouse_down(0);
+    aim_at(&mut g, v3(14.25, 1.3, 2.6), 2.0);
+    g.mouse_up(0);
+    assert!(g.softs.burnt > 0 && g.softs.list.get(r).map_or(true, |s| s.links.len() < links0), "burnt through");
+}
+
+/// A curtain pinned along its top drapes; a squishy ball dropped on the floor rests on it, squashed a little, and
+/// doesn't fall through.
+#[test]
+fn curtain_drapes_and_ball_rests_on_floor() {
+    let mut g = game();
+    clear_patch(&mut g);
+    let c = g.spawn_sheet(sk::CLOTH, v3(13.6, 1.9, 2.5), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 10, 10).unwrap();
+    for i in 0..10 {
+        g.pin_soft(c, i);
+    }
+    let b = g.spawn_blob(sk::BALL, v3(15.0, 1.0, 2.5)).unwrap();
+    run(&mut g, 3.0);
+    let s = &g.softs.list[c];
+    let low = s.x.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    assert!(low < 1.3, "the curtain hangs down: lowest point {low:.2}");
+    let ball = &g.softs.list[b];
+    let lo = ball.x.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    let hi = ball.x.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+    assert!(lo > 0.15, "rests on the floor (top at 0.2): {lo:.3}");
+    assert!(hi - lo > 0.15 && hi - lo < 0.31, "a ball, a little squashed: {:.3} tall", hi - lo);
+}

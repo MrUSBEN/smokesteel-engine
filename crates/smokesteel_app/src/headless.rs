@@ -176,6 +176,14 @@ impl Ctx {
                     self.step(DT);
                 }
             }
+            "soft" => {
+                // soft NAME x y z: hang or drop a soft thing (row name substring)
+                let name = parts.get(1).copied().unwrap_or("").to_lowercase();
+                let p = smokesteel_core::v3(f(2)?, f(3)?, f(4)?);
+                if let Some(i) = smokesteel_core::soft::SOFTS.iter().position(|d| d.name.to_lowercase().contains(&name)) {
+                    g.spawn_soft_at(i, p);
+                }
+            }
             "wield" => {
                 // wield tool N (1-based) even from the backpack: swap it into the selected quick-bar slot
                 let t = (f(1)? as usize).saturating_sub(1) as u16;
