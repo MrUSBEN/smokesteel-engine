@@ -566,6 +566,13 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
 - **Freezing front** (round 13): a fluid trades heat with its own solid (water/ice, melt/casting) `FRONT` ×8 faster
   than with a foreign surface, and a melt stirs (`MELT_STIR`) only while both drops are > `STIR_K` 4 K above their
   setting point, so water under an ice crust lies still near 0 °C and keeps freezing from the cold side.
+- **Gas haze** (round 13): a gas's signal tint shows only past its `haze_from` volume fraction (CO2 0.15, CO 0.06,
+  others 0.012) and never in air warmer than `HAZE_WARM` 30 K: a fire's exhaust is shown by its flames and smoke,
+  not a lime floor fog; a tank leak or a demo pocket still shows.
+- **Periodic systems staggered** (round 13): heat, fire and gas tick every 0.1 s at phases 0, 1/3, 2/3 of a tick
+  (`TICK_PHASE`), each carrying its remainder; world conduction runs on the pool (each listed cell sums its own six
+  faces); contact heat only files hot cells in bins a loose piece reaches; a support check waits `STAB_GAP` 0.04 s
+  per ms the last one took (0.09–0.4 s). F3 shows gas / therm / fire separately.
 - **Charges on people** (round 13): the planting ray checks people before the wall behind; the charge keeps
   (character id, part, local point, local normal), rides that part and goes off 2 cm out from it.
 

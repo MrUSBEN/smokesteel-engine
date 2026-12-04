@@ -21,6 +21,9 @@ use crate::world::{idx, in_bounds, xyz, VS};
 
 /// Seconds between thermal steps.
 pub const THERM_TICK: f32 = 0.1;
+/// Where in their 0.1 s ticks the periodic systems run (share of a tick): heat at 0, fire at a third, gas at two
+/// thirds, so a big fire spreads its work over different frames instead of all of it landing on every sixth one.
+pub const TICK_PHASE: [f32; 3] = [0.0, 1.0 / 3.0, 2.0 / 3.0];
 /// Game time compression for heat exchange (conduction, air, fluid contact): heat sources (tools, fire) are tuned to
 /// game pace, so what takes heat away must run at the same pace or a melt sits liquid for real-world minutes. Each
 /// game second exchanges `THERM_SPEED` seconds of real heat flow; `limit_g` keeps the explicit step stable.
@@ -158,8 +161,9 @@ impl Game {
         if self.therm_t < THERM_TICK {
             return;
         }
-        let dt = self.therm_t * THERM_SPEED;
-        self.therm_t = 0.0;
+        // a whole tick, the rest carried over (so the periodic systems keep their staggered frames: see `TICK_PHASE`)
+        let dt = THERM_TICK * THERM_SPEED;
+        self.therm_t = (self.therm_t - THERM_TICK).min(THERM_TICK);
         self.thermal_world(dt);
         self.thermal_bodies(dt);
         self.thermal_contact(dt);
@@ -192,9 +196,29 @@ impl Game {
         // 1 m bins holding any of them, so a piece far from everything hot costs one lookup per bin it spans
         let mut bins: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
         let bin = |x: i32, y: i32, z: i32| (x.div_euclid(20), y.div_euclid(20), z.div_euclid(20));
+        // only world cells in a bin some piece reaches can touch one: a burning wall far from any piece costs a
+        // bin lookup per cell, not a map entry
+        let mut near: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        for b in &self.bodies {
+            let r = b.rad + VS * (RAD_GAP + 1) as f32;
+            let lo = (b.pos - crate::math::v3(r, r, r)).cell();
+            let hi = (b.pos + crate::math::v3(r, r, r)).cell();
+            let (blo, bhi) = (bin(lo.0, lo.1, lo.2), bin(hi.0, hi.1, hi.2));
+            for y in blo.1..=bhi.1 {
+                for z in blo.2..=bhi.2 {
+                    for x in blo.0..=bhi.0 {
+                        near.insert((x, y, z));
+                    }
+                }
+            }
+        }
         for (&k, &e) in &self.heat {
             let m = self.world.mat[k];
             if m == 0 {
+                continue;
+            }
+            let (x, y, z) = xyz(k);
+            if !near.contains(&bin(x, y, z)) {
                 continue;
             }
             let mt = material(m);
@@ -377,12 +401,16 @@ impl Game {
         let amb = self.ambient;
         let w = &self.world;
         let heat = &self.heat;
-        let e_of = |j: usize| heat.get(&j).copied().unwrap_or(amb);
-        let mut de: HashMap<usize, f32> = HashMap::with_capacity(heat.len() * 2);
-        for (&k, &e) in heat.iter() {
+        // each listed cell works out its own exchange with all six neighbours on the pool (a listed pair is seen
+        // from both sides with the same conductance, so what one gains the other loses); what it gives to unlisted
+        // neighbours is handed back to be added after
+        let keys: Vec<(usize, f32)> = heat.iter().map(|(&k, &e)| (k, e)).collect();
+        let mut res: Vec<(f32, [(u32, f32); 6], u8)> = vec![(0.0, [(0, 0.0); 6], 0); keys.len()];
+        crate::pool::par_for(&mut res, |i, r| {
+            let (k, e) = keys[i];
             let m = w.mat[k];
             if m == 0 {
-                continue;
+                return;
             }
             let mt = material(m);
             let th = mt.therm;
@@ -401,17 +429,24 @@ impl Game {
                     q -= air_loss_dt(t, amb, th.emis, th.c(), dt);
                     continue;
                 }
-                // each listed pair once: from the lower index (an unlisted neighbour only from this side)
-                if j < k && heat.contains_key(&j) {
-                    continue;
-                }
+                let listed = heat.get(&j).copied();
                 let mtj = material(mj);
-                let tj = temp(e_of(j), mtj.melt, mtj.therm.lk());
+                let tj = temp(listed.unwrap_or(amb), mtj.melt, mtj.therm.lk());
                 let f = limit_g(cond_between(&th, &mtj.therm), th.c(), mtj.therm.c(), dt) * (tj - t);
                 q += f;
-                *de.entry(j).or_insert(0.0) -= f * dt;
+                if listed.is_none() && f != 0.0 {
+                    r.1[r.2 as usize] = (j as u32, -f * dt);
+                    r.2 += 1;
+                }
             }
-            *de.entry(k).or_insert(0.0) += q * dt;
+            r.0 = q * dt;
+        });
+        let mut de: HashMap<usize, f32> = HashMap::with_capacity(keys.len() * 2);
+        for (i, r) in res.iter().enumerate() {
+            de.insert(keys[i].0, r.0);
+            for &(j, d) in &r.1[..r.2 as usize] {
+                *de.entry(j as usize).or_insert(0.0) += d;
+            }
         }
         let mut melt: Vec<usize> = Vec::new();
         for (k, d) in de {

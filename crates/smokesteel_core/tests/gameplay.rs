@@ -2432,3 +2432,38 @@ fn laying_stays_at_the_aimed_spot() {
     assert!(honey.len() > 100, "laid some: {}", honey.len());
     assert!(near_player * 20 <= honey.len(), "no trail toward the player: {near_player} of {}", honey.len());
 }
+
+#[test]
+#[ignore]
+/// Cost per system of a fire in the shop window room (wooden shell): run by hand with --ignored --nocapture.
+fn diag_fire_cost() {
+    let mut g = game();
+    // the shop window room: a wooden shell with a wooden display; a breaching charge on the display
+    g.explode(v3(1.2, 0.5, 7.95), CHARGE, None);
+    for s in 0..12 {
+        let mut acc = smokesteel_core::game::Prof::default();
+        let mut parts = [0.0f32; 4];
+        let mut worst = smokesteel_core::game::Prof::default();
+        let n = 120;
+        for _ in 0..n {
+            let t0 = std::time::Instant::now();
+            g.step(DT);
+            let p = g.prof;
+            if p.total > worst.total {
+                worst = p;
+            }
+            acc.total += t0.elapsed().as_secs_f32() * 1000.0;
+            acc.heat += p.heat;
+            acc.smoke += p.smoke;
+            acc.water += p.water;
+            acc.bodies += p.bodies;
+            parts[0] += p.fx;
+        }
+        let k = 1.0 / n as f32;
+        let gb = if g.gas.active { (g.gas.hi.0 - g.gas.lo.0 + 1) * (g.gas.hi.1 - g.gas.lo.1 + 1) * (g.gas.hi.2 - g.gas.lo.2 + 1) } else { 0 };
+        let live = g.smoke.life.iter().filter(|&&l| l > 0.0).count();
+        eprintln!("t {:>2} s fires {:>4} heat {:>5} gasbox {:>6} smoke {:>4} | ms/step total {:.2} heat {:.2} gas+smoke {:.2} water {:.2} bodies {:.2} fx {:.2}",
+            (s + 1) * 2, g.fires.len(), g.heat.len(), gb, live, acc.total * k, acc.heat * k, acc.smoke * k, acc.water * k, acc.bodies * k, parts[0] * k);
+        eprintln!("      worst step {:.1}: heat {:.1} (therm {:.1} fire {:.1}) smoke-bucket {:.1} (gas {:.1}) water {:.1} tools {:.1} expl {:.1} bodies {:.1} chars {:.1} stab {:.1} fx {:.1}", worst.total, worst.heat, worst.therm, worst.fire, worst.smoke, worst.gas, worst.water, worst.tools, worst.explosives, worst.bodies, worst.chars, worst.stability, worst.fx);
+    }
+}

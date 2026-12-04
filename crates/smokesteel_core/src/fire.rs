@@ -93,8 +93,8 @@ impl Game {
         if self.fire_t < FIRE_TICK {
             return;
         }
-        let tick = self.fire_t;
-        self.fire_t = 0.0;
+        let tick = FIRE_TICK;
+        self.fire_t = (self.fire_t - FIRE_TICK).min(FIRE_TICK);
         if !self.any_fire() {
             self.fire_lights.clear();
             return;

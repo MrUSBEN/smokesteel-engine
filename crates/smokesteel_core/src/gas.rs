@@ -84,10 +84,13 @@ pub struct GasDef {
     /// strong, readable signal colour instead: cold = cyan, flammable = magenta, toxic = orange, stifling = lime.
     pub color: u32,
     pub haze: f32,
+    /// Volume fraction where its haze starts showing: a leak or a pocket of it, not the trace a fire leaves (a fire's
+    /// carbon dioxide pooling on the floor at a few percent stays unseen, its smoke already shows the fire).
+    pub haze_from: f32,
 }
 
 const fn g(name: &'static str, rise: f32, diffuse: f32, color: u32) -> GasDef {
-    GasDef { name, rise, diffuse, settle: 0.0, settle_below: 2.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color, haze: 0.3 }
+    GasDef { name, rise, diffuse, settle: 0.0, settle_below: 2.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color, haze: 0.3, haze_from: 0.012 }
 }
 
 pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable::new([
@@ -97,9 +100,9 @@ pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable:
     GasDef { settle: 0.25, condense_t: 100.0, wets: CELL_L * 0.0006, haze: 0.5, ..g("Steam", 0.4, 0.03, 0xe8eef4) },
     // carbon dioxide: half again as heavy as air, pools low
     // (it slowly mixes away into the room's air, so a cloud of it does not hang about for ever)
-    GasDef { settle: 0.05, settle_below: 0.3, haze: 0.7, ..g("Carbon dioxide", -0.12, 0.02, 0xb4e02a) },
+    GasDef { settle: 0.05, settle_below: 0.3, haze: 0.7, haze_from: 0.15, ..g("Carbon dioxide", -0.12, 0.02, 0xb4e02a) },
     // carbon monoxide from smouldering: as heavy as air, toxic, burns
-    GasDef { lel: 0.12, burn_t: 610.0, burn_to: gas::CO2, burn_heat: 1900.0, breathe: 20.0, settle: 0.05, settle_below: 0.3, haze: 0.7, ..g("Carbon monoxide", 0.0, 0.02, 0xff7a1c) },
+    GasDef { lel: 0.12, burn_t: 610.0, burn_to: gas::CO2, burn_heat: 1900.0, breathe: 20.0, settle: 0.05, settle_below: 0.3, haze: 0.7, haze_from: 0.06, ..g("Carbon monoxide", 0.0, 0.02, 0xff7a1c) },
     // hydrogen (acid on metal): very light, burns from 4 %
     GasDef { lel: 0.04, burn_t: 560.0, burn_to: gas::STEAM, burn_heat: 2000.0, settle: 0.06, settle_below: 0.3, haze: 0.7, ..g("Hydrogen", 1.0, 0.08, 0xff3fd2) },
     // nitrogen boiled off liquid nitrogen: cold, so it sinks and pools while it warms
@@ -109,7 +112,7 @@ pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable:
 ]);
 
 /// Editable columns of `GASES` (see `live`).
-pub static KNOBS: [crate::live::Knob<GasDef>; 8] = {
+pub static KNOBS: [crate::live::Knob<GasDef>; 9] = {
     use crate::live::Knob;
     [
         Knob { name: "rise", get: |g| g.rise, set: |g, v| g.rise = v },
@@ -120,6 +123,7 @@ pub static KNOBS: [crate::live::Knob<GasDef>; 8] = {
         Knob { name: "burn_t", get: |g| g.burn_t, set: |g, v| g.burn_t = v },
         Knob { name: "burn_heat", get: |g| g.burn_heat, set: |g, v| g.burn_heat = v },
         Knob { name: "breathe", get: |g| g.breathe, set: |g, v| g.breathe = v },
+        Knob { name: "haze_from", get: |g| g.haze_from, set: |g, v| g.haze_from = v },
     ]
 };
 
@@ -179,7 +183,7 @@ impl Default for GasGrid {
             lo: (0, 0, 0),
             hi: (0, 0, 0),
             active: false,
-            t: 0.0,
+            t: GAS_TICK * crate::thermal::TICK_PHASE[2],
             open_t: 0.0,
             roll: 0,
             total: [0.0; NGAS],
@@ -378,8 +382,8 @@ impl Game {
         if self.gas.t < GAS_TICK {
             return;
         }
-        let tick = self.gas.t;
-        self.gas.t = 0.0;
+        let tick = GAS_TICK;
+        self.gas.t = (self.gas.t - GAS_TICK).min(GAS_TICK);
         if !self.gas.active {
             return;
         }

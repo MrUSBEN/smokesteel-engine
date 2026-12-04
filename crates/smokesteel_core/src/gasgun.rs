@@ -28,6 +28,8 @@ const HAZE_TICK: f32 = 0.2;
 const HAZE_MAX: usize = 45;
 /// The haze is drawn within this distance of the eye.
 const HAZE_REACH: f32 = 14.0;
+/// Air warmer than this (K over the world) shows no gas haze.
+const HAZE_WARM: f32 = 30.0;
 
 impl Game {
     /// Jet speed (m/s) at distance `t` along the jet from a nozzle blowing at `v0`.
@@ -165,16 +167,20 @@ impl Game {
                     if (x + y * 3 + z * 5 + start).rem_euclid(7) != 0 {
                         continue;
                     }
+                    // hot air is a fire's exhaust: the flames and their smoke already show it
+                    if self.gas.warm[gidx(x, y, z)] > HAZE_WARM {
+                        continue;
+                    }
                     let c = self.gas.c[gidx(x, y, z)];
                     let mut a = 0.0;
                     let mut col = [0.0f32; 3];
                     for (s, &f) in c.iter().enumerate() {
                         let g = GASES[s];
-                        if f < 0.012 || g.haze <= 0.0 {
+                        if f < g.haze_from || g.haze <= 0.0 {
                             continue;
                         }
-                        // a few percent already tints the air: the eye sees the haze long before the gas is dangerous
-                        let w = (f * 6.0).min(1.0) * g.haze;
+                        // a few percent past where it starts already tints the air
+                        let w = ((f - g.haze_from) * 6.0 + 0.07).min(1.0) * g.haze;
                         let rgb = crate::fx::hex(g.color);
                         for k in 0..3 {
                             col[k] += rgb[k] * w;

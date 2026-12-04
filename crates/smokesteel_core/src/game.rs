@@ -142,6 +142,10 @@ pub struct Pop {
     pub t: f32,
 }
 
+/// Seconds to wait before the next support check per millisecond the last one took (with 0.09 s at least, 0.4 s
+/// at most).
+const STAB_GAP: f32 = 0.04;
+
 /// Per-system timings of the last `Game::step` in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Prof {
@@ -159,6 +163,12 @@ pub struct Prof {
     pub chars: f32,
     /// Blood droplets and decals.
     pub blood: f32,
+    /// Parts of `smoke`: the gas grid with its haze, and the soft bodies.
+    pub gas: f32,
+    pub softs: f32,
+    /// Parts of `heat`: conduction (world, pieces, contacts) and fire.
+    pub therm: f32,
+    pub fire: f32,
 }
 
 pub struct Game {
@@ -173,6 +183,8 @@ pub struct Game {
     /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
     pub ambient: f32,
     pub(crate) therm_t: f32,
+    /// What the last support check cost (ms): see `STAB_GAP`.
+    pub(crate) stab_ms: f32,
     pub wear: HashMap<usize, f32>,
     pub fx: Fx,
     pub smoke: Smoke,
@@ -351,6 +363,7 @@ impl Game {
             heat: HashMap::new(),
             ambient: 20.0,
             therm_t: 0.0,
+            stab_ms: 0.0,
             wear: HashMap::new(),
             fx: Fx::new(seed),
             smoke: Smoke::new(),
@@ -384,7 +397,7 @@ impl Game {
             spray_on: false,
             debug_fires: Vec::new(),
             fires: Default::default(),
-            fire_t: 0.0,
+            fire_t: crate::fire::FIRE_TICK * crate::thermal::TICK_PHASE[1],
             cast: std::collections::HashMap::new(),
             cast_t: 0.0,
             fire_scan: 0,
@@ -912,12 +925,15 @@ impl Game {
             self.carry_apply(dt);
         }
         self.prof.bodies = lap(&mut t);
+        let mut th = std::time::Instant::now();
         if !self.is_frozen(sys::THERMAL) {
             self.update_thermal(dt);
         }
+        self.prof.therm = lap(&mut th);
         if !self.is_frozen(sys::FIRE) {
             self.update_fires(dt);
         }
+        self.prof.fire = lap(&mut th);
         self.prof.heat = lap(&mut t);
         self.update_tracers(raw);
         self.update_hinges(dt);
@@ -968,10 +984,12 @@ impl Game {
         if !self.is_frozen(sys::SMOKE) {
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
         }
+        let mut tg = std::time::Instant::now();
         if !self.is_frozen(sys::GAS) {
             self.update_gas(dt);
             self.gas_haze(dt);
         }
+        self.prof.gas = lap(&mut tg);
         if !self.is_frozen(sys::MOISTURE) {
             self.update_moisture(dt);
         }
@@ -981,9 +999,11 @@ impl Game {
         if !self.is_frozen(sys::ELECTRIC) {
             self.update_electric(dt);
         }
+        let _ = lap(&mut tg);
         if !self.is_frozen(sys::SOFT) {
             self.update_softs(dt);
         }
+        self.prof.softs = lap(&mut tg);
         self.prof.smoke = lap(&mut t);
         if self.playing && self.keys.contains(&Key::V) {
             let (p, d) = (self.cam_pos, self.cam_dir);
@@ -995,9 +1015,14 @@ impl Game {
             }
         }
         self.stab_t += dt;
-        if !self.world.stab_boxes.is_empty() && self.stab_t > 0.09 && !self.is_frozen(sys::STRUCTURE) {
+        // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
+        // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per ms it took)
+        let gap = (0.09f32).max(self.stab_ms * STAB_GAP).min(0.4);
+        if !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
+            let ts = std::time::Instant::now();
             self.run_stability();
+            self.stab_ms = ts.elapsed().as_secs_f32() * 1000.0;
         }
         self.prof.stability = lap(&mut t);
         self.fx.update(dt, &self.world);
