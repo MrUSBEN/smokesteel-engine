@@ -1076,6 +1076,8 @@ pub struct Character {
     pub asleep: bool,
     /// What put them down ("" while fine).
     pub cause: String,
+    /// Radiation dose soaked up (Sv; see `radiation`).
+    pub dose: f32,
     /// Debug: hold position and the current clip.
     pub frozen: bool,
     /// Heat per voxel ((part, cell) -> heat), cooling like world heat.
@@ -1111,6 +1113,7 @@ impl Character {
             pos,
             yaw,
             conscious: true,
+            dose: 0.0,
             downed: false,
             ragdoll: false,
             beating: true,

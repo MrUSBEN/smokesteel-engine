@@ -1260,3 +1260,49 @@ fn acid_eats_iron_and_lime_and_is_spent() {
     assert_eq!(armor, 0, "stainless armor shrugs it off");
     assert!(acid_left > 40, "and the acid stays strong: {acid_left}");
 }
+
+// ---------------- round 9: radioactivity ----------------
+
+/// Gamma dose falls with the square of distance and through whatever is in the way by its shield column: 5 cm of
+/// lead stops nearly all of it, the same of wood hardly any. Sources warm themselves by decay heat.
+#[test]
+fn radiation_falls_off_and_lead_shields_it() {
+    let mut g = game();
+    // a 20 cm block of uranium ore in a cleared patch of yard
+    for y in 4..40 {
+        for z in 30..70 {
+            for x in 230..320 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+    for y in 4..8 {
+        for z in 48..52 {
+            for x in 298..302 {
+                g.world.set(x, y, z, URANIUM_ORE);
+            }
+        }
+    }
+    run(&mut g, 0.6);
+    let src = v3(15.0, 0.3, 2.5);
+    let near = g.dose_rate(src + v3(-1.0, 0.0, 0.0));
+    let far = g.dose_rate(src + v3(-2.0, 0.0, 0.0));
+    assert!(near > 10.0, "64 voxels of ore at 1 m (self-shielded): {near:.1} mSv/h");
+    let k = near / far;
+    assert!(k > 3.0 && k < 5.5, "inverse square: {near:.1} vs {far:.1} (x{k:.2})");
+    let behind = |g: &mut Game, m: u8| {
+        for y in 0..20 {
+            for z in 40..60 {
+                g.world.set(290, y, z, m);
+            }
+        }
+        g.dose_rate(src + v3(-1.0, 0.0, 0.0))
+    };
+    let wood = behind(&mut g, WOOD);
+    let lead = behind(&mut g, LEAD);
+    assert!(wood > near * 0.7, "wood barely shields: {wood:.1} of {near:.1}");
+    assert!(lead < near * 0.01, "lead stops it: {lead:.3} of {near:.1}");
+    run(&mut g, 20.0);
+    let warm = g.heat.keys().filter(|&&k| g.world.mat[k] == URANIUM_ORE).count();
+    assert!(warm > 0, "decay heat warms the ore");
+}

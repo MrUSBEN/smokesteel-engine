@@ -49,6 +49,8 @@ pub mod id {
     pub const FROSTED_GLASS: u8 = 41;
     pub const OPAL_GLASS: u8 = 42;
     pub const ROLLED_GLASS: u8 = 43;
+    pub const LEAD: u8 = 44;
+    pub const URANIUM_ORE: u8 = 45;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -190,6 +192,11 @@ pub struct Material {
     pub chem: u16,
     /// Water (kg) one voxel soaks up (see `moisture`): porous things a lot, metal and glass only a surface film.
     pub absorb: f32,
+    /// Radioactivity (see `radiation`): gamma dose rate one voxel gives at 1 m (mSv/h), the seconds it takes to halve
+    /// (0 = it doesn't, on a game's scale), and how strongly it stops gamma rays passing through (1/m).
+    pub activity: f32,
+    pub half_life: f32,
+    pub shield: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -292,6 +299,21 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
             0.0
         } else {
             0.004
+        },
+        activity: 0.0,
+        half_life: 0.0,
+        shield: if class & METAL != 0 {
+            50.0
+        } else if class & MASONRY != 0 {
+            15.0
+        } else if class & LOOT != 0 {
+            60.0
+        } else if class & FIXED != 0 {
+            25.0
+        } else if class == 0 {
+            0.0
+        } else {
+            5.0
         },
     }
 }
@@ -397,7 +419,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 46> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08),
     {
@@ -485,6 +507,8 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         let mut r = glow(sf(m("Radioactive crust", 1, SOFT, 4, 0x5fe03a, 400.0, "Crowbar"), 0.7, 0.0, 0.2), 0.6);
         r.therm = Therm { cap: 1.5, cond: 0.5, latent: 0.0, emis: 0.9 };
         r.pattern = Pattern::Noise { base: 140, var: 110 };
+        r.activity = 2.0;
+        r.half_life = 900.0;
         r
     },
     {
@@ -522,6 +546,23 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
     chem(th(pat(phase(glazed(sf(m("Opal glass", 1, SOFT, 4, 0xf2efe6, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.35, 0.0, 0.0), 0.96, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 235, var: 6 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
     // rolled (cathedral) glass: clear but uneven, bends what is behind it
     chem(th(pat(phase(glazed(sf(m("Rolled glass", 1, SOFT, 4, 0xbfe3d8, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.3, 9.0), MOLTEN_GLASS), Pattern::Noise { base: 205, var: 14 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
+    {
+        // soft, heavy, low-melting: the best gamma shield per thickness (5 cm stops about 99.8 %)
+        let mut l = worn(pat(sf(m("Lead", 2, METAL, 16, 0x5d6168, 327.0, "Soft: hammers dent it deep · melts at the torch's touch · stops radiation"), 0.5, 0.85, 0.08), METAL_MOTTLE), 0.6, 0.0);
+        l.therm = Therm { cap: 1.45, cond: 35.0, latent: 260.0, emis: 0.4 };
+        l.shield = 125.0;
+        l
+    },
+    {
+        // pitchblende in rock: dense, faintly radioactive for good
+        let mut u = frag(pat(sf(m("Uranium ore", 3, MASONRY, 16, 0x39402c, 1300.0, "Pipe bomb · radioactive: shield it with lead or thick concrete"), 0.8, 0.1, 0.3), Pattern::Noise { base: 70, var: 150 }), 5);
+        u.activity = 6.0;
+        u.shield = 40.0;
+        u.surf.vein = 0xb6c23a;
+        u.surf.vein_k = 0.4;
+        u.surf.vein_f = 12.0;
+        u
+    },
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.
@@ -629,7 +670,7 @@ impl VolTex {
 }
 
 /// Editable columns of `MATERIALS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Material>; 12] = {
+pub static KNOBS: [crate::live::Knob<Material>; 15] = {
     use crate::live::Knob;
     [
         Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
@@ -644,5 +685,8 @@ pub static KNOBS: [crate::live::Knob<Material>; 12] = {
         Knob { name: "bounce", get: |m| m.bounce, set: |m, v| m.bounce = v },
         Knob { name: "tough", get: |m| m.tough, set: |m, v| m.tough = v },
         Knob { name: "absorb", get: |m| m.absorb, set: |m, v| m.absorb = v },
+        Knob { name: "activity", get: |m| m.activity, set: |m, v| m.activity = v },
+        Knob { name: "half_life", get: |m| m.half_life, set: |m, v| m.half_life = v },
+        Knob { name: "shield", get: |m| m.shield, set: |m, v| m.shield = v },
     ]
 };
