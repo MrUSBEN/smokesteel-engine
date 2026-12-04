@@ -503,6 +503,11 @@ impl Game {
                     if self.world.mat[k] == 0 || d > r {
                         continue;
                     }
+                    // the fireball plays on surfaces: a cell buried in the wall (no open face) is not touched by it
+                    let w = &self.world;
+                    if [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().all(|&(a, b, e)| w.get(x + a, y + b, z + e) != 0) {
+                        continue;
+                    }
                     self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);
                 }
             }
@@ -514,6 +519,10 @@ impl Game {
             }
             let cand: Vec<(usize, f32)> = (0..b.gm.len())
                 .filter(|&k| b.gm[k] != 0)
+                .filter(|&k| {
+                    let (x, y, z) = b.cell_of(k);
+                    [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, bb, e)| b.get(x + a, y + bb, z + e) == 0)
+                })
                 .filter_map(|k| {
                     let (x, y, z) = b.cell_of(k);
                     let d = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).dist(c);

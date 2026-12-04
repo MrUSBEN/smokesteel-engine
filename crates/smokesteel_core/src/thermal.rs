@@ -14,6 +14,32 @@
 //! Nothing here is per-material code: steel, ice, wood and basalt differ only by their rows.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A hasher for voxel indices: one multiply (the std one, built to resist crafted keys, costs several times more and
+/// the heat list is looked up hundreds of thousands of times a tick in a big fire).
+#[derive(Default)]
+pub struct CellHash(u64);
+impl Hasher for CellHash {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0.rotate_left(5) ^ x as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(26);
+    }
+}
+/// A map keyed by voxel index.
+pub type CellMap<V> = HashMap<usize, V, BuildHasherDefault<CellHash>>;
+/// A set hashed the same way.
+pub type CellSet<K> = std::collections::HashSet<K, BuildHasherDefault<CellHash>>;
 
 use crate::game::Game;
 use crate::material::{material, Therm};
@@ -158,6 +184,12 @@ impl Game {
 
     pub(crate) fn update_thermal(&mut self, dt: f32) {
         self.therm_t += dt;
+        // the contact pass runs on the frame after the rest of the tick, so a big fire's two costly passes never land
+        // in the same frame
+        if self.contact_due {
+            self.contact_due = false;
+            self.thermal_contact(THERM_TICK * THERM_SPEED);
+        }
         if self.therm_t < THERM_TICK {
             return;
         }
@@ -166,7 +198,7 @@ impl Game {
         self.therm_t = (self.therm_t - THERM_TICK).min(THERM_TICK);
         self.thermal_world(dt);
         self.thermal_bodies(dt);
-        self.thermal_contact(dt);
+        self.contact_due = true;
     }
 
     /// List the fed heat sources (`Material::hold_t`) so they start at their temperature.
@@ -192,13 +224,13 @@ impl Game {
         }
         let amb = self.ambient;
         // world cell -> (0 = world, else body index + 1; cell; temperature)
-        let mut hot: HashMap<usize, (usize, usize, f32)> = HashMap::new();
+        let mut hot: CellMap<(usize, usize, f32)> = CellMap::default();
         // 1 m bins holding any of them, so a piece far from everything hot costs one lookup per bin it spans
-        let mut bins: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        let mut bins: CellSet<(i32, i32, i32)> = CellSet::default();
         let bin = |x: i32, y: i32, z: i32| (x.div_euclid(20), y.div_euclid(20), z.div_euclid(20));
         // only world cells in a bin some piece reaches can touch one: a burning wall far from any piece costs a
         // bin lookup per cell, not a map entry
-        let mut near: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        let mut near: CellSet<(i32, i32, i32)> = CellSet::default();
         for b in &self.bodies {
             let r = b.rad + VS * (RAD_GAP + 1) as f32;
             let lo = (b.pos - crate::math::v3(r, r, r)).cell();
@@ -441,11 +473,17 @@ impl Game {
             }
             r.0 = q * dt;
         });
-        let mut de: HashMap<usize, f32> = HashMap::with_capacity(keys.len() * 2);
-        for (i, r) in res.iter().enumerate() {
-            de.insert(keys[i].0, r.0);
+        // the listed cells come back in the order they were read (the map has not changed since), so no lookups
+        let mut de: CellMap<f32> = CellMap::default();
+        for r in &res {
             for &(j, d) in &r.1[..r.2 as usize] {
                 *de.entry(j as usize).or_insert(0.0) += d;
+            }
+        }
+        for ((&k, e), r) in self.heat.iter_mut().zip(&res) {
+            let m = self.world.mat[k];
+            if m != 0 {
+                *e += r.0 / material(m).therm.c().max(1.0);
             }
         }
         let mut melt: Vec<usize> = Vec::new();

@@ -179,10 +179,12 @@ pub struct Game {
     pub bodies: Vec<Body>,
     pub next_body: u32,
     /// Heat content of voxels away from the world temperature (see `thermal`).
-    pub heat: HashMap<usize, f32>,
+    pub heat: crate::thermal::CellMap<f32>,
     /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
     pub ambient: f32,
     pub(crate) therm_t: f32,
+    /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
+    pub(crate) contact_due: bool,
     /// What the last support check cost (ms): see `STAB_GAP`.
     pub(crate) stab_ms: f32,
     pub wear: HashMap<usize, f32>,
@@ -360,9 +362,10 @@ impl Game {
             exhibits,
             bodies: Vec::new(),
             next_body: 1,
-            heat: HashMap::new(),
+            heat: Default::default(),
             ambient: 20.0,
             therm_t: 0.0,
+            contact_due: false,
             stab_ms: 0.0,
             wear: HashMap::new(),
             fx: Fx::new(seed),

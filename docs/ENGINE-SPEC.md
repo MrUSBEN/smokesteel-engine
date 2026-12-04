@@ -573,6 +573,12 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
   (`TICK_PHASE`), each carrying its remainder; world conduction runs on the pool (each listed cell sums its own six
   faces); contact heat only files hot cells in bins a loose piece reaches; a support check waits `STAB_GAP` 0.04 s
   per ms the last one took (0.09–0.4 s). F3 shows gas / therm / fire separately.
+- **Many fires at once** (round 13): a fireball heats only the surface cells in its reach (a cell with an open face),
+  not the wall behind them; the heat list and per-body heat use `CellMap` (one-multiply hasher); the contact pass
+  runs the frame after the rest of its thermal tick; gas mixing and face refresh run on the pool (each cell works out
+  what it keeps and sends, gathered after). Smoke volume: puffs are grouped by 8-voxel bricks into separate boxes
+  (bricks within two of each other share one, at most `MAX_BOXES` 12), each splatted and shaded a row per task, the
+  sun march in 2-voxel steps; a box from last frame with no smoke left is cleared on its own.
 - **Charges on people** (round 13): the planting ray checks people before the wall behind; the charge keeps
   (character id, part, local point, local normal), rides that part and goes off 2 cm out from it.
 

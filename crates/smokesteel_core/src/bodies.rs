@@ -62,7 +62,7 @@ pub struct Body {
     pub rad: f32,
     pub inv: [f32; 3],
     pub samp: Vec<V3>,
-    pub heat: HashMap<usize, f32>,
+    pub heat: crate::thermal::CellMap<f32>,
     /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
     pub fire: HashMap<usize, f32>,
     /// Bumped whenever the voxels change, so the app knows to remesh.
@@ -284,7 +284,7 @@ impl Game {
             rad: 0.0,
             inv: [1.0; 3],
             samp: Vec::new(),
-            heat: HashMap::new(),
+            heat: Default::default(),
             fire: HashMap::new(),
             rev: 0,
             hits: 0,

@@ -2440,7 +2440,29 @@ fn diag_fire_cost() {
     let mut g = game();
     // the shop window room: a wooden shell with a wooden display; a breaching charge on the display
     g.explode(v3(1.2, 0.5, 7.95), CHARGE, None);
-    for s in 0..12 {
+    diag_profile(&mut g, 7);
+}
+
+/// Several charges in concrete and brick walls and a fire in the shop room at once.
+#[test]
+#[ignore]
+fn diag_blasts_cost() {
+    let mut g = game();
+    for p in [v3(1.2, 0.5, 7.95), v3(8.0, 0.5, 7.25), v3(8.6, 0.5, 7.25), v3(8.0, 1.2, 7.25), v3(8.6, 1.2, 7.25), v3(4.5, 0.5, 7.22), v3(5.0, 1.0, 7.22)] {
+        g.explode(p, CHARGE, None);
+        run(&mut g, 0.3);
+    }
+    let mut h = [0usize; 6];
+    for (&k, _) in g.heat.iter() {
+        let d = (g.cell_temp(k) - g.ambient).abs();
+        h[if d < 2.0 { 0 } else if d < 5.0 { 1 } else if d < 20.0 { 2 } else if d < 100.0 { 3 } else if d < 500.0 { 4 } else { 5 }] += 1;
+    }
+    eprintln!("heat cells by K off ambient <2 / <5 / <20 / <100 / <500 / more: {h:?}");
+    diag_profile(&mut g, 3);
+}
+
+fn diag_profile(g: &mut Game, secs: usize) {
+    for s in 0..secs {
         let mut acc = smokesteel_core::game::Prof::default();
         let mut parts = [0.0f32; 4];
         let mut worst = smokesteel_core::game::Prof::default();

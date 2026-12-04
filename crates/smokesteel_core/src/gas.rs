@@ -304,6 +304,18 @@ fn open_of(w: &crate::world::World, x: i32, y: i32, z: i32) -> f32 {
     n as f32 / (GC * GC * GC) as f32
 }
 
+/// One gas cell's share of a mixing step, gathered after all cells are worked out.
+#[derive(Clone, Copy, Default)]
+struct MixOut {
+    keep: [f32; NGAS],
+    lost: [f32; NGAS],
+    vert: [f32; NGAS],
+    vdy: i8,
+    nw: f32,
+    wup: f32,
+    cond: f32,
+}
+
 impl Game {
     /// Release `litres` of gas species `s` (at the world's pressure) at `p`, `warm` kelvin above the world temperature.
     pub fn emit_gas(&mut self, p: V3, s: u8, litres: f32, warm: f32) {
@@ -396,31 +408,33 @@ impl Game {
         // (rolling: one layer in ten each tick, so the box never pays for all of it in one frame)
         self.gas.roll = self.gas.roll.wrapping_add(1);
         let roll = self.gas.roll;
-        for y in lo.1..=hi.1 {
+        // the cells just outside the box are read for faces too
+        let mut todo: Vec<(usize, i32, i32, i32)> = Vec::new();
+        for y in (lo.1 - 1).max(0)..=hi.1 {
             let refresh = (y as u32 + roll) % 10 == 0;
-            for z in lo.2..=hi.2 {
-                for x in lo.0..=hi.0 {
+            for z in (lo.2 - 1).max(0)..=hi.2 {
+                for x in (lo.0 - 1).max(0)..=hi.0 {
                     let i = gidx(x, y, z);
-                    if refresh || !self.gas.known[i] {
-                        self.gas.open[i] = open_of(&self.world, x, y, z);
-                        self.gas.face[i] = [face_of(&self.world, x, y, z, 0), face_of(&self.world, x, y, z, 1), face_of(&self.world, x, y, z, 2)];
-                        self.gas.known[i] = true;
+                    let in_box = y >= lo.1 && z >= lo.2 && x >= lo.0;
+                    if !self.gas.known[i] || (refresh && in_box) {
+                        todo.push((i, x, y, z));
                     }
                 }
             }
         }
-        // the cells just outside the box are read for faces too
-        for y in (lo.1 - 1).max(0)..=hi.1 {
-            for z in (lo.2 - 1).max(0)..=hi.2 {
-                for x in (lo.0 - 1).max(0)..=hi.0 {
-                    let i = gidx(x, y, z);
-                    if !self.gas.known[i] {
-                        self.gas.open[i] = open_of(&self.world, x, y, z);
-                        self.gas.face[i] = [face_of(&self.world, x, y, z, 0), face_of(&self.world, x, y, z, 1), face_of(&self.world, x, y, z, 2)];
-                        self.gas.known[i] = true;
-                    }
-                }
-            }
+        let mut got = vec![(0.0f32, [0.0f32; 3]); todo.len()];
+        {
+            let w = &self.world;
+            let todo = &todo;
+            crate::pool::par_for(&mut got, |n, o| {
+                let (_, x, y, z) = todo[n];
+                *o = (open_of(w, x, y, z), [face_of(w, x, y, z, 0), face_of(w, x, y, z, 1), face_of(w, x, y, z, 2)]);
+            });
+        }
+        for (&(i, ..), &(op, fc)) in todo.iter().zip(&got) {
+            self.gas.open[i] = op;
+            self.gas.face[i] = fc;
+            self.gas.known[i] = true;
         }
         self.warm_from_heat(lo, hi);
         let amb = self.ambient;
@@ -433,88 +447,112 @@ impl Game {
         let rates: Vec<(f32, f32, f32, f32)> = GASES.iter().map(|gd| ((gd.diffuse * tick / (h * h)).min(0.12), gd.rise, gd.settle, gd.condense_t)).collect();
         let mut lost = [0.0f32; NGAS];
         let mut condensed: Vec<(i32, i32, i32, f32)> = Vec::new();
-        for y in lo.1..=hi.1 {
-            for z in lo.2..=hi.2 {
-                for x in lo.0..=hi.0 {
-                    let i = gidx(x, y, z);
-                    let o = gr.open[i];
-                    let j = li(x, y, z);
-                    let c = gr.c[i];
-                    let w = gr.warm[i];
-                    let tair = amb + w;
-                    let mut keep = c;
-                    // mixing with the six neighbours: out of the box counts as clean air (the world's edges vent)
-                    for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)] {
-                        let (ax, ay, az) = (x + dx, y + dy, z + dz);
-                        let inside = gin(ax, ay, az);
-                        // the floor of the world is closed; its sides and top are open sky
-                        if !inside && ay < 0 {
-                            continue;
-                        }
-                        let pass = if inside { gr.pass(x, y, z, (dx, dy, dz)) } else { o };
-                        if pass <= 0.0 {
-                            continue;
-                        }
-                        let cn = if inside { gr.c[gidx(ax, ay, az)] } else { [0.0; NGAS] };
-                        let wn0 = if inside { gr.warm[gidx(ax, ay, az)] } else { 0.0 };
-                        let turb = TURB * w.max(wn0);
-                        for s in 0..NGAS {
-                            let f = (rates[s].0 + turb).min(MIX_MAX) * pass * (cn[s] - c[s]);
-                            keep[s] += f;
-                            if !inside {
-                                lost[s] -= f;
-                            }
-                        }
-                        let wn = if inside { gr.warm[gidx(ax, ay, az)] } else { 0.0 };
-                        nw[j] += 0.1 * pass * (wn - w);
+        // each cell works out what it keeps and what it sends up or down (in parallel), then that is gathered
+        let mut outs = vec![MixOut::default(); nx * ny * nz];
+        {
+            let gr = &*gr;
+            let rates = &rates;
+            crate::pool::par_for(&mut outs, |j, out| {
+                let x = lo.0 + (j % nx) as i32;
+                let z = lo.2 + ((j / nx) % nz) as i32;
+                let y = lo.1 + (j / (nx * nz)) as i32;
+                let i = gidx(x, y, z);
+                let o = gr.open[i];
+                let c = gr.c[i];
+                let w = gr.warm[i];
+                let tair = amb + w;
+                let mut keep = c;
+                // mixing with the six neighbours: out of the box counts as clean air (the world's edges vent)
+                for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)] {
+                    let (ax, ay, az) = (x + dx, y + dy, z + dz);
+                    let inside = gin(ax, ay, az);
+                    // the floor of the world is closed; its sides and top are open sky
+                    if !inside && ay < 0 {
+                        continue;
                     }
-                    // rising and sinking, as a mixture: the cell's gas moves up or down by its warmth and by how much
-                    // lighter or heavier than air its mix is (a little carbon dioxide is still mostly air)
-                    let mut v = BUOY * w;
+                    let pass = if inside { gr.pass(x, y, z, (dx, dy, dz)) } else { o };
+                    if pass <= 0.0 {
+                        continue;
+                    }
+                    let cn = if inside { gr.c[gidx(ax, ay, az)] } else { [0.0; NGAS] };
+                    let wn = if inside { gr.warm[gidx(ax, ay, az)] } else { 0.0 };
+                    let turb = TURB * w.max(wn);
                     for s in 0..NGAS {
-                        v += rates[s].1 * c[s].min(1.0);
-                    }
-                    if v != 0.0 {
-                        let dy = if v > 0.0 { 1 } else { -1 };
-                        let ay = y + dy;
-                        let to_open = if ay >= GY { o } else if ay < 0 { 0.0 } else { gr.pass(x, y, z, (0, dy, 0)) };
-                        let r = (v.abs() * tick / h).min(0.5) * to_open;
-                        if r > 0.0 {
-                            for s in 0..NGAS {
-                                let m = keep[s].max(0.0) * r;
-                                keep[s] -= m;
-                                if ay >= GY {
-                                    lost[s] += m;
-                                } else if ay >= lo.1 && ay <= hi.1 {
-                                    nc[li(x, ay, z)][s] += m;
-                                }
-                            }
+                        let f = (rates[s].0 + turb).min(MIX_MAX) * pass * (cn[s] - c[s]);
+                        keep[s] += f;
+                        if !inside {
+                            out.lost[s] -= f;
                         }
                     }
-                    // warm air rises on its own
-                    if w > 0.0 && y + 1 <= hi.1 {
-                        let up_open = gr.pass(x, y, z, (0, 1, 0));
-                        let r = (BUOY * w * tick / h).min(0.5) * up_open;
-                        nw[j] -= w * r;
-                        nw[li(x, y + 1, z)] += w * r;
-                    }
-                    // settling and condensing
-                    for s in 0..NGAS {
-                        let (_, _, settle, ct) = rates[s];
-                        if settle > 0.0 && keep[s] > 0.0 && keep[s] < GASES[s].settle_below && (!ct.is_finite() || tair < ct) {
-                            let m = keep[s] * (settle * tick).min(1.0);
-                            keep[s] -= m;
-                            lost[s] += m;
-                            if ct.is_finite() {
-                                condensed.push((x, y, z, m * GASES[s].wets));
-                            }
-                        }
-                    }
-                    for s in 0..NGAS {
-                        nc[j][s] += keep[s].max(0.0);
-                    }
-                    nw[j] += w * (1.0 - COOL * tick).max(0.0);
+                    out.nw += 0.1 * pass * (wn - w);
                 }
+                // rising and sinking, as a mixture: the cell's gas moves up or down by its warmth and by how much
+                // lighter or heavier than air its mix is (a little carbon dioxide is still mostly air)
+                let mut v = BUOY * w;
+                for s in 0..NGAS {
+                    v += rates[s].1 * c[s].min(1.0);
+                }
+                if v != 0.0 {
+                    let dy = if v > 0.0 { 1 } else { -1 };
+                    let ay = y + dy;
+                    let to_open = if ay >= GY { o } else if ay < 0 { 0.0 } else { gr.pass(x, y, z, (0, dy, 0)) };
+                    let r = (v.abs() * tick / h).min(0.5) * to_open;
+                    if r > 0.0 {
+                        out.vdy = dy as i8;
+                        for s in 0..NGAS {
+                            let m = keep[s].max(0.0) * r;
+                            keep[s] -= m;
+                            out.vert[s] = m;
+                        }
+                    }
+                }
+                // warm air rises on its own
+                if w > 0.0 && y + 1 <= hi.1 {
+                    let up_open = gr.pass(x, y, z, (0, 1, 0));
+                    let r = (BUOY * w * tick / h).min(0.5) * up_open;
+                    out.nw -= w * r;
+                    out.wup = w * r;
+                }
+                // settling and condensing
+                for s in 0..NGAS {
+                    let (_, _, settle, ct) = rates[s];
+                    if settle > 0.0 && keep[s] > 0.0 && keep[s] < GASES[s].settle_below && (!ct.is_finite() || tair < ct) {
+                        let m = keep[s] * (settle * tick).min(1.0);
+                        keep[s] -= m;
+                        out.lost[s] += m;
+                        if ct.is_finite() {
+                            out.cond += m * GASES[s].wets;
+                        }
+                    }
+                }
+                out.keep = keep.map(|v| v.max(0.0));
+                out.nw += w * (1.0 - COOL * tick).max(0.0);
+            });
+        }
+        for (j, out) in outs.iter().enumerate() {
+            let x = lo.0 + (j % nx) as i32;
+            let z = lo.2 + ((j / nx) % nz) as i32;
+            let y = lo.1 + (j / (nx * nz)) as i32;
+            for s in 0..NGAS {
+                nc[j][s] += out.keep[s];
+                lost[s] += out.lost[s];
+            }
+            nw[j] += out.nw;
+            if out.wup != 0.0 {
+                nw[li(x, y + 1, z)] += out.wup;
+            }
+            if out.vdy != 0 {
+                let ay = y + out.vdy as i32;
+                for s in 0..NGAS {
+                    if ay >= GY {
+                        lost[s] += out.vert[s];
+                    } else if ay >= lo.1 && ay <= hi.1 {
+                        nc[li(x, ay, z)][s] += out.vert[s];
+                    }
+                }
+            }
+            if out.cond > 0.0 {
+                condensed.push((x, y, z, out.cond));
             }
         }
         // overfull cells (more gas than room) push the excess out to their open neighbours
