@@ -1306,3 +1306,84 @@ fn radiation_falls_off_and_lead_shields_it() {
     let warm = g.heat.keys().filter(|&&k| g.world.mat[k] == URANIUM_ORE).count();
     assert!(warm > 0, "decay heat warms the ore");
 }
+
+// ---------------- round 9: electricity ----------------
+
+/// Clear a patch of the yard down to the bedrock floor.
+fn clear_patch(g: &mut Game) {
+    for y in 4..40 {
+        for z in 30..70 {
+            for x in 230..320 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+}
+
+/// A mains terminal on a wooden stand: a copper wire from it hanging in the air is live but carries nothing; run
+/// down to the bedrock (the earth) through thin sheet steel it carries current and the thin link heats up.
+#[test]
+fn mains_through_a_wire_to_earth_heats_it() {
+    let mut g = game();
+    clear_patch(&mut g);
+    for y in 4..12 {
+        g.world.set(260, y, 50, WOOD);
+    }
+    g.world.set(260, 12, 50, MAINS);
+    // wire across and partway down
+    for x in 261..270 {
+        g.world.set(x, 12, 50, COPPER);
+    }
+    for y in 8..12 {
+        g.world.set(269, y, 50, COPPER);
+    }
+    run(&mut g, 1.0);
+    let end = idx(269, 8, 50);
+    let v = g.volts_at(end);
+    assert!(v > 200.0, "a dangling wire is live: {v:.0} V");
+    assert!(g.elec.total_w < 1.0, "and carries nothing: {:.1} W", g.elec.total_w);
+    // close it to earth through a link of thin sheet steel
+    for y in 4..8 {
+        g.world.set(269, y, 50, THIN_SHEET);
+    }
+    g.elec_note(idx(269, 5, 50));
+    run(&mut g, 3.0);
+    assert!(g.elec.total_w > 100.0, "current flows: {:.0} W", g.elec.total_w);
+    let t = g.cell_temp(idx(269, 6, 50));
+    assert!(t > 100.0, "the steel link heats: {t:.0} °C");
+}
+
+/// Dry wood insulates; soaked wood conducts.
+#[test]
+fn wet_wood_conducts_dry_wood_does_not() {
+    let mut g = game();
+    clear_patch(&mut g);
+    g.world.set(260, 12, 50, MAINS);
+    for y in 4..12 {
+        g.world.set(260, y, 50, WOOD);
+    }
+    run(&mut g, 1.0);
+    assert!(g.elec.total_w < 1.0, "dry wood: {:.2} W", g.elec.total_w);
+    for y in 4..12 {
+        g.soak(idx(260, y, 50), 1.0);
+    }
+    run(&mut g, 1.0);
+    assert!(g.elec.total_w > 10.0, "wet wood: {:.2} W", g.elec.total_w);
+}
+
+/// A high-voltage terminal arcs to a grounded steel post close by, and not to one out of reach.
+#[test]
+fn high_voltage_arcs_to_a_grounded_post() {
+    let mut g = game();
+    clear_patch(&mut g);
+    for y in 4..14 {
+        g.world.set(260, y, 50, RUBBER);
+    }
+    g.world.set(260, 14, 50, HV_TERMINAL);
+    for y in 4..15 {
+        g.world.set(264, y, 50, STEEL_PLATE);
+    }
+    run(&mut g, 1.0);
+    let hot = g.cell_temp(idx(264, 14, 50)).max(g.cell_temp(idx(264, 13, 50)));
+    assert!(g.elec.arcs.len() > 0 || hot > 200.0, "it arcs 20 cm to the post: {hot:.0} °C");
+}

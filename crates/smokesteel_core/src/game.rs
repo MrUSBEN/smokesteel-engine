@@ -252,6 +252,7 @@ pub struct Game {
     pub gas: crate::gas::GasGrid,
     pub moist: crate::moisture::Moisture,
     pub rad: crate::radiation::Radiation,
+    pub elec: crate::electric::Electric,
     /// Partly reacted cells (see `react`).
     pub reacting: crate::react::Progress,
     /// Beam stall watch: when the aimed cell's temperature was last sampled, and what it was (see `beam_tick`).
@@ -384,6 +385,7 @@ impl Game {
             gas: Default::default(),
             moist: Default::default(),
             rad: Default::default(),
+            elec: Default::default(),
             beam_watch: (0.0, 0.0),
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
@@ -823,6 +825,9 @@ impl Game {
         }
         if !self.is_frozen(sys::RADIATION) {
             self.update_radiation(dt);
+        }
+        if !self.is_frozen(sys::ELECTRIC) {
+            self.update_electric(dt);
         }
         self.prof.smoke = lap(&mut t);
         if self.playing && self.keys.contains(&Key::V) {

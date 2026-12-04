@@ -51,6 +51,9 @@ pub mod id {
     pub const ROLLED_GLASS: u8 = 43;
     pub const LEAD: u8 = 44;
     pub const URANIUM_ORE: u8 = 45;
+    pub const BATTERY: u8 = 46;
+    pub const MAINS: u8 = 47;
+    pub const HV_TERMINAL: u8 = 48;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -197,6 +200,12 @@ pub struct Material {
     pub activity: f32,
     pub half_life: f32,
     pub shield: f32,
+    /// Electricity (see `electric`): how well it conducts (S/m, on the game's scale: copper 4000, steel 400, dry wood
+    /// and stone nothing; water held in it adds to this), the voltage it holds itself at if it is a power source
+    /// (0 = not one), and whether it is the earth everything returns current to.
+    pub sigma: f32,
+    pub volts: f32,
+    pub earth: bool,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -315,7 +324,21 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
         } else {
             5.0
         },
+        sigma: if class & METAL != 0 { 400.0 } else { 0.0 },
+        volts: 0.0,
+        earth: false,
     }
+}
+/// Set how well it conducts electricity (S/m, game scale).
+const fn cond_e(mut mt: Material, s: f32) -> Material {
+    mt.sigma = s;
+    mt
+}
+/// A power source: holds itself at `v` volts against the earth, conducting like copper.
+const fn source(mut mt: Material, v: f32) -> Material {
+    mt.volts = v;
+    mt.sigma = 4000.0;
+    mt
 }
 /// Set how much water a voxel soaks up (kg).
 const fn absorb(mut mt: Material, kg: f32) -> Material {
@@ -419,9 +442,9 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 46> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
-    sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08),
+    { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
         let mut g = chem(phase(sf(m("Glass", 1, SOFT, 4, 0xa8dcef, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
@@ -434,7 +457,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 46> = crate::live::LiveTa
     absorb(th(frag(sf(m("Drywall", 1, SOFT, 6, 0xe4ddd0, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.05), 5), 0.8, 0.2, 0.0, 0.9), 0.04),
     chem(th(frag(pat(sf(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9), chem::SILICA),
     // a couple of millimetres of sheet in a 5 cm cell: the cell holds and passes a sheet's worth of heat
-    chem(th(worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35), 0.4, 5.0, 210.0, 0.7), chem::IRON),
+    cond_e(chem(th(worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35), 0.4, 5.0, 210.0, 0.7), chem::IRON), 20.0),
     chem(th(frag(sf(m("Concrete", 3, MASONRY, 20, 0x9c9b95, 1500.0, "Pipe bomb"), 0.9, 0.0, 0.2), 7), 2.0, 1.4, 900.0, 0.9), chem::CARBONATE),
     chem(th(frag(sf(m("Reinforced concrete", 4, MASONRY, 40, 0x74777b, 1550.0, "Breaching charge, then torch the rebar"), 0.9, 0.0, 0.2), 9), 2.1, 2.0, 900.0, 0.9), chem::CARBONATE),
     {
@@ -450,18 +473,18 @@ pub static MATERIALS: crate::live::LiveTable<Material, 46> = crate::live::LiveTa
     sf(loot("Jewels", 0xc35ad8, 10.0 / 8.0), 0.08, 0.3, 0.0),
     sf(loot("Gold", 0xf0bd2c, 25.0 / 8.0), 0.14, 1.0, 0.02),
     // wires a few millimetres thick: the cell holds a mesh's worth of heat
-    chem(th(worn(pat(sf(sheet(m("Wire mesh", 3, METAL, 40, 0xa9b2b8, 1420.0, "Bends easily · bullets cut wires · hammering breaks it · bombs tear it · torch"), 1.25, 6.0, 1, 0.5), 0.38, 0.85, 0.05), METAL_MOTTLE), 0.4, 0.0), 0.4, 5.0, 210.0, 0.7), chem::IRON),
+    cond_e(chem(th(worn(pat(sf(sheet(m("Wire mesh", 3, METAL, 40, 0xa9b2b8, 1420.0, "Bends easily · bullets cut wires · hammering breaks it · bombs tear it · torch"), 1.25, 6.0, 1, 0.5), 0.38, 0.85, 0.05), METAL_MOTTLE), 0.4, 0.0), 0.4, 5.0, 210.0, 0.7), chem::IRON), 20.0),
     chem(worn(pat(sf(sheet(m("Steel plate", 4, METAL, 48, 0x5a6168, 1480.0, "Dents · AP rounds punch it · charges rip it · torch cuts it"), 0.45, 4.2, 3, 3.0), 0.48, 0.8, 0.1), METAL_MOTTLE), 0.85, 0.6), chem::IRON),
     worn(th(pat(sf(sheet(m("Armor plate", 5, METAL, 40, 0x55584c, 1650.0, "AP rounds dent it — keep hitting one spot to break through · charge rips a small hole · stainless: it won't burn in the torch's jet — lance"), 0.25, 2.9, 5, 7.0), 0.68, 0.7, 0.16), METAL_MOTTLE), 3.9, 30.0, 2100.0, 0.7), 0.35, 0.0),
     // museum and building materials
     chem(th(frag(veins(pat(sf(m("Marble", 2, MASONRY, 20, 0xe9e5dd, 1400.0, "Sledgehammer chips it · pipe bomb"), 0.12, 0.0, 0.02), Pattern::Blocks { size: 16, grout: 0xb9b4aa }), 0x6f6a66, 0.75, 7.0), 8), 2.2, 2.6, 900.0, 0.9), chem::CARBONATE),
     absorb(th(frag(sf(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9), 0.04),
     burns(veins(pat(sf(m("Dark wood", 1, SOFT, 16, 0x5c3a22, 600.0, "Crowbar · bullets go through · torch burns it"), 0.4, 0.0, 0.08), Pattern::Planks { h: 4, len: 24 }), 0x3a2414, 0.45, 11.0)),
-    chem(worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25), chem::COPPER),
+    cond_e(chem(worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25), chem::COPPER), 1500.0),
     th(glow(pat(sf(m("Lamp", 1, SOFT, 4, 0xffc070, 600.0, "Crowbar or a bullet breaks it — and the light goes out"), 0.3, 0.0, 0.0), Pattern::Noise { base: 230, var: 20 }), 1.6), 2.0, 1.0, 0.0, 0.9),
     chem(th(frag(phase(pat(sf(m("Stone", 3, MASONRY, 24, 0x8e8a82, 1250.0, "Pipe bomb · the lance melts it to lava"), 0.85, 0.0, 0.25), Pattern::Blocks { size: 8, grout: 0x5f5b55 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
     chem(th(frag(pat(sf(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9), chem::SILICA),
-    chem(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), chem::COPPER),
+    cond_e(chem(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), chem::COPPER), 4000.0),
     chem(worn(pat(sf(sheet(m("Steel bars", 4, METAL, 40, 0x3c4147, 1460.0, "Too stiff to bend · torch cuts the bars"), 0.12, 3.0, 4, 20.0), 0.32, 0.9, 0.05), METAL_MOTTLE), 0.5, 0.0), chem::IRON),
     fire(sf(m("Velvet", 1, SOFT, 6, 0x7a1626, 400.0, "Crowbar · torch burns it"), 1.0, 0.0, 0.12), 250.0, 3.0),
     {
@@ -563,6 +586,11 @@ pub static MATERIALS: crate::live::LiveTable<Material, 46> = crate::live::LiveTa
         u.surf.vein_f = 12.0;
         u
     },
+    // power sources: each holds itself at its voltage against the earth (the bedrock under everything), so a wire
+    // from it to anything grounded carries current; the source's own resistance limits how much
+    source(pat(sf(m("Battery", 3, METAL, 16, 0x2f5f9e, 900.0, "24 V source · wire it to the ground and it drives current"), 0.4, 0.3, 0.2), Pattern::Noise { base: 120, var: 40 }), 24.0),
+    source(glow(pat(sf(m("Mains terminal", 3, METAL, 16, 0xd6b22a, 900.0, "230 V source · shorts heat thin wires red · shocks people"), 0.35, 0.6, 0.1), Pattern::Noise { base: 150, var: 40 }), 0.15), 230.0),
+    source(glow(pat(sf(m("HV terminal", 4, METAL, 16, 0xe5452c, 1400.0, "10 kV source · arcs across air to what is near"), 0.3, 0.7, 0.1), Pattern::Noise { base: 160, var: 50 }), 0.3), 10000.0),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.
@@ -670,7 +698,7 @@ impl VolTex {
 }
 
 /// Editable columns of `MATERIALS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Material>; 15] = {
+pub static KNOBS: [crate::live::Knob<Material>; 17] = {
     use crate::live::Knob;
     [
         Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
@@ -688,5 +716,7 @@ pub static KNOBS: [crate::live::Knob<Material>; 15] = {
         Knob { name: "activity", get: |m| m.activity, set: |m, v| m.activity = v },
         Knob { name: "half_life", get: |m| m.half_life, set: |m, v| m.half_life = v },
         Knob { name: "shield", get: |m| m.shield, set: |m, v| m.shield = v },
+        Knob { name: "sigma", get: |m| m.sigma, set: |m, v| m.sigma = v },
+        Knob { name: "volts", get: |m| m.volts, set: |m, v| m.volts = v },
     ]
 };

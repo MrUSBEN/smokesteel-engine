@@ -547,6 +547,7 @@ impl Game {
         self.world.set(x, y, z, m);
         self.world.mark_dirty(x, y, z);
         self.rad_note(idx(x, y, z));
+        self.elec_note(idx(x, y, z));
         // a grain landing never takes support away (it is loose itself)
         if material(m).class & class::GRAIN == 0 {
             self.world.mark_stab(x, z);
