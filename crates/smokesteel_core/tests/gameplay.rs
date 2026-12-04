@@ -1082,3 +1082,137 @@ fn crate_dist(k: usize, p: V3) -> f32 {
     let (x, y, z) = (k % nx, k / (nx * nz), (k / nx) % nz);
     v3((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, (z as f32 + 0.5) * 0.05).dist(p)
 }
+
+// ---------------- round 9: gases and moisture ----------------
+
+/// A hollow concrete box: walls at x0..x1, y0..y1, z0..z1 (inclusive shell), open on top or not.
+fn concrete_box(g: &mut Game, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, lid: bool) {
+    for y in y0..=y1 {
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let shell = x == x0 || x == x1 || z == z0 || z == z1 || y == y0 || (lid && y == y1);
+                g.world.set(x, y, z, if shell { CONCRETE } else { 0 });
+            }
+        }
+    }
+}
+
+/// Fire needs oxygen: wood burning in a sealed box fills it with carbon dioxide and goes out with fuel left, while
+/// the same fire in an open-topped box keeps burning.
+#[test]
+fn a_fire_in_a_sealed_box_smothers_itself() {
+    let burnt = |lid: bool| {
+        let mut g = game();
+        concrete_box(&mut g, 296, 312, 4, 20, 40, 56, lid);
+        for y in 5..9 {
+            for z in 44..52 {
+                for x in 300..308 {
+                    g.world.set(x, y, z, WOOD);
+                }
+            }
+        }
+        let w0 = count_box(&g, WOOD, 296, 313, 4, 21, 40, 57);
+        g.events.on = true;
+        for z in 44..52 {
+            g.heat_world(idx(304, 8, z), 1.0e6, 400.0);
+        }
+        run(&mut g, 40.0);
+        let left = count_box(&g, WOOD, 296, 313, 4, 21, 40, 57);
+        (w0 - left, g.fires.len(), g.breathable(v3(15.2, 0.6, 2.4)))
+    };
+    let (sealed, sealed_fires, air) = burnt(true);
+    let (open, _, _) = burnt(false);
+    assert!(air < 0.75, "the sealed box's air is spent: {air:.2}");
+    assert_eq!(sealed_fires, 0, "the sealed fire went out");
+    assert!(open > sealed * 2 + 10, "an open box burns far more: open {open}, sealed {sealed}");
+}
+
+/// Liquid nitrogen boils off into nitrogen gas, which is cold, sinks and pools low where people would breathe it.
+#[test]
+fn liquid_nitrogen_boils_into_gas_that_pools_low() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::gas::gas;
+    let mut g = game();
+    for z in 48..53 {
+        for x in 300..305 {
+            g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.25, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::NITROGEN, V3::ZERO);
+        }
+    }
+    run(&mut g, 15.0);
+    assert!(g.gas.total[gas::N2 as usize] > 100.0, "nitrogen in the air: {:.0} L", g.gas.total[gas::N2 as usize]);
+    let low = g.gas.at(v3(15.12, 0.3, 2.52), gas::N2);
+    let high = g.gas.at(v3(15.12, 1.9, 2.52), gas::N2);
+    assert!(low > high, "it lies low: {low:.3} at the floor, {high:.3} higher up");
+}
+
+/// Wet wood has to boil its water off before it can get past 100 °C and catch: fire creeping over a soaked wall
+/// spreads far less than over a dry one, and the water goes up as steam.
+#[test]
+fn wet_wood_dries_before_it_burns() {
+    let spread = |wet: bool| {
+        let mut g = game();
+        for y in 4..30 {
+            for z in 40..60 {
+                g.world.set(300, y, z, WOOD);
+            }
+        }
+        if wet {
+            for y in 4..30 {
+                for z in 40..60 {
+                    g.soak(idx(300, y, z), 0.03);
+                }
+            }
+            g.moist.wet.remove(&idx(300, 5, 50));
+        }
+        g.heat_world(idx(300, 5, 50), 1.0e6, 400.0);
+        run(&mut g, 8.0);
+        (g.fires.len() + (520 - count_box(&g, WOOD, 299, 302, 4, 30, 40, 60)), g.moist.boiled)
+    };
+    let (dry, _) = spread(false);
+    let (wet, boiled) = spread(true);
+    assert!(wet * 2 < dry, "a soaked wall barely burns: dry {dry}, wet {wet}");
+    assert!(boiled > 0.01, "the fire boiled water off it: {boiled:.3} kg");
+}
+
+/// Water poured on a wooden floor soaks in (particles go, the wood gets wet); on steel it only runs.
+#[test]
+fn water_soaks_into_wood_not_steel() {
+    let soaked = |m: u8| {
+        let mut g = game();
+        for z in 40..60 {
+            for x in 296..316 {
+                g.world.set(x, 4, z, m);
+            }
+        }
+        for z in 48..53 {
+            for x in 304..309 {
+                g.water.add(v3((x as f32 + 0.5) * 0.05, 0.3, (z as f32 + 0.5) * 0.05), V3::ZERO);
+            }
+        }
+        let n0 = g.water.n;
+        run(&mut g, 6.0);
+        (n0 - g.water.n, g.moist.wet.values().sum::<f32>())
+    };
+    let (gone_wood, kg_wood) = soaked(WOOD);
+    let (gone_steel, _) = soaked(STEEL_PLATE);
+    assert!(gone_wood > 5 && kg_wood > 0.5, "wood drank it: {gone_wood} particles, {kg_wood:.2} kg held");
+    assert_eq!(gone_steel, 0, "steel doesn't");
+}
+
+/// Hydrogen burns where it meets something hot enough, turning into steam.
+#[test]
+fn hydrogen_burns_at_a_flame() {
+    use smokesteel_core::gas::gas;
+    let mut g = game();
+    for y in 4..30 {
+        for z in 40..60 {
+            g.world.set(302, y, z, WOOD);
+        }
+    }
+    g.heat_world(idx(302, 5, 50), 1.0e6, 400.0);
+    for _ in 0..20 {
+        g.emit_gas(v3(15.07, 0.27, 2.52), gas::H2, 2.0, 0.0);
+    }
+    run(&mut g, 1.0);
+    assert!(g.gas.burnt[gas::H2 as usize] > 5.0, "hydrogen burned: {:.1} L", g.gas.burnt[gas::H2 as usize]);
+}

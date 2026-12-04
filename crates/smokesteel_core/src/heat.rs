@@ -237,6 +237,8 @@ impl Game {
     }
 
     fn set_cell_e(&mut self, k: usize, e: f32) -> Heated {
+        // a wet cell boils its water off before it gets past 100 °C
+        let e = if self.moist.wet.is_empty() { e } else { self.boil_wet(k, e) };
         let m = self.world.mat[k];
         let mt = material(m);
         self.heat.insert(k, e);

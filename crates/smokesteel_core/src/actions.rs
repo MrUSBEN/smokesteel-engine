@@ -224,6 +224,8 @@ impl Game {
         let c = hp + cd * 0.02;
         let n = h.n;
         let res = self.heat_at(&h, c, tl.r, self.cur, el);
+        // the flame's exhaust and heat go into the air
+        self.emit_gas(hp + n * 0.1, tl.exhaust, tl.exhaust_l * el * spool, tl.flame_t * 0.3);
         self.torch.pos = hp + n * 0.15;
         self.torch.color = if lance { hex(0xffc070) } else { hex(0xff8a30) };
         let fl = 0.7 + self.fx.rng.f() * 0.6;

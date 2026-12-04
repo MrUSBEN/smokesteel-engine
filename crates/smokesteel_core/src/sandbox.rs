@@ -9,6 +9,8 @@
 use crate::bodies::{Cell, Frame};
 use crate::fluids::{fluid, FLUIDS, NO_FLUID};
 /// Seconds a fluid stays liquid at the least before it can set.
+/// Least a material must soak up (kg per voxel) for water lying on it to soak in rather than sit as a film.
+const SOAK_MIN: f32 = 0.015;
 const SET_AGE: f32 = 0.6;
 use crate::thermal::{air_loss_dt, contact_g, limit_g, liquid_e, surface_temp, FACE, THERM_SPEED};
 use crate::fx::hex;
@@ -614,6 +616,8 @@ impl Game {
         let mut body_q: Vec<(usize, usize, f32)> = Vec::new();
         let mut part_q: Vec<(usize, f32)> = Vec::new();
         let mut boiled: Vec<usize> = Vec::new();
+        // water soaking into porous solids: (particle, cell)
+        let mut soaks: Vec<(usize, usize)> = Vec::new();
         for s in 0..budget {
             let i = (scan + s) % n;
             let fd = &FLUIDS[self.water.kind[i] as usize];
@@ -643,6 +647,9 @@ impl Game {
                 }
                 faces += 1.0;
                 let mt = material(m);
+                if fd.water > 0.0 && mt.absorb >= SOAK_MIN && self.water.age[i] > 0.5 && self.water.v[i].len_sq() < 0.25 && soaks.last().map_or(true, |l| l.0 != i) {
+                    soaks.push((i, k));
+                }
                 let fixed = mt.class & (class::LOOT | class::FIXED) != 0;
                 let tk = if fixed { amb } else { self.cell_temp(k) };
                 if (tk - t).abs() < 0.5 {
@@ -756,6 +763,14 @@ impl Game {
             self.split_body(id);
         }
         // phase changes: boil off, thaw into another fluid, or set into voxels
+        // porous things drink the water lying on them (as far as they and the cells they wick into hold it)
+        for (i, k) in soaks {
+            let kg = FLUIDS[self.water.kind[i] as usize].water;
+            if self.soak_room(k) >= kg {
+                self.soak(k, kg);
+                gone.push(i);
+            }
+        }
         let n = self.water.n;
         let mut steam: Vec<V3> = Vec::new();
         for s in 0..budget.min(n) {
@@ -766,6 +781,8 @@ impl Game {
             if fd.boil.is_finite() && fd.vap > 0.0 && e >= liquid_e(fd.boil, fd.melt, lk) + fd.vap / fd.therm.cap {
                 let name = fd.name;
                 self.events.log(self.now, "Fluids", "boil", self.water.p[i], || format!("{name} boiled off"));
+                let (gs, gl, p) = (fd.gas, fd.gas_l, self.water.p[i]);
+                self.emit_gas(p, gs, gl, (fd.boil - amb).max(0.0));
                 gone.push(i);
                 if steam.len() < 24 {
                     steam.push(self.water.p[i]);
@@ -826,6 +843,12 @@ impl Game {
                 let f = 3000.0 + self.fx.rng.f() * 1500.0;
                 self.fx.noise(0.2, crate::fx::Filter::High, f, 0.1);
             }
+        }
+        for &i in &boiled {
+            // water flashing to steam on a fire
+            let fd = &FLUIDS[self.water.kind[i] as usize];
+            let (gs, gl, p) = (fd.gas, fd.gas_l, self.water.p[i]);
+            self.emit_gas(p, gs, gl, 80.0);
         }
         gone.extend(boiled);
         gone.sort_unstable_by(|a, b| b.cmp(a));

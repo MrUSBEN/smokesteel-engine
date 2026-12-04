@@ -414,6 +414,11 @@ pub struct FluidDef {
     pub stiff: f32,
     /// How well it puts out fire it touches (0 = not at all, 1 = water): smothers and cools burning voxels and people.
     pub douse: f32,
+    /// What it boils into (`gas::GASES` species, `gas::NO_GAS` = nothing) and the litres of gas one particle makes.
+    pub gas: u8,
+    pub gas_l: f32,
+    /// Water one particle carries (kg) and soaks into what it lies on (see `moisture`).
+    pub water: f32,
     pub look: FluidLook,
 }
 
@@ -489,6 +494,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 1.0,
+        gas: crate::gas::gas::STEAM,
+        gas_l: 208.0,
+        water: 0.125,
         look: FluidLook { col: 0x0f384c, tex: None, size: 0.085, smooth: 0.04, absorb: [3.2, 1.25, 0.75], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -510,6 +518,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.5,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -531,6 +542,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -552,6 +566,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.6,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook {
             col: 0xf4a6c6,
             tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
@@ -589,6 +606,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 18.0,
         douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
     },
     FluidDef {
@@ -610,6 +630,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 30.0,
         douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
     },
     FluidDef {
@@ -631,6 +654,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 40.0,
         stiff: 0.0,
         douse: 0.3,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
     },
     FluidDef {
@@ -652,6 +678,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.8,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -674,6 +703,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 14.0,
         douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
     },
     FluidDef {
@@ -696,6 +728,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 16.0,
         douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0x2a1a12, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.3, spec_pow: 70.0, spec: 0.6, wrap: 0.2, foam: 0.0, trail: 0.04, emit: 2.0, glow: 0xff6a20 },
     },
     FluidDef {
@@ -718,6 +753,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.6,
+        gas: crate::gas::gas::N2,
+        gas_l: 87.0,
+        water: 0.0,
         look: FluidLook { col: 0xdde9f2, tex: None, size: 0.08, smooth: 0.05, absorb: [1.0, 0.8, 0.6], refract: 0.03, f0: 0.02, mirror: 0.7, spec_pow: 240.0, spec: 1.2, wrap: 0.0, foam: 0.3, trail: 0.05, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -740,6 +778,9 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 12> = crate::live::LiveTable
         dry: 0.0,
         stiff: 0.0,
         douse: 0.5,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
         look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
 ]);

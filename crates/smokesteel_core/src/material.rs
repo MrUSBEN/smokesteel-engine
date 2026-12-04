@@ -188,6 +188,8 @@ pub struct Material {
     pub therm: Therm,
     /// What it is made of (`chem` bits), for `react::REACTIONS`.
     pub chem: u16,
+    /// Water (kg) one voxel soaks up (see `moisture`): porous things a lot, metal and glass only a surface film.
+    pub absorb: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -282,7 +284,21 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
             SOFT_T
         },
         chem: 0,
+        absorb: if class & METAL != 0 {
+            0.0005
+        } else if class & MASONRY != 0 {
+            0.012
+        } else if class & (LOOT | FIXED) != 0 || class == 0 {
+            0.0
+        } else {
+            0.004
+        },
     }
+}
+/// Set how much water a voxel soaks up (kg).
+const fn absorb(mut mt: Material, kg: f32) -> Material {
+    mt.absorb = kg;
+    mt
 }
 /// Set what it is made of (see `chem`).
 const fn chem(mut mt: Material, c: u16) -> Material {
@@ -325,6 +341,7 @@ const fn veins(mut mt: Material, col: u32, k: f32, f: f32) -> Material {
 /// Glass finish: haze (milky), wave amplitude and ripples per metre.
 const fn glazed(mut mt: Material, haze: f32, wave: f32, wave_f: f32) -> Material {
     mt.glass = true;
+    mt.absorb = 0.0003;
     mt.surf.haze = haze;
     mt.surf.wave = wave;
     mt.surf.wave_f = wave_f;
@@ -352,10 +369,12 @@ const fn burns(mut mt: Material) -> Material {
     mt.fuel = 7.0;
     mt.therm = WOOD_T;
     mt.chem = chem::ORGANIC;
+    mt.absorb = 0.03;
     mt
 }
 const fn fire(mut mt: Material, ignite: f32, fuel: f32) -> Material {
     mt.chem = chem::ORGANIC;
+    mt.absorb = 0.03;
     mt.burns = true;
     mt.ignite = ignite;
     mt.fuel = fuel;
@@ -371,7 +390,7 @@ const fn bouncy(mut mt: Material, e: f32) -> Material {
 }
 /// Produce: soft, squashy, a little bouncy, smashed by any blow; full of water, so slow to catch and quick to go out.
 const fn veg(name: &'static str, color: u32, e: f32) -> Material {
-    th(fire(bouncy(sf(m(name, 1, SOFT, 6, color, 500.0, "Anything squashes it · fire roasts it"), 0.55, 0.0, 0.1), e), 450.0, 3.0), 3.7, 0.5, 0.0, 0.9)
+    absorb(th(fire(bouncy(sf(m(name, 1, SOFT, 6, color, 500.0, "Anything squashes it · fire roasts it"), 0.55, 0.0, 0.1), e), 450.0, 3.0), 3.7, 0.5, 0.0, 0.9), 0.0)
 }
 const MOLTEN_GLASS: Phase = Phase::Fluid(crate::fluids::fluid::MOLTEN_GLASS);
 const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
@@ -385,11 +404,12 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         let mut g = chem(phase(sf(m("Glass", 1, SOFT, 4, 0xa8dcef, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
+        g.absorb = 0.0003;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
         g
     },
     burns(veins(pat(sf(m("Wood", 1, SOFT, 16, 0xa8743f, 600.0, "Crowbar · bullets go through · torch burns it"), 0.75, 0.0, 0.1), Pattern::Planks { h: 3, len: 18 }), 0x7a5028, 0.35, 9.0)),
-    th(frag(sf(m("Drywall", 1, SOFT, 6, 0xe4ddd0, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.05), 5), 0.8, 0.2, 0.0, 0.9),
+    absorb(th(frag(sf(m("Drywall", 1, SOFT, 6, 0xe4ddd0, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.05), 5), 0.8, 0.2, 0.0, 0.9), 0.04),
     chem(th(frag(pat(sf(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9), chem::SILICA),
     // a couple of millimetres of sheet in a 5 cm cell: the cell holds and passes a sheet's worth of heat
     chem(th(worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35), 0.4, 5.0, 210.0, 0.7), chem::IRON),
@@ -413,7 +433,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
     worn(th(pat(sf(sheet(m("Armor plate", 5, METAL, 40, 0x55584c, 1650.0, "AP rounds dent it — keep hitting one spot to break through · charge rips a small hole · stainless: it won't burn in the torch's jet — lance"), 0.25, 2.9, 5, 7.0), 0.68, 0.7, 0.16), METAL_MOTTLE), 3.9, 30.0, 2100.0, 0.7), 0.35, 0.0),
     // museum and building materials
     chem(th(frag(veins(pat(sf(m("Marble", 2, MASONRY, 20, 0xe9e5dd, 1400.0, "Sledgehammer chips it · pipe bomb"), 0.12, 0.0, 0.02), Pattern::Blocks { size: 16, grout: 0xb9b4aa }), 0x6f6a66, 0.75, 7.0), 8), 2.2, 2.6, 900.0, 0.9), chem::CARBONATE),
-    th(frag(sf(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9),
+    absorb(th(frag(sf(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9), 0.04),
     burns(veins(pat(sf(m("Dark wood", 1, SOFT, 16, 0x5c3a22, 600.0, "Crowbar · bullets go through · torch burns it"), 0.4, 0.0, 0.08), Pattern::Planks { h: 4, len: 24 }), 0x3a2414, 0.45, 11.0)),
     chem(worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25), chem::COPPER),
     th(glow(pat(sf(m("Lamp", 1, SOFT, 4, 0xffc070, 600.0, "Crowbar or a bullet breaks it — and the light goes out"), 0.3, 0.0, 0.0), Pattern::Noise { base: 230, var: 20 }), 1.6), 2.0, 1.0, 0.0, 0.9),
@@ -427,6 +447,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         let mut g = chem(phase(sf(m("Wired glass", 2, SOFT, 48, 0xb4dbe6, 1400.0, "Sledgehammer or bullets break it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
+        g.absorb = 0.0003;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
         g
     },
@@ -437,6 +458,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         s.therm = Therm { cap: 1.3, cond: 0.3, latent: 0.0, emis: 0.9 };
         s.loose = crate::fluids::fluid::SAND + 1;
         s.chem = chem::SILICA;
+        s.absorb = 0.025;
         s.pattern = Pattern::Noise { base: 90, var: 120 };
         s.bounce = 0.0;
         s
@@ -481,12 +503,14 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         i.pattern = Pattern::Noise { base: 215, var: 30 };
         i.therm = Therm { cap: 1.9, cond: 2.2, latent: 306.0, emis: 0.97 };
         i.bounce = 0.05;
+        i.absorb = 0.0;
         i
     },
     {
         // settled snow: loose white grains, melts to water at the faintest heat
         let mut s = phase(sf(m("Snow", 1, SOFT | GRAIN, 2, 0xf4f7fb, 0.0, "Shovel it with any tool · heat melts it"), 0.9, 0.0, 0.25), Phase::Fluid(crate::fluids::fluid::WATER));
         s.loose = crate::fluids::fluid::SNOW + 1;
+        s.absorb = 0.0;
         s.therm = Therm { cap: 0.6, cond: 0.15, latent: 100.0, emis: 0.97 };
         s.pattern = Pattern::Noise { base: 225, var: 30 };
         s.bounce = 0.0;
@@ -605,7 +629,7 @@ impl VolTex {
 }
 
 /// Editable columns of `MATERIALS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Material>; 11] = {
+pub static KNOBS: [crate::live::Knob<Material>; 12] = {
     use crate::live::Knob;
     [
         Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
@@ -619,5 +643,6 @@ pub static KNOBS: [crate::live::Knob<Material>; 11] = {
         Knob { name: "frag", get: |m| m.frag as f32, set: |m, v| m.frag = v.clamp(0.0, 255.0) as u8 },
         Knob { name: "bounce", get: |m| m.bounce, set: |m, v| m.bounce = v },
         Knob { name: "tough", get: |m| m.tough, set: |m, v| m.tough = v },
+        Knob { name: "absorb", get: |m| m.absorb, set: |m, v| m.absorb = v },
     ]
 };

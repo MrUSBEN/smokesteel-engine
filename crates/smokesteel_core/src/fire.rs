@@ -22,6 +22,9 @@ pub const FIRE_TICK: f32 = 0.1;
 pub const H_UP: f32 = 2100.0;
 pub const H_SIDE: f32 = 790.0;
 pub const H_DOWN: f32 = 53.0;
+/// A flame as an ignition source for gas (°C): the flame itself is far hotter than what it passes to a solid
+/// neighbour (`FLAME_T`), so it lights hydrogen or carbon monoxide that drifts into it.
+pub const PILOT_T: f32 = 1000.0;
 /// How long a blast's fireball plays on what is around it (s), and its radius over the blast's: the ball of burning
 /// gas reaches past the crater the blast carves.
 pub const FIREBALL_S: f32 = 0.1;
@@ -35,6 +38,18 @@ pub const FLAME_CHAR: f32 = 3.0;
 pub const FLAME_CHAR_MAX: f32 = 4.0;
 /// A voxel with no air beside it burns this much slower and spreads nothing.
 pub const SMOULDER: f32 = 0.2;
+/// What one burning voxel gives the air per second (litres; see `gas`): with air, carbon dioxide, steam and soot,
+/// and the heat that carries them up; smouldering without air, carbon monoxide.
+pub const BURN_CO2: f32 = 6.0;
+pub const BURN_STEAM: f32 = 3.0;
+pub const BURN_SMOKE: f32 = 1.0;
+pub const SMOULDER_CO: f32 = 3.0;
+pub const PLUME_K: f32 = 400.0;
+/// Flames need oxygen: how hard a fire burns in air of breathable share `b` (`Game::breathable`): fully above 0.8
+/// (17 % oxygen), out below 0.66 (about 14 %).
+pub fn oxygen_factor(b: f32) -> f32 {
+    ((b - 0.66) / 0.14).clamp(0.0, 1.0)
+}
 /// Char a fire leaves on whatever it touched (burn channel, 15 = black): the surface layer next to a flame is
 /// scorched in step with how far the flame has burnt, and the layer under a voxel that burnt away is left at this.
 pub const SCORCH_LAYER: u8 = 9;
@@ -56,6 +71,11 @@ fn spread_ha(dy: i32) -> f32 {
 /// fading to nothing at the edge.
 fn fireball_edge(d: f32, r: f32) -> f32 {
     ((1.0 - d / r.max(1e-3)) * 2.5).clamp(0.0, 1.0)
+}
+
+fn cell_pos_of(k: usize) -> V3 {
+    let (x, y, z) = xyz(k);
+    center(x, y, z)
 }
 
 fn center(x: i32, y: i32, z: i32) -> V3 {
@@ -101,6 +121,8 @@ impl Game {
         let mut out: Vec<usize> = Vec::new();
         let mut heat: Vec<(usize, f32)> = Vec::new();
         let mut scorch: Vec<(usize, u8)> = Vec::new();
+        let mut exhaust: Vec<(V3, u8, f32)> = Vec::new();
+        let mut smothered: Vec<usize> = Vec::new();
         for k in keys {
             let m = self.world.mat[k];
             let mt = material(m);
@@ -127,7 +149,25 @@ impl Game {
                     nn += 1;
                 }
             }
-            let burn = if air.is_some() { tick * scale } else { tick * scale * SMOULDER };
+            // starved of oxygen it burns slower, spreads less, and goes out
+            let o2 = oxygen_factor(self.intake_air(center(x, y, z)));
+            if o2 <= 0.0 {
+                smothered.push(k);
+                continue;
+            }
+            for e in &mut near[..nn] {
+                e.1 *= o2;
+            }
+            let burn = if air.is_some() { tick * scale * o2 } else { tick * scale * SMOULDER };
+            if let Some((dx, dy, dz)) = air {
+                let p = center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * VS;
+                let f = tick * scale * o2;
+                exhaust.push((p, crate::gas::gas::CO2, BURN_CO2 * f));
+                exhaust.push((p, crate::gas::gas::STEAM, BURN_STEAM * f));
+                exhaust.push((p, crate::gas::gas::SMOKE, BURN_SMOKE * f));
+            } else {
+                exhaust.push((center(x, y, z), crate::gas::gas::CO, SMOULDER_CO * tick * scale));
+            }
             let left = self.fires.get(&k).copied().unwrap_or(0.0) - burn;
             // no air: it smoulders, and the heat stays put instead of spreading
             if air.is_some() {
@@ -165,6 +205,15 @@ impl Game {
         }
         for (j, ha) in heat {
             self.flame_world(j, FLAME_T, ha, tick);
+        }
+        for (p, s, l) in exhaust {
+            self.emit_gas(p, s, l, PLUME_K);
+        }
+        for k in smothered {
+            if self.fires.remove(&k).is_some() {
+                let mt = material(self.world.mat[k]);
+                self.events.log(self.now, "Fire", "smothered", cell_pos_of(k), || format!("{} went out: not enough oxygen", mt.name));
+            }
         }
     }
 

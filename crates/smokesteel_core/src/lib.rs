@@ -25,6 +25,8 @@ pub mod player;
 pub mod pool;
 pub mod probe;
 pub mod react;
+pub mod gas;
+pub mod moisture;
 pub mod ragdoll;
 pub mod raycast;
 pub mod sandbox;

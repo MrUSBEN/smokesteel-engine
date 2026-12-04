@@ -248,6 +248,9 @@ pub struct Game {
     /// Debug: systems held still (`probe::sys` bits) and the event log.
     pub frozen: u32,
     pub events: crate::probe::Events,
+    /// Gases in the air (see `gas`) and water in solids (see `moisture`).
+    pub gas: crate::gas::GasGrid,
+    pub moist: crate::moisture::Moisture,
     /// Partly reacted cells (see `react`).
     pub reacting: crate::react::Progress,
     /// Beam stall watch: when the aimed cell's temperature was last sampled, and what it was (see `beam_tick`).
@@ -377,6 +380,8 @@ impl Game {
             frozen: 0,
             events: crate::probe::Events::default(),
             reacting: Default::default(),
+            gas: Default::default(),
+            moist: Default::default(),
             beam_watch: (0.0, 0.0),
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
@@ -795,11 +800,24 @@ impl Game {
                 }
                 self.fx.fire(p, 2, 1.0, false);
                 self.fx_smoke(p + v3(0.0, 0.08, 0.0), 1, 0.06, crate::fluids::SmokeKind::Soot);
+                // and breathes out what any flame does (a few burning voxels' worth)
+                use crate::fire::{BURN_CO2, BURN_SMOKE, BURN_STEAM, PLUME_K};
+                use crate::gas::gas;
+                let q = p + v3(0.0, 0.1, 0.0);
+                self.emit_gas(q, gas::CO2, BURN_CO2 * 3.0 * dt, PLUME_K);
+                self.emit_gas(q, gas::STEAM, BURN_STEAM * 3.0 * dt, PLUME_K);
+                self.emit_gas(q, gas::SMOKE, BURN_SMOKE * 3.0 * dt, PLUME_K);
             }
             self.debug_fires = fires.into_iter().map(|(p, t)| (p, t - dt)).filter(|f| f.1 > 0.0).collect();
         }
         if !self.is_frozen(sys::SMOKE) {
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
+        }
+        if !self.is_frozen(sys::GAS) {
+            self.update_gas(dt);
+        }
+        if !self.is_frozen(sys::MOISTURE) {
+            self.update_moisture(dt);
         }
         self.prof.smoke = lap(&mut t);
         if self.playing && self.keys.contains(&Key::V) {

@@ -48,6 +48,10 @@ pub struct Tool {
     pub jet: f32,
     /// Seconds to spool up to full power (0 = instant).
     pub spool: f32,
+    /// What its flame gives off (`gas::GASES` species) and how much (litres per second): a torch burns acetylene
+    /// into carbon dioxide, a lance's burning iron makes oxide smoke.
+    pub exhaust: u8,
+    pub exhaust_l: f32,
     /// Blast fireball: temperature (°C) and heat-transfer coefficient (W/m²K) it gives what is inside its radius for
     /// `fire::FIREBALL_S` seconds (explosives only).
     pub fire_t: f32,
@@ -60,7 +64,7 @@ pub struct Tool {
 }
 
 const fn t(name: &'static str, price: i64, kind: Kind) -> Tool {
-    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, fire_t: 0.0, fire_h: 0.0, fuse: 0.0, desc: "", shop: true }
+    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, exhaust: crate::gas::NO_GAS, exhaust_l: 0.0, fire_t: 0.0, fire_h: 0.0, fuse: 0.0, desc: "", shop: true }
 }
 
 pub const CROWBAR: usize = 0;
@@ -83,10 +87,10 @@ pub const NTOOLS: usize = 11;
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
-    Tool { range: 1.7, cd: 0.05, r: 0.12, power: 60000.0, flame_t: 1800.0, flame_h: 2000.0, jet: 3.0, desc: "Oxy-fuel torch: its flame (about 1800 °C where it spreads over the work) preheats iron and steel until they burn in its oxygen jet: sheet, mesh, rebar, bars, steel plate. Melts glass and brass, fuses sand, burns wood. Stainless armor and vault alloy don't burn and shed the flame's heat; masonry only glows. Copper conducts it all away.", ..t("Blowtorch", 400, Kind::Beam) },
+    Tool { range: 1.7, cd: 0.05, r: 0.12, power: 60000.0, flame_t: 1800.0, flame_h: 2000.0, jet: 3.0, exhaust: crate::gas::gas::CO2, exhaust_l: 2.4, desc: "Oxy-fuel torch: its flame (about 1800 °C where it spreads over the work) preheats iron and steel until they burn in its oxygen jet: sheet, mesh, rebar, bars, steel plate. Melts glass and brass, fuses sand, burns wood. Stainless armor and vault alloy don't burn and shed the flame's heat; masonry only glows. Copper conducts it all away.", ..t("Blowtorch", 400, Kind::Beam) },
     Tool { cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, fire_t: 1400.0, fire_h: 4000.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
     Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
-    Tool { range: 1.8, cd: 0.05, r: 0.15, power: 140000.0, flame_t: 4000.0, flame_h: 20000.0, jet: 6.0, spool: 0.6, desc: "Heavy and slow to spool up: a 4000 °C flame with over ten times the torch's power. Melts anything, including armor, vault steel and concrete. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
+    Tool { range: 1.8, cd: 0.05, r: 0.15, power: 140000.0, flame_t: 4000.0, flame_h: 20000.0, jet: 6.0, spool: 0.6, exhaust: crate::gas::gas::SMOKE, exhaust_l: 3.0, desc: "Heavy and slow to spool up: a 4000 °C flame with over ten times the torch's power. Melts anything, including armor, vault steel and concrete. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
     Tool { range: 60.0, cd: 0.16, desc: "Hold to fire. FMJ holes glass, wood, mesh and thin sheet. AP rounds pierce steel plate and dent armor; a burst on one spot breaks through armor. R switches ammo.", ..t("Rifle", 300, Kind::Gun) },
     Tool { range: 6.0, desc: "Hold to spray. Hold right mouse (or Q) for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
     Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
