@@ -61,6 +61,10 @@ pub enum Cross {
     Grab,
 }
 
+/// Held pieces: radians of turn per pixel of mouse while R is down, and the longest R press (s) that counts as a tap.
+const TURN_K: f32 = 0.006;
+const TAP_R: f32 = 0.25;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Swing {
     pub t: f32,
@@ -106,10 +110,13 @@ pub struct Held {
     pub dist: f32,
     pub heavy: bool,
     pub far: f32,
-    /// Orientation relative to the view's heading when grabbed (a hand keeps what it holds the way it took it),
-    /// and how far it is tipped forward (R; rad).
+    /// Orientation relative to the view's heading when grabbed (a hand keeps what it holds the way it took it).
     pub rel: Quat,
-    pub tilt: f32,
+    /// The wrist: extra turn on top of `rel`, in the view's heading frame (hold R and move the mouse).
+    pub turn: Quat,
+    /// While R is down: how long (s) and how much the mouse moved (px) — a short still tap stands it upright.
+    pub r_t: f32,
+    pub r_moved: f32,
 }
 
 /// A dynamic light: a point light, or a spot light when `cone` > 0 (cosine of its half angle) along `dir`.
@@ -232,6 +239,8 @@ pub struct Game {
     pub light_col: usize,
     /// Particle gun flow (`sandbox::FLOWS` row): jet, pour, or lay on the surface.
     pub pg_flow: usize,
+    /// Laying: the spot being laid on and when it was last laid (it follows the aim slowly; see `emit_tick`).
+    pub lay_spot: Option<(V3, f32)>,
     /// Awake bodies' poses at the start of the frame (see `carry`).
     pub carry_prev: Vec<crate::carry::Pose>,
     pub lamps: Vec<crate::sandbox::Lamp>,
@@ -391,6 +400,7 @@ impl Game {
             radial: None,
             light_col: 0,
             pg_flow: 0,
+            lay_spot: None,
             carry_prev: Vec::new(),
             lamps: Vec::new(),
             fogs: Vec::new(),
@@ -596,8 +606,12 @@ impl Game {
                 self.fx.tone(1800.0, 1500.0, 0.03, 0.05, crate::fx::Wave::Square);
             }
             Key::Q => self.radial_open(),
-            // R with a piece in hand turns the wrist (see `update_held`)
-            Key::R if self.held.is_some() => {}
+            // R with a piece in hand turns the wrist: the mouse turns it while R is down (see `mouse_move`)
+            Key::R if self.held.is_some() => {
+                let h = self.held.as_mut().unwrap();
+                h.r_t = 0.0;
+                h.r_moved = 0.0;
+            }
             Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
             Key::R if self.cur == crate::tools::PGUN => self.cycle_flow(),
             Key::R if self.cur == crate::tools::RIFLE => {
@@ -615,6 +629,16 @@ impl Game {
     }
     pub fn key_up(&mut self, k: Key) {
         self.keys.remove(&k);
+        // a quick tap of R (no turning) stands what you hold upright again, facing the way it faced
+        if k == Key::R {
+            if let Some(h) = &mut self.held {
+                if h.r_t < TAP_R && h.r_moved < 6.0 {
+                    h.rel = crate::actions::heading_only(h.turn.mul(h.rel));
+                    h.turn = Quat::IDENTITY;
+                    self.set_hint("Stood upright", HintKind::Plain);
+                }
+            }
+        }
         if k == Key::Q {
             self.radial_close();
         }
@@ -693,6 +717,18 @@ impl Game {
             self.radial_move(dx, dy);
             return;
         }
+        // R down with something in hand: the mouse turns it instead of the view — sideways tips it left or right,
+        // forward and back tips it away or toward you (to pour where you like); it stays turned when R comes up
+        if self.keys.contains(&Key::R) {
+            if let Some(h) = &mut self.held {
+                let k = TURN_K * self.mouse_k;
+                let roll = Quat::from_axis_angle(v3(0.0, 0.0, 1.0), -dx * k);
+                let pitch = Quat::from_axis_angle(v3(1.0, 0.0, 0.0), dy * k);
+                h.turn = roll.mul(pitch).mul(h.turn).normalize();
+                h.r_moved += dx.abs() + dy.abs();
+                return;
+            }
+        }
         let lance = self.cur == crate::tools::LANCE;
         let k = 0.0022 * self.mouse_k * if lance && self.beam_on { 0.33 } else { 1.0 };
         let sw = if lance { 0.0009 } else { 0.0004 };
@@ -707,7 +743,8 @@ impl Game {
         }
         let d = d.signum();
         if let Some(h) = &mut self.held {
-            h.dist = (h.dist - d as f32 * 0.2).clamp(0.8, 3.0);
+            // fine steps: set a crucible down in a pit or lift it out of one
+            h.dist = (h.dist - d as f32 * 0.1).clamp(0.6, 3.0);
             return;
         }
         let n = crate::interact::BAR as i32;

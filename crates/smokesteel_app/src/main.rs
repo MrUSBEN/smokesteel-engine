@@ -519,7 +519,25 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Any panic leaves `crash.log` next to the exe (message, place, backtrace): release builds have no console.
+fn crash_log() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let path = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("crash.log"))).unwrap_or_else(|| "crash.log".into());
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let text = format!("smokesteel crashed (unix time {secs})
+{info}
+
+{bt}
+");
+        let _ = std::fs::write(&path, text);
+        prev(info);
+    }));
+}
+
 fn main() {
+    crash_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--shot") {
         headless::main(&args);

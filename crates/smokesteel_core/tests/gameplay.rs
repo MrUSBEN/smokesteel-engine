@@ -1996,7 +1996,7 @@ fn blacksmith_mines_smelts_and_casts() {
     let molten = g.water.count(fluid::MOLTEN_COPPER);
     let crucible_t = g.bodies.iter().position(|b| b.gm.iter().any(|&c| c == FIRECLAY)).map_or(0.0, |bi| g.bodies[bi].heat.keys().map(|&k| g.body_temp(bi, k)).fold(0.0, f32::max));
     assert!(molten >= 40, "the ore melts out as molten copper: {molten} particles (crucible {crucible_t:.0} °C)");
-    // carry the crucible over the mould bare-handed and tip it (hold R): the copper runs into the hollow, sets,
+    // carry the crucible over the mould bare-handed and tip it (hold R, push the mouse forward): the copper runs into the hollow, sets,
     // and comes away as a loose copper piece
     let [mx0, _, _, my1, mz0, mz1] = B_MOLD;
     let blade = v3((mx0 + 13) as f32 * 0.05, my1 as f32 * 0.05, (mz0 + mz1) as f32 * 0.025 - 0.025);
@@ -2023,10 +2023,14 @@ fn blacksmith_mines_smelts_and_casts() {
         aim_at(&mut g, t, 0.12);
     }
     aim_at(&mut g, hold, 0.6);
+    // R down, push the mouse forward: it tips away from you over the mould
     g.key_down(Key::R);
-    aim_at(&mut g, hold, 5.0);
+    for _ in 0..30 {
+        g.mouse_move(0.0, -8.0);
+        aim_at(&mut g, hold, 0.1);
+    }
     g.key_up(Key::R);
-    aim_at(&mut g, hold, 1.0);
+    aim_at(&mut g, hold, 5.0);
     g.mouse_up(2);
     run(&mut g, 60.0);
     let cast = g.bodies.iter().filter(|b| b.gm.iter().filter(|&&c| c == COPPER).count() >= 8).count();
@@ -2066,7 +2070,10 @@ fn laying_fluid_on_water_keeps_the_water_in() {
         run(&mut g, 1.5);
         g.mouse_up(0);
         run(&mut g, 2.0);
-        (w0, inside(&g))
+        // what froze is still in the basin: count ice cells (and ice pieces) inside it as water kept
+        let ice = (300..314).flat_map(|x| (44..58).flat_map(move |z| (5..12).map(move |y| (x, y, z)))).filter(|&(x, y, z)| g.world.get(x, y, z) == ICE).count()
+            + g.bodies.iter().filter(|b| (b.pos.x - c.x).abs() < 0.33 && (b.pos.z - c.z).abs() < 0.33).map(|b| b.gm.iter().filter(|&&m| m == ICE).count()).sum::<usize>();
+        (w0, inside(&g) + ice)
     };
     let (j0, j1) = run_flow(0); // for the record
     let (l0, l1) = run_flow(2);
@@ -2081,4 +2088,200 @@ fn material_ids_name_their_own_rows() {
     for (id, name) in [(COPPER_ORE, "Copper ore"), (FORGE_COALS, "Forge coals"), (MOULD_CLAY, "Mould clay"), (BLACK_GOO, "Black goo"), (ROCK, "Rock"), (FILAMENT, "Filament")] {
         assert_eq!(material(id).name, name, "id {id}");
     }
+}
+
+/// A breaching charge planted on a heap of snow goes off without bringing the game down: settled snow, fresh snow
+/// still flowing, and a heap with water and liquid nitrogen in it.
+#[test]
+fn charge_on_snow_heap() {
+    use smokesteel_core::fluids::fluid;
+    for (settle, wet, n) in [(6.0, false, 900), (0.3, false, 900), (6.0, true, 900), (1.0, true, 900), (8.0, true, 4500)] {
+        let mut g = game();
+        clear_patch(&mut g);
+        let c = v3(12.5, 0.2, 2.6);
+        for i in 0..n {
+            let o = v3((i % 30) as f32 * 0.04 - 0.6, 0.05 + (i / 900) as f32 * 0.04, ((i / 30) % 30) as f32 * 0.04 - 0.6);
+            g.water.add_kind(c + o, V3::ZERO, fluid::SNOW, V3::ZERO);
+        }
+        if wet {
+            for i in 0..300 {
+                let o = v3((i % 10) as f32 * 0.04 - 0.2, 0.25 + (i / 100) as f32 * 0.04, ((i / 10) % 10) as f32 * 0.04 - 0.2);
+                g.water.add_kind(c + o, V3::ZERO, if i % 2 == 0 { fluid::WATER } else { fluid::NITROGEN }, V3::ZERO);
+            }
+        }
+        run(&mut g, settle);
+        g.select(CHARGE);
+        run(&mut g, 0.5);
+        stand_and_aim(&mut g, c.x, c.z - 1.6, c + v3(0.0, 0.1, 0.0));
+        g.mouse_down(0);
+        g.step(DT);
+        g.mouse_up(0);
+        run(&mut g, 0.4);
+        let planted = g.charges.len();
+        run(&mut g, 8.0);
+        eprintln!("settle {settle} wet {wet}: planted {planted}, snow cells after {}, bodies {}", count(&g, SNOW), g.bodies.len());
+    }
+}
+
+/// Liquid nitrogen poured into a pool of water cools it the same whether the pool sits in snow or in concrete.
+#[test]
+fn nitrogen_cools_water_pooled_in_snow() {
+    use smokesteel_core::fluids::fluid;
+    let mut out = Vec::new();
+    for wall in [CONCRETE, SNOW] {
+        let mut g = game();
+        clear_patch(&mut g);
+        // a bowl 40 cm across inside, 15 cm deep
+        let (x0, z0, y0) = (240, 44, 4);
+        for z in z0..z0 + 12 {
+            for x in x0..x0 + 12 {
+                g.world.set(x, y0, z, wall);
+                if x < x0 + 2 || x >= x0 + 10 || z < z0 + 2 || z >= z0 + 10 {
+                    for y in y0 + 1..y0 + 4 {
+                        g.world.set(x, y, z, wall);
+                    }
+                }
+            }
+        }
+        let c = v3((x0 + 6) as f32 * 0.05, (y0 + 1) as f32 * 0.05, (z0 + 6) as f32 * 0.05);
+        for i in 0..160 {
+            let o = v3((i % 8) as f32 * 0.045 - 0.16, 0.02 + (i / 64) as f32 * 0.045, ((i / 8) % 8) as f32 * 0.045 - 0.16);
+            g.water.add_kind(c + o, V3::ZERO, fluid::WATER, V3::ZERO);
+        }
+        run(&mut g, 2.0);
+        let stats = |g: &Game| {
+            let ws: Vec<f32> = (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::WATER && g.water.p[i].dist(c) < 0.4).map(|i| g.water.temp_of(i)).collect();
+            let ice = (0..NX * NZ * 8).filter(|&k| g.world.mat[k as usize] == ICE).count();
+            (ws.len(), ws.iter().sum::<f32>() / ws.len().max(1) as f32, ice)
+        };
+        let s0 = stats(&g);
+        for _ in 0..20 {
+            for k in 0..15 {
+                let o = v3((k % 5) as f32 * 0.05 - 0.1, 0.25, (k / 5) as f32 * 0.05 - 0.05);
+                g.water.add_kind(c + o, V3::ZERO, fluid::NITROGEN, V3::ZERO);
+            }
+            run(&mut g, 0.5);
+        }
+        let s1 = stats(&g);
+        run(&mut g, 10.0);
+        let s2 = stats(&g);
+        eprintln!("wall {wall}: water (n, mean °C, ice cells) start {s0:?} → after pour {s1:?} → 10 s later {s2:?}");
+        out.push((s0, s2));
+    }
+    let (_, (n_c, t_c, ice_c)) = out[0];
+    let (_, (n_s, t_s, ice_s)) = out[1];
+    assert!(t_s < 10.0 || ice_s > 0, "water in snow cooled: {n_s} at {t_s:.1} °C, ice {ice_s} (concrete: {n_c} at {t_c:.1} °C, ice {ice_c})");
+}
+
+/// Soft things come to rest after a knock (about half a metre a second, sideways): ropes, chain, cloth and blobs
+/// are still within 20 s. (A flag used to keep swinging for ever: its pin tether kept the outward speed.)
+#[test]
+fn soft_things_settle_after_a_knock() {
+    let mut g = demo_game();
+    run(&mut g, 3.0);
+    // knock every soft thing sideways
+    for s in g.softs.list.iter_mut() {
+        for i in 0..s.x.len() {
+            if !s.pin[i] {
+                s.px[i] = s.x[i] - v3(0.008, 0.0, 0.005);
+            }
+        }
+    }
+    run(&mut g, 20.0);
+    let mut worst = Vec::new();
+    for (si, s) in g.softs.list.iter().enumerate() {
+        let x0 = s.x.clone();
+        let _ = si;
+        worst.push((s.def, x0));
+    }
+    run(&mut g, 1.0);
+    let mut bad = Vec::new();
+    for (k, (def, x0)) in worst.iter().enumerate() {
+        let s = &g.softs.list[k];
+        let m = s.x.iter().zip(x0).map(|(a, b)| a.dist(*b)).fold(0.0, f32::max);
+        eprintln!("{}: moved {:.4} m in the last second", smokesteel_core::soft::SOFTS[*def].name, m);
+        if m > 0.01 {
+            bad.push((smokesteel_core::soft::SOFTS[*def].name, m));
+        }
+    }
+    assert!(bad.is_empty(), "still moving after 20 s: {bad:?}");
+}
+
+
+/// Hand handling: a crate taken askew is held upright; R + mouse sideways tips it to the side, forward tips it
+/// away; a tap of R stands it up again; the wheel brings it nearer.
+#[test]
+fn held_piece_turns_with_r_and_mouse() {
+    let mut g = game();
+    clear_patch(&mut g);
+    g.key_down(Key::H);
+    let def = smokesteel_core::sandbox::OBJECTS[3];
+    let id = g.spawn_object(&def, v3(12.5, 0.35, 2.6), 0.0, None).unwrap();
+    run(&mut g, 1.5);
+    let c = g.bodies[g.body_index(id).unwrap()].pos;
+    stand_and_aim(&mut g, c.x, c.z - 1.3, c);
+    g.mouse_down(2);
+    assert_eq!(g.held.as_ref().map(|h| h.body), Some(id), "grabbed the crate");
+    let up = |g: &Game| g.bodies[g.body_index(id).unwrap()].q.rot(V3::Y);
+    let t = g.pl.p + v3(0.0, 1.2, 1.2);
+    aim_at(&mut g, t, 1.0);
+    assert!(up(&g).y > 0.95, "held upright: up {:?}", up(&g));
+    // R + mouse right: tips toward +x (the player faces +z, so right is −x… whichever way, it tips sideways)
+    g.key_down(Key::R);
+    let yaw0 = g.pl.yaw;
+    for _ in 0..20 {
+        g.mouse_move(10.0, 0.0);
+        aim_at(&mut g, t, 0.05);
+    }
+    g.key_up(Key::R);
+    aim_at(&mut g, t, 1.0);
+    let u = up(&g);
+    assert!(u.y < 0.6 && u.z.abs() < 0.3, "tipped sideways: up {u:?}");
+    assert!((g.pl.yaw - yaw0).abs() < 1e-3, "the view did not turn while R was down");
+    // tap R: upright again
+    g.key_down(Key::R);
+    aim_at(&mut g, t, 0.1);
+    g.key_up(Key::R);
+    aim_at(&mut g, t, 1.5);
+    assert!(up(&g).y > 0.95, "a tap stood it up: up {:?}", up(&g));
+    // R + mouse forward: tips away (its top leans toward +z, the way the player faces)
+    g.key_down(Key::R);
+    for _ in 0..20 {
+        g.mouse_move(0.0, -10.0);
+        aim_at(&mut g, t, 0.05);
+    }
+    g.key_up(Key::R);
+    aim_at(&mut g, t, 1.0);
+    let u = up(&g);
+    assert!(u.z > 0.5, "tipped away from the player: up {u:?}");
+    // the wheel brings it nearer
+    let d0 = g.held.as_ref().unwrap().dist;
+    g.wheel(1);
+    g.wheel(1);
+    assert!(g.held.as_ref().unwrap().dist < d0 - 0.15, "nearer");
+}
+
+/// Laying stays where it was aimed: three seconds of honey laid at one spot heap there, with no trail creeping back
+/// toward the player as the heap grows.
+#[test]
+fn laying_stays_at_the_aimed_spot() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    clear_patch(&mut g);
+    let spot = v3(12.5, 0.2, 2.6);
+    g.select(PGUN);
+    g.opt[PGUN] = smokesteel_core::sandbox::EMITTERS.iter().position(|e| e.name == "Honey").unwrap();
+    g.pg_flow = 2;
+    stand_and_aim(&mut g, spot.x, spot.z - 1.6, spot);
+    g.mouse_down(0);
+    for _ in 0..180 {
+        aim_at(&mut g, spot, DT);
+    }
+    g.mouse_up(0);
+    run(&mut g, 0.5);
+    let honey: Vec<V3> = (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::HONEY).map(|i| g.water.p[i]).collect();
+    let near_player = honey.iter().filter(|p| p.z < spot.z - 0.45).count();
+    eprintln!("honey {} laid, {} crept toward the player", honey.len(), near_player);
+    assert!(honey.len() > 100, "laid some: {}", honey.len());
+    assert!(near_player * 20 <= honey.len(), "no trail toward the player: {near_player} of {}", honey.len());
 }

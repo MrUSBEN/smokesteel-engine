@@ -30,7 +30,15 @@ pub enum Emit {
     Smoke,
 }
 
-/// A particle gun option: what it emits, how many a second and how fast.
+/// Acid fizz wisps spawned per second at most (about, at 60 steps a second), wherever acid bites.
+const FIZZ_PER_S: f32 = 5.0;
+
+/// Laying: how fast the spot follows the crosshair (m/s), and how far above it the surface probe starts (m).
+pub const LAY_FOLLOW: f32 = 0.8;
+const LAY_PROBE: f32 = 0.6;
+/// Laying: drops go within this many metres of the spot (each side).
+const LAY_R: f32 = 0.15;
+
 /// How the particle gun lets fluid out (R cycles): share of the emitter's speed and rate, or laid at the crosshair.
 #[derive(Clone, Copy, Debug)]
 pub struct Flow {
@@ -47,6 +55,7 @@ pub const FLOWS: [Flow; 3] = [
 ];
 
 #[derive(Clone, Copy, Debug)]
+/// A particle gun option: what it emits, how many a second and how fast.
 pub struct Emitter {
     pub name: &'static str,
     pub emit: Emit,
@@ -277,6 +286,67 @@ impl Game {
         }
         best
     }
+    /// Top of whatever is at column (x, z) under `p`: fluid surface or solid, probed straight down (so drops already
+    /// laid never pull the spot toward the player the way a ray from the eye would).
+    fn surface_below(&self, p: V3) -> V3 {
+        let o = v3(p.x, p.y + LAY_PROBE, p.z);
+        let down = v3(0.0, -1.0, 0.0);
+        let reach = LAY_PROBE * 2.0;
+        let solid = self.raycast(o, down, reach, None).map_or(reach, |h| h.t);
+        // only fluid that has come to lie there: drops still falling (fresh ones from this very gun) are not ground
+        let mut best = solid;
+        for i in 0..self.water.n {
+            let q = self.water.p[i];
+            let t = o.y - q.y;
+            if t > 0.0 && t < best && (q.x - o.x).powi(2) + (q.z - o.z).powi(2) < 0.04 * 0.04 && self.water.age[i] > 0.25 && self.water.v[i].y > -0.6 {
+                best = t;
+            }
+        }
+        o + down * best
+    }
+
+    /// Where Lay would set drops right now (the particle gun on Lay with a fluid): for the marker the renderer draws.
+    pub fn lay_preview(&self) -> Option<V3> {
+        if self.cur != PGUN || self.holstered || !FLOWS[self.pg_flow.min(FLOWS.len() - 1)].lay {
+            return None;
+        }
+        if !matches!(EMITTERS[self.opt[PGUN].min(EMITTERS.len() - 1)].emit, Emit::Fluid(_)) {
+            return None;
+        }
+        if let Some((s, t)) = self.lay_spot {
+            if self.now - t < 0.25 {
+                return Some(s);
+            }
+        }
+        let reach = TOOLS[self.cur].range;
+        let h = self.raycast(self.cam_pos, self.cam_dir, reach, None)?;
+        Some(self.surface_below(self.cam_pos + self.cam_dir * h.t))
+    }
+
+    /// Laying: the spot is fixed where the press began and then slides toward where the crosshair hits solid ground
+    /// at no more than `LAY_FOLLOW` m/s, always sitting on the surface below it. Returns where to set drops.
+    fn lay_tick(&mut self, d: V3, dt: f32) -> V3 {
+        let reach = TOOLS[self.cur].range;
+        let aim = match self.raycast(self.cam_pos, d, reach, None) {
+            Some(h) => self.cam_pos + d * h.t,
+            None => self.cam_pos + d * reach,
+        };
+        let spot = match self.lay_spot {
+            Some((s, t)) if self.now - t < 0.25 => {
+                let mut to = aim - s;
+                to.y = 0.0;
+                let step = LAY_FOLLOW * dt;
+                let s2 = if to.len() > step { s + to.with_len(step) } else { v3(aim.x, s.y, aim.z) };
+                // probe from a fixed height over the ground being aimed at, never from the heap's own top (which
+                // would let the spot climb on its own drops)
+                self.surface_below(v3(s2.x, aim.y, s2.z))
+            }
+            _ => self.surface_below(aim),
+        };
+        self.lay_spot = Some((spot, self.now));
+        spot
+    }
+
     /// R with the particle gun: jet → pour → lay.
     pub fn cycle_flow(&mut self) {
         self.pg_flow = (self.pg_flow + 1) % FLOWS.len();
@@ -310,21 +380,17 @@ impl Game {
                 let fl = FLOWS[self.pg_flow.min(FLOWS.len() - 1)];
                 // laying: drops are set down just above whatever the crosshair is on (a fluid surface included),
                 // at rest, so they settle over what is there instead of blasting it aside
-                let lay_at = if fl.lay {
-                    let reach = TOOLS[self.cur].range;
-                    let solid = self.raycast(self.cam_pos, d, reach, None).map_or(reach, |h| h.t);
-                    let wet = self.ray_fluid(self.cam_pos, d, solid);
-                    Some(self.cam_pos + d * (wet.min(solid) - 0.06) + V3::Y * 0.05)
-                } else {
-                    None
-                };
+                let lay_at = if fl.lay { Some(self.lay_tick(d, dt)) } else { None };
                 self.spray_acc += dt * e.rate * fl.rate;
                 while self.spray_acc >= 1.0 {
                     self.spray_acc -= 1.0;
                     let r = &mut self.fx.rng;
                     let tex = if textured { v3(r.r(1.0), r.r(1.0), r.r(1.0)) } else { V3::ZERO };
                     if let Some(at) = lay_at {
-                        let p = at + v3(r.r(0.05), r.r(0.02), r.r(0.05));
+                        // the lowest of three spots around the aim: drops fill the hollows and the heap spreads, instead
+                        // of stacking each on the last into a column
+                        let offs = [v3(r.r(LAY_R), 0.0, r.r(LAY_R)), v3(r.r(LAY_R), 0.0, r.r(LAY_R)), v3(r.r(LAY_R), 0.0, r.r(LAY_R))];
+                        let p = offs.iter().map(|&o| self.surface_below(at + o)).fold(None, |m: Option<V3>, q| if m.is_some_and(|m| m.y <= q.y) { m } else { Some(q) }).unwrap() + V3::Y * 0.03;
                         self.water.add_kind(p, v3(0.0, -0.2, 0.0), k, tex);
                     } else {
                         let sp = e.speed * fl.speed;
@@ -967,10 +1033,13 @@ impl Game {
             self.split_body(id);
         }
         // fizz: small pale wisps where it bites (the fumes themselves are drawn by the acid's surface haze)
-        for p in fizz {
-            let r = &mut self.fx.rng;
-            let v = v3(r.r(0.05), 0.15 + r.f() * 0.1, r.r(0.05));
-            self.smoke.spawn(p + v3(0.0, 0.03, 0.0), v, [0.86, 0.92, 0.72], 0.25, 0.02, 0.09, 0.9, 0.0);
+        // (a few a second in all: acid slowly eating a wall must not stack a cloud up its face)
+        if let Some(&p) = fizz.first() {
+            if self.fx.rng.f() < FIZZ_PER_S / 60.0 {
+                let r = &mut self.fx.rng;
+                let v = v3(r.r(0.04), 0.08 + r.f() * 0.06, r.r(0.04));
+                self.smoke.spawn(p + v3(0.0, 0.03, 0.0), v, [0.86, 0.9, 0.78], 0.12, 0.02, 0.07, 0.6, 0.0);
+            }
         }
         // porous things drink the water lying on them (as far as they and the cells they wick into hold it)
         for (i, k) in soaks {

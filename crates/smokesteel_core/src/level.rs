@@ -655,7 +655,7 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
             w.clear_box(x, floor, z, x + 1, my1, z + 1);
         }
     }
-    exs.push(ex(((mx0 + mx1) / 2) as f32, mz0 as f32 - 2.0, 0.9, "Knife mould", "Kept warm by the hearth · hold the crucible over it and tip it (hold R) · the copper runs in and sets"));
+    exs.push(ex(((mx0 + mx1) / 2) as f32, mz0 as f32 - 2.0, 0.9, "Knife mould", "Kept warm by the hearth · hold the crucible over it, hold R and push the mouse forward to tip it · the copper runs in and sets"));
     // a workbench for the pickaxe
     let [bx0, bx1, bz0, bz1, by] = B_BENCH;
     w.fill(bx0, by - 1, bz0, bx1, by, bz1, DARK_WOOD, None);

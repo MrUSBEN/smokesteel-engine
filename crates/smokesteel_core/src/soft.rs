@@ -73,6 +73,10 @@ const GRIP_SLIP: f32 = 1.6;
 /// A held point slips once the hand is this far (m) past where the pins let the point go.
 const GRIP_REACH: f32 = 0.45;
 /// Cloth may stretch this much past its grid distance from a pin.
+/// A soft thing whose fastest point is slower than this (m/s) is settling, and keeps only `CALM_KEEP` of its
+/// motion each substep.
+const CALM_V: f32 = 0.12;
+const CALM_KEEP: f32 = 0.85;
 const SHEET_SLACK: f32 = 1.06;
 
 pub static SOFTS: crate::live::LiveTable<SoftDef, 7> = crate::live::LiveTable::new([
@@ -353,10 +357,16 @@ impl Game {
     fn step_soft(&mut self, si: usize, h: f32, held: Option<usize>, hold_target: Option<V3>) {
         let def = SOFTS[self.softs.list[si].def];
         let g = v3(0.0, -9.8, 0.0);
-        let keep = (1.0 - def.damping * h).clamp(0.0, 1.0);
+        let mut keep = (1.0 - def.damping * h).clamp(0.0, 1.0);
         // integrate
         {
             let s = &mut self.softs.list[si];
+            // coming to rest: once nothing in it moves faster than `CALM_V`, what is left is solver jitter and the
+            // tail of a swing — damp it hard so it settles instead of wiggling for ever (a real swing is faster)
+            let fastest = (0..s.x.len()).filter(|&i| !s.pin[i]).map(|i| (s.x[i] - s.px[i]).len_sq()).fold(0.0, f32::max).sqrt() / h.max(1e-6);
+            if held.is_none() && fastest < CALM_V {
+                keep *= CALM_KEEP;
+            }
             for i in 0..s.x.len() {
                 if s.pin[i] {
                     s.px[i] = s.x[i];
@@ -488,9 +498,13 @@ impl Game {
                         let l = d.len();
                         if l > maxd && l > 1e-6 {
                             let to = s.x[f] + d * (maxd / l);
-                            // move it back, and take the outward speed with it (no spring back and forth)
-                            s.px[i] += to - s.x[i];
+                            // move it back and stop its outward speed (keep the rest): neither springing back
+                            // nor running into the limit again step after step
+                            let n = d * (1.0 / l);
+                            let v = s.x[i] - s.px[i];
+                            let v = v - n * v.dot(n).max(0.0);
                             s.x[i] = to;
+                            s.px[i] = to - v;
                         }
                     }
                 }

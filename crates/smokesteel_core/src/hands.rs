@@ -26,8 +26,6 @@ const THROW_J: f32 = 900.0;
 const PUT_PIECE: u16 = 8;
 const PUT_REACH: f32 = 1.6;
 const PUT_CD: f32 = 0.3;
-/// How fast R tips a held piece forward (rad/s): tips a crucible to pour.
-pub const TILT_RATE: f32 = 1.6;
 
 impl Game {
     /// Put the tool away (or take it out again).

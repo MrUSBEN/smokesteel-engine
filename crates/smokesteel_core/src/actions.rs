@@ -12,9 +12,8 @@ use crate::raycast::Hit;
 use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS};
 use crate::world::{idx, xyz, VS};
 
-/// How hard a hand turns what it holds back to the way it holds it (1/s), and the furthest R tips it (rad).
+/// How hard a hand turns what it holds back to the way it holds it (1/s).
 const HOLD_K: f32 = 14.0;
-const TILT_MAX: f32 = 2.0;
 
 fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
@@ -27,6 +26,18 @@ fn low(s: &str) -> String {
 pub const MUZZLE: V3 = v3(0.0, 0.015, -0.72);
 pub const LANCE_TIP: V3 = v3(0.0, 0.0, -0.88);
 pub const HAND: V3 = v3(0.22, -0.2, -0.4);
+
+/// A piece lifted with its up axis within ~35° of vertical is held upright.
+const LIFT_UPRIGHT: f32 = 0.82;
+
+/// Only the heading (turn about the vertical) of an orientation: the same thing stood upright.
+pub(crate) fn heading_only(q: crate::math::Quat) -> crate::math::Quat {
+    let l = (q.y * q.y + q.w * q.w).sqrt();
+    if l < 1e-4 {
+        return crate::math::Quat::IDENTITY;
+    }
+    crate::math::Quat { x: 0.0, y: q.y / l, z: 0.0, w: q.w / l }
+}
 
 impl Game {
     fn blocked_hint(&mut self, m: u8) {
@@ -510,6 +521,7 @@ impl Game {
     }
 
     // ---------- grab & flick ----------
+
     pub fn try_grab(&mut self) {
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         let h = self.raycast(cp, cd, 3.2, None);
@@ -528,8 +540,12 @@ impl Game {
         let (lp, dist) = if heavy { (b.q.conj().rot(hp - b.pos), h.t.max(1.0)) } else { (V3::ZERO, (b.pos - cp).len().max(1.0)) };
         let kg = (b.m / 8.0).round();
         b.wake();
-        let rel = crate::math::Quat::from_axis_angle(V3::Y, yaw).conj().mul(b.q);
-        self.held = Some(Held { body: bid, lp, dist, heavy, far: 0.0, rel, tilt: 0.0 });
+        let mut rel = crate::math::Quat::from_axis_angle(V3::Y, yaw).conj().mul(b.q);
+        // taken nearly upright, it is held upright (a crucible, a crate, a bucket): no carrying it askew
+        if b.q.rot(V3::Y).y > LIFT_UPRIGHT {
+            rel = heading_only(rel);
+        }
+        self.held = Some(Held { body: bid, lp, dist, heavy, far: 0.0, rel, turn: crate::math::Quat::IDENTITY, r_t: 0.0, r_moved: 0.0 });
         self.fx.grab();
         self.cross = Cross::Grab;
         if heavy {
@@ -566,14 +582,16 @@ impl Game {
         let Some(h) = &self.held else { return };
         let (bid, lp, dist, heavy, rel) = (h.body, h.lp, h.dist, h.heavy, h.rel);
         let (cp, cd) = (self.cam_pos, self.cam_dir);
-        // R tips it forward (to pour), letting go of R brings it back level
-        let tilt = {
+        // the wrist (R + mouse) turns it on top of how it was taken, in the frame of where you face
+        let turn = {
             let hd = self.held.as_mut().unwrap();
-            hd.tilt = if self.keys.contains(&crate::game::Key::R) { (hd.tilt + crate::hands::TILT_RATE * dt).min(TILT_MAX) } else { (hd.tilt - crate::hands::TILT_RATE * 1.5 * dt).max(0.0) };
-            hd.tilt
+            if self.keys.contains(&crate::game::Key::R) {
+                hd.r_t += dt;
+            }
+            hd.turn
         };
         let yq = crate::math::Quat::from_axis_angle(V3::Y, self.pl.yaw);
-        let want = yq.mul(crate::math::Quat::from_axis_angle(v3(1.0, 0.0, 0.0), -tilt)).mul(rel);
+        let want = yq.mul(turn).mul(rel);
         let Some(b) = self.body_mut(bid) else {
             self.release();
             return;
@@ -726,7 +744,7 @@ impl Game {
     /// Crosshair text: what you are looking at and what it needs.
     pub(crate) fn update_look(&mut self) {
         if self.held.is_some() {
-            self.look_text = if self.armed { "Let go to set it down · left click flicks it away · R tips it · wheel to adjust reach" } else { "Let go to set it down · hold left click and release to throw · R tips it · wheel to adjust reach" }.into();
+            self.look_text = if self.armed { "Let go to set it down · left click flicks it away · R + mouse turns it · tap R stands it up · wheel nearer/farther" } else { "Let go to set it down · hold left click and release to throw · R + mouse turns it · tap R stands it up · wheel nearer/farther" }.into();
             return;
         }
         if let Some(t) = self.interact_text() {

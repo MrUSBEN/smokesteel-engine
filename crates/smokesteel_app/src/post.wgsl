@@ -126,7 +126,7 @@ fn fumes(uv: vec2<f32>) -> vec3<f32> {
         }
         // soft at the sides, thickest just over the surface, thinning as it rises
         let side = smoothstep(0.0, 0.25, l.x) * smoothstep(1.0, 0.75, l.x);
-        let rise = smoothstep(0.0, 0.9, l.y) * smoothstep(1.08, 0.97, l.y);
+        let rise = smoothstep(0.4, 0.95, l.y) * smoothstep(1.08, 0.97, l.y);
         w = max(w, side * rise);
     }
     if (w <= 0.0) {
@@ -136,7 +136,7 @@ fn fumes(uv: vec2<f32>) -> vec3<f32> {
     let p = uv * vec2<f32>(260.0, 170.0);
     let dx = sin(p.y * 0.9 + t * 7.0 + sin(p.x * 0.35 + t * 2.3) * 2.0) + 0.5 * sin(p.y * 2.3 + p.x * 0.6 + t * 11.0);
     let dy = cos(p.x * 0.7 - t * 5.0 + sin(p.y * 0.4 - t * 1.7) * 2.0);
-    return vec3<f32>(w, vec2<f32>(dx, dy * 0.6) * 0.0022 * w);
+    return vec3<f32>(w, vec2<f32>(dx, dy * 0.6) * 0.0008 * w);
 }
 
 @fragment
@@ -144,7 +144,7 @@ fn fs_tone(i: FOut) -> @location(0) vec4<f32> {
     let f = fumes(i.uv);
     var c = textureSampleLevel(src, smp, i.uv + f.yz, 0.0).rgb * pp.a.x;
     // a sickly yellow-green cast where the fumes hang
-    c *= mix(vec3<f32>(1.0), vec3<f32>(0.92, 1.06, 0.78), f.x * 0.35);
+    c *= mix(vec3<f32>(1.0), vec3<f32>(0.95, 1.03, 0.88), f.x * 0.15);
     if (pp.a.y > 0.0) {
         c += textureSampleLevel(bloom, smp, i.uv, 0.0).rgb * pp.a.y;
     }

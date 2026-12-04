@@ -548,6 +548,17 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
   surface or fluid under the crosshair). The gun's push on loose bodies scales with the flow's speed.
 - **Acid fumes**: acid particles binned into 0.5 m columns; each pool's surface + 0.45 m projects to a screen rectangle
   (≤ 14, nearest first) that the tone pass wobbles (animated screen-space ripples) with a yellow-green cast.
+- **Laying** (round 12): the spot is fixed at the press and slides toward the crosshair's solid hit at ≤
+  `LAY_FOLLOW` 0.8 m/s; the surface is probed straight down from a fixed height over the aimed ground, counting only
+  fluid that has settled (age > 0.25 s, not falling), so drops never climb on themselves or trail toward the player;
+  each drop goes to the lowest of three spots within `LAY_R` 0.15 m (heaps spread). A pulsing ring marks the spot.
+- **Held pieces** (round 12): taken within ~35° of upright they are held upright; R + mouse turns them (sideways
+  tips left/right, forward/back tips away/toward) without turning the view, and they stay turned; a tap of R stands
+  them up; the wheel moves them nearer/farther in 10 cm steps.
+- **Soft rest** (round 12): a soft thing whose fastest point is under `CALM_V` 0.12 m/s keeps `CALM_KEEP` 0.85 of
+  its motion per substep; sheet pin tethers stop only the outward speed (keeping it all made flags swing for ever).
+- **Crash log**: any panic writes `crash.log` (message, place, backtrace) next to the exe; release builds carry line
+  tables for it.
 - **Soft grips**: a hold target is clamped to the pins' reach (`reach_clamp`); sheets are tethered to every pin and
   held point by grid distance × seg × 1.06; the grip slips past 0.45 m.
 

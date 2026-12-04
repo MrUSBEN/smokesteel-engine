@@ -239,9 +239,10 @@ pub fn hex(c: u32) -> [f32; 3] {
 /// `FUME_H` tall and projected to a screen rectangle (uv; bottom edge = the surface), nearest pools first.
 fn acid_fumes(game: &Game, vp: Mat4) -> Vec<[f32; 4]> {
     const CELL: f32 = 0.5;
-    const FUME_H: f32 = 0.45;
+    const FUME_H: f32 = 0.3;
     const REACH: f32 = 25.0;
-    const MIN_N: u32 = 6;
+    // a real pool, not a thin film spread over the floor
+    const MIN_N: u32 = 25;
     let w = &game.water;
     let acid = smokesteel_core::fluids::fluid::ACID;
     // (key) -> (count, min, max)
@@ -1870,6 +1871,21 @@ impl Renderer {
                 insts.push(inst(m, hex(if t.ap { 0x9fd8ff } else { 0xffd27a }), (t.t / 0.07).clamp(0.0, 1.0), [0.0; 3], 0.0));
                 draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: 1 });
             }
+        }
+        // the particle gun's Lay spot: a soft ring of light on the surface where the drops go
+        if let Some(p) = game.lay_preview() {
+            let first = insts.len() as u32;
+            let pulse = 0.6 + 0.4 * (game.now * 5.0).sin();
+            let c = gv(p) + Vec3::Y * 0.006;
+            for k in 0..12 {
+                let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                let q = GQuat::from_rotation_y(-a);
+                let o = Vec3::new(a.cos(), 0.0, a.sin()) * 0.07;
+                let m = Mat4::from_scale_rotation_translation(Vec3::new(0.012, 0.006, 0.038), q, c + o);
+                let b = 0.5 * pulse;
+                insts.push(Inst { m: m.to_cols_array_2d(), col: [0.75 * b, 0.95 * b, 1.0 * b, 1.0], emis: [0.0; 4] });
+            }
+            draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: 12 });
         }
         // electricity: current as blue light running along what carries it (brighter with more amps, pulses that
         // travel from high potential to low), arcs as jagged blue-white bolts with a soft glow
