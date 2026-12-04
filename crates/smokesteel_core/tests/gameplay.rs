@@ -545,6 +545,37 @@ fn torch_burns_people() {
     assert!(c.threat > 0.0 || !c.conscious, "they felt it");
 }
 
+/// A breaching charge pressed on a person sticks to them: it rides the part it was put on as they walk off, and
+/// goes off against them.
+#[test]
+fn charge_sticks_to_a_person() {
+    let mut g = game();
+    let gi = 0;
+    g.chars[gi].frozen = true;
+    run(&mut g, 0.2);
+    let c = g.chars[gi].center();
+    g.select(CHARGE);
+    run(&mut g, 0.5);
+    stand_and_aim(&mut g, c.x, c.z - 1.0, c + v3(0.0, 0.15, 0.0));
+    g.mouse_down(0);
+    g.step(DT);
+    g.mouse_up(0);
+    run(&mut g, 0.4);
+    assert_eq!(g.charges.len(), 1, "planted");
+    assert!(g.charges[0].on_char.is_some(), "on the person, not the wall behind");
+    g.chars[gi].frozen = false;
+    let p0 = g.chars[gi].center();
+    run(&mut g, 2.0);
+    let (wp, _) = g.charge_pose(&g.charges[0]);
+    let cn = g.chars[gi].center();
+    eprintln!("person moved {:.2} m, charge {:.2} m from their centre", cn.dist(p0), wp.dist(cn));
+    assert!(wp.dist(cn) < 0.45, "the charge rode along: {:.2} m off", wp.dist(cn));
+    run(&mut g, 2.0);
+    assert!(g.charges.is_empty(), "went off");
+    let who = &g.chars[gi];
+    assert!(!who.conscious || who.blood < who.blood0 * 0.9, "it hurt them: conscious {}, blood {:.1}/{:.1}", who.conscious, who.blood, who.blood0);
+}
+
 /// Metal the torch melts runs off as molten metal, which cools and sets into mixed metal that E collects.
 #[test]
 fn molten_metal_sets_into_mixed_metal() {
@@ -613,6 +644,46 @@ fn melt_puddle_sets_without_remelting() {
         let pieces = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL || m == smokesteel_core::material::id::BASALT)).count();
         eprintln!("kind {kind}: left {last}, re-melted {back} particles in {rises} steps, pieces {pieces}");
         assert!(back < 10, "setting melt barely re-melts: {back} particles came back");
+    }
+}
+
+/// Melts poured at the heat they leave a wall with (glass from 1440 °C, slag from 1540 °C), alone and together,
+/// set without re-melting what they already set: the melt count only falls, and no drop is left liquid (drops
+/// squeezed into a one-cell pocket used to ride too high to count as resting, and glowed on for ever).
+#[test]
+fn hot_melts_set_without_remelting() {
+    use smokesteel_core::fluids::{fluid, FLUIDS};
+    use smokesteel_core::thermal::liquid_e;
+    for kinds in [&[fluid::MOLTEN_GLASS][..], &[fluid::SLAG][..], &[fluid::MOLTEN_GLASS, fluid::SLAG][..]] {
+        let mut g = game();
+        let (mut last, mut back) = (0usize, 0usize);
+        let count = |g: &Game| kinds.iter().map(|&k| g.water.count(k)).sum::<usize>();
+        for step in 0..1500 {
+            if step < 40 {
+                for i in 0..12 {
+                    let kind = kinds[i % kinds.len()];
+                    let o = v3((i % 4) as f32 * 0.03, 0.0, (i / 4) as f32 * 0.03);
+                    let n = g.water.n;
+                    g.water.add_kind(v3(14.9, 1.0, 2.3) + o, v3(0.6, -2.0, 0.0), kind, V3::ZERO);
+                    if g.water.n > n {
+                        let fd = &FLUIDS[kind as usize];
+                        let t = if kind == fluid::SLAG { 1540.0 } else { 1440.0 };
+                        g.water.temp[n] = liquid_e(t, fd.melt, fd.therm.lk());
+                    }
+                }
+                last = count(&g);
+            }
+            run(&mut g, 0.1);
+            let n = count(&g);
+            if n > last {
+                back += n - last;
+            }
+            last = n;
+        }
+        let pieces = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == GLASS || m == smokesteel_core::material::id::SLAG)).count();
+        eprintln!("kinds {kinds:?}: left {last}, re-melted {back}, pieces {pieces}");
+        assert!(back < 10, "{kinds:?}: {back} particles came back");
+        assert_eq!(last, 0, "{kinds:?}: no drop stays liquid (a drop squeezed into a pocket still sets)");
     }
 }
 
@@ -2171,6 +2242,55 @@ fn nitrogen_cools_water_pooled_in_snow() {
     let (_, (n_c, t_c, ice_c)) = out[0];
     let (_, (n_s, t_s, ice_s)) = out[1];
     assert!(t_s < 10.0 || ice_s > 0, "water in snow cooled: {n_s} at {t_s:.1} °C, ice {ice_s} (concrete: {n_c} at {t_c:.1} °C, ice {ice_c})");
+}
+
+/// Nitrogen keeps freezing deeper the more is laid: water 15 cm deep in a basin with nitrogen laid on top grows an
+/// ice crust that keeps thickening (cold passes down through the ice; the water under it lies still near 0 °C
+/// instead of stirring the floor's warmth up against it). Slowly: freezing water takes more heat than boiling the
+/// nitrogen gives, and it has to cross the crust.
+#[test]
+fn nitrogen_freezes_deep_water_through_its_ice() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    clear_patch(&mut g);
+    let (x0, z0, y0) = (240, 44, 4);
+    for z in z0..z0 + 10 {
+        for x in x0..x0 + 10 {
+            g.world.set(x, y0, z, CONCRETE);
+            if x < x0 + 2 || x >= x0 + 8 || z < z0 + 2 || z >= z0 + 8 {
+                for y in y0 + 1..y0 + 6 {
+                    g.world.set(x, y, z, CONCRETE);
+                }
+            }
+        }
+    }
+    let c = v3((x0 + 5) as f32 * 0.05, (y0 + 1) as f32 * 0.05, (z0 + 5) as f32 * 0.05);
+    for i in 0..300 {
+        let o = v3((i % 6) as f32 * 0.045 - 0.11, 0.02 + (i / 36) as f32 * 0.04, ((i / 6) % 6) as f32 * 0.045 - 0.11);
+        g.water.add_kind(c + o, V3::ZERO, fluid::WATER, V3::ZERO);
+    }
+    run(&mut g, 3.0);
+    let ice = |g: &Game| count_all(g, ICE);
+    let local = |g: &Game, k: u8| (0..g.water.n).filter(|&i| g.water.kind[i] == k && g.water.p[i].dist(c) < 0.4).count();
+    let w0 = local(&g, fluid::WATER);
+    let mut log = Vec::new();
+    for s in 0..80 {
+        for k in 0..12 {
+            let o = v3((k % 4) as f32 * 0.05 - 0.075, 0.32, (k / 4) as f32 * 0.05 - 0.05);
+            g.water.add_kind(c + o, V3::ZERO, fluid::NITROGEN, V3::ZERO);
+        }
+        run(&mut g, 0.5);
+        if s % 10 == 9 {
+            let wt: Vec<f32> = (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::WATER && g.water.p[i].dist(c) < 0.4).map(|i| g.water.temp_of(i)).collect();
+            let wi = (0..NX * NZ * 12).filter(|&k| g.world.mat[k as usize] == ICE).collect::<Vec<_>>();
+            let it = wi.iter().map(|&k| g.cell_temp(k as usize)).sum::<f32>() / wi.len().max(1) as f32;
+            log.push((s / 2 + 1, wt.len(), wi.len(), ice(&g) - wi.len(), it as i32, local(&g, fluid::NITROGEN), wt.iter().sum::<f32>() / wt.len().max(1) as f32));
+        }
+    }
+    eprintln!("water {w0} at start; (s, water, world ice, body ice, world ice °C, nitrogen, mean water °C): {log:?}");
+    // (s, water, world ice, ...): the crust that formed by 20 s keeps thickening while nitrogen is laid on it
+    let (at20, at40) = (log[3].2 + log[3].3, log[7].2 + log[7].3);
+    assert!(at40 >= at20 + 5, "the ice keeps growing under the nitrogen: {at20} cells at 20 s, {at40} at 40 s");
 }
 
 /// Soft things come to rest after a knock (about half a metre a second, sideways): ropes, chain, cloth and blobs

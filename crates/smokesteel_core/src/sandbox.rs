@@ -701,6 +701,12 @@ impl Game {
         /// evens out inside one pool of melt than plain conduction would.
         const FRESH_CAST: f32 = 30.0;
         const MELT_STIR: f32 = 6.0;
+        /// How much faster a fluid trades heat with its own solid (water with its ice, a melt with its casting)
+        /// than with a foreign surface: across a freezing front there is no contact gap, so cold laid on an ice
+        /// crust keeps freezing the water under it.
+        const FRONT: f32 = 8.0;
+        /// A melt stirs itself only this far (K) above its setting point.
+        const STIR_K: f32 = 4.0;
         // steam where hot fluid met water
         let q = std::mem::take(&mut self.water.quench);
         for (k, p) in q.into_iter().enumerate() {
@@ -817,7 +823,9 @@ impl Game {
                     continue;
                 }
                 let cc = if fixed { f32::INFINITY } else { mt.therm.c() };
-                let f = limit_g(contact_g(fd.contact, &mt.therm), ci, cc, dth) * (tk - t);
+                // against its own solid it is one thing across a freezing front, not a fluid on a surface
+                let front = if fd.freeze == m { FRONT } else { 1.0 };
+                let f = limit_g(contact_g(fd.contact, &mt.therm) * front, ci, cc, dth) * (tk - t);
                 q += f;
                 if !fixed {
                     world_q.push((k, -f * dth, fd.freeze == m));
@@ -873,7 +881,8 @@ impl Game {
                             faces += 1.0;
                             let mt = material(m);
                             let tb = self.body_temp(bi, k);
-                            let f = limit_g(contact_g(fd.contact, &mt.therm), ci, mt.therm.c(), dth) * (tb - t);
+                            let front = if fd.freeze == m { FRONT } else { 1.0 };
+                            let f = limit_g(contact_g(fd.contact, &mt.therm) * front, ci, mt.therm.c(), dth) * (tb - t);
                             q += f;
                             body_q.push((bi, k, -f * dth, fd.freeze == m));
                             if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tb, t) >= mt.ignite {
@@ -900,7 +909,9 @@ impl Game {
                 }
                 let mut g = 1.0 / (1.0 / (fd.contact * FACE) + 1.0 / (fj.contact * FACE));
                 // a pool of one melt stirs itself (convection): it evens out its heat and cools as a whole
-                if self.water.kind[j] == self.water.kind[i] && fd.melt.is_finite() && t > fd.melt {
+                // (only while clearly liquid: near its setting point it lies still and sets from its cold side, as
+                // water under an ice crust does)
+                if self.water.kind[j] == self.water.kind[i] && fd.melt.is_finite() && t > fd.melt + STIR_K && tj > fd.melt + STIR_K {
                     g *= MELT_STIR;
                 }
                 let f = 0.5 * limit_g(g, ci, fj.therm.c(), dth) * (tj - t);

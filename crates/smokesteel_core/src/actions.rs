@@ -162,12 +162,24 @@ impl Game {
                 self.kick_p += 0.015;
             }
             Kind::Place => {
-                let Some(h) = self.raycast(cp, cd, tl.range, None) else {
+                let h = self.raycast(cp, cd, tl.range, None);
+                // a person in front of the wall takes it: it sticks to the part it was pressed on
+                if let Some(c) = self.raycast_chars(cp, cd, h.as_ref().map_or(tl.range, |h| h.t)) {
+                    let hp = cp + cd * c.t;
+                    let who = &self.chars[c.c];
+                    let part = &who.parts[c.part];
+                    let on = (who.id, c.part, part.to_local(hp), part.q.conj().rot(c.n));
+                    self.charges.push(Charge { body: None, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: c.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true, on_char: Some(on) });
+                    self.fx.beep();
+                    self.set_hint("Charge stuck on them", HintKind::Good);
+                    return;
+                }
+                let Some(h) = h else {
                     self.set_hint("Aim at a wall to plant the charge", HintKind::Plain);
                     return;
                 };
                 let hp = cp + cd * h.t;
-                let mut ch = Charge { body: h.body, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: h.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true };
+                let mut ch = Charge { body: h.body, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: h.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true, on_char: None };
                 if let Some(bid) = h.body {
                     if let Some(b) = self.body(bid) {
                         ch.lp = b.to_grid(hp) - b.c;
@@ -193,6 +205,11 @@ impl Game {
 
     /// Where a charge currently sits (it rides on a loose body).
     pub fn charge_pose(&self, c: &Charge) -> (V3, V3) {
+        if let Some((id, pi, lp, ln)) = c.on_char {
+            if let Some(p) = self.chars.iter().find(|ch| ch.id == id).and_then(|ch| ch.parts.get(pi)) {
+                return (p.to_world(lp), p.q.rot(ln));
+            }
+        }
         if let Some(bid) = c.body {
             if let Some(b) = self.body(bid) {
                 return (b.q.rot(c.lp) + b.pos, b.q.rot(c.ln));
@@ -383,6 +400,8 @@ impl Game {
                 let c = self.charges.remove(i);
                 match c.metal {
                     Some(m) if self.world.owner[idx(m.x, m.y, m.z)] != 0 => self.explode(c.wp + c.wn * 0.06, 4, Some(m)),
+                    // on a person it goes off against them, not buried in a wall behind
+                    _ if c.on_char.is_some() => self.explode(c.wp + c.wn * 0.02, 4, None),
                     _ => self.explode(c.wp - c.wn * 0.12, 4, None),
                 }
                 continue;

@@ -93,6 +93,9 @@ pub struct Charge {
     pub beep: f32,
     /// Planted on a sheet: (cell, normal) so the blast pushes that sheet directly.
     pub metal: Option<crate::raycast::Hit>,
+    /// Stuck on a person: (character id, part, point and normal in that part's frame); it rides the part as they
+    /// walk, fall or come apart.
+    pub on_char: Option<(u32, usize, V3, V3)>,
     pub led_on: bool,
 }
 

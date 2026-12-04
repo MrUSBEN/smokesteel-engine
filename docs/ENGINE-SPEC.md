@@ -561,6 +561,13 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
   tables for it.
 - **Soft grips**: a hold target is clamped to the pins' reach (`reach_clamp`); sheets are tethered to every pin and
   held point by grid distance × seg × 1.06; the grip slips past 0.45 m.
+- **Resting fluid** (round 13): a particle counts as resting on a surface up to `REST_GAP` 12 mm past its radius
+  (drops squeezed into a one-cell pocket ride a few mm high and never set: glowing glass left among slag).
+- **Freezing front** (round 13): a fluid trades heat with its own solid (water/ice, melt/casting) `FRONT` ×8 faster
+  than with a foreign surface, and a melt stirs (`MELT_STIR`) only while both drops are > `STIR_K` 4 K above their
+  setting point, so water under an ice crust lies still near 0 °C and keeps freezing from the cold side.
+- **Charges on people** (round 13): the planting ray checks people before the wall behind; the charge keeps
+  (character id, part, local point, local normal), rides that part and goes off 2 cm out from it.
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,

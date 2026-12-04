@@ -298,6 +298,8 @@ const H2: f32 = H * H;
 const TBL: usize = 32768;
 /// Particle collision radius against the floor.
 const WR: f32 = 0.022;
+/// How far over a surface (m, past the radius) a particle still counts as resting on it.
+const REST_GAP: f32 = 0.012;
 const WVMAX: f32 = 16.0;
 /// Share of its own motion relative to a moving wall that a fluid particle touching it keeps each frame.
 const CARRY_SLIP: f32 = 0.1;
@@ -931,7 +933,7 @@ pub struct Water {
     pub age: Vec<f32>,
     /// The world temperature, which fluids poured without a temperature of their own take.
     pub ambient: f32,
-    pub(crate) set: Vec<bool>,
+    pub set: Vec<bool>,
     /// Where something boiled off this step (steam puffs for the game to spawn).
     pub quench: Vec<V3>,
     sink_t: Vec<f32>,
@@ -1311,7 +1313,8 @@ impl Water {
             let p = self.p[i];
             let fd = &FLUIDS[self.kind[i] as usize];
             let (cx, cy, cz) = p.cell();
-            let fy = ((p.y - WR - 0.004) / VS).floor() as i32;
+            // (drops squeezed into a pocket ride a few mm high on each other: still resting on its floor)
+            let fy = ((p.y - WR - REST_GAP) / VS).floor() as i32;
             let on_surface = w.fsolid(cx, fy, cz);
             let touching = on_surface || w.fsolid(cx + 1, cy, cz) || w.fsolid(cx - 1, cy, cz) || w.fsolid(cx, cy, cz + 1) || w.fsolid(cx, cy, cz - 1);
             // grounded: resting on a surface, or on fluid that is itself grounded (falling streams are not)
