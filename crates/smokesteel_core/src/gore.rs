@@ -587,7 +587,7 @@ impl Game {
     }
 
     /// Flinch (standing) or shove (down), strain the joint, and make them aware of the player.
-    fn hit_reaction(&mut self, ci: usize, pi: usize, d: V3, at: V3, imp: f32) {
+    pub(crate) fn hit_reaction(&mut self, ci: usize, pi: usize, d: V3, at: V3, imp: f32) {
         let pl = self.pl.p;
         let c = &mut self.chars[ci];
         c.wake();

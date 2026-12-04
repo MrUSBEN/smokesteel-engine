@@ -1423,3 +1423,80 @@ fn torch_flame_must_reach_to_heat() {
     g.mouse_up(0);
     assert!(g.cell_temp(k) > 300.0, "it heats: {:.0} °C", g.cell_temp(k));
 }
+
+// ---------------- round 9: bare hands and impacts ----------------
+
+/// H puts the tool away: a click is a punch that bruises a person and nudges a loose piece but breaks nothing.
+#[test]
+fn holstered_punch_bruises_and_breaks_nothing() {
+    let mut g = game();
+    g.select(CROWBAR);
+    g.key_down(Key::H);
+    assert!(!g.armed && g.bare_fist(), "holstered");
+    // a glass pane: a crowbar would shatter it, a fist only taps
+    clear_patch(&mut g);
+    for y in 4..30 {
+        for x in 280..292 {
+            g.world.set(x, y, 50, GLASS);
+        }
+    }
+    let n0 = count_box(&g, GLASS, 280, 292, 4, 30, 50, 51);
+    stand_and_aim(&mut g, 14.3, 1.9, v3(14.3, 1.2, 2.5));
+    g.mouse_down(0);
+    run(&mut g, 0.5);
+    g.mouse_up(0);
+    assert_eq!(count_box(&g, GLASS, 280, 292, 4, 30, 50, 51), n0, "a punch doesn't break glass");
+    // pressing the tool's key takes it out again
+    g.key_down(Key::Digit(1));
+    assert!(g.armed, "tool back out");
+}
+
+/// A thrown piece breaks what is weaker than its blow: a brick thrown hard shatters a glass pane and breaks off
+/// drywall, but bounces off a concrete wall unharmed.
+#[test]
+fn thrown_brick_shatters_glass_not_concrete() {
+    let mut g = game();
+    clear_patch(&mut g);
+    let wall = |g: &mut Game, m: u8| {
+        for y in 4..30 {
+            for x in 270..300 {
+                g.world.set(x, y, 60, m);
+            }
+        }
+    };
+    let throw_at = |g: &mut Game| {
+        // a brick (20 x 10 x 10 cm, about 5 kg) thrown at the wall at 12 m/s: about 360 J
+        let o = smokesteel_core::sandbox::ObjDef { name: "Brick", mat: BRICK, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.1, 0.05, 0.05], fill: 0 };
+        g.spawn_object(&o, v3(14.25, 0.8, 2.4), 0.0, Some(v3(0.0, 0.0, 12.0)));
+        run(g, 0.5);
+    };
+    wall(&mut g, GLASS);
+    let n0 = count_box(&g, GLASS, 270, 300, 4, 30, 60, 61);
+    throw_at(&mut g);
+    assert!(count_box(&g, GLASS, 270, 300, 4, 30, 60, 61) < n0 / 2, "glass shattered");
+    wall(&mut g, CONCRETE);
+    let c0 = count_box(&g, CONCRETE, 270, 300, 4, 30, 60, 61);
+    throw_at(&mut g);
+    assert_eq!(count_box(&g, CONCRETE, 270, 300, 4, 30, 60, 61), c0, "concrete unharmed");
+}
+
+/// Bare hands: grab a loose piece with the right button and let go after holding it: it flies where you aim,
+/// faster the longer it was held; a quick grab and let go just drops it.
+#[test]
+fn bare_hands_grab_and_throw() {
+    let mut g = game();
+    clear_patch(&mut g);
+    g.key_down(Key::H);
+    let o = smokesteel_core::sandbox::ObjDef { name: "Block", mat: WOOD, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.1, 0.05, 0.05], fill: 0 };
+    let id = g.spawn_object(&o, v3(14.25, 0.3, 2.6), 0.0, None).unwrap();
+    run(&mut g, 0.5);
+    let p = g.bodies[g.body_index(id).unwrap()].pos;
+    stand_and_aim(&mut g, 14.25, 1.6, p);
+    g.mouse_down(2);
+    assert!(g.held.is_some(), "grabbed");
+    // lift it to eye height and wind up
+    aim_at(&mut g, v3(14.25, 1.7, 5.0), 1.0);
+    g.mouse_up(2);
+    let v = g.bodies[g.body_index(id).unwrap()].v;
+    assert!(v.z > 8.0, "thrown forward hard: {v:?}");
+}

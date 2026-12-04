@@ -55,6 +55,8 @@ pub struct Body {
     pub rest: i32,
     pub age: f32,
     pub snd: f32,
+    /// Last time a hit of this body did damage (see `impact_damage`).
+    pub bump: f32,
     /// Mass in voxels.
     pub m: f32,
     pub rad: f32,
@@ -169,6 +171,11 @@ pub fn exit_normal(sol: &dyn Fn(i32, i32, i32) -> bool, cx: i32, cy: i32, cz: i3
 const NB6: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
 const FACES: [(i32, i32, i32); 6] = NB6;
 pub const MAX_BODIES: usize = 250;
+/// Impacts faster than this (m/s along the contact) can do damage (see `impact_damage`), no more often than every
+/// `IMPACT_GAP` s per body; a body's mass `m` is in units of `1 / KG_PER_M` kilograms.
+pub const IMPACT_V: f32 = 4.0;
+const IMPACT_GAP: f32 = 0.15;
+pub const KG_PER_M: f32 = 0.125;
 pub const GRAB_MAX: f32 = 2800.0;
 pub const GRAB_F: f32 = GRAB_MAX * 9.8 * 1.7;
 
@@ -272,6 +279,7 @@ impl Game {
             rest: 0,
             age: 0.0,
             snd: -1.0,
+            bump: -1.0,
             m: 0.0,
             rad: 0.0,
             inv: [1.0; 3],
@@ -503,6 +511,7 @@ impl Game {
         let mut best_n = V3::ZERO;
         let mut hits = 0;
         let mut impacts = Vec::new();
+        let mut strikes: Vec<(V3, V3, f32)> = Vec::new();
         {
             let w = &self.world;
             let sol = |x: i32, y: i32, z: i32| w.solid(x, y, z);
@@ -528,6 +537,9 @@ impl Game {
                 if vn < -2.2 {
                     impacts.push((p, -vn));
                 }
+                if vn < -IMPACT_V {
+                    strikes.push((p, n, -vn));
+                }
                 let a = b.iw(r.cross(n));
                 let kn = 1.0 / b.m + a.cross(r).dot(n);
                 // bounce by the material's restitution once the hit is fast enough to rebound
@@ -550,6 +562,9 @@ impl Game {
         for (p, s) in impacts {
             self.impact_fx(bi, p, s);
         }
+        for (p, n, s) in strikes {
+            self.impact_damage(bi, p, n, s, None);
+        }
         hits
     }
 
@@ -558,6 +573,7 @@ impl Game {
         let mut best_n = V3::ZERO;
         let mut hits = 0;
         let mut impacts = Vec::new();
+        let mut strikes: Vec<(V3, V3, f32)> = Vec::new();
         {
             let (a, b) = if ai < bi {
                 let (l, r) = self.bodies.split_at_mut(bi);
@@ -598,6 +614,9 @@ impl Game {
                 if vn < -2.2 {
                     impacts.push((p, -vn));
                 }
+                if vn < -IMPACT_V {
+                    strikes.push((p, nw, -vn));
+                }
                 let aa = a.iw(r.cross(nw));
                 let mut kn = 1.0 / a.m + aa.cross(r).dot(nw);
                 if !stat {
@@ -631,7 +650,83 @@ impl Game {
         for (p, s) in impacts {
             self.impact_fx(ai, p, s);
         }
+        for (p, n, s) in strikes {
+            self.impact_damage(ai, p, n, s, Some(bi));
+        }
         hits
+    }
+
+    /// A body hit something at `speed` (m/s, along the contact normal `n`, which points out of what was hit): the
+    /// hit's energy against each side's material `impact_j` decides what gives, and the material decides how
+    /// (glass shatters, sheet metal dents, anything else breaks off in pieces).
+    pub(crate) fn impact_damage(&mut self, bi: usize, p: V3, n: V3, speed: f32, other: Option<usize>) {
+        let now = self.now;
+        if now - self.bodies[bi].bump < IMPACT_GAP {
+            return;
+        }
+        let ka = self.bodies[bi].m * KG_PER_M;
+        let kg = match other {
+            Some(o) if !self.bodies[o].sleep => {
+                let kb = self.bodies[o].m * KG_PER_M;
+                ka * kb / (ka + kb)
+            }
+            _ => ka,
+        };
+        let e = 0.5 * kg * speed * speed;
+        let d = -n;
+        // the weakest thing either side could give
+        let id = self.bodies[bi].id;
+        let mut any = false;
+        if let Some(h) = self.raycast(p - d * 0.08, d, 0.2, Some(id)) {
+            let hp = p - d * 0.08 + d * h.t;
+            any |= self.impact_on(&h, hp, d, e);
+        }
+        let own = {
+            let b = &self.bodies[bi];
+            let l = b.to_grid(p - d * 0.03);
+            let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+            if b.get(cx, cy, cz) != 0 {
+                Some(crate::raycast::Hit { body: Some(id), x: cx, y: cy, z: cz, t: 0.0, n, ln: [0; 3] })
+            } else {
+                None
+            }
+        };
+        if let Some(h) = own {
+            any |= self.impact_on(&h, p, -d, e);
+        }
+        if any {
+            self.bodies[bi].bump = now;
+        }
+    }
+
+    fn impact_on(&mut self, h: &crate::raycast::Hit, hp: V3, d: V3, e: f32) -> bool {
+        let m = self.cell_mat(h);
+        let mt = material(m);
+        if m == 0 || mt.impact_j <= 0.0 || e < mt.impact_j {
+            return false;
+        }
+        let k = e / mt.impact_j;
+        if mt.glass {
+            match h.body {
+                None => self.shatter(&[crate::world::idx(h.x, h.y, h.z)]),
+                Some(bid) => {
+                    self.carve_body(bid, hp, (0.08 * k.sqrt()).clamp(0.08, 0.3), 0, 9, &crate::damage::CarveOpts { shell: 0.05, chunks: 4.0, ..Default::default() });
+                    self.fx.mat_sound(m, 0.9);
+                }
+            }
+            self.events.log(self.now, "Bodies", "impact", hp, || format!("{} shattered ({e:.0} J)", mt.name));
+        } else if mt.sheet.is_some() {
+            self.metal_hit(h, hp, d, &crate::damage::MetalOpts { cap: k.sqrt().min(6.0), r: 2.0 + k.sqrt().min(3.0), no_tear: k < 10.0, step: 0.5, ..Default::default() });
+            self.events.log(self.now, "Bodies", "impact", hp, || format!("{} dented ({e:.0} J)", mt.name));
+        } else if mt.class & crate::material::class::METAL != 0 && k < 6.0 {
+            // solid metal shrugs off what a sheet would dent
+            return false;
+        } else {
+            let r = (0.035 + 0.03 * k.sqrt()).min(0.16);
+            self.carve_at(h, hp + d * 0.02, r, 0, mt.tier.max(1), &crate::damage::CarveOpts { shell: 0.03, chunks: 3.0, ..Default::default() });
+            self.events.log(self.now, "Bodies", "impact", hp, || format!("{} broke ({e:.0} J)", mt.name));
+        }
+        true
     }
 
     pub fn update_bodies(&mut self, dt: f32) {

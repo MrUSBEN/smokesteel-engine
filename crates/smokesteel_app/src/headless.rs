@@ -43,6 +43,7 @@ pub fn parse_key(s: &str) -> Option<Key> {
         "c" => Key::C,
         "shift" => Key::Shift,
         "v" => Key::V,
+        "h" => Key::H,
         "e" => Key::E,
         "f" => Key::F,
         "r" => Key::R,

@@ -1628,7 +1628,16 @@ impl Renderer {
         // first-person tool
         let cam_m = Mat4::from_rotation_translation(cq, gv(game.cam_pos));
         let vm_m = cam_m * Mat4::from_rotation_translation(gq(game.vm_q), gv(game.vm_pos));
-        if !game.armed {
+        if !game.armed && game.bare_fist() {
+            // bare hands: a fist low right that jabs forward on a punch or a throw
+            let k = (game.punch_t / smokesteel_core::hands::PUNCH_SHOW).clamp(0.0, 1.0);
+            let jab = (k * std::f32::consts::PI).sin();
+            let hand = cam_m * Mat4::from_rotation_translation(GQuat::from_rotation_x(-0.15), Vec3::new(0.22 - 0.12 * jab, -0.2 + 0.06 * jab, -0.5 - 0.3 * jab));
+            let first = insts.len() as u32;
+            insts.push(inst(hand * Mat4::from_scale_rotation_translation(Vec3::new(0.085, 0.075, 0.1), GQuat::IDENTITY, Vec3::ZERO), hex(0xc89a78), 1.0, [0.0; 3], VIEW_MODEL));
+            insts.push(inst(hand * Mat4::from_scale_rotation_translation(Vec3::new(0.07, 0.07, 0.2), GQuat::IDENTITY, Vec3::new(0.02, -0.05, 0.16)), hex(0x3a4048), 1.0, [0.0; 3], VIEW_MODEL));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
+        } else if !game.armed {
             // holding an item that is not a tool (a key): its model, pointing forward, low right
             if let Some(st) = game.inv.selected() {
                 let hold = Mat4::from_rotation_translation(GQuat::from_rotation_y(1.35) * GQuat::from_rotation_z(0.25), Vec3::new(0.2, -0.17, -0.38));

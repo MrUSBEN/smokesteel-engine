@@ -42,6 +42,8 @@ pub enum Key {
     Right,
     Up,
     Down,
+    /// Holster the tool (bare hands) or take it out.
+    H,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +175,11 @@ pub struct Game {
     pub hinges: Vec<crate::interact::Hinge>,
     /// The selected quick-bar slot holds a tool (false: an item such as a key, or nothing).
     pub armed: bool,
+    /// Tool put away: bare hands even with a tool in the selected slot (see `hands`).
+    pub holstered: bool,
+    /// A punch or throw showing (s left), and how long the current grab has been held (charges a throw).
+    pub punch_t: f32,
+    pub throw_charge: f32,
     pub inv_open: bool,
     pub flashlight: bool,
     pub pl: Player,
@@ -326,6 +333,9 @@ impl Game {
             items: Vec::new(),
             hinges: Vec::new(),
             armed: true,
+            holstered: false,
+            punch_t: 0.0,
+            throw_charge: 0.0,
             inv_open: false,
             flashlight: false,
             pl: Player::new(),
@@ -542,7 +552,17 @@ impl Game {
         }
         self.keys.insert(k);
         match k {
-            Key::Digit(n) if n <= 9 => self.select_slot((n as usize + 9) % 10),
+            Key::Digit(n) if n <= 9 => {
+                let k = (n as usize + 9) % 10;
+                // pressing the wielded tool's key again holsters it (or takes it out)
+                if k == self.inv.sel && self.inv.selected().is_some_and(|s| matches!(crate::interact::item_def(s.item).use_, crate::interact::Use::Tool(_))) {
+                    self.toggle_holster();
+                } else {
+                    self.holstered = false;
+                    self.select_slot(k);
+                }
+            }
+            Key::H => self.toggle_holster(),
             Key::E => self.interact(),
             Key::F => {
                 self.flashlight = !self.flashlight;
@@ -580,7 +600,12 @@ impl Game {
         }
         if b == 0 {
             if self.held.is_some() {
-                self.throw_held();
+                // a tool flicks it away; bare hands set it down
+                if self.armed {
+                    self.throw_held();
+                } else {
+                    self.release();
+                }
             } else {
                 self.firing = true;
             }
@@ -601,6 +626,8 @@ impl Game {
         if b == 2 {
             if self.radial.is_some() {
                 self.radial_close();
+            } else if !self.armed && self.held.is_some() {
+                self.throw_charged();
             } else {
                 self.release();
             }
@@ -698,6 +725,15 @@ impl Game {
             self.beam_on = false;
             self.spray_on = false;
             let t = TOOLS[self.cur];
+            self.punch_t = (self.punch_t - dt).max(0.0);
+            if self.held.is_some() {
+                self.throw_charge += dt;
+            } else {
+                self.throw_charge = 0.0;
+            }
+            if self.firing && self.held.is_none() && self.bare_fist() {
+                self.punch();
+            }
             if self.firing && self.held.is_none() && self.armed {
                 match t.kind {
                     Kind::Beam => {

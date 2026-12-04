@@ -206,6 +206,9 @@ pub struct Material {
     pub sigma: f32,
     pub volts: f32,
     pub earth: bool,
+    /// Energy (J) of a blow or impact one hit needs to do it harm (0 = nothing does): above it glass shatters, metal
+    /// dents (`sheet`), anything else breaks off in pieces (`frag`). A thrown brick (5 kg at 10 m/s) is about 250 J.
+    pub impact_j: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -327,6 +330,15 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
         sigma: if class & METAL != 0 { 400.0 } else { 0.0 },
         volts: 0.0,
         earth: false,
+        impact_j: if class & (LOOT | FIXED | GRAIN) != 0 || class == 0 {
+            0.0
+        } else if class & METAL != 0 {
+            90.0
+        } else if class & MASONRY != 0 {
+            220.0
+        } else {
+            45.0
+        },
     }
 }
 /// Set how well it conducts electricity (S/m, game scale).
@@ -386,6 +398,7 @@ const fn veins(mut mt: Material, col: u32, k: f32, f: f32) -> Material {
 /// Glass finish: haze (milky), wave amplitude and ripples per metre.
 const fn glazed(mut mt: Material, haze: f32, wave: f32, wave_f: f32) -> Material {
     mt.glass = true;
+    mt.impact_j = 6.0;
     mt.absorb = 0.0003;
     mt.surf.haze = haze;
     mt.surf.wave = wave;
@@ -449,6 +462,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTa
         let mut g = chem(phase(sf(m("Glass", 1, SOFT, 4, 0xa8dcef, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
+        g.impact_j = 6.0;
         g.absorb = 0.0003;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
         g
@@ -492,6 +506,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTa
         let mut g = chem(phase(sf(m("Wired glass", 2, SOFT, 48, 0xb4dbe6, 1400.0, "Sledgehammer or bullets break it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
+        g.impact_j = 6.0;
         g.absorb = 0.0003;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
         g
@@ -547,6 +562,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTa
         // water frozen by something colder (liquid nitrogen, or ice that just formed): clear, slick, melts back
         let mut i = phase(sf(m("Ice", 1, SOFT, 10, 0xd4ecf7, 0.0, "Crowbar or bullets crack it · any heat melts it"), 0.06, 0.0, 0.0), Phase::Fluid(crate::fluids::fluid::WATER));
         i.glass = true;
+        i.impact_j = 6.0;
         i.pattern = Pattern::Noise { base: 215, var: 30 };
         i.therm = Therm { cap: 1.9, cond: 2.2, latent: 306.0, emis: 0.97 };
         i.bounce = 0.05;
@@ -698,7 +714,7 @@ impl VolTex {
 }
 
 /// Editable columns of `MATERIALS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Material>; 17] = {
+pub static KNOBS: [crate::live::Knob<Material>; 18] = {
     use crate::live::Knob;
     [
         Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
@@ -718,5 +734,6 @@ pub static KNOBS: [crate::live::Knob<Material>; 17] = {
         Knob { name: "shield", get: |m| m.shield, set: |m, v| m.shield = v },
         Knob { name: "sigma", get: |m| m.sigma, set: |m, v| m.sigma = v },
         Knob { name: "volts", get: |m| m.volts, set: |m, v| m.volts = v },
+        Knob { name: "impact_j", get: |m| m.impact_j, set: |m, v| m.impact_j = v },
     ]
 };

@@ -594,7 +594,7 @@ impl Game {
             Use::Tool(t) => Some(t),
             _ => None,
         });
-        match tool {
+        match tool.filter(|_| !self.holstered) {
             Some(t) => {
                 if t != self.cur || !self.armed {
                     self.cur = t;

@@ -328,11 +328,13 @@ fn hud(ctx: &egui::Context, game: &Game) {
             _ => sub,
         };
         let y = y0 - 8.0;
-        let nw = text_size(ctx, def.name, disp(15.0)).x;
+        // a tool put away: bare hands
+        let (name, sub) = if game.holstered && matches!(def.use_, Use::Tool(_)) { ("Bare hands", format!("punch · grab & throw · H takes out the {}", def.name.to_lowercase())) } else { (def.name, sub) };
+        let nw = text_size(ctx, name, disp(15.0)).x;
         let sw2 = text_size(ctx, &sub, body(12.0)).x;
         let r = Rect::from_center_size(pos2(c.x, y - 13.0), vec2(nw + sw2 + 40.0, 26.0));
         panel(&p, r, 13.0, PANEL, 0.9);
-        bold_text(&p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, def.name, disp(15.0), INK);
+        bold_text(&p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, disp(15.0), INK);
         p.text(pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, sub, body(12.0), DIM);
     }
 
@@ -342,7 +344,7 @@ fn hud(ctx: &egui::Context, game: &Game) {
 
     // key help
     if !narrow {
-        let lines = ["Right mouse grab · left click throw · E use / pick up / loot", "Tab inventory · B tool shop · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
+        let lines = ["Right mouse grab · left click throw · E use / pick up / loot · H holster (bare hands: punch, grab, let go to throw)", "Tab inventory · B tool shop · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
         // sit beside the quick bar when there is room, else above it
         let tw = lines.iter().map(|l| text_size(ctx, l, body(12.0)).x).fold(0.0, f32::max);
         let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 48.0 };

@@ -38,6 +38,7 @@ fn map_key(c: KeyCode) -> Option<Key> {
         KeyCode::KeyC => Key::C,
         KeyCode::ShiftLeft | KeyCode::ShiftRight => Key::Shift,
         KeyCode::KeyV => Key::V,
+        KeyCode::KeyH => Key::H,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyR => Key::R,
