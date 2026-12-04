@@ -755,7 +755,7 @@ impl Game {
         let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0 };
         self.carve_world(p, tl.r, t, tl.p, &o);
         self.blast_chars(p, tl.r);
-        self.blast_ignite(p, tl.r * 1.1);
+        self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h);
         self.alert(p, 25.0);
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
         for (id, pos, rad) in ids {

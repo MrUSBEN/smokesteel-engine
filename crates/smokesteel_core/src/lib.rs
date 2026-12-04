@@ -24,6 +24,7 @@ pub mod math;
 pub mod player;
 pub mod pool;
 pub mod probe;
+pub mod react;
 pub mod ragdoll;
 pub mod raycast;
 pub mod sandbox;

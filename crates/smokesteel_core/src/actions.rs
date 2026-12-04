@@ -9,7 +9,7 @@ use crate::game::{fmt_money, Bomb, Charge, Cross, Game, Held, HintKind, Pop, Swi
 use crate::material::{class, id, material};
 use crate::math::{v3, V3};
 use crate::raycast::Hit;
-use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS, TORCH};
+use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS};
 use crate::world::{idx, xyz, VS};
 
 fn is_metal(m: u8) -> bool {
@@ -189,11 +189,12 @@ impl Game {
     pub(crate) fn beam_tick(&mut self, el: f32) {
         let tl = TOOLS[self.cur];
         let lance = self.cur == LANCE;
+        let spool = if tl.spool > 0.0 { self.lance_spool } else { 1.0 };
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         let h = self.raycast(cp, cd, tl.range, None);
         self.torch.intensity = 0.0;
         self.beam_end = cp + cd * h.map_or(tl.range, |h| h.t);
-        if lance && self.lance_spool < 0.35 {
+        if tl.spool > 0.0 && self.lance_spool < 0.35 {
             if self.fx.rng.f() < 0.5 {
                 self.fx.sparks(self.beam_end, 1, 0xffe0a0, 1.0, V3::ZERO);
             }
@@ -203,8 +204,9 @@ impl Game {
         if let Some(ch) = self.raycast_chars(cp, cd, h.as_ref().map_or(tl.range, |h| h.t)) {
             let hp = cp + cd * ch.t;
             self.beam_end = hp;
-            let spool = if lance { self.lance_spool } else { 1.0 };
-            self.heat_char(ch.c, hp + cd * 0.02, tl.r, tl.rate * el * spool / crate::heat::CHAR_RATE_K, tl.max_t / crate::heat::CHAR_TEMP_K);
+            // the same flame as on anything: power, capped by what its heat transfer passes into a body-warm surface
+            let q = tl.power.min(tl.flame_h * 3.0 * crate::thermal::FACE * (tl.flame_t - 37.0).max(0.0)) * crate::thermal::THERM_SPEED;
+            self.heat_char(ch.c, hp + cd * 0.02, tl.r, q * el * spool / crate::heat::CHAR_J, tl.flame_t / crate::heat::CHAR_TEMP_K);
             self.torch.pos = hp + ch.n * 0.15;
             self.torch.color = if lance { hex(0xffc070) } else { hex(0xff8a30) };
             self.torch.intensity = (if lance { 4.5 * self.lance_spool } else { 2.0 }) * (0.7 + self.fx.rng.f() * 0.6);
@@ -256,15 +258,20 @@ impl Game {
                 self.fx.noise(0.08, crate::fx::Filter::High, 3000.0, 0.12);
             }
         }
-        let m0 = self.cell_mat(&h);
-        if res.melted == 0 && res.cold > 0 && self.now - self.beam_hint_t > 1.4 {
-            self.beam_hint_t = self.now;
-            let t = if self.cur == TORCH { format!("The torch can't cut {} — {}", low(material(res.cold_m).name), low(material(res.cold_m).how)) } else { "Nothing to melt here".to_string() };
-            self.set_hint(t, HintKind::Plain);
-            self.hit_feedback(Cross::Bad);
-        } else if res.melted == 0 && is_metal(m0) && material(m0).melt > tl.max_t && res.max_r >= tl.max_t / material(m0).melt * 0.98 && self.now - self.beam_hint_t > 1.6 {
-            self.beam_hint_t = self.now;
-            self.set_hint(format!("The torch tops out at {:.0} °C — {} melts at {:.0} °C: it needs the thermal lance", tl.max_t, low(material(m0).name), material(m0).melt), HintKind::Bad);
+        // a beam that has stopped making headway says so: the aimed cell has hardly warmed in the last 1.5 s and is
+        // still short of melting or catching (what the flame gives, what the material conducts and radiates away)
+        if res.melted > 0 || res.hot_m == 0 {
+            self.beam_watch = (self.now, res.hot_t);
+        } else if self.now - self.beam_watch.0 > 1.5 {
+            let (t0, t1) = (self.beam_watch.1, res.hot_t);
+            self.beam_watch = (self.now, t1);
+            let m = res.hot_m;
+            if t1 - t0 < 15.0 && t1 < crate::heat::goal_t(m) && self.now - self.beam_hint_t > 1.4 {
+                self.beam_hint_t = self.now;
+                let mt = material(m);
+                self.set_hint(format!("{} holds at {:.0} °C — it sheds heat as fast as the {} gives it", mt.name, t1, low(tl.name)), HintKind::Plain);
+                self.hit_feedback(Cross::Bad);
+            }
         }
     }
 

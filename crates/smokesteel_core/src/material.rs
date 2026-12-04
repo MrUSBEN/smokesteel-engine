@@ -51,6 +51,21 @@ pub mod id {
     pub const ROLLED_GLASS: u8 = 43;
 }
 
+/// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
+/// `chem` shares a bit with its row, whatever the material is called.
+pub mod chem {
+    /// Plain iron / carbon steel: burns in an oxygen jet once hot (stainless and tool alloys are not marked).
+    pub const IRON: u16 = 1;
+    /// Limestone, cement and marble: fizzes in acid, gives off CO2 when calcined.
+    pub const CARBONATE: u16 = 2;
+    /// Wood, cloth, rubber, food.
+    pub const ORGANIC: u16 = 4;
+    /// Glass, sand, brick and rock.
+    pub const SILICA: u16 = 8;
+    /// Copper, brass.
+    pub const COPPER: u16 = 16;
+}
+
 /// Material class bit flags.
 pub mod class {
     pub const SOFT: u8 = 1;
@@ -171,6 +186,8 @@ pub struct Material {
     pub frag: u8,
     /// How it holds and passes heat (see `Therm`).
     pub therm: Therm,
+    /// What it is made of (`chem` bits), for `react::REACTIONS`.
+    pub chem: u16,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -264,7 +281,13 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
         } else {
             SOFT_T
         },
+        chem: 0,
     }
+}
+/// Set what it is made of (see `chem`).
+const fn chem(mut mt: Material, c: u16) -> Material {
+    mt.chem = c;
+    mt
 }
 /// Set the fragment size (see `Material::frag`).
 const fn frag(mut mt: Material, n: u8) -> Material {
@@ -328,9 +351,11 @@ const fn burns(mut mt: Material) -> Material {
     mt.ignite = 300.0;
     mt.fuel = 7.0;
     mt.therm = WOOD_T;
+    mt.chem = chem::ORGANIC;
     mt
 }
 const fn fire(mut mt: Material, ignite: f32, fuel: f32) -> Material {
+    mt.chem = chem::ORGANIC;
     mt.burns = true;
     mt.ignite = ignite;
     mt.fuel = fuel;
@@ -357,7 +382,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08),
     {
-        let mut g = phase(sf(m("Glass", 1, SOFT, 4, 0xa8dcef, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS);
+        let mut g = chem(phase(sf(m("Glass", 1, SOFT, 4, 0xa8dcef, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
@@ -365,38 +390,41 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
     },
     burns(veins(pat(sf(m("Wood", 1, SOFT, 16, 0xa8743f, 600.0, "Crowbar · bullets go through · torch burns it"), 0.75, 0.0, 0.1), Pattern::Planks { h: 3, len: 18 }), 0x7a5028, 0.35, 9.0)),
     th(frag(sf(m("Drywall", 1, SOFT, 6, 0xe4ddd0, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.05), 5), 0.8, 0.2, 0.0, 0.9),
-    th(frag(pat(sf(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9),
-    worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35),
-    th(frag(sf(m("Concrete", 3, MASONRY, 20, 0x9c9b95, 1500.0, "Pipe bomb"), 0.9, 0.0, 0.2), 7), 2.0, 1.4, 900.0, 0.9),
-    th(frag(sf(m("Reinforced concrete", 4, MASONRY, 40, 0x74777b, 1550.0, "Breaching charge, then torch the rebar"), 0.9, 0.0, 0.2), 9), 2.1, 2.0, 900.0, 0.9),
+    chem(th(frag(pat(sf(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9), chem::SILICA),
+    // a couple of millimetres of sheet in a 5 cm cell: the cell holds and passes a sheet's worth of heat
+    chem(th(worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35), 0.4, 5.0, 210.0, 0.7), chem::IRON),
+    chem(th(frag(sf(m("Concrete", 3, MASONRY, 20, 0x9c9b95, 1500.0, "Pipe bomb"), 0.9, 0.0, 0.2), 7), 2.0, 1.4, 900.0, 0.9), chem::CARBONATE),
+    chem(th(frag(sf(m("Reinforced concrete", 4, MASONRY, 40, 0x74777b, 1550.0, "Breaching charge, then torch the rebar"), 0.9, 0.0, 0.2), 9), 2.1, 2.0, 900.0, 0.9), chem::CARBONATE),
     {
         let mut r = pat(sf(m("Rebar", 4, METAL, 44, 0x8a4f2a, 1450.0, "Torch"), 0.6, 0.55, 0.15), METAL_MOTTLE);
         r.surf.scuff = 0.8;
         r.surf.brush = 0.0;
         r.tough = 5.0;
+        r.chem = chem::IRON;
         r
     },
     worn(th(pat(sf(sheet(m("Vault steel", 5, METAL, 40, 0x3f596c, 2400.0, "Thermal lance only — slow"), 0.08, 99.0, 9, 60.0), 0.26, 0.95, 0.03), Pattern::Panels { grid: 20 }), 4.5, 30.0, 3000.0, 0.6), 0.15, 0.9),
     sf(loot("Cash", 0x4f9a4a, 3.0 / 8.0), 0.85, 0.0, 0.1),
     sf(loot("Jewels", 0xc35ad8, 10.0 / 8.0), 0.08, 0.3, 0.0),
     sf(loot("Gold", 0xf0bd2c, 25.0 / 8.0), 0.14, 1.0, 0.02),
-    worn(pat(sf(sheet(m("Wire mesh", 3, METAL, 40, 0xa9b2b8, 1420.0, "Bends easily · bullets cut wires · hammering breaks it · bombs tear it · torch"), 1.25, 6.0, 1, 0.5), 0.38, 0.85, 0.05), METAL_MOTTLE), 0.4, 0.0),
-    worn(pat(sf(sheet(m("Steel plate", 4, METAL, 48, 0x5a6168, 1480.0, "Dents · AP rounds punch it · charges rip it · torch melts it"), 0.45, 4.2, 3, 3.0), 0.48, 0.8, 0.1), METAL_MOTTLE), 0.85, 0.6),
-    worn(th(pat(sf(sheet(m("Armor plate", 5, METAL, 40, 0x55584c, 1650.0, "AP rounds dent it — keep hitting one spot to break through · charge rips a small hole · lance"), 0.25, 2.9, 5, 7.0), 0.68, 0.7, 0.16), METAL_MOTTLE), 3.9, 30.0, 2100.0, 0.7), 0.35, 0.0),
+    // wires a few millimetres thick: the cell holds a mesh's worth of heat
+    chem(th(worn(pat(sf(sheet(m("Wire mesh", 3, METAL, 40, 0xa9b2b8, 1420.0, "Bends easily · bullets cut wires · hammering breaks it · bombs tear it · torch"), 1.25, 6.0, 1, 0.5), 0.38, 0.85, 0.05), METAL_MOTTLE), 0.4, 0.0), 0.4, 5.0, 210.0, 0.7), chem::IRON),
+    chem(worn(pat(sf(sheet(m("Steel plate", 4, METAL, 48, 0x5a6168, 1480.0, "Dents · AP rounds punch it · charges rip it · torch cuts it"), 0.45, 4.2, 3, 3.0), 0.48, 0.8, 0.1), METAL_MOTTLE), 0.85, 0.6), chem::IRON),
+    worn(th(pat(sf(sheet(m("Armor plate", 5, METAL, 40, 0x55584c, 1650.0, "AP rounds dent it — keep hitting one spot to break through · charge rips a small hole · stainless: it won't burn in the torch's jet — lance"), 0.25, 2.9, 5, 7.0), 0.68, 0.7, 0.16), METAL_MOTTLE), 3.9, 30.0, 2100.0, 0.7), 0.35, 0.0),
     // museum and building materials
-    th(frag(veins(pat(sf(m("Marble", 2, MASONRY, 20, 0xe9e5dd, 1400.0, "Sledgehammer chips it · pipe bomb"), 0.12, 0.0, 0.02), Pattern::Blocks { size: 16, grout: 0xb9b4aa }), 0x6f6a66, 0.75, 7.0), 8), 2.2, 2.6, 900.0, 0.9),
+    chem(th(frag(veins(pat(sf(m("Marble", 2, MASONRY, 20, 0xe9e5dd, 1400.0, "Sledgehammer chips it · pipe bomb"), 0.12, 0.0, 0.02), Pattern::Blocks { size: 16, grout: 0xb9b4aa }), 0x6f6a66, 0.75, 7.0), 8), 2.2, 2.6, 900.0, 0.9), chem::CARBONATE),
     th(frag(sf(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9),
     burns(veins(pat(sf(m("Dark wood", 1, SOFT, 16, 0x5c3a22, 600.0, "Crowbar · bullets go through · torch burns it"), 0.4, 0.0, 0.08), Pattern::Planks { h: 4, len: 24 }), 0x3a2414, 0.45, 11.0)),
-    worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25),
+    chem(worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25), chem::COPPER),
     th(glow(pat(sf(m("Lamp", 1, SOFT, 4, 0xffc070, 600.0, "Crowbar or a bullet breaks it — and the light goes out"), 0.3, 0.0, 0.0), Pattern::Noise { base: 230, var: 20 }), 1.6), 2.0, 1.0, 0.0, 0.9),
-    th(frag(phase(pat(sf(m("Stone", 3, MASONRY, 24, 0x8e8a82, 1250.0, "Pipe bomb · the lance melts it to lava"), 0.85, 0.0, 0.25), Pattern::Blocks { size: 8, grout: 0x5f5b55 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9),
-    th(frag(pat(sf(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9),
-    worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Torch melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2),
-    worn(pat(sf(sheet(m("Steel bars", 4, METAL, 40, 0x3c4147, 1460.0, "Too stiff to bend · torch melts the bars"), 0.12, 3.0, 4, 20.0), 0.32, 0.9, 0.05), METAL_MOTTLE), 0.5, 0.0),
+    chem(th(frag(phase(pat(sf(m("Stone", 3, MASONRY, 24, 0x8e8a82, 1250.0, "Pipe bomb · the lance melts it to lava"), 0.85, 0.0, 0.25), Pattern::Blocks { size: 8, grout: 0x5f5b55 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
+    chem(th(frag(pat(sf(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9), chem::SILICA),
+    chem(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), chem::COPPER),
+    chem(worn(pat(sf(sheet(m("Steel bars", 4, METAL, 40, 0x3c4147, 1460.0, "Too stiff to bend · torch cuts the bars"), 0.12, 3.0, 4, 20.0), 0.32, 0.9, 0.05), METAL_MOTTLE), 0.5, 0.0), chem::IRON),
     fire(sf(m("Velvet", 1, SOFT, 6, 0x7a1626, 400.0, "Crowbar · torch burns it"), 1.0, 0.0, 0.12), 250.0, 3.0),
     {
         // glass with a steel wire mesh cast in: holds across a roof frame where plain glass would fall
-        let mut g = phase(sf(m("Wired glass", 2, SOFT, 48, 0xb4dbe6, 1400.0, "Sledgehammer or bullets break it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS);
+        let mut g = chem(phase(sf(m("Wired glass", 2, SOFT, 48, 0xb4dbe6, 1400.0, "Sledgehammer or bullets break it · torch melts it"), 0.05, 0.0, 0.0), MOLTEN_GLASS), chem::SILICA);
         g.therm = Therm { cap: 2.0, cond: 1.0, latent: 0.0, emis: 0.9 };
         g.glass = true;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
@@ -405,9 +433,10 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
     {
         // loose grains: piles at 45 degrees, flows when undermined (class GRAIN)
         // fuses into glass where it gets hot enough (torch, lava, molten metal); knocked loose it flies as grains
-        let mut s = phase(sf(m("Sand", 1, SOFT | GRAIN, 2, 0xd6bd86, 1450.0, "Shovel it with any tool · heat fuses it into glass"), 0.95, 0.0, 0.3), Phase::Solid(id::GLASS));
+        let mut s = phase(sf(m("Sand", 1, SOFT | GRAIN, 2, 0xd6bd86, 1250.0, "Shovel it with any tool · heat fuses it into glass"), 0.95, 0.0, 0.3), Phase::Solid(id::GLASS));
         s.therm = Therm { cap: 1.3, cond: 0.3, latent: 0.0, emis: 0.9 };
         s.loose = crate::fluids::fluid::SAND + 1;
+        s.chem = chem::SILICA;
         s.pattern = Pattern::Noise { base: 90, var: 120 };
         s.bounce = 0.0;
         s
@@ -419,9 +448,10 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         x.surf.brush = 0.0;
         x.pass = true;
         x.collect = crate::interact::item::MIXED_METAL;
+        x.chem = chem::IRON;
         x
     },
-    th(frag(phase(pat(sf(m("Basalt", 3, MASONRY, 16, 0x2f2c2a, 1150.0, "Pipe bomb · the lance melts it back to lava"), 0.9, 0.0, 0.3), Pattern::Noise { base: 60, var: 140 }), LAVA), 6), 2.4, 1.7, 1080.0, 0.9),
+    chem(th(frag(phase(pat(sf(m("Basalt", 3, MASONRY, 16, 0x2f2c2a, 1150.0, "Pipe bomb · the lance melts it back to lava"), 0.9, 0.0, 0.3), Pattern::Noise { base: 60, var: 140 }), LAVA), 6), 2.4, 1.7, 1080.0, 0.9), chem::SILICA),
     th(fire(bouncy(sf(m("Rubber", 1, SOFT, 6, 0xd0342c, 500.0, "Crowbar or bullets · burns smoky"), 0.6, 0.0, 0.0), 0.85), 320.0, 12.0), 1.9, 0.15, 0.0, 0.9),
     veg("Tomato", 0xd33a24, 0.25),
     veg("Cabbage", 0x86b44e, 0.3),
@@ -440,6 +470,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         let mut x = veins(pat(sf(m("Slag", 3, MASONRY, 14, 0x3a332e, 1200.0, "Pipe bomb · torch remelts it"), 0.45, 0.0, 0.45), Pattern::Pores { size: 3 }), 0x6b4a2a, 0.5, 9.0);
         x.therm = Therm { cap: 2.3, cond: 1.2, latent: 800.0, emis: 0.85 };
         x.surf.grain_res = 8.0;
+        x.chem = chem::SILICA;
         x.frag = 4;
         x
     },
@@ -462,11 +493,11 @@ pub static MATERIALS: crate::live::LiveTable<Material, 44> = crate::live::LiveTa
         s
     },
     // sandblasted pane: light through, shapes behind only as blurs
-    th(pat(phase(glazed(sf(m("Frosted glass", 1, SOFT, 4, 0xdfeef3, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.55, 0.0, 0.0), 0.15, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 220, var: 10 }), 2.0, 1.0, 0.0, 0.9),
+    chem(th(pat(phase(glazed(sf(m("Frosted glass", 1, SOFT, 4, 0xdfeef3, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.55, 0.0, 0.0), 0.15, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 220, var: 10 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
     // milky opal glass: glows with whatever lights it, nothing seen through
-    th(pat(phase(glazed(sf(m("Opal glass", 1, SOFT, 4, 0xf2efe6, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.35, 0.0, 0.0), 0.96, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 235, var: 6 }), 2.0, 1.0, 0.0, 0.9),
+    chem(th(pat(phase(glazed(sf(m("Opal glass", 1, SOFT, 4, 0xf2efe6, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.35, 0.0, 0.0), 0.96, 0.0, 0.0), MOLTEN_GLASS), Pattern::Noise { base: 235, var: 6 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
     // rolled (cathedral) glass: clear but uneven, bends what is behind it
-    th(pat(phase(glazed(sf(m("Rolled glass", 1, SOFT, 4, 0xbfe3d8, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.3, 9.0), MOLTEN_GLASS), Pattern::Noise { base: 205, var: 14 }), 2.0, 1.0, 0.0, 0.9),
+    chem(th(pat(phase(glazed(sf(m("Rolled glass", 1, SOFT, 4, 0xbfe3d8, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.3, 9.0), MOLTEN_GLASS), Pattern::Noise { base: 205, var: 14 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.

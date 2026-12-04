@@ -33,9 +33,6 @@ pub const H_AIR: f32 = 10.0;
 pub const SIGMA: f32 = 5.67e-8;
 /// Area of one voxel face (m²).
 pub const FACE: f32 = VS * VS;
-/// Steel's volumetric heat capacity: heat sources (tools, fire, blasts) are given as kelvin per second on steel, so
-/// what holds less heat per volume warms faster under the same flame.
-pub const REF_CAP: f32 = 3.8;
 /// A voxel closer than this (K) to the world temperature is dropped from the heat list.
 const SETTLE_K: f32 = 0.5;
 
@@ -317,7 +314,7 @@ impl Game {
         for (bi, k) in melted {
             if bi < self.bodies.len() && self.bodies[bi].gm[k] != 0 {
                 // already past its melting heat: any push melts it by the body rule
-                if self.heat_body(bi, k, 0.001, f32::INFINITY) == crate::heat::Heated::Changed {
+                if self.add_heat_body(bi, k, 0.0) == crate::heat::Heated::Changed {
                     split.push(self.bodies[bi].id);
                 }
             }

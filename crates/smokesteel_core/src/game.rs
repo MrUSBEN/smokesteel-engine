@@ -248,6 +248,10 @@ pub struct Game {
     /// Debug: systems held still (`probe::sys` bits) and the event log.
     pub frozen: u32,
     pub events: crate::probe::Events,
+    /// Partly reacted cells (see `react`).
+    pub reacting: crate::react::Progress,
+    /// Beam stall watch: when the aimed cell's temperature was last sampled, and what it was (see `beam_tick`).
+    pub beam_watch: (f32, f32),
     pub beam_hint_t: f32,
     pub flash: Light,
     pub torch: Light,
@@ -372,6 +376,8 @@ impl Game {
             melt_push: V3::ZERO,
             frozen: 0,
             events: crate::probe::Events::default(),
+            reacting: Default::default(),
+            beam_watch: (0.0, 0.0),
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
             torch: Light { color: [1.0, 0.541, 0.188], range: 3.5, ..Default::default() },
@@ -713,8 +719,9 @@ impl Game {
                 }
             }
         }
-        let lance_on = self.cur == crate::tools::LANCE && self.beam_on;
-        self.lance_spool = if lance_on { (self.lance_spool + raw * 1.6).min(1.0) } else { (self.lance_spool - raw * 3.0).max(0.0) };
+        // beam tools with a spool time wind up while held and run down when let go
+        let sp = crate::tools::TOOLS[self.cur].spool;
+        self.lance_spool = if sp > 0.0 && self.beam_on { (self.lance_spool + raw / sp).min(1.0) } else { (self.lance_spool - raw * 3.0).max(0.0) };
         if !self.beam_on {
             self.torch.intensity = 0.0;
         }
@@ -783,7 +790,7 @@ impl Game {
                 let (x, y, z) = p.cell();
                 for (a, b, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
                     if crate::world::in_bounds(x + a, y + b, z + c) {
-                        self.heat_world(crate::world::idx(x + a, y + b, z + c), crate::fire::SPREAD_UP * dt, crate::fire::FLAME_T);
+                        self.flame_world(crate::world::idx(x + a, y + b, z + c), crate::fire::FLAME_T, crate::fire::H_UP * crate::thermal::FACE, dt);
                     }
                 }
                 self.fx.fire(p, 2, 1.0, false);

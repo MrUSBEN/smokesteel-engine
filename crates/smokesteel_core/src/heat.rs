@@ -1,18 +1,20 @@
-//! Heat sources and melting: beam tools add heat around the aim point up to their flame temperature; a voxel
+//! Heat sources and melting: every flame (beam tools, fire, blast fireballs) is a temperature and a heat-transfer
+//! coefficient, and a beam also has a power it shares over its spot; a voxel
 //! catches fire at its `ignite` temperature and melts once its heat content passes `melt` plus its latent heat
 //! (see `thermal`, which also cools and spreads the heat). Hot voxels glow by their temperature, as anything does.
 
 use crate::fx::POpt;
 use crate::game::Game;
-use crate::material::{class, id, material, Phase};
+use crate::material::{class, material, Phase};
 use crate::math::{v3, Quat, V3};
 use crate::raycast::Hit;
-use crate::tools::{LANCE, TOOLS};
-use crate::thermal::{liquid_e, temp, REF_CAP};
+use crate::react::{Agent, Cell};
+use crate::tools::TOOLS;
+use crate::thermal::{liquid_e, temp, FACE, THERM_SPEED};
 use crate::world::{in_bounds, idx, xyz, VS};
 
-/// People take heat in their own units (see `gore`): beam kelvin per second and flame °C per unit.
-pub const CHAR_RATE_K: f32 = 375.0;
+/// People take heat in their own units (see `gore`): joules of flame per unit of tissue heat, and flame °C per unit.
+pub const CHAR_J: f32 = 19000.0;
 pub const CHAR_TEMP_K: f32 = 125.0;
 
 /// How far past its melting point (K) a voxel's melt runs off.
@@ -20,30 +22,18 @@ const MELT_SUPERHEAT: f32 = 40.0;
 /// Speed (m/s) of a beam's gas jet blowing fresh melt out along the beam (torch and lance cut, not just melt).
 const JET: f32 = 2.5;
 
-/// The temperature a beam works toward on material `m`: its melting point, or its ignition point if it burns first.
-fn goal_t(m: u8) -> f32 {
+/// The temperature heat works toward on material `m`: its melting point, or its ignition point if it burns first.
+pub fn goal_t(m: u8) -> f32 {
     let mt = material(m);
     let g = if mt.ignite > 0.0 { mt.ignite } else { mt.melt };
-    if g.is_finite() { g.max(1.0) } else { 1.0 }
+    if g.is_finite() { g.max(1.0) } else { f32::INFINITY }
 }
 
 pub struct HeatResult {
     pub melted: u32,
-    pub max_r: f32,
-    pub cold: u32,
-    pub cold_m: u8,
-}
-
-/// Whether beam tool `t` can heat material `m` at all: what burns, and the material classes in its `heats` row
-/// (the torch: metals, glass, sand; the lance: everything). Masonry shrugs the torch off.
-fn heatable(t: usize, m: u8) -> bool {
-    if m == 0 || m == id::BEDROCK || material(m).class & class::LOOT != 0 {
-        return false;
-    }
-    let mt = material(m);
-    let hs = TOOLS[t].heats;
-    // a flame only works on what it melts: boards that merely decompose (drywall, plaster) need the lance
-    mt.ignite > 0.0 || (mt.class & hs != 0 && (hs == 0xff || mt.class & class::METAL != 0 || mt.phase != Phase::Gone))
+    /// Temperature and material of the cell at the aim point (or the hottest the beam touched).
+    pub hot_t: f32,
+    pub hot_m: u8,
 }
 
 /// What heating one voxel did.
@@ -72,53 +62,79 @@ pub fn glow_color(t: f32) -> [f32; 3] {
     }
 }
 
+/// Open faces of a cell a flame coming along `to_src` (unit vector from the cell toward the flame's source) can
+/// reach: the face toward it and the sides it wraps round, not the back. `open(dx, dy, dz)` says whether the
+/// neighbour that way is air.
+fn faces_lit(to_src: V3, open: impl Fn(i32, i32, i32) -> bool) -> f32 {
+    let mut n = 0.0;
+    for (dx, dy, dz) in [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+        if v3(dx as f32, dy as f32, dz as f32).dot(to_src) > -0.3 && open(dx, dy, dz) {
+            n += 1.0;
+        }
+    }
+    n
+}
+
+/// Spot weight at `d` cells from the beam centre of a spot `rr` cells across: most heat at the centre.
+#[inline]
+fn spot_w(d: f32, rr: f32) -> f32 {
+    let u = 1.0 - d / rr;
+    u * u
+}
+
 impl Game {
-    /// Heat a sphere of radius r at point c with tool t for dt seconds.
+    /// Play beam tool `t` on a sphere of radius r at point c for dt seconds: its flame heats what it touches (see
+    /// `beam_cell`) and its oxygen jet drives `react::Agent::Jet` reactions.
     pub fn heat_at(&mut self, h: &Hit, c: V3, r: f32, t: usize, dt: f32) -> HeatResult {
         let rr = r / VS;
-        let spool = if t == LANCE { self.lance_spool } else { 1.0 };
-        let mut res = HeatResult { melted: 0, max_r: 0.0, cold: 0, cold_m: 0 };
+        let spool = if TOOLS[t].spool > 0.0 { self.lance_spool } else { 1.0 };
+        let mut res = HeatResult { melted: 0, hot_t: f32::NEG_INFINITY, hot_m: 0 };
         let d = c - self.cam_pos;
-        self.melt_push = if d.len_sq() > 1e-6 { d.norm() * JET } else { V3::ZERO };
-        self.heat_at_inner(h, c, rr, t, dt, spool, &mut res);
+        let to_src = if d.len_sq() > 1e-6 { d.norm() * -1.0 } else { V3::Y };
+        self.melt_push = to_src * -JET;
+        self.heat_at_inner(h, c, rr, t, dt, spool, to_src, &mut res);
         self.melt_push = V3::ZERO;
         res
     }
 
-    fn heat_at_inner(&mut self, h: &Hit, c: V3, rr: f32, t: usize, dt: f32, spool: f32, res: &mut HeatResult) {
+    #[allow(clippy::too_many_arguments)]
+    fn heat_at_inner(&mut self, h: &Hit, c: V3, rr: f32, t: usize, dt: f32, spool: f32, to_src: V3, res: &mut HeatResult) {
         let tl = TOOLS[t];
+        let hit_k = h.body.is_none().then(|| in_bounds(h.x, h.y, h.z).then(|| idx(h.x, h.y, h.z))).flatten();
         match h.body {
             None => {
                 let (lx, ly, lz) = (c.x / VS, c.y / VS, c.z / VS);
+                // (cell, spot weight, lit face area)
+                let mut cells: Vec<(usize, f32, f32)> = Vec::new();
                 for y in (ly - rr).floor() as i32..=(ly + rr).floor() as i32 {
                     for z in (lz - rr).floor() as i32..=(lz + rr).floor() as i32 {
                         for x in (lx - rr).floor() as i32..=(lx + rr).floor() as i32 {
                             let d = ((x as f32 + 0.5 - lx).powi(2) + (y as f32 + 0.5 - ly).powi(2) + (z as f32 + 0.5 - lz).powi(2)).sqrt();
-                            if d > rr {
+                            if d > rr || !in_bounds(x, y, z) || self.world.get(x, y, z) == 0 {
                                 continue;
                             }
-                            let m = self.world.get(x, y, z);
-                            if m == 0 {
-                                continue;
-                            }
-                            if !heatable(t, m) {
-                                if m != id::BEDROCK && material(m).class & class::LOOT == 0 {
-                                    res.cold += 1;
-                                    res.cold_m = m;
-                                }
-                                continue;
-                            }
-                            if !in_bounds(x, y, z) {
-                                continue;
-                            }
-                            let k = idx(x, y, z);
-                            let f = 1.0 - d / rr * 0.75;
-                            if self.heat_world(k, tl.rate * dt * f * spool, tl.max_t) == Heated::Changed {
-                                res.melted += 1;
-                            } else {
-                                res.max_r = res.max_r.max(self.cell_temp(k) / goal_t(m));
+                            let n = faces_lit(to_src, |a, b, c| self.world.get(x + a, y + b, z + c) == 0);
+                            if n > 0.0 {
+                                cells.push((idx(x, y, z), spot_w(d, rr), n * FACE));
                             }
                         }
+                    }
+                }
+                let sw: f32 = cells.iter().map(|c| c.1).sum();
+                for (k, w, a) in cells {
+                    let m = self.world.mat[k];
+                    let share = w / sw.max(1e-6);
+                    let tc = self.cell_temp(k);
+                    let q = (tl.power * share).min(tl.flame_h * a * (tl.flame_t - tc).max(0.0)) * THERM_SPEED * dt * spool;
+                    let mut r = self.heat_world(k, q, tl.flame_t);
+                    if r != Heated::Changed && tl.jet > 0.0 {
+                        r = self.react(Cell::World(k), Agent::Jet, tl.jet * share * spool, dt);
+                    }
+                    if r == Heated::Changed {
+                        res.melted += 1;
+                    } else if Some(k) == hit_k || (hit_k.is_none() && tc > res.hot_t) {
+                        res.hot_t = self.cell_temp(k);
+                        res.hot_m = m;
                     }
                 }
                 if res.melted > 0 {
@@ -129,6 +145,7 @@ impl Game {
             Some(bid) => {
                 let Some(bi) = self.body_index(bid) else { return };
                 let l = self.bodies[bi].to_grid(c);
+                let to_l = self.bodies[bi].q.conj().rot(to_src);
                 let (lx, ly, lz) = (l.x / VS, l.y / VS, l.z / VS);
                 let mut cells = Vec::new();
                 {
@@ -137,31 +154,34 @@ impl Game {
                         for z in (lz - rr).floor() as i32..=(lz + rr).floor() as i32 {
                             for x in (lx - rr).floor() as i32..=(lx + rr).floor() as i32 {
                                 let d = ((x as f32 + 0.5 - lx).powi(2) + (y as f32 + 0.5 - ly).powi(2) + (z as f32 + 0.5 - lz).powi(2)).sqrt();
-                                if d > rr {
+                                if d > rr || b.get(x, y, z) == 0 {
                                     continue;
                                 }
-                                let m = b.get(x, y, z);
-                                if m == 0 {
-                                    continue;
+                                let n = faces_lit(to_l, |a, bb, c| b.get(x + a, y + bb, z + c) == 0);
+                                if n > 0.0 {
+                                    cells.push((b.idx(x, y, z), spot_w(d, rr), n * FACE));
                                 }
-                                if !heatable(t, m) {
-                                    if material(m).class & class::LOOT == 0 {
-                                        res.cold += 1;
-                                        res.cold_m = m;
-                                    }
-                                    continue;
-                                }
-                                cells.push((b.idx(x, y, z), 1.0 - d / rr * 0.75));
                             }
                         }
                     }
                 }
-                for (k, f) in cells {
+                let sw: f32 = cells.iter().map(|c| c.1).sum();
+                let mut best = 0.0f32;
+                for (k, w, a) in cells {
                     let m = self.bodies[bi].gm[k];
-                    if self.heat_body(bi, k, tl.rate * dt * f * spool, tl.max_t) == Heated::Changed {
+                    let share = w / sw.max(1e-6);
+                    let tc = self.body_temp(bi, k);
+                    let q = (tl.power * share).min(tl.flame_h * a * (tl.flame_t - tc).max(0.0)) * THERM_SPEED * dt * spool;
+                    let mut r = self.heat_body(bi, k, q, tl.flame_t);
+                    if r != Heated::Changed && tl.jet > 0.0 && self.bodies[bi].gm[k] == m {
+                        r = self.react(Cell::Body(bi, k), Agent::Jet, tl.jet * share * spool, dt);
+                    }
+                    if r == Heated::Changed {
                         res.melted += 1;
-                    } else if self.bodies[bi].gm[k] == m {
-                        res.max_r = res.max_r.max(self.body_temp(bi, k) / goal_t(m));
+                    } else if w > best && self.bodies[bi].gm[k] == m {
+                        best = w;
+                        res.hot_t = self.body_temp(bi, k);
+                        res.hot_m = m;
                     }
                 }
                 if res.melted > 0 {
@@ -174,11 +194,11 @@ impl Game {
         }
     }
 
-    /// Heat world cell `k` by `add` kelvin-on-steel (see `thermal::REF_CAP`), never past temperature `max` and never
-    /// cooling it, and apply its material's heat rules: it catches fire at `ignite`, and once its heat content is past
-    /// `melt` plus its latent heat it becomes its `phase`. Every heat source goes through here: beam tools, fire,
-    /// lasers, blasts. (Fluids trade heat both ways through `add_heat_world`.)
-    pub fn heat_world(&mut self, k: usize, add: f32, max: f32) -> Heated {
+    /// Give world cell `k` `j` joules, never past temperature `max` and never cooling it, and apply its material's
+    /// heat rules: it catches fire at `ignite`, and once its heat content is past `melt` plus its latent heat it becomes
+    /// its `phase`. Flames (beam tools, fire, blasts) heat through here via `flame_world`; fluids and reactions trade
+    /// heat both ways through `add_heat_world`.
+    pub fn heat_world(&mut self, k: usize, j: f32, max: f32) -> Heated {
         let m = self.world.mat[k];
         let mt = material(m);
         if m == 0 || (!mt.melts() && mt.ignite <= 0.0) || mt.class & (class::LOOT | class::FIXED) != 0 {
@@ -190,8 +210,18 @@ impl Game {
         if was >= e_max {
             return Heated::Nothing;
         }
-        let e = (was + add * REF_CAP / mt.therm.cap.max(0.05)).min(e_max);
+        let e = (was + j / mt.therm.c().max(1.0)).min(e_max);
         self.set_cell_e(k, e)
+    }
+
+    /// A flame at `tf` (°C) with heat-transfer conductance `ha` (W/K: coefficient × the area it touches) plays on world
+    /// cell `k` for `dt` game seconds: `ha·(tf − T)` watts, at the game's heat pace (`thermal::THERM_SPEED`).
+    pub fn flame_world(&mut self, k: usize, tf: f32, ha: f32, dt: f32) -> Heated {
+        let t = self.cell_temp(k);
+        if t >= tf {
+            return Heated::Nothing;
+        }
+        self.heat_world(k, ha * (tf - t) * THERM_SPEED * dt, tf)
     }
 
     /// Give world cell `k` `j` joules (negative takes them away): a hot fluid warming what it lies on, a cold one
@@ -235,7 +265,7 @@ impl Game {
     }
 
     /// `heat_world` for cell `k` of body `bi` (the caller splits the body if cells went).
-    pub fn heat_body(&mut self, bi: usize, k: usize, add: f32, max: f32) -> Heated {
+    pub fn heat_body(&mut self, bi: usize, k: usize, j: f32, max: f32) -> Heated {
         let amb = self.ambient;
         let b = &self.bodies[bi];
         let m = b.gm[k];
@@ -249,8 +279,17 @@ impl Game {
         if was >= e_max {
             return Heated::Nothing;
         }
-        let e = (was + add * REF_CAP / mt.therm.cap.max(0.05)).min(e_max);
+        let e = (was + j / mt.therm.c().max(1.0)).min(e_max);
         self.set_body_e(bi, k, e)
+    }
+
+    /// `flame_world` for cell `k` of body `bi`.
+    pub fn flame_body(&mut self, bi: usize, k: usize, tf: f32, ha: f32, dt: f32) -> Heated {
+        let t = self.body_temp(bi, k);
+        if t >= tf {
+            return Heated::Nothing;
+        }
+        self.heat_body(bi, k, ha * (tf - t) * THERM_SPEED * dt, tf)
     }
 
     /// `add_heat_world` for cell `k` of body `bi`.
@@ -343,11 +382,6 @@ impl Game {
             let t = material(m).melt.max(fd.melt) + MELT_SUPERHEAT;
             self.water.temp[n] = liquid_e(t, fd.melt, fd.therm.lk());
         }
-    }
-
-    /// Heat world cell (x, y, z) by `add` up to `max` (hot fluids, fires). Returns whether it changed phase.
-    pub fn heat_cell(&mut self, x: i32, y: i32, z: i32, add: f32, max: f32) -> bool {
-        in_bounds(x, y, z) && self.heat_world(idx(x, y, z), add, max) == Heated::Changed
     }
 
     fn melt_fx(&mut self, p: V3, m: u8) {

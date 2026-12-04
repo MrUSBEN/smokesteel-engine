@@ -188,7 +188,7 @@ pub struct SystemDebug {
 
 /// Every system's table, in display order.
 pub fn systems() -> &'static [&'static SystemDebug] {
-    static S: [&SystemDebug; 7] = [
+    static S: [&SystemDebug; 8] = [
         &crate::thermal::DEBUG,
         &crate::fire::DEBUG,
         &crate::fluids::DEBUG,
@@ -196,6 +196,7 @@ pub fn systems() -> &'static [&'static SystemDebug] {
         &crate::cast::DEBUG,
         &crate::stability::DEBUG,
         &crate::character::DEBUG,
+        &crate::react::DEBUG,
     ];
     &S
 }

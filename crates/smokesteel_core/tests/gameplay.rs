@@ -444,15 +444,16 @@ fn museum_door_bars_key_and_chest() {
     // the guard room's bars melt under the torch
     let bars = |g: &Game| count_box(g, STEEL_BARS, 340, 372, 5, 56, 266, 267);
     let b0 = bars(&g);
-    // bars are 5 cm thick every 15 cm with cross bars at 1.1 m and 1.95 m: a torch only melts what it touches, so
-    // cut a doorway the way a player would: sweep low and high across the bars, then cut the cross bar's ends;
+    // bars are 5 cm thick every 15 cm with cross bars at 1.1 m and 1.95 m: a torch only cuts what it touches, and
+    // each bar needs preheating (about 0.7 s) before it burns in the jet, so cut a doorway the way a player would:
+    // sweep slowly low and high across the bars, then cut the cross bar's ends;
     // the freed panel comes away as a loose piece
     g.key_down(Key::Digit(3));
     stand_and_aim(&mut g, 17.6, 12.6, v3(17.6, 1.0, 13.32));
     g.mouse_down(0);
     for (y, x0, x1) in [(0.35, 17.2, 18.0), (1.75, 17.2, 18.0)] {
         for k in 0..=40 {
-            aim_at(&mut g, v3(x0 + (x1 - x0) * k as f32 / 40.0, y, 13.32), 0.2);
+            aim_at(&mut g, v3(x0 + (x1 - x0) * k as f32 / 40.0, y, 13.32), 0.4);
         }
     }
     for x in [17.2, 17.95] {
@@ -613,7 +614,7 @@ fn fire_leaves_char_on_what_it_touched() {
             g.world.set(301, y, z, BRICK);
         }
     }
-    g.heat_world(idx(300, 5, 45), 400.0, 400.0);
+    g.heat_world(idx(300, 5, 45), 1.0e6, 400.0);
     run(&mut g, 40.0);
     let charred = (4..20).flat_map(|y| (40..50).map(move |z| (y, z))).filter(|&(y, z)| g.world.burn[idx(301, y, z)] >= 6).count();
     assert!(charred > 20, "the brick behind the burnt wood is charred: {charred}");
@@ -684,7 +685,7 @@ fn fire_spreads_burns_out_and_water_douses_it() {
         }
     }
     let w0 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
-    g.heat_world(idx(300, 5, 50), 400.0, 400.0);
+    g.heat_world(idx(300, 5, 50), 1.0e6, 400.0);
     assert!(g.fires.contains_key(&idx(300, 5, 50)), "it caught");
     run(&mut g, 8.0);
     let spread = g.fires.len();
@@ -719,7 +720,7 @@ fn objects_catch_fire() {
     let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
     let cells0 = g.bodies[bi].gm.iter().filter(|&&m| m != 0).count();
     let k = g.bodies[bi].gm.iter().position(|&m| m == WOOD).unwrap();
-    g.heat_body(bi, k, 400.0, 400.0);
+    g.heat_body(bi, k, 1.0e6, 400.0);
     assert!(!g.bodies[bi].fire.is_empty(), "it caught");
     run(&mut g, 25.0);
     let cells1: usize = g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum();
@@ -770,13 +771,28 @@ fn torch_fuses_sand_into_glass() {
     g.select(TORCH);
     stand_and_aim(&mut g, 15.0, 1.6, v3(15.05, 0.38, 2.55));
     g.mouse_down(0);
-    aim_at(&mut g, v3(15.05, 0.38, 2.55), 2.5);
+    aim_at(&mut g, v3(15.05, 0.38, 2.55), 1.8);
     g.mouse_up(0);
     let glass = count_box(&g, GLASS, 294, 308, 3, 10, 44, 58) + count_all(&g, GLASS) - count(&g, GLASS);
     assert!(glass > 0, "sand fused into glass");
     // once cured the glass is a loose nugget
     run(&mut g, 4.0);
     assert!(g.bodies.iter().any(|b| b.gm.iter().any(|&m| m == GLASS) && b.pos.dist(v3(15.05, 0.38, 2.55)) < 0.6), "a glass nugget came loose");
+    // keep the flame on fresh sand and the glass it makes runs as a melt (glass flows below the flame temperature)
+    let mut g = game();
+    for y in 4..8 {
+        for z in 46..56 {
+            for x in 296..306 {
+                g.world.set(x, y, z, SAND);
+            }
+        }
+    }
+    g.select(TORCH);
+    stand_and_aim(&mut g, 15.0, 1.6, v3(15.05, 0.38, 2.55));
+    g.mouse_down(0);
+    aim_at(&mut g, v3(15.05, 0.38, 2.55), 4.0);
+    g.mouse_up(0);
+    assert!(g.water.count(smokesteel_core::fluids::fluid::MOLTEN_GLASS) > 0, "held on, the fused glass melts");
 }
 
 /// Grains keep their mass: a blast in a sand pile throws sand around but none of it vanishes.
@@ -909,7 +925,7 @@ fn melted_concrete_runs_off_as_slag() {
             for z in 61..65 {
                 for x in 301..305 {
                     if g.world.mat[idx(x, y, z)] == CONCRETE {
-                        g.heat_world(idx(x, y, z), 400.0, 2500.0);
+                        g.heat_world(idx(x, y, z), 190000.0, 2500.0);
                     }
                 }
             }
@@ -992,4 +1008,77 @@ fn a_full_pool_still_lets_sand_fly() {
     g.explode(v3(12.5, 0.6, 2.5), BOMB, None);
     let flying = g.water.count(fluid::SAND);
     assert!(flying > 50, "sand thrown as grains: {flying}");
+}
+
+// ---------------- round 9: heat sources are physical numbers, chemistry is a table ----------------
+
+fn yard_wall(g: &mut Game, m: u8, thick: i32) {
+    for x in 300..300 + thick {
+        for y in 4..30 {
+            for z in 40..60 {
+                g.world.set(x, y, z, m);
+            }
+        }
+    }
+}
+
+/// The torch's flame alone can't hold steel at its melting point against what steel conducts away, but it preheats
+/// it past iron's kindling point and the oxygen jet burns through (the "Iron burns in an oxygen jet" reaction row);
+/// stainless armor of the same thermal numbers has no IRON bit and only glows.
+#[test]
+fn torch_cuts_steel_plate_by_burning_it_in_the_jet() {
+    let mut g = game();
+    yard_wall(&mut g, STEEL_PLATE, 1);
+    let p0 = count(&g, STEEL_PLATE);
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    hold_fire(&mut g, 5.0);
+    assert!(count(&g, STEEL_PLATE) < p0, "the jet burnt through the plate");
+    assert!(g.reacting.total > 0.0, "it went through the reaction table");
+    let mut g = game();
+    yard_wall(&mut g, ARMOR, 1);
+    let a0 = count(&g, ARMOR);
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    hold_fire(&mut g, 5.0);
+    assert_eq!(count(&g, ARMOR), a0, "stainless doesn't burn and the flame alone can't melt it");
+}
+
+/// However long the torch is held on a thick concrete wall, what it radiates and conducts away matches what the
+/// flame gives before its melting heat is in.
+#[test]
+fn torch_held_on_thick_concrete_never_melts_it() {
+    let mut g = game();
+    yard_wall(&mut g, CONCRETE, 4);
+    let c0 = count(&g, CONCRETE);
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    hold_fire(&mut g, 30.0);
+    assert_eq!(count(&g, CONCRETE), c0, "concrete only glows under the torch");
+    let t = g.heat.keys().map(|&k| g.cell_temp(k)).fold(0.0f32, f32::max);
+    assert!(t > 1000.0, "but it does get hot: {t:.0} °C");
+}
+
+/// A blast's fireball is a short hot flame: wood inside it catches, wood beyond it doesn't.
+#[test]
+fn a_blast_fireball_lights_what_is_close() {
+    let mut g = game();
+    for x in 300..303 {
+        for y in 4..50 {
+            for z in 20..80 {
+                g.world.set(x, y, z, WOOD);
+            }
+        }
+    }
+    g.explode(v3(14.9, 0.8, 2.5), BOMB, None);
+    let lit = g.fires.keys().filter(|&&k| g.world.mat[k] == WOOD).count();
+    assert!(lit > 0, "wood beside the bomb caught");
+    let far = g.fires.keys().filter(|&&k| crate_dist(k, v3(14.9, 0.8, 2.5)) > 1.45).count();
+    assert_eq!(far, 0, "nothing far out caught");
+}
+
+fn crate_dist(k: usize, p: V3) -> f32 {
+    let (nx, nz) = (NX as usize, NZ as usize);
+    let (x, y, z) = (k % nx, k / (nx * nz), (k / nx) % nz);
+    v3((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, (z as f32 + 0.5) * 0.05).dist(p)
 }

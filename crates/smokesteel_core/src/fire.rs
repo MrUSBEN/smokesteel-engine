@@ -11,15 +11,21 @@ use crate::game::{Game, Light};
 use crate::heat::Heated;
 use crate::material::material;
 use crate::math::{v3, V3};
+use crate::thermal::FACE;
 use crate::world::{idx, in_bounds, xyz, VS};
 
 /// Seconds between fire steps.
 pub const FIRE_TICK: f32 = 0.1;
-/// Heat a burning voxel gives a neighbour per second (kelvin on steel; wood, holding less heat, warms 4x faster):
-/// beside it, above it (the flame rises), below it.
-pub const SPREAD_SIDE: f32 = 60.0;
-pub const SPREAD_UP: f32 = 160.0;
-pub const SPREAD_DOWN: f32 = 4.0;
+/// Heat-transfer coefficient (W/m²·K, at the game's heat pace) of a burning voxel's flame on a neighbour's face:
+/// above it (the flame rises), beside it, below it. A flame at `FLAME_T` gives `h·face·(FLAME_T − T)`: a cold
+/// neighbour takes heat fast, one near the flame temperature hardly any.
+pub const H_UP: f32 = 2100.0;
+pub const H_SIDE: f32 = 790.0;
+pub const H_DOWN: f32 = 53.0;
+/// How long a blast's fireball plays on what is around it (s), and its radius over the blast's: the ball of burning
+/// gas reaches past the crater the blast carves.
+pub const FIREBALL_S: f32 = 0.1;
+pub const FIREBALL_R: f32 = 1.6;
 /// Flame temperature (°C): what fire can heat things up to (ignites wood and cloth, below wood's 600 °C char-away
 /// point so a flame lights its neighbours rather than vaporising them; softens nothing structural,
 /// never melts steel or fuses sand).
@@ -37,12 +43,19 @@ const BUDGET: usize = 4000;
 
 const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
 
-fn spread_rate(dy: i32) -> f32 {
-    match dy {
-        1 => SPREAD_UP,
-        -1 => SPREAD_DOWN,
-        _ => SPREAD_SIDE,
+/// Flame conductance (W/K) onto the face of a neighbour `dy` above (1), below (-1) or beside (0) a burning voxel.
+fn spread_ha(dy: i32) -> f32 {
+    FACE * match dy {
+        1 => H_UP,
+        -1 => H_DOWN,
+        _ => H_SIDE,
     }
+}
+
+/// How much of a fireball's heat reaches `d` from the centre of a ball of radius `r`: all of it in the inner 60 %,
+/// fading to nothing at the edge.
+fn fireball_edge(d: f32, r: f32) -> f32 {
+    ((1.0 - d / r.max(1e-3)) * 2.5).clamp(0.0, 1.0)
 }
 
 fn center(x: i32, y: i32, z: i32) -> V3 {
@@ -110,7 +123,7 @@ impl Game {
                         air = Some((dx, dy, dz));
                     }
                 } else {
-                    near[nn] = (j, spread_rate(dy) * tick * scale);
+                    near[nn] = (j, spread_ha(dy) * scale);
                     nn += 1;
                 }
             }
@@ -150,8 +163,8 @@ impl Game {
         for (j, sc) in scorch {
             self.scorch_world(j, sc);
         }
-        for (j, add) in heat {
-            self.heat_world(j, add, FLAME_T);
+        for (j, ha) in heat {
+            self.flame_world(j, FLAME_T, ha, tick);
         }
     }
 
@@ -216,7 +229,7 @@ impl Game {
                             air = Some(v3(dx as f32, dy as f32, dz as f32));
                         }
                     } else {
-                        heat.push((b.idx(nx, ny, nz), spread_rate(wdy) * tick));
+                        heat.push((b.idx(nx, ny, nz), spread_ha(wdy)));
                     }
                 }
                 let ch0 = (((1.0 - (b.fire.get(&k).copied().unwrap_or(0.0) - tick).max(0.0) / mt.fuel.max(0.1)) * 15.0).round().clamp(0.0, 15.0) as u8) / 3 * 3;
@@ -257,8 +270,8 @@ impl Game {
                     b.fire.insert(k, left);
                 }
             }
-            for (j, add) in heat {
-                gone |= self.heat_body(bi, j, add, FLAME_T) == Heated::Changed;
+            for (j, ha) in heat {
+                gone |= self.flame_body(bi, j, FLAME_T, ha, tick) == Heated::Changed;
             }
             if gone {
                 self.bodies[bi].wake();
@@ -270,7 +283,7 @@ impl Game {
             let (x, y, z) = p.cell();
             for &(dx, dy, dz) in &[(0, 0, 0), (0, 1, 0), (0, -1, 0)] {
                 if in_bounds(x + dx, y + dy, z + dz) {
-                    self.heat_world(idx(x + dx, y + dy, z + dz), SPREAD_SIDE * FIRE_TICK, FLAME_T);
+                    self.flame_world(idx(x + dx, y + dy, z + dz), FLAME_T, spread_ha(0), FIRE_TICK);
                 }
             }
         }
@@ -319,7 +332,7 @@ impl Game {
         hits.dedup();
         let mut changed: Vec<u32> = Vec::new();
         for (bi, k) in hits {
-            if self.heat_body(bi, k, SPREAD_SIDE * tick, FLAME_T) == Heated::Changed {
+            if self.flame_body(bi, k, FLAME_T, spread_ha(0), tick) == Heated::Changed {
                 changed.push(self.bodies[bi].id);
             }
         }
@@ -422,8 +435,12 @@ impl Game {
         hit
     }
 
-    /// A blast's fireball: flammable voxels near the centre may catch (world and bodies).
-    pub(crate) fn blast_ignite(&mut self, c: V3, r: f32) {
+    /// A blast's fireball: everything within `r` of the centre sees a flame at `tf` with coefficient `h` for
+    /// `FIREBALL_S` seconds, fading over the outer part of the ball: what burns catches, metal barely warms.
+    pub(crate) fn blast_ignite(&mut self, c: V3, r: f32, tf: f32, h: f32) {
+        if tf <= 0.0 || h <= 0.0 {
+            return;
+        }
         let rr = (r / VS).ceil() as i32;
         let (cx, cy, cz) = c.cell();
         for y in cy - rr..=cy + rr {
@@ -433,13 +450,11 @@ impl Game {
                         continue;
                     }
                     let k = idx(x, y, z);
-                    let m = self.world.mat[k];
-                    if m == 0 || material(m).ignite <= 0.0 || center(x, y, z).dist(c) > r {
+                    let d = center(x, y, z).dist(c);
+                    if self.world.mat[k] == 0 || d > r {
                         continue;
                     }
-                    if self.fx.rng.f() < 0.3 {
-                        self.heat_world(k, material(m).ignite * 1.05, FLAME_T.max(material(m).ignite * 1.05));
-                    }
+                    self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);
                 }
             }
         }
@@ -448,12 +463,21 @@ impl Game {
             if b.pos.dist(c) > r + b.rad {
                 continue;
             }
-            let cand: Vec<usize> = (0..b.gm.len()).filter(|&k| b.gm[k] != 0 && material(b.gm[k]).ignite > 0.0).collect();
-            for k in cand {
-                if self.fx.rng.f() < 0.15 {
-                    let ig = material(self.bodies[bi].gm[k]).ignite;
-                    self.heat_body(bi, k, ig * 1.05, FLAME_T.max(ig * 1.05));
-                }
+            let cand: Vec<(usize, f32)> = (0..b.gm.len())
+                .filter(|&k| b.gm[k] != 0)
+                .filter_map(|k| {
+                    let (x, y, z) = b.cell_of(k);
+                    let d = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).dist(c);
+                    (d < r).then_some((k, d))
+                })
+                .collect();
+            let mut changed = false;
+            for (k, d) in cand {
+                changed |= self.flame_body(bi, k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S) == Heated::Changed;
+            }
+            if changed {
+                let id = self.bodies[bi].id;
+                self.split_body(id);
             }
         }
     }

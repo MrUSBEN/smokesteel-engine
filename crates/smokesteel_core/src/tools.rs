@@ -37,13 +37,21 @@ pub struct Tool {
     /// Fatigue per blow and surface wear per blow.
     pub fat: f32,
     pub wear: f32,
-    /// Beam heating rate (kelvin per second on steel at the centre of the beam; see `thermal::REF_CAP`) and its flame
-    /// temperature (°C), the hottest it can make anything.
-    pub rate: f32,
-    pub max_t: f32,
-    /// Material classes a beam can heat (`material::class` bits; anything that burns is always heated): a torch flame
-    /// spreads over masonry and only scorches it, the lance's oxygen-iron burn eats through anything.
-    pub heats: u8,
+    /// Beam heat: the power (W, real) the flame puts into what it touches, shared over the cells in its spot (most at the
+    /// centre); its flame temperature (°C) and heat-transfer coefficient (W/m²K), so a cell near the flame temperature
+    /// takes less (`q = min(share, h·A·(T_flame − T))`). See `heat::heat_at`.
+    pub power: f32,
+    pub flame_t: f32,
+    pub flame_h: f32,
+    /// Oxygen jet (agent `Jet` in `react::REACTIONS`): cells per second of what reacts with it (iron burns), shared over
+    /// the spot like the power.
+    pub jet: f32,
+    /// Seconds to spool up to full power (0 = instant).
+    pub spool: f32,
+    /// Blast fireball: temperature (°C) and heat-transfer coefficient (W/m²K) it gives what is inside its radius for
+    /// `fire::FIREBALL_S` seconds (explosives only).
+    pub fire_t: f32,
+    pub fire_h: f32,
     /// Fuse (s) for explosives.
     pub fuse: f32,
     pub desc: &'static str,
@@ -52,7 +60,7 @@ pub struct Tool {
 }
 
 const fn t(name: &'static str, price: i64, kind: Kind) -> Tool {
-    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, rate: 0.0, max_t: 0.0, heats: 0, fuse: 0.0, desc: "", shop: true }
+    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, fire_t: 0.0, fire_h: 0.0, fuse: 0.0, desc: "", shop: true }
 }
 
 pub const CROWBAR: usize = 0;
@@ -75,10 +83,10 @@ pub const NTOOLS: usize = 11;
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
-    Tool { range: 1.7, cd: 0.05, r: 0.12, rate: 6000.0, max_t: 1550.0, heats: class::METAL | class::SOFT | class::GRAIN, desc: "Hold to heat metal until it melts (flame tops out at 1550 °C): sheet, mesh, rebar, steel plate. Armor (1650 °C) and vault steel (2400 °C) melt higher. Burns wood.", ..t("Blowtorch", 400, Kind::Beam) },
-    Tool { cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
-    Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
-    Tool { range: 1.8, cd: 0.05, r: 0.15, rate: 5000.0, max_t: 3500.0, heats: 0xff, desc: "Heavy and slow to spool up, but burns at 3500 °C: melts anything, including armor and vault steel. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
+    Tool { range: 1.7, cd: 0.05, r: 0.12, power: 60000.0, flame_t: 1800.0, flame_h: 2000.0, jet: 3.0, desc: "Oxy-fuel torch: its flame (about 1800 °C where it spreads over the work) preheats iron and steel until they burn in its oxygen jet: sheet, mesh, rebar, bars, steel plate. Melts glass and brass, fuses sand, burns wood. Stainless armor and vault alloy don't burn and shed the flame's heat; masonry only glows. Copper conducts it all away.", ..t("Blowtorch", 400, Kind::Beam) },
+    Tool { cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, fire_t: 1400.0, fire_h: 4000.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
+    Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
+    Tool { range: 1.8, cd: 0.05, r: 0.15, power: 140000.0, flame_t: 4000.0, flame_h: 20000.0, jet: 6.0, spool: 0.6, desc: "Heavy and slow to spool up: a 4000 °C flame with over ten times the torch's power. Melts anything, including armor, vault steel and concrete. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
     Tool { range: 60.0, cd: 0.16, desc: "Hold to fire. FMJ holes glass, wood, mesh and thin sheet. AP rounds pierce steel plate and dent armor; a burst on one spot breaks through armor. R switches ammo.", ..t("Rifle", 300, Kind::Gun) },
     Tool { range: 6.0, desc: "Hold to spray. Hold right mouse (or Q) for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
     Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
@@ -128,7 +136,8 @@ pub fn can_break(t: usize, m: u8, p: u8) -> bool {
     }
     match t {
         0 | 1 | 3 | 4 => mt.class & class::METAL == 0 && mt.tier <= p,
-        2 => (mt.class & class::METAL != 0 && mt.melt <= TOOLS[2].max_t) || mt.burns,
+        // what the torch cuts: what burns in its jet or in air
+        2 => mt.chem & crate::material::chem::IRON != 0 || mt.burns,
         5 => true,
         7..=10 => false,
         _ => mt.glass,
@@ -157,14 +166,19 @@ mod tests {
 }
 
 /// Editable columns of `TOOLS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Tool>; 6] = {
+pub static KNOBS: [crate::live::Knob<Tool>; 11] = {
     use crate::live::Knob;
     [
         Knob { name: "range", get: |t| t.range, set: |t, v| t.range = v },
         Knob { name: "cooldown", get: |t| t.cd, set: |t, v| t.cd = v },
         Knob { name: "radius", get: |t| t.r, set: |t, v| t.r = v },
-        Knob { name: "rate", get: |t| t.rate, set: |t, v| t.rate = v },
-        Knob { name: "max_t", get: |t| t.max_t, set: |t, v| t.max_t = v },
+        Knob { name: "power", get: |t| t.power, set: |t, v| t.power = v },
+        Knob { name: "flame_t", get: |t| t.flame_t, set: |t, v| t.flame_t = v },
         Knob { name: "fuse", get: |t| t.fuse, set: |t, v| t.fuse = v },
+        Knob { name: "flame_h", get: |t| t.flame_h, set: |t, v| t.flame_h = v },
+        Knob { name: "jet", get: |t| t.jet, set: |t, v| t.jet = v },
+        Knob { name: "spool", get: |t| t.spool, set: |t, v| t.spool = v },
+        Knob { name: "fire_t", get: |t| t.fire_t, set: |t, v| t.fire_t = v },
+        Knob { name: "fire_h", get: |t| t.fire_h, set: |t, v| t.fire_h = v },
     ]
 };
