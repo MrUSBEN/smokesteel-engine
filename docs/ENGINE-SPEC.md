@@ -473,6 +473,39 @@ glowing cylinders (≥1.5 px wide; clean air scatters too, `AIR_SIG` 0.08, so a 
 premultiplied in the main pass after smoke. Fluids collide with loose bodies: each frame the cells bodies near the fluid fill
 (each body cell sampled at 8 sub-points) go into `world.fmask`; the fluid solver's `fsolid` reads voxels or that mask. Stacked lights in one fog cell roll off past `FOG_KNEE` 2.0 (`light /= 1 + max(m − knee, 0)/knee`) so crossing spots stay a bright core, not a white wall. Step length from settings (0.06 / 0.11 m). The compute pass runs only with fog boxes; the screen pass with boxes or lasers.
 
+## [systems9] Round 9 systems (Built, Tested) — each module's `//!` header is the full description
+- **Debug layer** (`probe.rs`, `live.rs`): every system reports a probe table and an overlay; inspector, event log, live tuning
+  of table knobs (`KNOBS`). Game overlays come later through in-game tools.
+- **Reactions** (`react.rs`): rows of reactant pairs → products, heat, gas; acid is a fluid row with `strength` and reaction rows.
+- **Gas** (`gas.rs`): 20 cm grid, a volume fraction per species in `GASES` + air warmth; diffuse, rise/sink, spill, vent,
+  condense, burn past `lel`. Every gas has a tint (`col`) drawn as haze. **Moisture** (`moisture.rs`): kg of water per cell up
+  to `absorb`; wet cells stay at 100 °C until dry; feeds conductivity.
+- **Radiation** (`radiation.rs`): `activity`, `half_life`, `shield` columns; dose traced per 20 cm source cell; decay heat; Geiger.
+- **Electricity** (`electric.rs`): `sigma` + moisture conductivity, sources hold `volts` to earth; Gauss-Seidel circuit, Joule
+  heat, shocks through `BODY_R`, arcs past `BREAKDOWN` V/m.
+- **Physical flames** (tools): a flame has a set length from the nozzle and only works where it touches; the arm auto-reaches up
+  to the tool's reach so contact is made without standing close.
+- **Hands** (`hands.rs`): H or the selected slot's key holsters; punch bruises people / nudges things; right-hold grab, release
+  throws (charge up to `THROW_FULL`); what a hit breaks is the material's `impact_j` and failure mode (shatter, break, dent).
+  Liftable pieces are held by their centre with orientation control (`HOLD_K` 14); hold R to tilt forward (`TILT_RATE` 1.6
+  rad/s to `TILT_MAX` 2.0) — pouring. A Stuff item in hand + left click puts a 2×2×2 piece of its material down (`put_down`).
+- **Gas gun** (`gasgun.rs`): default wind pushes bodies, particles, soft points and gas without harm, drawn as streaks; other
+  options spray tinted gases.
+- **Soft bodies** (`soft.rs`): rope, cable, chain, cloth, blob rows on one PBD solver; pins, ties to bodies, wind, burn-through, tear.
+- **Contact heat** (`thermal_contact` in thermal.rs): bodies exchange with hot/cold world cells by contact conduction
+  (`CONTACT` × `cond_between`, touching only) + linearised radiation across up to `RAD_GAP` cells, heat flowing from the hotter
+  side; a face that looks into its own body within `VIEW` 8 cells (a hollow) loses by convection only; bodies lose to the local
+  air temperature (`ambient + gas warmth`). Material `hold_t` (°C) makes a fed source (forge coals 1450, mould clay 1000).
+- **Mining** (damage.rs): `CarveOpts.keep` (pickaxe) turns cut cells into loose pieces (`mine_out`, `MINE_PIECE` 2-cell blocks
+  by material) instead of deleting them. Copper ore (mat 50) melts to molten copper (fluid 13), which sets to copper.
+- **Fluid carry** (fluids.rs): particles near a body moving faster than `CARRY_V` 0.3 m/s take its velocity (slip
+  `CARRY_SLIP` 0.1), so a lifted crucible carries its melt.
+- **Demo wing** (`level::demo_wing`, `demos.rs`): world now 480×80×448 (24×22.4 m); a south strip z 322–446 with five rooms —
+  electricity (short to earth, battery, wet-able wood post, arc gap), gases (CO₂ tank, H₂ under a wired-glass bell, light
+  objects for wind), radiation (ore behind wood/concrete/lead, goo tank, waste), soft (beam with rope/chain/cable+crate,
+  curtain, flag, balls, jellies), blacksmith (ore rock, pickaxe on the bench, crucible, forge pit, knife mould with funnel).
+  `Game::new_with(seed, demos)`; tests use the demo-free room except `demo_game()`.
+
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.
@@ -508,6 +541,9 @@ water), ~145 fps while spraying the water gun.
 Edits remesh only touched chunks; stability runs regionally.
 
 ## [lessons] Engineering lessons (keep; each one cost a debugging round)
+- Contact heat must melt what it pushes past `melt + lk` in the same pass; applied after the melt check, cells sat over it.
+- A small body cell group under 20 cells bursts into particles in `create_body`: mined pieces use `build_body`.
+- Demo props break global-count tests: keep tests on the demo-free room and count locally.
 - **Water:** plain SPH-lite was stiff; position-based fluids fixed feel. PBF compresses ~25% against walls unless solid voxels act
   as boundary particles in the density sum. Collide with an axis sweep, never a point test (fast jets tunnel). Spawning threads per
   parallel loop cost more than the loop: use the persistent pool.

@@ -299,6 +299,10 @@ const TBL: usize = 32768;
 /// Particle collision radius against the floor.
 const WR: f32 = 0.022;
 const WVMAX: f32 = 16.0;
+/// Share of its own motion relative to a moving wall that a fluid particle touching it keeps each frame.
+const CARRY_SLIP: f32 = 0.1;
+/// A wall carries fluid only while it moves faster than this (m/s): tipped slowly, a crucible pours.
+const CARRY_V: f32 = 0.3;
 const ITERS: usize = 4;
 /// Water substeps per second: compression under gravity scales with the substep squared.
 const SUBHZ: f32 = 60.0;
@@ -475,12 +479,13 @@ pub mod fluid {
     pub const NITROGEN: u8 = 10;
     pub const SNOW: u8 = 11;
     pub const ACID: u8 = 12;
+    pub const MOLTEN_COPPER: u8 = 13;
 }
 
 /// `FluidDef::thaw` of a fluid that melts into nothing else.
 pub const NO_FLUID: u8 = 255;
 
-pub static FLUIDS: crate::live::LiveTable<FluidDef, 13> = crate::live::LiveTable::new([
+pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable::new([
     FluidDef {
         name: "Water",
         visc: 0.04,
@@ -840,6 +845,32 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 13> = crate::live::LiveTable
         spent: fluid::WATER,
         activity: 0.0,
         look: FluidLook { col: 0x5a7a10, tex: None, size: 0.085, smooth: 0.04, absorb: [6.0, 1.4, 9.0], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.6, trail: 0.0, emit: 0.0, glow: 0 },
+    },
+    FluidDef {
+        name: "Molten copper",
+        visc: 0.12,
+        yield_v: 0.0,
+        drag: 0.12,
+        damp: 2.5,
+        evap: 0.0,
+        lone_life: 0.0,
+        freeze: crate::material::id::COPPER,
+        melt: 1085.0,
+        t0: 1200.0,
+        therm: Therm { cap: 3.9, cond: 160.0, latent: 1830.0, emis: 0.3 },
+        contact: 3000.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
+        stiff: 30.0,
+        douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
+        spent: NO_FLUID,
+        activity: 0.0,
+        look: FluidLook { col: 0xb8733a, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xff9a3a },
     },
 ]);
 #[inline]
@@ -1463,6 +1494,25 @@ impl Game {
             let r = b.rad + m;
             if b.pos.x + r < lo.x || b.pos.x - r > hi.x || b.pos.y + r < lo.y || b.pos.y - r > hi.y || b.pos.z + r < lo.z || b.pos.z - r > hi.z {
                 continue;
+            }
+            // a moving piece carries the fluid touching it (no slip at a moving wall): a lifted crucible takes its
+            // melt with it instead of rising through it
+            if !b.sleep && b.v.len_sq() > CARRY_V * CARRY_V {
+                let w = &mut self.water;
+                for i in 0..n {
+                    let p = w.p[i];
+                    if p.dist_sq(b.pos) > (b.rad + VS) * (b.rad + VS) {
+                        continue;
+                    }
+                    let l = b.to_grid(p);
+                    let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                    // within two cells of its walls: the whole charge of a small vessel
+                    let touch = b.get(cx, cy, cz) != 0 || [(0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, bb, c)| b.get(cx + a, cy + bb, cz + c) != 0 || b.get(cx + 2 * a, cy + 2 * bb, cz + 2 * c) != 0);
+                    if touch {
+                        let vb = b.v + b.wv.cross(p - b.pos);
+                        w.v[i] = vb + (w.v[i] - vb) * CARRY_SLIP;
+                    }
+                }
             }
             for k in 0..b.gm.len() {
                 if b.gm[k] == 0 {

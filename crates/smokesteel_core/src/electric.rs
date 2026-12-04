@@ -79,6 +79,18 @@ pub struct Electric {
 }
 
 impl Game {
+    /// Heat (W) the circuit dissipated last tick in cells inside the box `lo..hi` (cells, exclusive).
+    pub fn power_in(&self, lo: (i32, i32, i32), hi: (i32, i32, i32)) -> f32 {
+        let mut w = 0.0;
+        for (n, &k) in self.elec.cells.iter().enumerate() {
+            let (x, y, z) = crate::world::xyz(k);
+            if x >= lo.0 && y >= lo.1 && z >= lo.2 && x < hi.0 && y < hi.1 && z < hi.2 {
+                w += self.elec.power.get(n).copied().unwrap_or(0.0);
+            }
+        }
+        w
+    }
+
     /// Conductivity (S/m) of world cell `k` as it is now: its material's plus what its water adds.
     pub fn sigma_of(&self, k: usize) -> f32 {
         let mt = material(self.world.mat[k]);

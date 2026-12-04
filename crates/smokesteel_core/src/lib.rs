@@ -10,6 +10,7 @@ pub mod bodies;
 pub mod cast;
 pub mod character;
 pub mod damage;
+pub mod demos;
 pub mod fire;
 pub mod fluids;
 pub mod fx;

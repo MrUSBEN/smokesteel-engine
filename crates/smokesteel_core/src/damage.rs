@@ -44,6 +44,8 @@ pub struct CarveOpts {
     pub expl: bool,
     pub burn: f32,
     pub push: f32,
+    /// What is cut comes away as loose pieces (mining) instead of being gone.
+    pub keep: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,6 +56,8 @@ pub struct CarveResult {
 }
 
 const CHP: f32 = 0.18;
+/// Edge (cells) of the blocks mined rock and ore come away in.
+pub const MINE_PIECE: i32 = 2;
 
 fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
@@ -457,6 +461,7 @@ impl Game {
         let z1 = (((c.z + rr) / VS).floor() as i32).min(NZ - 1);
         let mut res = CarveResult::default();
         let mut glass = Vec::new();
+        let mut kept: Vec<usize> = Vec::new();
         for y in y0..=y1 {
             for z in z0..=z1 {
                 for x in x0..=x1 {
@@ -481,6 +486,12 @@ impl Game {
                                 res.n += 1;
                                 res.last_m = m;
                             }
+                            continue;
+                        }
+                        if o.keep && !material(m).glass {
+                            kept.push(i);
+                            res.n += 1;
+                            res.last_m = m;
                             continue;
                         }
                         if material(m).glass {
@@ -522,10 +533,44 @@ impl Game {
         if !glass.is_empty() {
             self.shatter(&glass);
         }
+        if !kept.is_empty() {
+            self.mine_out(kept, c);
+        }
         if res.n > 0 {
             self.wake_near(c, rr + 0.3);
         }
         res
+    }
+
+    /// Mined cells come away as pieces to pick up: each material on its own (ore apart from the rock around it), cut
+    /// into blocks of up to `MINE_PIECE`³ cells, each a loose body tumbling out of the face it came from.
+    pub(crate) fn mine_out(&mut self, cells: Vec<usize>, from: V3) {
+        let mut groups: std::collections::BTreeMap<(u8, i32, i32, i32), Vec<crate::bodies::Cell>> = Default::default();
+        for i in cells {
+            let m = self.world.mat[i];
+            if m == 0 {
+                continue;
+            }
+            let (x, y, z) = xyz(i);
+            let w = &self.world;
+            let cell = crate::bodies::Cell { i: x, j: y, k: z, m, s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(f32::NAN), fire: 0.0 };
+            groups.entry((m, x.div_euclid(MINE_PIECE), y.div_euclid(MINE_PIECE), z.div_euclid(MINE_PIECE))).or_default().push(cell);
+            self.sheet_loss(i);
+            self.fires.remove(&i);
+            self.heat.remove(&i);
+            self.world.clear_cell(i);
+        }
+        for (_, piece) in groups {
+            let n = piece.len() as f32;
+            let (sx, sy, sz) = piece.iter().fold((0.0, 0.0, 0.0), |a, c| (a.0 + c.i as f32, a.1 + c.j as f32, a.2 + c.k as f32));
+            let p = v3((sx / n + 0.5) * VS, (sy / n + 0.5) * VS, (sz / n + 0.5) * VS);
+            let r = &mut self.fx.rng;
+            let d = p - from;
+            let out = if d.len() > 1e-4 { d.norm() } else { v3(0.0, 1.0, 0.0) };
+            let v = out * (0.8 + r.f() * 0.8) + v3(r.r(0.4), 0.6, r.r(0.4));
+            let w = v3(r.r(4.0), r.r(4.0), r.r(4.0));
+            self.build_body(&piece, crate::bodies::WORLD_FRAME, Some(v), Some(w));
+        }
     }
 
     /// Carve a sphere out of a loose body (it may split).
@@ -752,7 +797,7 @@ impl Game {
     pub fn explode(&mut self, p: V3, t: usize, primary: Option<Hit>) {
         let tl = TOOLS[t];
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
-        let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0 };
+        let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false };
         self.blast_softs(p, tl.r * 3.0, 18.0);
         self.carve_world(p, tl.r, t, tl.p, &o);
         self.blast_chars(p, tl.r);

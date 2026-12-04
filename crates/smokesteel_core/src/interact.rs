@@ -64,10 +64,11 @@ pub mod item {
     pub const PICKAXE: u16 = 12;
     pub const GOLD_KEY: u16 = 13;
     pub const MIXED_METAL: u16 = 14;
+    pub const COPPER_ORE: u16 = 15;
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 15] = [
+pub static ITEMS: [ItemDef; 16] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -222,7 +223,19 @@ pub static ITEMS: [ItemDef; 15] = [
         stack: 999,
         model: &[bx([-0.05, -0.025, -0.04], [0.04, 0.02, 0.035], 0x77726b), bx([-0.02, 0.02, -0.02], [0.03, 0.04, 0.02], 0x8a8279), bx([0.02, -0.025, -0.05], [0.07, 0.005, 0.0], 0x6a655e)],
     },
+    ItemDef {
+        name: "Copper ore",
+        desc: "Rock veined with copper. Melts to copper in a crucible on the forge. Click to put a piece down.",
+        use_: Use::Stuff,
+        stack: 999,
+        model: &[bx([-0.05, -0.03, -0.04], [0.04, 0.02, 0.035], 0x5b5248), bx([-0.03, 0.02, -0.02], [0.02, 0.035, 0.02], 0x2fa37a), bx([0.01, -0.03, -0.05], [0.06, 0.0, 0.0], 0x3c8f6a)],
+    },
 ];
+
+/// The material a carried stack is made of (the material that collects into it), to put pieces of it back down.
+pub fn item_material(it: u16) -> Option<u8> {
+    (1..crate::material::MATERIALS.len() as u8).find(|&m| crate::material::material(m).collect == it)
+}
 
 #[inline]
 pub fn item_def(i: u16) -> &'static ItemDef {
@@ -303,6 +316,13 @@ impl Inventory {
     }
     pub fn selected(&self) -> Option<Stack> {
         self.slots[self.sel]
+    }
+    /// Take up to `n` from the selected slot; returns how many were taken.
+    pub fn take_selected(&mut self, n: u16) -> u16 {
+        let Some(s) = self.slots[self.sel] else { return 0 };
+        let k = s.n.min(n);
+        self.slots[self.sel] = if s.n > k { Some(Stack { item: s.item, n: s.n - k }) } else { None };
+        k
     }
 }
 

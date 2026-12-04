@@ -35,6 +35,22 @@ pub const SIGMA: f32 = 5.67e-8;
 pub const FACE: f32 = VS * VS;
 /// A voxel closer than this (K) to the world temperature is dropped from the heat list.
 const SETTLE_K: f32 = 0.5;
+/// Touching pieces (a crucible on forge coals, ore in the crucible, a casting on the floor) pass heat through their
+/// contact at this share of a solid joint's conductance: rough surfaces meet at points, not across the whole face.
+pub const CONTACT: f32 = 0.5;
+/// Cells at least this far (K) from the world temperature drive contact heat.
+const CONTACT_K: f32 = 5.0;
+/// Farthest a surface takes radiation from a hot one across air (cells): a crucible in a coal pit, ore in a crucible.
+const RAD_GAP: i32 = 2;
+/// How far (cells) a body face looks along its normal for its own walls (see `thermal_bodies`).
+const VIEW: i32 = 8;
+
+/// Radiant conductance (W/K) between two facing voxel faces at `ta` and `tb` °C with emissivities `ea`, `eb`
+/// (linearised σT⁴: what makes a forge heat what sits in it far faster than the touch of its coals).
+pub fn rad_g(ta: f32, tb: f32, ea: f32, eb: f32) -> f32 {
+    let (a, b) = (ta + 273.15, tb + 273.15);
+    SIGMA * ea * eb * (a * a + b * b) * (a + b) * FACE
+}
 
 const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
 
@@ -146,6 +162,212 @@ impl Game {
         self.therm_t = 0.0;
         self.thermal_world(dt);
         self.thermal_bodies(dt);
+        self.thermal_contact(dt);
+    }
+
+    /// List the fed heat sources (`Material::hold_t`) so they start at their temperature.
+    pub(crate) fn seed_heat_sources(&mut self) {
+        let fed: Vec<u8> = (0..crate::material::MATERIALS.len() as u8).filter(|&m| material(m).hold_t > 0.0).collect();
+        if fed.is_empty() {
+            return;
+        }
+        for (k, &m) in self.world.mat.iter().enumerate() {
+            if fed.contains(&m) {
+                self.heat.insert(k, material(m).hold_t);
+            }
+        }
+    }
+
+    /// Heat across contacts between loose pieces and the world, and between pieces: each hot (or cold) cell is
+    /// filed by the world cell it sits in, then every piece near one checks its surface cells' neighbours against
+    /// that file. Heat goes from the hotter side only (so each pair is counted once); a hot piece also warms the cold
+    /// world cells it rests on.
+    fn thermal_contact(&mut self, dt: f32) {
+        if self.bodies.is_empty() {
+            return;
+        }
+        let amb = self.ambient;
+        // world cell -> (0 = world, else body index + 1; cell; temperature)
+        let mut hot: HashMap<usize, (usize, usize, f32)> = HashMap::new();
+        // 1 m bins holding any of them, so a piece far from everything hot costs one lookup per bin it spans
+        let mut bins: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        let bin = |x: i32, y: i32, z: i32| (x.div_euclid(20), y.div_euclid(20), z.div_euclid(20));
+        for (&k, &e) in &self.heat {
+            let m = self.world.mat[k];
+            if m == 0 {
+                continue;
+            }
+            let mt = material(m);
+            let t = temp(e, mt.melt, mt.therm.lk());
+            if (t - amb).abs() < CONTACT_K {
+                continue;
+            }
+            let (x, y, z) = xyz(k);
+            hot.insert(k, (0, k, t));
+            bins.insert(bin(x, y, z));
+        }
+        for (bi, b) in self.bodies.iter().enumerate() {
+            for (&k, &e) in &b.heat {
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let mt = material(m);
+                let t = temp(e, mt.melt, mt.therm.lk());
+                if (t - amb).abs() < CONTACT_K {
+                    continue;
+                }
+                let (x, y, z) = b.cell_of(k);
+                let (cx, cy, cz) = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).cell();
+                if !in_bounds(cx, cy, cz) {
+                    continue;
+                }
+                let wi = idx(cx, cy, cz);
+                if hot.get(&wi).map_or(true, |h| (h.2 - amb).abs() < (t - amb).abs()) {
+                    hot.insert(wi, (bi + 1, k, t));
+                }
+                bins.insert(bin(cx, cy, cz));
+            }
+        }
+        if hot.is_empty() {
+            return;
+        }
+        // (0 = world / body index + 1, cell, joules)
+        let mut flows: Vec<(usize, usize, f32)> = Vec::new();
+        for (bi, b) in self.bodies.iter().enumerate() {
+            let r = b.rad + VS;
+            let lo = (b.pos - crate::math::v3(r, r, r)).cell();
+            let hi = (b.pos + crate::math::v3(r, r, r)).cell();
+            let (blo, bhi) = (bin(lo.0, lo.1, lo.2), bin(hi.0, hi.1, hi.2));
+            let mut near = false;
+            'scan: for y in blo.1..=bhi.1 {
+                for z in blo.2..=bhi.2 {
+                    for x in blo.0..=bhi.0 {
+                        if bins.contains(&(x, y, z)) {
+                            near = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if !near {
+                continue;
+            }
+            for k in 0..b.gm.len() {
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let (x, y, z) = b.cell_of(k);
+                if NB6.iter().all(|&(a, bb, c)| b.get(x + a, y + bb, z + c) != 0) {
+                    continue;
+                }
+                let mt = material(m);
+                let own = b.heat.get(&k).copied();
+                let tb = temp(own.unwrap_or(amb), mt.melt, mt.therm.lk());
+                let (cx, cy, cz) = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).cell();
+                for &(a, bb, c) in &NB6 {
+                    // the face's neighbour, or across one cell of air: touching surfaces conduct and radiate, a
+                    // surface facing a hot one across a small gap takes its radiation
+                    for gap in 1..=RAD_GAP {
+                        let (nx, ny, nz) = (cx + a * gap, cy + bb * gap, cz + c * gap);
+                        if !in_bounds(nx, ny, nz) {
+                            break;
+                        }
+                        let wi = idx(nx, ny, nz);
+                        if let Some(&(tag, j, ts)) = hot.get(&wi) {
+                            if tag == bi + 1 {
+                                break;
+                            }
+                            if ts <= tb {
+                                break;
+                            }
+                            let ms = if tag == 0 { self.world.mat[j] } else { self.bodies[tag - 1].gm[j] };
+                            if ms == 0 {
+                                break;
+                            }
+                            let th = material(ms).therm;
+                            let cond = if gap == 1 { cond_between(&mt.therm, &th) * CONTACT } else { 0.0 };
+                            let g = limit_g(cond + rad_g(ts, tb, th.emis, mt.therm.emis), mt.therm.c(), th.c(), dt);
+                            // and this face sees the hot thing instead of the room: give back what `thermal_bodies`
+                            // counted it radiating to the room
+                            let (ka, kb) = (tb + 273.15, amb + 273.15);
+                            let back = (FACE * mt.therm.emis * SIGMA * (ka * ka * ka * ka - kb * kb * kb * kb)).max(0.0);
+                            let back = back.min(STEP_SHARE * mt.therm.c() * (tb - amb).abs() / dt.max(1e-6));
+                            let q = g * (ts - tb) * dt;
+                            flows.push((bi + 1, k, q + back * dt));
+                            flows.push((tag, j, -q));
+                            break;
+                        }
+                        let wm = self.world.mat[wi];
+                        if gap == 1 && own.is_some() && tb > amb + CONTACT_K && wm != 0 {
+                            // a hot piece on cold ground warms it
+                            let th = material(wm).therm;
+                            let g = limit_g(cond_between(&mt.therm, &th) * CONTACT, mt.therm.c(), th.c(), dt);
+                            let q = g * (tb - amb) * dt;
+                            flows.push((bi + 1, k, -q));
+                            flows.push((0, wi, q));
+                        }
+                        if wm != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // what the contact pushed past its melting heat melts now (the next step's air loss must not undo it)
+        let mut melt_w: Vec<usize> = Vec::new();
+        let mut melt_b: Vec<(usize, usize)> = Vec::new();
+        for (tag, k, q) in flows {
+            if tag == 0 {
+                let m = self.world.mat[k];
+                if m == 0 {
+                    continue;
+                }
+                let mt = material(m);
+                let e = self.heat.entry(k).or_insert(amb);
+                *e += q / mt.therm.c().max(1.0);
+                if mt.melts() && mt.hold_t <= 0.0 && *e >= mt.melt + mt.therm.lk() {
+                    melt_w.push(k);
+                }
+            } else {
+                let b = &mut self.bodies[tag - 1];
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let mt = material(m);
+                let e = b.heat.entry(k).or_insert(amb);
+                *e += q / mt.therm.c().max(1.0);
+                if mt.melts() && *e >= mt.melt + mt.therm.lk() {
+                    melt_b.push((tag - 1, k));
+                }
+            }
+        }
+        melt_w.sort_unstable();
+        melt_w.dedup();
+        for k in melt_w {
+            let m = self.world.mat[k];
+            if m != 0 {
+                let (x, y, z) = xyz(k);
+                let p = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                self.melt_cell(k, p, m);
+                self.wake_near(p, 0.4);
+            }
+        }
+        melt_b.sort_unstable();
+        melt_b.dedup();
+        let mut split: Vec<u32> = Vec::new();
+        for (bi, k) in melt_b {
+            if self.bodies[bi].gm[k] != 0 && self.add_heat_body(bi, k, 0.0) == crate::heat::Heated::Changed {
+                split.push(self.bodies[bi].id);
+            }
+        }
+        split.sort_unstable();
+        split.dedup();
+        for id in split {
+            self.split_body(id);
+        }
     }
 
     fn thermal_world(&mut self, dt: f32) {
@@ -221,6 +443,10 @@ impl Game {
                 *e = e.max(mt.ignite);
                 return true;
             }
+            if mt.hold_t > 0.0 {
+                *e = mt.hold_t;
+                return true;
+            }
             let lk = mt.therm.lk();
             if mt.melts() && *e >= mt.melt + lk {
                 melt.push(k);
@@ -244,6 +470,7 @@ impl Game {
         let amb = self.ambient;
         let mut split: Vec<u32> = Vec::new();
         let mut melted: Vec<(usize, usize)> = Vec::new();
+        let gas = &self.gas;
         for (bi, b) in self.bodies.iter_mut().enumerate() {
             if b.heat.is_empty() {
                 continue;
@@ -258,11 +485,20 @@ impl Game {
                 let th = mt.therm;
                 let t = temp(e, mt.melt, th.lk());
                 let (x, y, z) = b.cell_of(k);
+                // the air it loses heat to is the air where it is: in a forge's hot gas a crucible keeps its heat
+                let air = {
+                    let p = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
+                    let (gx, gy, gz) = crate::gas::gcell(p);
+                    if gas.active && crate::gas::gin(gx, gy, gz) { amb + gas.warm[crate::gas::gidx(gx, gy, gz)] } else { amb }
+                };
                 let mut q = 0.0f32;
                 for &(a, bb, c) in &NB6 {
                     let mj = b.get(x + a, y + bb, z + c);
                     if mj == 0 {
-                        q -= air_loss_dt(t, amb, th.emis, th.c(), dt);
+                        // a face looking into its own hollow (inside a crucible, a cup, a pipe) sees its own hot
+                        // walls, not the room: it loses to the air by convection only
+                        let enclosed = (2..=VIEW).any(|s| b.get(x + a * s, y + bb * s, z + c * s) != 0);
+                        q -= air_loss_dt(t, air, if enclosed { 0.0 } else { th.emis }, th.c(), dt);
                         continue;
                     }
                     let j = b.idx(x + a, y + bb, z + c);

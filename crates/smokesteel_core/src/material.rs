@@ -54,6 +54,10 @@ pub mod id {
     pub const BATTERY: u8 = 46;
     pub const MAINS: u8 = 47;
     pub const HV_TERMINAL: u8 = 48;
+    pub const FIRECLAY: u8 = 49;
+    pub const COPPER_ORE: u8 = 50;
+    pub const FORGE_COALS: u8 = 51;
+    pub const MOULD_CLAY: u8 = 52;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -209,6 +213,9 @@ pub struct Material {
     /// Energy (J) of a blow or impact one hit needs to do it harm (0 = nothing does): above it glass shatters, metal
     /// dents (`sheet`), anything else breaks off in pieces (`frag`). A thrown brick (5 kg at 10 m/s) is about 250 J.
     pub impact_j: f32,
+    /// A fed heat source (see `thermal`): the temperature (°C) it holds itself at, like a forge bed kept glowing by
+    /// fuel and bellows the game doesn't model (0 = not one). Everything else heats from it by the usual conduction.
+    pub hold_t: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -339,6 +346,7 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
         } else {
             45.0
         },
+        hold_t: 0.0,
     }
 }
 /// Set how well it conducts electricity (S/m, game scale).
@@ -455,7 +463,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 53> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
@@ -498,7 +506,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTa
     th(glow(pat(sf(m("Lamp", 1, SOFT, 4, 0xffc070, 600.0, "Crowbar or a bullet breaks it — and the light goes out"), 0.3, 0.0, 0.0), Pattern::Noise { base: 230, var: 20 }), 1.6), 2.0, 1.0, 0.0, 0.9),
     chem(th(frag(phase(pat(sf(m("Stone", 3, MASONRY, 24, 0x8e8a82, 1250.0, "Pipe bomb · the lance melts it to lava"), 0.85, 0.0, 0.25), Pattern::Blocks { size: 8, grout: 0x5f5b55 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
     chem(th(frag(pat(sf(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9), chem::SILICA),
-    cond_e(chem(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), chem::COPPER), 4000.0),
+    cond_e(chem(phase(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), chem::COPPER), 4000.0),
     chem(worn(pat(sf(sheet(m("Steel bars", 4, METAL, 40, 0x3c4147, 1460.0, "Too stiff to bend · torch cuts the bars"), 0.12, 3.0, 4, 20.0), 0.32, 0.9, 0.05), METAL_MOTTLE), 0.5, 0.0), chem::IRON),
     fire(sf(m("Velvet", 1, SOFT, 6, 0x7a1626, 400.0, "Crowbar · torch burns it"), 1.0, 0.0, 0.12), 250.0, 3.0),
     {
@@ -607,6 +615,26 @@ pub static MATERIALS: crate::live::LiveTable<Material, 49> = crate::live::LiveTa
     source(pat(sf(m("Battery", 3, METAL, 16, 0x2f5f9e, 900.0, "24 V source · wire it to the ground and it drives current"), 0.4, 0.3, 0.2), Pattern::Noise { base: 120, var: 40 }), 24.0),
     source(glow(pat(sf(m("Mains terminal", 3, METAL, 16, 0xd6b22a, 900.0, "230 V source · shorts heat thin wires red · shocks people"), 0.35, 0.6, 0.1), Pattern::Noise { base: 150, var: 40 }), 0.15), 230.0),
     source(glow(pat(sf(m("HV terminal", 4, METAL, 16, 0xe5452c, 1400.0, "10 kV source · arcs across air to what is near"), 0.3, 0.7, 0.1), Pattern::Noise { base: 160, var: 50 }), 0.3), 10000.0),
+    // the blacksmith's corner: a fireclay crucible that takes forge heat without melting, copper ore that melts out
+    // as molten copper, and a forge bed held glowing hot
+    th(frag(phase(pat(sf(m("Clay-graphite", 3, MASONRY, 16, 0x4a4744, 1750.0, "Crucible stuff: holds a melt at forge heat and passes heat through fast · a pickaxe or sledge breaks it"), 0.7, 0.1, 0.3), Pattern::Noise { base: 120, var: 60 }), Phase::Gone), 0), 1.8, 25.0, 0.0, 0.9),
+    {
+        let mut o = chem(th(frag(phase(veins(pat(sf(m("Copper ore", 3, MASONRY, 16, 0x5b5248, 1085.0, "Pickaxe mines it into pieces · E collects them · melts to copper in a forge"), 0.85, 0.1, 0.3), Pattern::Noise { base: 90, var: 120 }), 0x2fa37a, 0.55, 14.0), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), 2), 2.6, 6.0, 350.0, 0.85), chem::COPPER);
+        o.collect = crate::interact::item::COPPER_ORE;
+        o
+    },
+    {
+        let mut c = th(glow(pat(sf(m("Forge coals", 1, SOFT, 4, 0x3a2418, NEVER, "A fed forge bed: holds itself near 1450 °C"), 0.95, 0.0, 0.4), Pattern::Noise { base: 60, var: 160 }), 0.2), 1.0, 2.0, 0.0, 0.95);
+        c.hold_t = 1450.0;
+        c.impact_j = 0.0;
+        c
+    },
+    {
+        // a casting mould kept warm on the hearth, so poured metal runs into the shape before it sets
+        let mut c = th(frag(pat(sf(m("Mould clay", 3, MASONRY, 16, 0x8a6a52, NEVER, "Kept near 1000 °C by the hearth: poured metal pools into the shape before it sets"), 0.9, 0.0, 0.3), Pattern::Noise { base: 110, var: 50 }), 0), 2.0, 1.5, 0.0, 0.9);
+        c.hold_t = 1000.0;
+        c
+    },
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.
@@ -714,7 +742,7 @@ impl VolTex {
 }
 
 /// Editable columns of `MATERIALS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Material>; 18] = {
+pub static KNOBS: [crate::live::Knob<Material>; 19] = {
     use crate::live::Knob;
     [
         Knob { name: "melt", get: |m| m.melt, set: |m, v| m.melt = v },
@@ -735,5 +763,6 @@ pub static KNOBS: [crate::live::Knob<Material>; 18] = {
         Knob { name: "sigma", get: |m| m.sigma, set: |m, v| m.sigma = v },
         Knob { name: "volts", get: |m| m.volts, set: |m, v| m.volts = v },
         Knob { name: "impact_j", get: |m| m.impact_j, set: |m, v| m.impact_j = v },
+        Knob { name: "hold_t", get: |m| m.hold_t, set: |m, v| m.hold_t = v },
     ]
 };

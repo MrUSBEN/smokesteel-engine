@@ -25,6 +25,11 @@ fn wires(a: i32, b: i32) -> bool {
 
 /// Build the full test room into `w`, returning its sheets and exhibit labels.
 pub fn test_room(w: &mut World) -> (Sheets, Vec<Exhibit>) {
+    test_room_with(w, true)
+}
+
+/// The test room, with or without the demo wing (tests of other systems leave it out so it doesn't count).
+pub fn test_room_with(w: &mut World, demos: bool) -> (Sheets, Vec<Exhibit>) {
     let mut sh = Sheets::default();
     let mut exs = Vec::new();
     w.fill(0, 0, 0, NX, FLOOR, NZ, BEDROCK, None);
@@ -212,6 +217,9 @@ pub fn test_room(w: &mut World) -> (Sheets, Vec<Exhibit>) {
     exs.push(ex(400.0, 40.0, 2.6, "Fluid lab", "One solver · each fluid is a row of numbers"));
     museum(w, &mut sh, &mut exs);
     sandbox_yard(w, &mut exs);
+    if demos {
+        demo_wing(w, &mut exs);
+    }
     (sh, exs)
 }
 
@@ -475,4 +483,199 @@ pub fn sandbox_props() -> (Vec<(usize, crate::math::V3, f32)>, Vec<(usize, crate
         color: [0.82, 0.84, 0.86],
     }];
     (objs, lamps, fogs)
+}
+
+// ---------------- demo wing (south strip) ----------------
+// Five rooms along the south wall, each showing one system with nothing scripted: what happens is the tables and
+// the physics. Electricity, gases, radiation, soft bodies, and a blacksmith's corner that runs mine → smelt → cast.
+// The rooms' loose and moving parts (ropes, the crucible, the gas pockets…) are placed by `demos::setup_demos`.
+
+/// The wing's z range (outer walls, cells) and each room's x range (outer walls), west to east.
+pub const WING_Z: [i32; 2] = [322, 446];
+pub const ROOMS: [[i32; 2]; 5] = [[2, 96], [94, 188], [186, 272], [270, 374], [372, 478]];
+/// Room wall top (cells).
+const ROOM_TOP: i32 = 56;
+/// Electricity stations (cells): the short-to-earth heater, the battery, the wood post, the arc gap.
+pub const E_SHORT: [i32; 3] = [12, 14, 350];
+pub const E_WOOD: [i32; 3] = [40, 20, 400];
+pub const E_ARC: [i32; 3] = [66, 24, 380];
+/// Gas room: the carbon dioxide tank and the hydrogen bell (x0, x1, y0, y1, z0, z1 of the inside).
+pub const G_TANK: [i32; 6] = [106, 126, 5, 24, 342, 356];
+pub const G_BELL: [i32; 6] = [142, 162, 28, 44, 342, 356];
+/// Radiation room: the ore pile and the goo tank (insides).
+pub const R_ORE: [i32; 6] = [224, 234, 4, 10, 410, 420];
+pub const R_GOO: [i32; 6] = [250, 262, 5, 11, 352, 364];
+/// Soft room: the beam everything hangs from (x0, x1, y, z).
+pub const S_BEAM: [i32; 4] = [282, 362, 46, 380];
+/// Blacksmith: the rock (centre x, z, radius), the forge pit inside (x0, x1, y0, y1, z0, z1), the mould block and
+/// the knife-shaped hollow in its top, and the bench the pickaxe lies on.
+pub const B_ROCK: [i32; 3] = [384, 436, 30];
+pub const B_PIT: [i32; 6] = [444, 452, 9, 16, 412, 420];
+pub const B_MOLD: [i32; 6] = [430, 466, 4, 15, 366, 382];
+pub const B_BENCH: [i32; 5] = [380, 398, 334, 346, 17];
+
+fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
+    let [z0, z1] = WING_Z;
+    for (n, &[x0, x1]) in ROOMS.iter().enumerate() {
+        // the gas room has a glazed roof, so what is sprayed in stays in; the rest are open to the sky
+        let (rm, rt) = if n == 1 { (WIRED_GLASS, 2) } else { (0, 0) };
+        w.shell(x0, z0, x1, z1, FLOOR, ROOM_TOP, 2, BRICK, rm, rt, None);
+    }
+    for &[x0, x1] in &ROOMS {
+        let xc = (x0 + x1) / 2;
+        // full-height openings: a 1.2 m brick lintel would be past brick's span
+        w.clear_box(xc - 12, FLOOR, z0, xc + 12, ROOM_TOP, z0 + 2);
+    }
+    // ---- electricity ----
+    let [ex_, ey, ez] = E_SHORT;
+    // mains on a wooden stand, a copper wire across and down, a thin steel link to the bedrock: the link is the
+    // circuit's resistance, so it is where the heat goes
+    w.fill(ex_, FLOOR, ez, ex_ + 1, ey, ez + 1, WOOD, None);
+    w.set(ex_, ey, ez, MAINS);
+    w.fill(ex_ + 1, ey, ez, ex_ + 18, ey + 1, ez + 1, COPPER, None);
+    w.fill(ex_ + 17, 9, ez, ex_ + 18, ey, ez + 1, COPPER, None);
+    w.fill(ex_ + 17, FLOOR, ez, ex_ + 18, 9, ez + 1, THIN_SHEET, None);
+    exs.push(ex((ex_ + 9) as f32, ez as f32 - 6.0, 1.3, "Short to earth", "Mains → copper → thin steel → bedrock: the thin link carries it all and glows"));
+    // a battery on a rubber block wired to a steel rod into the ground: 24 V drives a little current, nothing warms
+    let (bx, bz) = (ex_ + 32, ez);
+    w.fill(bx, FLOOR, bz, bx + 2, 10, bz + 2, RUBBER, None);
+    w.fill(bx, 10, bz, bx + 2, 13, bz + 2, BATTERY, None);
+    w.fill(bx + 2, 12, bz, bx + 12, 13, bz + 1, COPPER, None);
+    w.fill(bx + 11, FLOOR, bz, bx + 12, 12, bz + 1, STEEL_PLATE, None);
+    exs.push(ex((bx + 6) as f32, bz as f32 - 6.0, 1.0, "Battery", "24 V: a current flows, too small to warm anything · Debug → Electricity"));
+    // mains on a dry wooden post: dry wood insulates; wet it with the hose and it conducts (and steams)
+    let [wx, wy, wz] = E_WOOD;
+    w.fill(wx, FLOOR, wz, wx + 2, wy, wz + 2, WOOD, None);
+    w.fill(wx, wy, wz, wx + 2, wy + 1, wz + 2, MAINS, None);
+    exs.push(ex(wx as f32 + 1.0, wz as f32 - 6.0, 1.4, "Dry wood", "Insulates the mains · soak it with the hose and it conducts"));
+    // a 10 kV terminal on a rubber pillar beside a grounded steel post 25 cm away (it arcs) and one 60 cm away
+    // (too far for the air to break down)
+    let [ax, ay, az] = E_ARC;
+    w.fill(ax, FLOOR, az, ax + 2, ay, az + 2, RUBBER, None);
+    w.fill(ax, ay, az, ax + 2, ay + 2, az + 2, HV_TERMINAL, None);
+    w.fill(ax + 7, FLOOR, az, ax + 8, ay + 3, az + 1, STEEL_PLATE, None);
+    w.fill(ax + 14, FLOOR, az + 1, ax + 15, ay + 3, az + 2, STEEL_PLATE, None);
+    exs.push(ex(ax as f32 + 6.0, az as f32 - 8.0, 1.9, "Arc gap", "10 kV breaks down 33 cm of air: the near post arcs, the far one doesn't"));
+    let [x0, x1] = ROOMS[0];
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Electricity", "Conductivity, sources and earth are columns · the circuit is solved, the heat is Joule's"));
+    // ---- gases ----
+    let [tx0, tx1, ty0, ty1, tz0, tz1] = G_TANK;
+    // an open glass tank of carbon dioxide (heavier than air, it stays in) and a glass bell of hydrogen on legs,
+    // open underneath (lighter than air, it stays up)
+    w.shell(tx0 - 1, tz0 - 1, tx1 + 1, tz1 + 1, FLOOR, ty1, 1, GLASS, 0, 0, None);
+    w.fill(tx0 - 1, FLOOR, tz0 - 1, tx1 + 1, ty0, tz1 + 1, GLASS, None);
+    exs.push(ex(((tx0 + tx1) / 2) as f32, tz0 as f32 - 4.0, 1.5, "Carbon dioxide", "Heavier than air: it sits in the tank · blow it out with the gas gun's wind"));
+    let [hx0, hx1, hy0, hy1, hz0, hz1] = G_BELL;
+    // wired glass: plain glass can't span a bell this wide on four legs
+    w.shell(hx0 - 1, hz0 - 1, hx1 + 1, hz1 + 1, hy0, hy1 + 1, 1, WIRED_GLASS, WIRED_GLASS, 1, None);
+    for (lx, lz) in [(hx0 - 1, hz0 - 1), (hx1, hz0 - 1), (hx0 - 1, hz1), (hx1, hz1)] {
+        w.fill(lx, FLOOR, lz, lx + 1, hy0, lz + 1, STEEL_PLATE, None);
+    }
+    exs.push(ex(((hx0 + hx1) / 2) as f32, hz0 as f32 - 4.0, 2.5, "Hydrogen", "Lighter than air: trapped under the bell · burns from 4 % — bring a flame"));
+    let [x0, x1] = ROOMS[1];
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Gases", "Each gas tints the air · gas gun: wind pushes, other options spray"));
+    // ---- radiation ----
+    let [ox0, ox1, oy0, oy1, oz0, oz1] = R_ORE;
+    w.fill(ox0, oy0, oz0, ox1, oy1, oz1, URANIUM_ORE, None);
+    // three shield panels between the ore and the door: wood, concrete, lead (the dose view shows their shadows)
+    for (k, m) in [WOOD, CONCRETE, LEAD].into_iter().enumerate() {
+        let x = 200 + k as i32 * 22;
+        w.fill(x, FLOOR, 386, x + 18, 30, 388, m, None);
+    }
+    exs.push(ex(((ox0 + ox1) / 2) as f32, oz0 as f32 - 2.0, 0.9, "Uranium ore", "A gamma source: dose falls with the square of distance"));
+    exs.push(ex(233.0, 384.0, 1.8, "Shields", "Wood · concrete · lead: each stops gamma by its shield column"));
+    let [gx0, gx1, _, gy1, gz0, gz1] = R_GOO;
+    w.shell(gx0 - 1, gz0 - 1, gx1 + 1, gz1 + 1, FLOOR, gy1, 1, GLASS, 0, 0, None);
+    w.fill(gx0 - 1, FLOOR, gz0 - 1, gx1 + 1, FLOOR + 1, gz1 + 1, GLASS, None);
+    for z in [372, 378] {
+        w.fill(254, FLOOR, z, 258, FLOOR + 6, z + 4, RADIOACTIVE_WASTE, None);
+    }
+    exs.push(ex(((gx0 + gx1) / 2) as f32, gz0 as f32 - 3.0, 0.9, "Radioactive goo", "A radioactive fluid: the dose goes where it runs · at rest it dries to a crust that is still hot"));
+    let [x0, x1] = ROOMS[2];
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Radiation", "Activity, half-life and shielding are columns · Debug → Radiation shows the dose"));
+    // ---- soft bodies: a steel beam on two posts to hang things from ----
+    let [sx0, sx1, sy, sz] = S_BEAM;
+    w.fill(sx0, sy, sz, sx1, sy + 2, sz + 2, STEEL_PLATE, None);
+    for x in [sx0, sx1 - 2] {
+        w.fill(x, FLOOR, sz, x + 2, sy, sz + 2, STEEL_PLATE, None);
+    }
+    // a flagpole near the door, for the wind
+    w.fill(356, FLOOR, 340, 357, 44, 341, STEEL_PLATE, None);
+    let [x0, x1] = ROOMS[3];
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Soft bodies", "Rope · chain · cable · curtain · flag · squishy balls · jelly — one solver, rows of numbers"));
+    // ---- blacksmith ----
+    let [rx, rz, rr] = B_ROCK;
+    // a rough mound of stone in the corner with copper ore in it: nodules near the surface and a vein through it
+    for y in FLOOR..FLOOR + rr {
+        for z in rz - rr..rz + rr {
+            for x in rx - rr..rx + rr {
+                if x < 374 || z >= 444 {
+                    continue;
+                }
+                let (dx, dy, dz) = ((x - rx) as f32, ((y - FLOOR) as f32) * 1.4, (z - rz) as f32);
+                // roughness varies by column only, so every column is solid from the floor up and nothing hangs loose
+                let d = (dx * dx + dy * dy + dz * dz).sqrt() + crate::world::hash(x, 0, z) * 2.5;
+                if d > rr as f32 {
+                    continue;
+                }
+                let n = crate::world::hash(x / 3, y / 3, z / 3);
+                let vein = ((dx * 0.6 + dz * 0.8) + dy * 0.3).abs() < 1.6;
+                let m = if n > 0.82 || (vein && n > 0.3) { COPPER_ORE } else { STONE };
+                w.set(x, y, z, m);
+            }
+        }
+    }
+    exs.push(ex(rx as f32 + 6.0, (rz - rr) as f32 - 2.0, 1.8, "Rock", "Stone with copper ore · the pickaxe breaks it into pieces · E collects ore"));
+    // the forge: a brick hearth with a pit of coals held at forge heat
+    let [px0, px1, py0, py1, pz0, pz1] = B_PIT;
+    w.fill(px0 - 6, FLOOR, pz0 - 6, px1 + 6, py1, pz1 + 6, BRICK, None);
+    w.clear_box(px0, py0, pz0, px1, py1, pz1);
+    w.fill(px0 - 1, py0 - 2, pz0 - 1, px1 + 1, py0, pz1 + 1, FORGE_COALS, None);
+    for y in py0..py0 + 3 {
+        for z in pz0 - 1..pz1 + 1 {
+            for x in px0 - 1..px1 + 1 {
+                if x == px0 - 1 || x == px1 || z == pz0 - 1 || z == pz1 {
+                    w.set(x, y, z, FORGE_COALS);
+                }
+            }
+        }
+    }
+    exs.push(ex(((px0 + px1) / 2) as f32, (pz0 - 6) as f32, 1.3, "Forge", "Coals held near 1450 °C · set the crucible in the pit"));
+    // the mould: a block of warm mould clay with a knife-shaped hollow under a funnel in its top, sloping down toward the hollow from
+    // all sides (draft), so melt that lands near it runs in
+    let [mx0, mx1, my0, my1, mz0, mz1] = B_MOLD;
+    w.fill(mx0, my0, mz0, mx1, my1, mz1, MOULD_CLAY, None);
+    let kz = (mz0 + mz1) / 2;
+    let knife: Vec<(i32, i32)> = (mx0 + 6..mx0 + 19)
+        .flat_map(|x| {
+            let zs: Vec<i32> = if x < mx0 + 10 {
+                vec![kz] // handle
+            } else if x < mx0 + 11 {
+                vec![kz - 1, kz, kz + 1] // guard
+            } else if x < mx0 + 17 {
+                vec![kz - 1, kz] // blade
+            } else {
+                vec![kz - 1] // tip
+            };
+            zs.into_iter().map(move |z| (x, z))
+        })
+        .collect();
+    for z in mz0..mz1 {
+        for x in mx0..mx1 {
+            let d = knife.iter().map(|&(a, b)| (a - x).abs().max((b - z).abs())).min().unwrap_or(99);
+            // the knife hollow is one cell deep with straight sides; above it a 45° pouring funnel (one cell higher
+            // for every cell further out) steers melt that lands anywhere near it down into the shape
+            let floor = (my1 - 5 + d).min(my1);
+            w.clear_box(x, floor, z, x + 1, my1, z + 1);
+        }
+    }
+    exs.push(ex(((mx0 + mx1) / 2) as f32, mz0 as f32 - 2.0, 0.9, "Knife mould", "Kept warm by the hearth · hold the crucible over it and tip it (hold R) · the copper runs in and sets"));
+    // a workbench for the pickaxe
+    let [bx0, bx1, bz0, bz1, by] = B_BENCH;
+    w.fill(bx0, by - 1, bz0, bx1, by, bz1, DARK_WOOD, None);
+    for (lx, lz) in [(bx0, bz0), (bx1 - 1, bz0), (bx0, bz1 - 1), (bx1 - 1, bz1 - 1)] {
+        w.fill(lx, FLOOR, lz, lx + 1, by - 1, lz + 1, DARK_WOOD, None);
+    }
+    let [x0, x1] = ROOMS[4];
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Blacksmith", "Pickaxe → ore → crucible → forge → pour into the mould"));
 }

@@ -83,7 +83,7 @@ pub struct ObjDef {
     pub fill: u8,
 }
 
-pub static OBJECTS: [ObjDef; 10] = [
+pub static OBJECTS: [ObjDef; 11] = [
     ObjDef { name: "Rubber ball", mat: id::RUBBER, accent: 0, shape: Shape::Ball, size: [0.14, 0.14, 0.14], fill: 0 },
     ObjDef { name: "Steel ball", mat: id::STEEL_PLATE, accent: 0, shape: Shape::Ball, size: [0.12, 0.12, 0.12], fill: 0 },
     ObjDef { name: "Wood block", mat: id::WOOD, accent: 0, shape: Shape::Block, size: [0.2, 0.1, 0.1], fill: 0 },
@@ -94,7 +94,10 @@ pub static OBJECTS: [ObjDef; 10] = [
     ObjDef { name: "Potato", mat: id::POTATO, accent: 0, shape: Shape::Ball, size: [0.08, 0.05, 0.055], fill: 0 },
     ObjDef { name: "Carrot", mat: id::CARROT, accent: id::CABBAGE, shape: Shape::Taper, size: [0.12, 0.035, 0.035], fill: 0 },
     ObjDef { name: "Melon", mat: id::MELON, accent: id::CABBAGE, shape: Shape::Ball, size: [0.15, 0.11, 0.11], fill: 0 },
+    ObjDef { name: "Crucible", mat: id::FIRECLAY, accent: 0, shape: Shape::Crate, size: [0.15, 0.15, 0.15], fill: 0 },
 ];
+/// The crucible's row in `OBJECTS`.
+pub const CRUCIBLE: usize = 10;
 /// Vegetables a crate is filled from (indices into `OBJECTS`).
 const VEG: [usize; 5] = [5, 6, 7, 8, 9];
 

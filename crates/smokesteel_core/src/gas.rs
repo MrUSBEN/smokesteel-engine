@@ -122,7 +122,7 @@ pub fn gidx(x: i32, y: i32, z: i32) -> usize {
     (y as usize * GZ as usize + z as usize) * GX as usize + x as usize
 }
 #[inline]
-fn gin(x: i32, y: i32, z: i32) -> bool {
+pub fn gin(x: i32, y: i32, z: i32) -> bool {
     x >= 0 && y >= 0 && z >= 0 && x < GX && y < GY && z < GZ
 }
 /// Gas cell holding point `p`.

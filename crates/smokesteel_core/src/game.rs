@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::bodies::Body;
 use crate::fluids::{Smoke, Water};
 use crate::fx::Fx;
-use crate::level::{test_room, Exhibit};
+use crate::level::Exhibit;
 use crate::math::{v3, Quat, V3};
 use crate::player::Player;
 use crate::sheet::Sheets;
@@ -106,6 +106,10 @@ pub struct Held {
     pub dist: f32,
     pub heavy: bool,
     pub far: f32,
+    /// Orientation relative to the view's heading when grabbed (a hand keeps what it holds the way it took it),
+    /// and how far it is tipped forward (R; rad).
+    pub rel: Quat,
+    pub tilt: f32,
 }
 
 /// A dynamic light: a point light, or a spot light when `cone` > 0 (cosine of its half angle) along `dir`.
@@ -307,8 +311,13 @@ pub const REST: [f32; 6] = [0.3, -0.26, -0.45, 0.0, 0.0, 0.0];
 impl Game {
     /// Build the test room, settle support, fill the water exhibits.
     pub fn new(seed: u64) -> Self {
+        Self::new_with(seed, true)
+    }
+
+    /// The test room, with or without the demo wing and its props.
+    pub fn new_with(seed: u64, demos: bool) -> Self {
         let mut world = World::new();
-        let (sheets, exhibits) = test_room(&mut world);
+        let (sheets, exhibits) = crate::level::test_room_with(&mut world, demos);
         let mut stab = Stability::new();
         let loose = stab.run(&world, Region::whole());
         debug_assert!(loose.is_empty());
@@ -433,6 +442,7 @@ impl Game {
             shop_open: false,
             paused_title: None,
         };
+        g.seed_heat_sources();
         g.water.fill(&g.world, 21, 4, 31, 31, 16, 41, &mut g.fx.rng);
         g.water.fill(&g.world, 41, 4, 31, 51, 20, 41, &mut g.fx.rng);
         let (taps, drains) = crate::level::fluid_lab();
@@ -451,6 +461,9 @@ impl Game {
             g.place_lamp(k, p, d, crate::fx::hex(c));
         }
         g.fogs = fogs;
+        if demos {
+            g.setup_demos();
+        }
         g.inv.add(crate::interact::item::CROWBAR);
         g.refresh_hand();
         g.update_camera(0.0);
@@ -574,6 +587,8 @@ impl Game {
                 self.fx.tone(1800.0, 1500.0, 0.03, 0.05, crate::fx::Wave::Square);
             }
             Key::Q => self.radial_open(),
+            // R with a piece in hand turns the wrist (see `update_held`)
+            Key::R if self.held.is_some() => {}
             Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
             Key::R if self.cur == crate::tools::RIFLE => {
                 if self.ap_owned {
@@ -749,6 +764,8 @@ impl Game {
             }
             if self.firing && self.held.is_none() && self.softs.held.is_none() && self.bare_fist() {
                 self.punch();
+            } else if self.firing && self.held.is_none() && self.softs.held.is_none() && !self.armed && self.stuff_in_hand().is_some() {
+                self.put_down();
             }
             if self.firing && self.held.is_none() && self.armed {
                 match t.kind {

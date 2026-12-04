@@ -12,6 +12,10 @@ use crate::raycast::Hit;
 use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS};
 use crate::world::{idx, xyz, VS};
 
+/// How hard a hand turns what it holds back to the way it holds it (1/s), and the furthest R tips it (rad).
+const HOLD_K: f32 = 14.0;
+const TILT_MAX: f32 = 2.0;
+
 fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
 }
@@ -95,7 +99,7 @@ impl Game {
                     }
                     return;
                 }
-                let res = self.carve_at(&h, c, tl.r, sw.tool, tl.p, &CarveOpts { shell: if sw.tool == 1 { 0.16 } else { 0.1 }, chunks: 0.6, push: sw.tool as f32, ..Default::default() });
+                let res = self.carve_at(&h, c, tl.r, sw.tool, tl.p, &CarveOpts { shell: if sw.tool == 1 { 0.16 } else { 0.1 }, chunks: 0.6, push: sw.tool as f32, keep: sw.tool == crate::tools::PICKAXE, ..Default::default() });
                 self.set_swing_hit(true);
                 self.stop_t = tim.stop;
                 self.kick_p += tim.kick * 0.6;
@@ -516,12 +520,16 @@ impl Game {
         };
         let bid = h.body.unwrap();
         let hp = cp + cd * h.t;
+        let yaw = self.pl.yaw;
         let Some(b) = self.body_mut(bid) else { return };
-        let lp = b.q.conj().rot(hp - b.pos);
         let heavy = b.m > GRAB_MAX;
+        // a piece you can lift is held whole, by its middle, the way you took it; a heavy one is dragged by the
+        // point you got hold of
+        let (lp, dist) = if heavy { (b.q.conj().rot(hp - b.pos), h.t.max(1.0)) } else { (V3::ZERO, (b.pos - cp).len().max(1.0)) };
         let kg = (b.m / 8.0).round();
         b.wake();
-        self.held = Some(Held { body: bid, lp, dist: h.t.max(1.0), heavy, far: 0.0 });
+        let rel = crate::math::Quat::from_axis_angle(V3::Y, yaw).conj().mul(b.q);
+        self.held = Some(Held { body: bid, lp, dist, heavy, far: 0.0, rel, tilt: 0.0 });
         self.fx.grab();
         self.cross = Cross::Grab;
         if heavy {
@@ -556,8 +564,16 @@ impl Game {
     }
     pub(crate) fn update_held(&mut self, dt: f32) {
         let Some(h) = &self.held else { return };
-        let (bid, lp, dist, heavy) = (h.body, h.lp, h.dist, h.heavy);
+        let (bid, lp, dist, heavy, rel) = (h.body, h.lp, h.dist, h.heavy, h.rel);
         let (cp, cd) = (self.cam_pos, self.cam_dir);
+        // R tips it forward (to pour), letting go of R brings it back level
+        let tilt = {
+            let hd = self.held.as_mut().unwrap();
+            hd.tilt = if self.keys.contains(&crate::game::Key::R) { (hd.tilt + crate::hands::TILT_RATE * dt).min(TILT_MAX) } else { (hd.tilt - crate::hands::TILT_RATE * 1.5 * dt).max(0.0) };
+            hd.tilt
+        };
+        let yq = crate::math::Quat::from_axis_angle(V3::Y, self.pl.yaw);
+        let want = yq.mul(crate::math::Quat::from_axis_angle(v3(1.0, 0.0, 0.0), -tilt)).mul(rel);
         let Some(b) = self.body_mut(bid) else {
             self.release();
             return;
@@ -585,7 +601,17 @@ impl Game {
             let j = (l / k).min(if heavy { 0.45 } else { 1.0 } * GRAB_F * dt);
             b.impulse(n, j, r);
         }
-        b.wv *= 0.94;
+        if heavy {
+            b.wv *= 0.94;
+        } else {
+            // the hand holds its orientation: spin toward the wanted one (shortest way round)
+            let mut e = want.mul(b.q.conj());
+            if e.w < 0.0 {
+                e = crate::math::Quat { x: -e.x, y: -e.y, z: -e.z, w: -e.w };
+            }
+            let w_des = v3(e.x, e.y, e.z) * (2.0 * HOLD_K);
+            b.wv += (w_des - b.wv) * (dt * 60.0).min(1.0);
+        }
         b.rest = 0;
         b.sleep = false;
         let far = p.dist(target);
