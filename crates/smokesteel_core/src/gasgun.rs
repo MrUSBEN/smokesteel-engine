@@ -20,7 +20,7 @@ const RHO: f32 = 1.2;
 const R0: f32 = 0.06;
 const SPREAD: f32 = 0.18;
 /// Distance (m) over which the jet keeps its nozzle speed before it starts slowing.
-const CORE: f32 = 1.5;
+const CORE: f32 = 2.5;
 /// A spraying gas rides a jet this share of the wind's speed.
 const GAS_JET: f32 = 0.35;
 /// Seconds between haze puffs, and most puffs per round.
@@ -38,13 +38,13 @@ impl Game {
     pub(crate) fn gas_gun_tick(&mut self, dt: f32) {
         let tl = TOOLS[self.cur];
         let opt = self.opt[GASGUN];
-        let o = self.vm_to_world(v3(0.0, 0.0, -0.55));
+        let o = self.nozzle();
         // the jet points from the nozzle at what the crosshair is on
         let aim = self.cam_pos + self.cam_dir * self.raycast(self.cam_pos, self.cam_dir, tl.range, None).map_or(tl.range, |h| h.t);
         let d = (aim - o).norm();
         let (species, v0) = if opt == 0 { (None, tl.wind) } else { (Some((opt - 1).min(NGAS - 1) as u8), tl.wind * GAS_JET) };
         if let Some(s) = species {
-            self.emit_gas(o + d * 0.2, s, tl.exhaust_l * dt, 0.0);
+            self.emit_gas(o + d * 0.1, s, tl.exhaust_l * dt, 0.0);
         }
         // the jet stops at the first solid thing on its axis
         let len = self.raycast(o, d, tl.range, None).map_or(tl.range, |h| h.t);
@@ -55,13 +55,14 @@ impl Game {
             None => [0.86, 0.9, 0.95],
         };
         if species.is_some() {
-            for _ in 0..3 {
+            // puffs leave the nozzle itself and spread as they slow, so the spray is seen coming out of the gun
+            for _ in 0..4 {
                 let r = &mut self.fx.rng;
-                let t = r.f() * 0.3;
-                let p = o + d * t + v3(r.r(0.03), r.r(0.03), r.r(0.03));
-                let jit = v3(r.r(1.0), r.r(1.0), r.r(1.0)) * (v0 * 0.06);
-                let life = (len / v0.max(1.0) * 2.5).clamp(0.4, 1.4);
-                self.smoke.spawn(p, d * (v0 * 0.55) + jit, col, 0.6, 0.03, 0.35, life, 0.0);
+                let t = r.f() * 0.06;
+                let p = o + d * t + v3(r.r(0.01), r.r(0.01), r.r(0.01));
+                let jit = v3(r.r(1.0), r.r(1.0), r.r(1.0)) * (v0 * 0.04);
+                let life = (len / v0.max(1.0) * 3.0).clamp(0.5, 1.6);
+                self.smoke.spawn(p, d * (v0 * 0.3) + jit, col, 0.6, 0.02, 0.3, life, 0.0);
             }
         } else {
             // wind: short streaks rushing along the jet, flickering frame to frame like moving air
@@ -69,7 +70,7 @@ impl Game {
             let up = side.cross(d);
             for _ in 0..7 {
                 let r = &mut self.fx.rng;
-                let t = 0.15 + r.f() * (len - 0.1).max(0.1);
+                let t = 0.02 + r.f() * (len - 0.02).max(0.1);
                 let rad = (R0 + SPREAD * t) * r.f().sqrt();
                 let ang = r.f() * std::f32::consts::TAU;
                 let p = o + d * t + side * (rad * ang.cos()) + up * (rad * ang.sin());
@@ -107,6 +108,8 @@ impl Game {
                 b.sleep = false;
             }
         }
+        // people
+        self.blow_chars(o, d, |t| Self::jet_speed(v0, t), |t| R0 + SPREAD * t, len, dt);
         // ropes and cloth
         self.blow_softs(o, d, len, |t| Self::jet_speed(v0, t), |t| R0 + SPREAD * t, dt);
         // fluid particles: carried towards the jet's speed

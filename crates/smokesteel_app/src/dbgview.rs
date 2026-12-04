@@ -35,6 +35,8 @@ pub enum Tab {
 pub struct DbgView {
     pub open: bool,
     pub on: bool,
+    /// Overlays follow where the player is (the heat view switches itself on in the demo wing) until F5 is pressed.
+    pub auto: bool,
     pub field: Option<&'static str>,
     /// Range override for the field (None = the field's default).
     pub range: Option<(f32, f32)>,
@@ -70,6 +72,7 @@ impl DbgView {
         let mut d = DbgView {
             open: false,
             on: false,
+            auto: true,
             field: Some("temp"),
             range: None,
             vector: None,
@@ -98,6 +101,17 @@ impl DbgView {
         };
         d.load_tuning();
         d
+    }
+
+    /// Where the player is: in the demo area the heat view shows by itself (until the player decides with F5).
+    pub fn zone(&mut self, in_demo: bool) {
+        if !self.auto {
+            return;
+        }
+        self.on = in_demo;
+        if in_demo {
+            self.field = Some("temp");
+        }
     }
 
     /// Apply the tuning file next to the exe (if any).
@@ -257,7 +271,9 @@ impl DbgView {
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.on, "Overlays (F5)");
+                if ui.checkbox(&mut self.on, "Overlays (F5)").changed() {
+                    self.auto = false;
+                }
                 if ui.button(if self.paused { "▶ Resume (F6)" } else { "⏸ Pause (F6)" }).clicked() {
                     self.paused = !self.paused;
                 }
@@ -288,6 +304,7 @@ impl DbgView {
         egui::Area::new(egui::Id::new("dbg_legend")).fixed_pos(pos).interactable(false).show(ctx, |ui| {
             egui::Frame::none().fill(Color32::from_black_alpha(170)).inner_margin(6.0).rounding(4.0).show(ui, |ui| {
                 legend_bar(ui, f, self.range, self.marks);
+                ui.label(RichText::new(if self.auto { "Demo area heat view · F5 turns it off · F4 debug panel" } else { "F5 hides · F4 debug panel · F8 inspector" }).size(10.5).color(Color32::from_gray(170)));
             });
         });
     }
@@ -527,9 +544,10 @@ fn legend_bar(ui: &mut egui::Ui, f: &probe::FieldDef, range: Option<(f32, f32)>,
     }
     if f.ramp != Ramp::Kind {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{lo:.4}")).size(11.0).color(Color32::LIGHT_GRAY));
+            let num = |v: f32| if v.abs() >= 100.0 { format!("{v:.0}") } else if v.abs() >= 1.0 { format!("{v:.1}") } else { format!("{v:.3}") };
+            ui.label(RichText::new(num(lo)).size(11.0).color(Color32::LIGHT_GRAY));
             ui.add_space(170.0);
-            ui.label(RichText::new(format!("{hi:.4}")).size(11.0).color(Color32::LIGHT_GRAY));
+            ui.label(RichText::new(num(hi)).size(11.0).color(Color32::LIGHT_GRAY));
         });
     } else {
         ui.label(RichText::new("colour = row index").size(11.0).color(Color32::LIGHT_GRAY));

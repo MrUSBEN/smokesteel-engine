@@ -17,7 +17,7 @@ struct FogParams {
 @group(1) @binding(2) var<uniform> fp: FogParams;
 
 const FDIM: vec3<i32> = vec3<i32>(64, 48, 64);
-const VDIM: vec3<i32> = vec3<i32>(480, 80, 320);
+const VDIM: vec3<i32> = vec3<i32>(480, 80, 512);
 const FOG_SCATTER: f32 = 0.5;
 /// Light level in a fog cell above which more light adds less (see the end of cs_fog).
 const FOG_KNEE: f32 = 2.0;

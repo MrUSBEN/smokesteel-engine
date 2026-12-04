@@ -2,7 +2,7 @@
 //! (mSv/h per voxel or particle), falling with the square of distance and through every voxel in the way by that
 //! voxel's `shield` (linear attenuation, 1/m: lead and steel stop a lot, concrete some, wood little). Sources lose
 //! activity with their `half_life` and warm themselves by decay heat (`thermal`). People soak up dose; the player
-//! hears it as a Geiger counter's clicks.
+//! could hear it as a Geiger counter's clicks (off for now).
 //!
 //! Sources are summed per gas-grid cell (20 cm) and each sum is traced to where the dose is wanted, so a puddle of
 //! goo costs a handful of rays, not thousands.
@@ -40,7 +40,6 @@ pub struct Radiation {
     /// Dose rate at the player's head (mSv/h) and their total dose (Sv).
     pub player_rate: f32,
     pub player_dose: f32,
-    click: f32,
 }
 
 impl Game {
@@ -93,15 +92,7 @@ impl Game {
 
     pub(crate) fn update_radiation(&mut self, dt: f32) {
         self.rad.t += dt;
-        // Geiger clicks for the player, at a rate that follows the dose rate
-        self.rad.click += dt * (self.rad.player_rate * 4.0).min(60.0);
-        if self.rad.click >= 1.0 && self.playing {
-            self.rad.click -= self.rad.click.floor();
-            if self.rad.player_rate > 0.05 {
-                let f = 3500.0 + self.fx.rng.f() * 2500.0;
-                self.fx.noise(0.012, crate::fx::Filter::High, f, (0.05 + self.rad.player_rate * 0.01).min(0.25));
-            }
-        }
+        // Geiger clicks are off (the user found them annoying); a Geiger counter item can bring them back
         if self.rad.t < RAD_TICK {
             return;
         }

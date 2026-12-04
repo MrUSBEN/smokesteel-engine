@@ -66,7 +66,7 @@ struct LShInfo {
 @group(0) @binding(8) var r_occ: texture_3d<f32>;
 @group(0) @binding(9) var r_emi: texture_3d<f32>;
 
-const GI_DIM: vec3<f32> = vec3<f32>(120.0, 20.0, 80.0);
+const GI_DIM: vec3<f32> = vec3<f32>(120.0, 20.0, 128.0);
 const GI_CELL: f32 = 0.2;
 const VS_M: f32 = 0.05;
 const LSH_SLOTS: u32 = 24u;
@@ -188,7 +188,7 @@ fn rfl_hit(hp: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
 }
 
 fn r_fine_at(c: vec3<i32>) -> u32 {
-    if (any(c < vec3<i32>(0)) || c.x >= 480 || c.y >= 80 || c.z >= 320) {
+    if (any(c < vec3<i32>(0)) || c.x >= 480 || c.y >= 80 || c.z >= 512) {
         return 0u;
     }
     return textureLoad(r_fine, vec3<i32>(c.x, c.z, c.y), 0).r;

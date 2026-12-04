@@ -617,7 +617,12 @@ pub static MATERIALS: crate::live::LiveTable<Material, 53> = crate::live::LiveTa
     source(glow(pat(sf(m("HV terminal", 4, METAL, 16, 0xe5452c, 1400.0, "10 kV source · arcs across air to what is near"), 0.3, 0.7, 0.1), Pattern::Noise { base: 160, var: 50 }), 0.3), 10000.0),
     // the blacksmith's corner: a fireclay crucible that takes forge heat without melting, copper ore that melts out
     // as molten copper, and a forge bed held glowing hot
-    th(frag(phase(pat(sf(m("Clay-graphite", 3, MASONRY, 16, 0x4a4744, 1750.0, "Crucible stuff: holds a melt at forge heat and passes heat through fast · a pickaxe or sledge breaks it"), 0.7, 0.1, 0.3), Pattern::Noise { base: 120, var: 60 }), Phase::Gone), 0), 1.8, 25.0, 0.0, 0.9),
+    {
+        // graphite-bonded clay is tough: a dropped or tossed crucible survives, a hard throw into a wall doesn't
+        let mut c = th(frag(phase(pat(sf(m("Clay-graphite", 3, MASONRY, 16, 0x4a4744, 1750.0, "Crucible stuff: holds a melt at forge heat and passes heat through fast · a pickaxe or sledge breaks it"), 0.7, 0.1, 0.3), Pattern::Noise { base: 120, var: 60 }), Phase::Gone), 0), 1.8, 25.0, 0.0, 0.9);
+        c.impact_j = 900.0;
+        c
+    },
     {
         let mut o = chem(th(frag(phase(veins(pat(sf(m("Copper ore", 3, MASONRY, 16, 0x5b5248, 1085.0, "Pickaxe mines it into pieces · E collects them · melts to copper in a forge"), 0.85, 0.1, 0.3), Pattern::Noise { base: 90, var: 120 }), 0x2fa37a, 0.55, 14.0), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), 2), 2.6, 6.0, 350.0, 0.85), chem::COPPER);
         o.collect = crate::interact::item::COPPER_ORE;

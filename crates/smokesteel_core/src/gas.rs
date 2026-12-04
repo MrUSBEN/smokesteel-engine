@@ -99,7 +99,8 @@ pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable:
     // hydrogen (acid on metal): very light, burns from 4 %
     GasDef { lel: 0.04, burn_t: 560.0, burn_to: gas::STEAM, burn_heat: 2000.0, ..g("Hydrogen", 1.0, 0.08, 0xff6ad0) },
     // nitrogen boiled off liquid nitrogen: cold, so it sinks and pools while it warms
-    g("Nitrogen", -0.2, 0.03, 0x6a8cff),
+    // boiled-off nitrogen: cold and heavy at first, then it is just air again (air is 78 % nitrogen)
+    GasDef { settle: 0.12, haze: 0.12, ..g("Nitrogen", -0.2, 0.03, 0x6a8cff) },
 ]);
 
 /// Editable columns of `GASES` (see `live`).

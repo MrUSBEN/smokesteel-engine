@@ -344,7 +344,7 @@ fn hud(ctx: &egui::Context, game: &Game) {
 
     // key help
     if !narrow {
-        let lines = ["Right mouse grab · left click throw · E use / pick up / loot · H holster (bare hands: punch, grab, let go to throw)", "Tab inventory · B tool shop · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
+        let lines = ["Right mouse grab (let go: set down) · while holding, hold left click and release to throw · E use / pick up / loot · H holster (bare hands: punch)", "Tab inventory · B tool shop · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · Esc pause"];
         // sit beside the quick bar when there is room, else above it
         let tw = lines.iter().map(|l| text_size(ctx, l, body(12.0)).x).fold(0.0, f32::max);
         let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 48.0 };
@@ -641,7 +641,7 @@ fn start_card(ctx: &egui::Context, game: &Game, actions: &mut Vec<Action>) -> bo
         let rows: [(&str, &[(bool, &str)]); 6] = [
             ("WASD", &[(false, "Move ·"), (true, "Shift"), (false, "sprint ·"), (true, "Space"), (false, "jump · hold"), (true, "C"), (false, "to crouch")]),
             ("Mouse", &[(false, "Aim · click (or hold) to use the tool")]),
-            ("Right mouse", &[(false, "Hold to grab a loose piece. Swing the mouse and let go to flick it, or left click to throw")]),
+            ("Right mouse", &[(false, "Hold to grab a loose piece; let go to set it down. While holding: hold left click and release to throw (longer, harder)")]),
             ("E", &[(false, "Grab the loot you are looking at")]),
             ("B", &[(false, "Tool shop")]),
             ("1–8", &[(false, "Switch tool (mouse wheel works too) ·"), (true, "R"), (false, "switch rifle ammo")]),

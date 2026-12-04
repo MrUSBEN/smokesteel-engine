@@ -113,7 +113,7 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
     Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold right mouse (or Q) for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
-    Tool { range: 7.0, wind: 60.0, exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
+    Tool { range: 8.0, wind: 90.0, tip: v3(0.0, 0.0, -0.51), exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
     Tool { range: 2.4, r: 0.12, p: 3, cap: 2.0, dr: 3.0, fat: 0.04, wear: 1.0, desc: "Mines rock and ore: what it breaks off comes away as pieces to pick up (E). Chips brick and concrete.", shop: false, given: false, ..t("Pickaxe", 0, Kind::Melee) },
 ]);
 

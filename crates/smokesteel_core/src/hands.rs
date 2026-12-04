@@ -1,23 +1,22 @@
 //! Bare hands: holster the tool (H, or press its quick-bar key again) to poke, punch, grab and throw without the
-//! harm a tool does. A punch bruises a person and only nudges what it hits; a grab is the same tether as ever; held
-//! with the right button and let go, a piece is thrown, harder the longer it was held (up to `THROW_FULL` s). Left
-//! click while holding sets it down gently.
+//! harm a tool does. A punch bruises a person and shoves them, knocks a loose piece about and pokes cloth; a grab
+//! (right button) holds a piece and letting go sets it down gently; while holding, the left button winds up a throw
+//! and releasing it throws, harder the longer it was held (up to `THROW_FULL` s).
 //!
 //! What a thrown (or any fast) piece does to what it hits is the material table's call, not this file's: the hit's
 //! energy against the material's `impact_j`, failing the way the material fails (`bodies::impact_damage`).
 
 use crate::game::{Cross, Game, HintKind};
 use crate::math::{v3, V3};
-use crate::world::VS;
 
-/// Arm's reach for a punch or a poke (m from the eye).
-pub const PUNCH_REACH: f32 = 1.1;
+/// Reach for a punch or a poke (m from the eye): an arm plus a lean, enough to hit something on the floor ahead.
+pub const PUNCH_REACH: f32 = 1.7;
 /// Seconds between punches, and how long the jab shows.
 const PUNCH_CD: f32 = 0.42;
 pub const PUNCH_SHOW: f32 = 0.25;
 /// A punch's impulse on a loose piece (N·s) and on a person (as `hit_reaction`'s impulse).
-const PUNCH_IMP: f32 = 9.0;
-const PUNCH_PERSON: f32 = 18.0;
+const PUNCH_IMP: f32 = 30.0;
+const PUNCH_PERSON: f32 = 40.0;
 /// Seconds of holding for a full-strength throw, and the speed of a full throw of a light piece (m/s), capped by
 /// what an arm can give a heavy one (`THROW_J` joules).
 pub const THROW_FULL: f32 = 0.8;
@@ -29,8 +28,6 @@ const PUT_REACH: f32 = 1.6;
 const PUT_CD: f32 = 0.3;
 /// How fast R tips a held piece forward (rad/s): tips a crucible to pour.
 pub const TILT_RATE: f32 = 1.6;
-/// Bruise colour a punch leaves.
-const BRUISE: [f32; 3] = [92.0, 52.0, 86.0];
 
 impl Game {
     /// Put the tool away (or take it out again).
@@ -38,7 +35,7 @@ impl Game {
         self.holstered = !self.holstered;
         self.refresh_hand();
         self.fx.tone(if self.holstered { 600.0 } else { 450.0 }, if self.holstered { 400.0 } else { 650.0 }, 0.05, 0.04, crate::fx::Wave::Triangle);
-        self.set_hint(if self.holstered { "Hands free: click punches · right mouse grabs, let go to throw (hold longer, throw harder) · click while holding sets it down · H takes the tool out" } else { "Tool out" }, HintKind::Plain);
+        self.set_hint(if self.holstered { "Hands free: click punches · hold right mouse to grab, let go to set it down · while holding, hold left mouse and release to throw (longer, harder) · H takes the tool out" } else { "Tool out" }, HintKind::Plain);
     }
 
     /// Bare-handed: no tool out and nothing in hand.
@@ -62,11 +59,18 @@ impl Game {
         let wh = self.raycast(cp, cd, PUNCH_REACH, None);
         if let Some(ch) = self.raycast_chars(cp, cd, wh.as_ref().map_or(PUNCH_REACH, |h| h.t)) {
             let hp = cp + cd * ch.t;
-            self.bruise(ch.c, ch.part, hp);
+            self.bruise_at(ch.c, ch.part, hp, 1.0);
             self.hit_reaction(ch.c, ch.part, cd, hp, PUNCH_PERSON);
+            self.shove_char(ch.c, ch.part, cd * PUNCH_PERSON, hp);
             self.fx.noise(0.06, crate::fx::Filter::Low, 260.0, 0.45);
             self.kick_p += 0.01;
             self.hit_feedback(Cross::Hit);
+            return;
+        }
+        // cloth and rope in reach take the poke
+        if let Some((_, _, t)) = self.ray_soft(cp, cd, wh.as_ref().map_or(PUNCH_REACH, |h| h.t), 0.06) {
+            self.blast_softs(cp + cd * t, 0.2, 3.0);
+            self.fx.whoosh(0.4);
             return;
         }
         let Some(h) = wh else {
@@ -80,36 +84,13 @@ impl Game {
         if let Some(bid) = h.body {
             if let Some(b) = self.body_mut(bid) {
                 b.wake();
+                // a punch drives forward more than down (the arm swings level), in N·s on the body's real mass
+                let dir = v3(cd.x, cd.y.max(-0.25), cd.z).norm();
                 let r = hp - b.pos;
-                b.impulse(cd, PUNCH_IMP, r);
+                b.impulse(dir, PUNCH_IMP / crate::bodies::KG_PER_M, r);
             }
         }
         self.fx.dust(hp, crate::fx::mat_rgb(m), 2, 0.02, 0.2);
-    }
-
-    /// Darken the skin around `p` on person `ci`'s part `pi`: a bruise, nothing opened.
-    fn bruise(&mut self, ci: usize, pi: usize, p: V3) {
-        let part = &mut self.chars[ci].parts[pi];
-        let g = part.q.conj().rot(p - part.pos) * (1.0 / VS);
-        let mut any = false;
-        for n in 0..part.tis.len() {
-            if part.tis[n] == 0 {
-                continue;
-            }
-            let (i, j, k) = part.cell_of(n);
-            let c = v3(i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5);
-            let d = c.dist(g);
-            if d < 1.6 {
-                let w = 0.35 * (1.0 - d / 1.6);
-                for a in 0..3 {
-                    part.col[n][a] = (part.col[n][a] as f32 * (1.0 - w) + BRUISE[a] * w) as u8;
-                }
-                any = true;
-            }
-        }
-        if any {
-            part.rev += 1;
-        }
     }
 
     /// The material of the stack in hand, if it is raw stuff that can be put down as a piece.

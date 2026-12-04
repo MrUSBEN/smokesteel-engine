@@ -1,5 +1,5 @@
 //! The voxel world: a dense grid of 5 cm cells with per-voxel material, shade, crack, burn and sheet owner.
-//! Dense grids are fine for the 24 x 22.4 m test room (17.2 M cells, ~86 MB). Larger levels move to sparse chunks
+//! Dense grids are fine for the 24 x 25.6 m test room (19.7 M cells, ~98 MB). Larger levels move to sparse chunks
 //! (see docs/ENGINE-SPEC.md, `[voxel]`).
 
 use crate::material::{self, id};
@@ -8,7 +8,7 @@ use crate::material::{self, id};
 pub const VS: f32 = 0.05;
 pub const NX: i32 = 480;
 pub const NY: i32 = 80;
-pub const NZ: i32 = 448;
+pub const NZ: i32 = 512;
 pub const N: usize = (NX * NY * NZ) as usize;
 /// Floor thickness in cells (bedrock), top of floor at y = 0.2 m.
 pub const FLOOR: i32 = 4;

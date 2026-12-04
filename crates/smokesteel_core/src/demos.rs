@@ -1,10 +1,10 @@
 //! The demo wing's loose and moving parts (the rooms themselves are built by `level::demo_wing`): ropes, a chain,
-//! a cable holding a crate, a curtain, a flag and soft blobs in the soft room; the gas pockets in the gas room; the
-//! radioactive goo; and the blacksmith's crucible and pickaxe. Everything is placed, nothing is scripted.
+//! a cable holding a crate, a curtain, a flag and soft blobs in the soft room; the gas pockets in the gas room; and
+//! the blacksmith's crucible and pickaxe. Everything is placed, nothing is scripted.
 
 use crate::game::Game;
 use crate::gas::{gas, CELL_L, GSIZE};
-use crate::level::{B_BENCH, B_PIT, G_BELL, G_TANK, R_GOO, S_BEAM};
+use crate::level::{B_BENCH, B_PIT, G_BELL, G_TANK, S_BEAM, WZ};
 use crate::math::{v3, V3};
 use crate::soft::soft;
 use crate::world::VS;
@@ -38,14 +38,14 @@ impl Game {
         // a flag on the pole by the door, pinned along its left edge
         let d = crate::soft::SOFTS[soft::FLAG];
         let (nu, nv) = (((0.7 / d.seg) as usize).max(2) + 1, ((0.45 / d.seg) as usize).max(2) + 1);
-        let o = v3(c(356) + 0.04, 44.0 * VS - 0.05, c(340));
+        let o = v3(c(356) + 0.04, 44.0 * VS - 0.05, c(340 + WZ));
         if let Some(si) = self.spawn_sheet(soft::FLAG, o, v3(-1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0), nu, nv) {
             for j in 0..nv {
                 self.pin_soft(si, j * nu);
             }
         }
         for (k, def) in [soft::BALL, soft::BALL, soft::JELLY, soft::JELLY].into_iter().enumerate() {
-            self.spawn_soft_at(def, v3(c(300 + k as i32 * 14), 0.6, c(410)));
+            self.spawn_soft_at(def, v3(c(300 + k as i32 * 14), 0.6, c(410 + WZ)));
         }
         // ---- gas room: carbon dioxide in the tank, hydrogen under the bell ----
         self.fill_gas(G_TANK, gas::CO2);
@@ -53,16 +53,7 @@ impl Game {
         // light things to blow about with the wind
         for (k, o) in [0usize, 2, 0, 2, 3].into_iter().enumerate() {
             let def = crate::sandbox::OBJECTS[o];
-            self.spawn_object(&def, v3(c(110 + k as i32 * 12), 0.5, c(410)), k as f32, None);
-        }
-        // ---- radiation room: a tank of radioactive goo ----
-        let [gx0, gx1, gy0, gy1, gz0, gz1] = R_GOO;
-        for y in gy0..gy1 - 2 {
-            for z in gz0..gz1 {
-                for x in gx0..gx1 {
-                    self.water.add_kind(v3(c(x), c(y), c(z)), V3::ZERO, crate::fluids::fluid::RADIOACTIVE, v3(c(x), c(y), c(z)));
-                }
-            }
+            self.spawn_object(&def, v3(c(110 + k as i32 * 12), 0.5, c(410 + WZ)), k as f32, None);
         }
         // ---- blacksmith: the crucible beside the forge, the pickaxe on the bench ----
         let [px0, _, _, py1, pz0, _] = B_PIT;

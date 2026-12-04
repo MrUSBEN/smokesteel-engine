@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod bodies;
 pub mod cast;
+pub mod contact;
 pub mod character;
 pub mod damage;
 pub mod demos;

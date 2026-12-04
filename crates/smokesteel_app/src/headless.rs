@@ -101,6 +101,8 @@ impl Ctx {
     fn shot(&mut self, path: &Path) {
         let (w, h) = (self.r.width, self.r.height);
         self.game.events.on = self.dbg.open || self.dbg.on || self.game.events.on;
+        let demo_z = (smokesteel_core::level::WING_Z[0] - smokesteel_core::level::WZ) as f32 * smokesteel_core::world::VS;
+        self.dbg.zone(self.game.playing && self.game.cam_pos.z > demo_z);
         self.dbg.build(&self.game);
         self.r.debug = self.dbg.insts.clone();
         self.r.sync(&mut self.game);

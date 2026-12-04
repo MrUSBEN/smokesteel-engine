@@ -64,9 +64,9 @@ pub struct Reaction {
 /// Acid on iron: about 400 litres of hydrogen per 5 cm cell of steel; on lime, about 80 litres of carbon dioxide.
 pub static REACTIONS: crate::live::LiveTable<Reaction, 4> = crate::live::LiveTable::new([
     Reaction { name: "Iron burns in an oxygen jet", agent: Agent::Jet, target: chem::IRON, min_t: 870.0, rate: 1.0, heat_k: 10000.0, product: Product::Phase, gas: NO_GAS, gas_l: 0.0, uses: 0.0 },
-    Reaction { name: "Acid eats iron", agent: Agent::Fluid(fluid::ACID), target: chem::IRON, min_t: -30.0, rate: 0.08, heat_k: 60.0, product: Product::Gone, gas: gas::H2, gas_l: 400.0, uses: 2.0 },
-    Reaction { name: "Acid fizzes through lime", agent: Agent::Fluid(fluid::ACID), target: chem::CARBONATE, min_t: -30.0, rate: 0.15, heat_k: 20.0, product: Product::Gone, gas: gas::CO2, gas_l: 80.0, uses: 1.5 },
-    Reaction { name: "Acid chars organics", agent: Agent::Fluid(fluid::ACID), target: chem::ORGANIC, min_t: -30.0, rate: 0.02, heat_k: 30.0, product: Product::Gone, gas: gas::STEAM, gas_l: 20.0, uses: 3.0 },
+    Reaction { name: "Acid eats iron", agent: Agent::Fluid(fluid::ACID), target: chem::IRON, min_t: -30.0, rate: 0.2, heat_k: 60.0, product: Product::Gone, gas: gas::H2, gas_l: 400.0, uses: 2.0 },
+    Reaction { name: "Acid fizzes through lime", agent: Agent::Fluid(fluid::ACID), target: chem::CARBONATE, min_t: -30.0, rate: 0.35, heat_k: 20.0, product: Product::Gone, gas: gas::CO2, gas_l: 80.0, uses: 1.5 },
+    Reaction { name: "Acid chars organics", agent: Agent::Fluid(fluid::ACID), target: chem::ORGANIC, min_t: -30.0, rate: 0.05, heat_k: 30.0, product: Product::Gone, gas: gas::STEAM, gas_l: 20.0, uses: 3.0 },
 ]);
 
 /// Editable columns of `REACTIONS` (see `live`).

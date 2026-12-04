@@ -65,17 +65,23 @@ pub mod soft {
     pub const JELLY: usize = 6;
 }
 
+/// Share of a sheet's area that catches the wind (a flag edge-on or rippling catches far less than its full area).
+const SHEET_CD: f32 = 0.3;
+/// A held point lets go (slips from the hand) when a link at it is pulled past this many times its length, before
+/// the hand can tear what it holds.
+const GRIP_SLIP: f32 = 1.6;
+
 pub static SOFTS: crate::live::LiveTable<SoftDef, 7> = crate::live::LiveTable::new([
     // hemp rope: light, limp, burns through
-    SoftDef { bend: 0.02, burn_j: 2500.0, tear: 1.6, ..s("Rope", SoftKind::Strand, 0xb08a5a, 0.05, 0.022, 0.012) },
+    SoftDef { bend: 0.02, burn_j: 2500.0, tear: 3.0, ..s("Rope", SoftKind::Strand, 0xb08a5a, 0.05, 0.022, 0.012) },
     // steel cable: heavier and a little springy; a flame only heats it
     SoftDef { bend: 0.12, friction: 0.3, ..s("Steel cable", SoftKind::Strand, 0x8a9097, 0.05, 0.016, 0.03) },
     // chain: heavy links, no stretch, no bend
     SoftDef { friction: 0.35, damping: 0.03, ..s("Chain", SoftKind::Chain, 0x6a6e74, 0.06, 0.03, 0.09) },
     // heavy velvet curtain: drapes, burns, tears when pulled hard
-    SoftDef { stretch: 0.9, bend: 0.04, damping: 0.25, friction: 0.7, tear: 2.2, burn_j: 600.0, ..s("Curtain", SoftKind::Sheet, 0x8a2a3a, 0.08, 0.008, 0.006) },
+    SoftDef { stretch: 0.95, bend: 0.04, damping: 0.4, friction: 0.7, tear: 3.0, burn_j: 600.0, ..s("Curtain", SoftKind::Sheet, 0x8a2a3a, 0.08, 0.008, 0.006) },
     // light flag cloth: wind lifts it
-    SoftDef { stretch: 0.9, bend: 0.02, damping: 0.15, friction: 0.6, tear: 2.5, burn_j: 300.0, ..s("Flag", SoftKind::Sheet, 0x2a5fb0, 0.08, 0.006, 0.0015) },
+    SoftDef { stretch: 0.95, bend: 0.02, damping: 0.3, friction: 0.6, tear: 3.0, burn_j: 300.0, ..s("Flag", SoftKind::Sheet, 0x2a5fb0, 0.08, 0.006, 0.0015) },
     // rubber ball: firm shell, bounces, squashes a little
     SoftDef { stretch: 0.9, pressure: 0.5, damping: 0.02, friction: 0.8, burn_j: 4000.0, ..s("Squishy ball", SoftKind::Blob, 0xd0342c, 0.07, 0.15, 0.02) },
     // jelly: soft shell, wobbles, slumps
@@ -294,6 +300,15 @@ impl Game {
                 self.step_soft(si, h, held.filter(|x| x.0 == si).map(|x| x.1), hold_target);
             }
         }
+        // a hand can't hold what pulls harder than a grip: past `GRIP_SLIP` stretch at the held point it slips
+        if let Some((si, i, _)) = self.softs.held {
+            let s = &self.softs.list[si];
+            let over = s.links.iter().any(|l| l.kind == 0 && (l.a as usize == i || l.b as usize == i) && s.x[l.a as usize].dist(s.x[l.b as usize]) > l.rest * GRIP_SLIP);
+            if over {
+                self.softs.held = None;
+                self.set_hint("It slips from your grip", crate::game::HintKind::Plain);
+            }
+        }
         // torn-off scraps with no links left fall away: drop empty softs
         self.softs.list.retain(|s| !s.links.is_empty());
         if let Some((si, _, _)) = self.softs.held {
@@ -462,7 +477,9 @@ impl Game {
             let s = &mut self.softs.list[si];
             let before = s.links.len();
             let (x, tear) = (&s.x, def.tear);
-            s.links.retain(|l| l.kind != 0 || x[l.a as usize].dist(x[l.b as usize]) < l.rest * tear);
+            // the links at a held point slip from the hand instead (see `GRIP_SLIP`): a grab never tears
+            let hp = held.map_or(u32::MAX, |h| h as u32);
+            s.links.retain(|l| l.kind != 0 || l.a == hp || l.b == hp || x[l.a as usize].dist(x[l.b as usize]) < l.rest * tear);
             let gone = before - s.links.len();
             if gone > 0 {
                 // a snapped stretch link takes its bend links with it
@@ -557,8 +574,10 @@ impl Game {
         for s in &mut self.softs.list {
             let def = SOFTS[s.def];
             // area each point catches: a sheet's square, a strand's thickness times its spacing
+            // drag coefficient × area: a sheet mostly lets the wind slide along it (it only catches what hits it
+            // square on, and it ripples out of the way), a strand is a cylinder across the flow
             let area = match def.kind {
-                SoftKind::Sheet => def.seg * def.seg,
+                SoftKind::Sheet => def.seg * def.seg * SHEET_CD,
                 _ => def.seg * def.radius * 2.0,
             };
             for i in 0..s.x.len() {
@@ -574,7 +593,8 @@ impl Game {
                 let pv = (s.x[i] - s.px[i]) / dt.max(1e-4);
                 let rel = (v - pv.dot(d)).max(0.0);
                 let f = 0.5 * 1.2 * rel * rel * area;
-                let dv = (f / def.mass * dt).min(rel);
+                // cloth never takes up more than part of the wind's speed in one step: it flutters, not snaps
+                let dv = (f / def.mass * dt).min(rel * 0.35);
                 // as a change of velocity: move the previous position back
                 s.px[i] -= d * (dv * dt);
             }

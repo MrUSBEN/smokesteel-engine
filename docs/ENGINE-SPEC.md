@@ -500,11 +500,28 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
   by material) instead of deleting them. Copper ore (mat 50) melts to molten copper (fluid 13), which sets to copper.
 - **Fluid carry** (fluids.rs): particles near a body moving faster than `CARRY_V` 0.3 m/s take its velocity (slip
   `CARRY_SLIP` 0.1), so a lifted crucible carries its melt.
-- **Demo wing** (`level::demo_wing`, `demos.rs`): world now 480×80×448 (24×22.4 m); a south strip z 322–446 with five rooms —
-  electricity (short to earth, battery, wet-able wood post, arc gap), gases (CO₂ tank, H₂ under a wired-glass bell, light
-  objects for wind), radiation (ore behind wood/concrete/lead, goo tank, waste), soft (beam with rope/chain/cable+crate,
-  curtain, flag, balls, jellies), blacksmith (ore rock, pickaxe on the bench, crucible, forge pit, knife mould with funnel).
+- **Demo wing** (`level::demo_wing`, `demos.rs`): world now 480×80×512 (24×25.6 m); a 3 m open walkway (`WZ` 64 cells)
+  then a south strip z 386–510 with four rooms and 2.4 m doorways — electricity (short to earth, battery, wet-able wood
+  post, arc gap), gases (CO₂ tank, H₂ under a wired-glass bell, light objects for wind), open floor where the radiation
+  room was (removed: radiation stays a system, no room), soft (beam with rope/chain/cable+crate, curtain, flag, balls,
+  jellies), blacksmith (ore rock, pickaxe on the bench, crucible, forge pit, knife mould with funnel). The walkway and
+  wing show the heat view by themselves (`DbgView::auto`, F5 takes over). Geiger clicks are off.
   `Game::new_with(seed, demos)`; tests use the demo-free room except `demo_game()`.
+
+## [contact] People meet everything (Built, Tested) — `contact.rs`
+- Fluid particles that enter a person's part voxels are pushed out along the part grid's nearest face and bounce
+  (`BOUNCE` 0.15) with the part's velocity; the momentum they lose (`KG_P` 0.085 kg each) pushes the person. Particles
+  within `TOUCH` 0.7 cells act on the skin: scald above `SCALD_T` 55 °C, corrode at the rate of the fluid's reaction
+  row on organics (`REACTIONS`, × `CORRODE_K`), douse a burning person by the row's `douse`.
+- Flying loose pieces (> `HIT_V` 3 m/s) hit people with their momentum: bruise (`bruise_at`), push, bounce back.
+- Wind (`gasgun::blow`) drags each part by ½ρv²·A like any body.
+- Every push goes through `shove_char`: standing people gather it (`shove`, fades 1.5/s) and stagger (`stagger`,
+  feet slide, stops 5/s); past `KNOCK` 95 N·s they go over as a ragdoll. People already down are pushed directly.
+- Hands: right button grabs, letting go sets down; while holding, left button winds up a throw (`throw_charging`),
+  release throws. Punch reach 1.7 m, 30 N·s on bodies (in kg: `impulse` takes cell-mass, divide by `KG_PER_M`),
+  forward-biased; pokes soft things; bruises darken the colour whatever it is (cloth too).
+- Soft things: a held point slips from the hand past `GRIP_SLIP` 1.6× stretch (links at the held point never tear);
+  sheets catch wind at `SHEET_CD` 0.3 of their area and take at most 35 % of the wind's speed per step.
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
@@ -544,6 +561,10 @@ Edits remesh only touched chunks; stability runs regionally.
 - Contact heat must melt what it pushes past `melt + lk` in the same pass; applied after the melt check, cells sat over it.
 - A small body cell group under 20 cells bursts into particles in `create_body`: mined pieces use `build_body`.
 - Demo props break global-count tests: keep tests on the demo-free room and count locally.
+- Shaders carry the world size as literals (voxel/gi/fog_cs/smoke.wgsl): resizing the world without them read the
+  GI/occupancy with the wrong stride everywhere (black patches, dark water). `render::check_shader_dims` now asserts
+  them at start.
+- `Body::impulse` takes cell-mass units: an impulse in N·s must be divided by `KG_PER_M` (punches were 8× too weak).
 - **Water:** plain SPH-lite was stiff; position-based fluids fixed feel. PBF compresses ~25% against walls unless solid voxels act
   as boundary particles in the density sum. Collide with an axis sweep, never a point test (fast jets tunnel). Spawning threads per
   parallel loop cost more than the loop: use the persistent pool.

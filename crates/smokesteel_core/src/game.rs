@@ -186,6 +186,8 @@ pub struct Game {
     /// Seconds since the last round of gas haze puffs (see `gasgun`).
     pub haze_t: f32,
     pub throw_charge: f32,
+    /// Left button held while holding something bare-handed: winding up a throw (released, it flies).
+    pub throw_charging: bool,
     pub inv_open: bool,
     pub flashlight: bool,
     pub pl: Player,
@@ -349,6 +351,7 @@ impl Game {
             punch_t: 0.0,
             haze_t: 0.0,
             throw_charge: 0.0,
+            throw_charging: false,
             inv_open: false,
             flashlight: false,
             pl: Player::new(),
@@ -618,19 +621,23 @@ impl Game {
             self.radial_close();
             return;
         }
-        if b == 0 && self.softs.held.is_some() {
-            self.release_soft(V3::ZERO);
+        if b == 0 && (self.held.is_some() || self.softs.held.is_some()) {
+            // holding something: a tool flicks it away at once; bare hands wind up a throw while the button is
+            // held and throw on release (right mouse alone only ever sets things down)
+            if self.armed {
+                if self.softs.held.is_some() {
+                    self.release_soft(V3::ZERO);
+                } else {
+                    self.throw_held();
+                }
+            } else {
+                self.throw_charging = true;
+                self.throw_charge = 0.0;
+            }
             return;
         }
         if b == 0 {
-            if self.held.is_some() {
-                // a tool flicks it away; bare hands set it down
-                if self.armed {
-                    self.throw_held();
-                } else {
-                    self.release();
-                }
-            } else {
+            {
                 self.firing = true;
             }
         }
@@ -650,15 +657,22 @@ impl Game {
     pub fn mouse_up(&mut self, b: u8) {
         if b == 0 {
             self.firing = false;
+            if std::mem::take(&mut self.throw_charging) {
+                if self.softs.held.is_some() {
+                    let k = (self.throw_charge / crate::hands::THROW_FULL).clamp(0.0, 1.0);
+                    self.release_soft(self.cam_dir * (12.0 * k));
+                } else if self.held.is_some() {
+                    self.throw_charged();
+                }
+            }
         }
         if b == 2 {
+            // letting go of the grab sets it down gently, whatever was being wound up
+            self.throw_charging = false;
             if self.radial.is_some() {
                 self.radial_close();
             } else if self.softs.held.is_some() {
-                let v = if self.armed { V3::ZERO } else { self.cam_dir * (12.0 * (self.throw_charge / crate::hands::THROW_FULL).clamp(0.0, 1.0)) };
-                self.release_soft(v);
-            } else if !self.armed && self.held.is_some() {
-                self.throw_charged();
+                self.release_soft(V3::ZERO);
             } else {
                 self.release();
             }
@@ -757,10 +771,11 @@ impl Game {
             self.spray_on = false;
             let t = TOOLS[self.cur];
             self.punch_t = (self.punch_t - dt).max(0.0);
-            if self.held.is_some() || self.softs.held.is_some() {
+            if self.throw_charging && (self.held.is_some() || self.softs.held.is_some()) {
                 self.throw_charge += dt;
             } else {
                 self.throw_charge = 0.0;
+                self.throw_charging = false;
             }
             if self.firing && self.held.is_none() && self.softs.held.is_none() && self.bare_fist() {
                 self.punch();
@@ -876,6 +891,7 @@ impl Game {
         self.prof.water += lap(&mut t);
         if !self.is_frozen(sys::PEOPLE) {
             self.update_chars(dt);
+            self.update_contact(dt);
         }
         let _ = lap(&mut t);
         if !self.debug_fires.is_empty() {

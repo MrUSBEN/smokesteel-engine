@@ -487,32 +487,32 @@ pub fn sandbox_props() -> (Vec<(usize, crate::math::V3, f32)>, Vec<(usize, crate
 
 // ---------------- demo wing (south strip) ----------------
 // Five rooms along the south wall, each showing one system with nothing scripted: what happens is the tables and
-// the physics. Electricity, gases, radiation, soft bodies, and a blacksmith's corner that runs mine → smelt → cast.
+// the physics. Electricity, gases, soft bodies, and a blacksmith's corner that runs mine → smelt → cast.
 // The rooms' loose and moving parts (ropes, the crucible, the gas pockets…) are placed by `demos::setup_demos`.
 
-/// The wing's z range (outer walls, cells) and each room's x range (outer walls), west to east.
-pub const WING_Z: [i32; 2] = [322, 446];
-pub const ROOMS: [[i32; 2]; 5] = [[2, 96], [94, 188], [186, 272], [270, 374], [372, 478]];
+/// How far south of the old room edge (z 320) the wing starts: a 3 m open walkway runs between them.
+pub const WZ: i32 = 64;
+/// The wing's z range (outer walls, cells) and each room's x range (outer walls), west to east: electricity, gases,
+/// soft things, blacksmith. The gap between the gas and soft rooms is open floor.
+pub const WING_Z: [i32; 2] = [322 + WZ, 446 + WZ];
+pub const ROOMS: [[i32; 2]; 4] = [[2, 96], [94, 188], [270, 374], [372, 478]];
 /// Room wall top (cells).
 const ROOM_TOP: i32 = 56;
 /// Electricity stations (cells): the short-to-earth heater, the battery, the wood post, the arc gap.
-pub const E_SHORT: [i32; 3] = [12, 14, 350];
-pub const E_WOOD: [i32; 3] = [40, 20, 400];
-pub const E_ARC: [i32; 3] = [66, 24, 380];
+pub const E_SHORT: [i32; 3] = [12, 14, 350 + WZ];
+pub const E_WOOD: [i32; 3] = [40, 20, 400 + WZ];
+pub const E_ARC: [i32; 3] = [66, 24, 380 + WZ];
 /// Gas room: the carbon dioxide tank and the hydrogen bell (x0, x1, y0, y1, z0, z1 of the inside).
-pub const G_TANK: [i32; 6] = [106, 126, 5, 24, 342, 356];
-pub const G_BELL: [i32; 6] = [142, 162, 28, 44, 342, 356];
-/// Radiation room: the ore pile and the goo tank (insides).
-pub const R_ORE: [i32; 6] = [224, 234, 4, 10, 410, 420];
-pub const R_GOO: [i32; 6] = [250, 262, 5, 11, 352, 364];
+pub const G_TANK: [i32; 6] = [106, 126, 5, 24, 342 + WZ, 356 + WZ];
+pub const G_BELL: [i32; 6] = [142, 162, 28, 44, 342 + WZ, 356 + WZ];
 /// Soft room: the beam everything hangs from (x0, x1, y, z).
-pub const S_BEAM: [i32; 4] = [282, 362, 46, 380];
+pub const S_BEAM: [i32; 4] = [282, 362, 46, 380 + WZ];
 /// Blacksmith: the rock (centre x, z, radius), the forge pit inside (x0, x1, y0, y1, z0, z1), the mould block and
 /// the knife-shaped hollow in its top, and the bench the pickaxe lies on.
-pub const B_ROCK: [i32; 3] = [384, 436, 30];
-pub const B_PIT: [i32; 6] = [444, 452, 9, 16, 412, 420];
-pub const B_MOLD: [i32; 6] = [430, 466, 4, 15, 366, 382];
-pub const B_BENCH: [i32; 5] = [380, 398, 334, 346, 17];
+pub const B_ROCK: [i32; 3] = [384, 436 + WZ, 30];
+pub const B_PIT: [i32; 6] = [444, 452, 9, 16, 412 + WZ, 420 + WZ];
+pub const B_MOLD: [i32; 6] = [430, 466, 4, 15, 366 + WZ, 382 + WZ];
+pub const B_BENCH: [i32; 5] = [380, 398, 334 + WZ, 346 + WZ, 17];
 
 fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     let [z0, z1] = WING_Z;
@@ -523,8 +523,9 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     }
     for &[x0, x1] in &ROOMS {
         let xc = (x0 + x1) / 2;
-        // full-height openings: a 1.2 m brick lintel would be past brick's span
-        w.clear_box(xc - 12, FLOOR, z0, xc + 12, ROOM_TOP, z0 + 2);
+        // wide full-height openings (2.4 m): easy to walk in and out, and a brick lintel that long would be past
+        // brick's span anyway
+        w.clear_box(xc - 24, FLOOR, z0, xc + 24, ROOM_TOP, z0 + 2);
     }
     // ---- electricity ----
     let [ex_, ey, ez] = E_SHORT;
@@ -574,25 +575,6 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     exs.push(ex(((hx0 + hx1) / 2) as f32, hz0 as f32 - 4.0, 2.5, "Hydrogen", "Lighter than air: trapped under the bell · burns from 4 % — bring a flame"));
     let [x0, x1] = ROOMS[1];
     exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Gases", "Each gas tints the air · gas gun: wind pushes, other options spray"));
-    // ---- radiation ----
-    let [ox0, ox1, oy0, oy1, oz0, oz1] = R_ORE;
-    w.fill(ox0, oy0, oz0, ox1, oy1, oz1, URANIUM_ORE, None);
-    // three shield panels between the ore and the door: wood, concrete, lead (the dose view shows their shadows)
-    for (k, m) in [WOOD, CONCRETE, LEAD].into_iter().enumerate() {
-        let x = 200 + k as i32 * 22;
-        w.fill(x, FLOOR, 386, x + 18, 30, 388, m, None);
-    }
-    exs.push(ex(((ox0 + ox1) / 2) as f32, oz0 as f32 - 2.0, 0.9, "Uranium ore", "A gamma source: dose falls with the square of distance"));
-    exs.push(ex(233.0, 384.0, 1.8, "Shields", "Wood · concrete · lead: each stops gamma by its shield column"));
-    let [gx0, gx1, _, gy1, gz0, gz1] = R_GOO;
-    w.shell(gx0 - 1, gz0 - 1, gx1 + 1, gz1 + 1, FLOOR, gy1, 1, GLASS, 0, 0, None);
-    w.fill(gx0 - 1, FLOOR, gz0 - 1, gx1 + 1, FLOOR + 1, gz1 + 1, GLASS, None);
-    for z in [372, 378] {
-        w.fill(254, FLOOR, z, 258, FLOOR + 6, z + 4, RADIOACTIVE_WASTE, None);
-    }
-    exs.push(ex(((gx0 + gx1) / 2) as f32, gz0 as f32 - 3.0, 0.9, "Radioactive goo", "A radioactive fluid: the dose goes where it runs · at rest it dries to a crust that is still hot"));
-    let [x0, x1] = ROOMS[2];
-    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Radiation", "Activity, half-life and shielding are columns · Debug → Radiation shows the dose"));
     // ---- soft bodies: a steel beam on two posts to hang things from ----
     let [sx0, sx1, sy, sz] = S_BEAM;
     w.fill(sx0, sy, sz, sx1, sy + 2, sz + 2, STEEL_PLATE, None);
@@ -600,8 +582,8 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
         w.fill(x, FLOOR, sz, x + 2, sy, sz + 2, STEEL_PLATE, None);
     }
     // a flagpole near the door, for the wind
-    w.fill(356, FLOOR, 340, 357, 44, 341, STEEL_PLATE, None);
-    let [x0, x1] = ROOMS[3];
+    w.fill(356, FLOOR, 340 + WZ, 357, 44, 341 + WZ, STEEL_PLATE, None);
+    let [x0, x1] = ROOMS[2];
     exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Soft bodies", "Rope · chain · cable · curtain · flag · squishy balls · jelly — one solver, rows of numbers"));
     // ---- blacksmith ----
     let [rx, rz, rr] = B_ROCK;
@@ -609,7 +591,7 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     for y in FLOOR..FLOOR + rr {
         for z in rz - rr..rz + rr {
             for x in rx - rr..rx + rr {
-                if x < 374 || z >= 444 {
+                if x < 374 || z >= 444 + WZ {
                     continue;
                 }
                 let (dx, dy, dz) = ((x - rx) as f32, ((y - FLOOR) as f32) * 1.4, (z - rz) as f32);
@@ -676,6 +658,6 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     for (lx, lz) in [(bx0, bz0), (bx1 - 1, bz0), (bx0, bz1 - 1), (bx1 - 1, bz1 - 1)] {
         w.fill(lx, FLOOR, lz, lx + 1, by - 1, lz + 1, DARK_WOOD, None);
     }
-    let [x0, x1] = ROOMS[4];
+    let [x0, x1] = ROOMS[3];
     exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Blacksmith", "Pickaxe → ore → crucible → forge → pour into the mould"));
 }

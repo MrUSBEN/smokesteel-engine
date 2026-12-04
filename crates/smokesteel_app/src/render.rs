@@ -1112,6 +1112,7 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         }));
+        check_shader_dims();
         let fog_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fog"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("voxel.wgsl"), "
@@ -2178,4 +2179,21 @@ impl Renderer {
         }
         out
     }
+}
+
+/// The shaders carry the world and grid sizes as literals; fail loudly at start if the world was resized and a
+/// shader was not (a stale size reads past the occupancy and paints black patches).
+fn check_shader_dims() {
+    use smokesteel_core::world::{NX, NY, NZ};
+    let want = [
+        (include_str!("voxel.wgsl"), format!("c.x >= {NX} || c.y >= {NY} || c.z >= {NZ}")),
+        (include_str!("voxel.wgsl"), format!("vec3<f32>({}.0, {}.0, {}.0)", NX / 4, NY / 4, NZ / 4)),
+        (include_str!("gi.wgsl"), format!("vec3<i32>({}, {}, {})", NX / 4, NY / 4, NZ / 4)),
+        (include_str!("fog_cs.wgsl"), format!("vec3<i32>({NX}, {NY}, {NZ})")),
+    ];
+    for (src, s) in want {
+        assert!(src.contains(&s), "shader world size out of date: expected `{s}`");
+    }
+    let room = format!("vec3<f32>({:.1}, {:.1}, {:.1})", NX as f32 * 0.05, NY as f32 * 0.05, NZ as f32 * 0.05);
+    assert!(include_str!("smoke.wgsl").contains(&room), "smoke.wgsl ROOM out of date: expected `{room}`");
 }

@@ -1080,6 +1080,10 @@ pub struct Character {
     pub dose: f32,
     /// Debug: hold position and the current clip.
     pub frozen: bool,
+    /// Push gathered in the last moment (N·s, fades) and the sliding stagger it gives a standing person (m/s): see
+    /// `contact::shove_char`.
+    pub shove: V3,
+    pub stagger: V3,
     /// Heat per voxel ((part, cell) -> heat), cooling like world heat.
     pub heat: std::collections::HashMap<(u16, u32), f32>,
     /// Burning clothing or hair: seconds left and where (part, part-frame point).
@@ -1138,6 +1142,8 @@ impl Character {
             asleep: false,
             cause: String::new(),
             frozen: false,
+            shove: V3::ZERO,
+            stagger: V3::ZERO,
             heat: Default::default(),
             fire: 0.0,
             fire_at: (0, V3::ZERO),

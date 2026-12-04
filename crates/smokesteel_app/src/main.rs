@@ -179,6 +179,9 @@ impl State {
         self.sync_grab();
         self.egui_state.handle_platform_output(&self.window, out.platform_output.clone());
         let ctx = self.hud.ctx.clone();
+        // the demo wing and the walkway in front of it show the heat view by themselves
+        let demo_z = (smokesteel_core::level::WING_Z[0] - smokesteel_core::level::WZ) as f32 * smokesteel_core::world::VS;
+        self.dbg.zone(self.game.playing && self.game.cam_pos.z > demo_z);
         self.dbg.build(&self.game);
         std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
         let egui = &mut self.egui;
@@ -417,6 +420,7 @@ impl ApplicationHandler for App {
                         }
                         KeyCode::F5 => {
                             st.dbg.on = !st.dbg.on;
+                            st.dbg.auto = false;
                             return;
                         }
                         KeyCode::F6 => {

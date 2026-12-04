@@ -726,7 +726,7 @@ impl Game {
     /// Crosshair text: what you are looking at and what it needs.
     pub(crate) fn update_look(&mut self) {
         if self.held.is_some() {
-            self.look_text = "Swing the mouse and let go to flick · left click to throw · wheel to adjust reach".into();
+            self.look_text = if self.armed { "Let go to set it down · left click flicks it away · R tips it · wheel to adjust reach" } else { "Let go to set it down · hold left click and release to throw · R tips it · wheel to adjust reach" }.into();
             return;
         }
         if let Some(t) = self.interact_text() {

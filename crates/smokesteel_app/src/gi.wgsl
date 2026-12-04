@@ -18,7 +18,7 @@ struct GiParams {
 };
 @group(1) @binding(3) var<uniform> gp: GiParams;
 
-const GDIM: vec3<i32> = vec3<i32>(120, 20, 80);
+const GDIM: vec3<i32> = vec3<i32>(120, 20, 128);
 
 /// Blocked fraction of a cell for a ray entering through a face across `axis` (occ.a packs three 0..16 counts).
 fn cov_axis(packed: f32, axis: i32) -> f32 {

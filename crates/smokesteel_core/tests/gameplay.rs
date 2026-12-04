@@ -1499,11 +1499,120 @@ fn bare_hands_grab_and_throw() {
     stand_and_aim(&mut g, 14.25, 1.6, p);
     g.mouse_down(2);
     assert!(g.held.is_some(), "grabbed");
-    // lift it to eye height and wind up
+    // lift it to eye height, wind up with the left button and let go of it
+    aim_at(&mut g, v3(14.25, 1.7, 5.0), 0.3);
+    g.mouse_down(0);
     aim_at(&mut g, v3(14.25, 1.7, 5.0), 1.0);
-    g.mouse_up(2);
+    g.mouse_up(0);
     let v = g.bodies[g.body_index(id).unwrap()].v;
     assert!(v.z > 8.0, "thrown forward hard: {v:?}");
+    assert!(g.held.is_none(), "let go");
+    // grabbed again and let go with the right button only: set down, not thrown
+    run(&mut g, 2.0);
+    let p = g.bodies[g.body_index(id).unwrap()].pos;
+    stand_and_aim(&mut g, p.x, p.z - 1.0, p);
+    g.mouse_down(2);
+    assert!(g.held.is_some(), "grabbed again");
+    aim_at(&mut g, p + v3(0.0, 0.5, 0.0), 1.5);
+    g.mouse_up(2);
+    let v = g.bodies[g.body_index(id).unwrap()].v;
+    assert!(v.len() < 3.0, "set down, not thrown: {v:?}");
+}
+
+// ---------------- round 10: people meet everything ----------------
+
+/// A person standing still on the plaza, for the contact tests.
+fn still_person(g: &mut Game) -> (usize, V3) {
+    let ci = 0;
+    run(g, 0.2);
+    let c = &mut g.chars[ci];
+    c.route.clear();
+    c.frozen = true;
+    (ci, c.center())
+}
+
+/// A bare-handed punch bruises a person (darker skin) and staggers them; it knocks a box about.
+#[test]
+fn punch_bruises_staggers_and_moves_crates() {
+    let mut g = game();
+    g.key_down(Key::H);
+    let (ci, cc) = still_person(&mut g);
+    let col0: u32 = g.chars[ci].parts.iter().flat_map(|p| p.col.iter()).map(|c| c[0] as u32 + c[1] as u32 + c[2] as u32).sum();
+    let p0 = g.chars[ci].pos;
+    stand_and_aim(&mut g, cc.x, cc.z - 0.75, cc + v3(0.0, 0.25, 0.0));
+    g.mouse_down(0);
+    run(&mut g, 0.2);
+    g.mouse_up(0);
+    let col1: u32 = g.chars[ci].parts.iter().flat_map(|p| p.col.iter()).map(|c| c[0] as u32 + c[1] as u32 + c[2] as u32).sum();
+    assert!(col1 < col0, "bruised: {col0} -> {col1}");
+    run(&mut g, 0.5);
+    let moved = g.chars[ci].pos.dist(p0);
+    assert!(moved > 0.02, "staggered back: {moved:.3} m");
+    // a wooden box on the floor
+    clear_patch(&mut g);
+    let bx = smokesteel_core::sandbox::ObjDef { name: "Box", mat: WOOD, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.12, 0.1, 0.12], fill: 0 };
+    let id = g.spawn_object(&bx, v3(14.25, 0.3, 2.4), 0.0, None).unwrap();
+    run(&mut g, 1.0);
+    let b0 = g.bodies[g.body_index(id).unwrap()].pos;
+    stand_and_aim(&mut g, 14.25, 1.7, b0);
+    g.mouse_down(0);
+    run(&mut g, 0.1);
+    g.mouse_up(0);
+    run(&mut g, 0.6);
+    let b1 = g.bodies[g.body_index(id).unwrap()].pos;
+    assert!(b1.dist(b0) > 0.03, "the box got knocked: {b0:?} -> {b1:?}");
+}
+
+/// Water is solid against people: a stream aimed at someone splashes off them (nothing ends up inside) and pushes
+/// them back; enough of it knocks them over.
+#[test]
+fn water_splashes_off_and_pushes_people() {
+    let mut g = game();
+    let (ci, cc) = still_person(&mut g);
+    let p0 = g.chars[ci].pos;
+    for k in 0..90 {
+        for i in 0..12 {
+            let o = v3((i % 4) as f32 * 0.04 - 0.06, (i / 4) as f32 * 0.04, 0.0);
+            g.water.add_kind(cc + v3(0.0, 0.1, -0.9) + o, v3(0.0, 0.0, 9.0), 0, V3::ZERO);
+        }
+        let _ = k;
+        run(&mut g, 1.0 / 30.0);
+    }
+    run(&mut g, 0.3);
+    let c = &g.chars[ci];
+    let moved = c.pos.dist(p0);
+    assert!(moved > 0.05 || !c.conscious, "pushed by the stream: {moved:.2} m");
+    // no particle sits inside the person's torso
+    let torso = &c.parts[smokesteel_core::character::bone::TORSO];
+    let inside = (0..g.water.n).filter(|&i| {
+        let gg = torso.to_grid(torso.to_local(g.water.p[i])) / 0.05;
+        torso.get(gg.x.floor() as i32, gg.y.floor() as i32, gg.z.floor() as i32) != 0
+    }).count();
+    assert!(inside == 0, "{inside} particles inside the torso");
+}
+
+/// A heavy piece thrown into someone knocks them down; acid on skin burns it.
+#[test]
+fn thrown_piece_knocks_down_and_acid_burns() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    let (ci, cc) = still_person(&mut g);
+    let o = smokesteel_core::sandbox::ObjDef { name: "Block", mat: CONCRETE, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.1, 0.1, 0.1], fill: 0 };
+    g.spawn_object(&o, cc + v3(0.0, 0.2, -1.2), 0.0, Some(v3(0.0, 0.0, 12.0)));
+    run(&mut g, 0.6);
+    assert!(!g.chars[ci].conscious || g.chars[ci].ragdoll, "knocked down by a 20 kg block at 12 m/s");
+    // acid poured on the fallen person
+    let at = g.chars[ci].center();
+    for i in 0..60 {
+        let o = v3((i % 5) as f32 * 0.04 - 0.08, 0.3 + (i / 25) as f32 * 0.04, ((i / 5) % 5) as f32 * 0.04 - 0.08);
+        g.water.add_kind(at + o, V3::ZERO, fluid::ACID, V3::ZERO);
+    }
+    let mut hot = 0.0f32;
+    for _ in 0..30 {
+        run(&mut g, 0.1);
+        hot = hot.max(g.chars[ci].heat.values().copied().fold(0.0, f32::max));
+    }
+    assert!(hot > 1.0, "acid burns the skin it touches: {hot:.2}");
 }
 
 // ---------------- round 9: gas gun ----------------
@@ -1624,11 +1733,11 @@ fn demo_game() -> Game {
 }
 
 /// The demo rooms run by themselves: the short-to-earth link heats, the HV gap arcs, the gas pockets hold their
-/// gas, the ore gives a dose, the forge coals are hot.
+/// gas, the forge coals are hot.
 #[test]
 fn demo_wing_rooms_are_live() {
     use smokesteel_core::gas::{gas, gcell, gidx};
-    use smokesteel_core::level::{B_PIT, E_ARC, E_SHORT, G_BELL, G_TANK, R_ORE};
+    use smokesteel_core::level::{B_PIT, E_ARC, E_SHORT, G_BELL, G_TANK};
     let mut g = demo_game();
     run(&mut g, 4.0);
     let [sx, _, sz] = E_SHORT;
@@ -1653,9 +1762,6 @@ fn demo_wing_rooms_are_live() {
     let co2 = frac(&g, G_TANK, gas::CO2);
     let h2 = frac(&g, G_BELL, gas::H2);
     assert!(co2 > 0.4 && h2 > 0.4, "the tank holds CO2 ({co2:.2}) and the bell hydrogen ({h2:.2})");
-    let o = R_ORE;
-    let dose = g.dose_rate(v3((o[0] + o[1]) as f32 * 0.025, 0.5, (o[4] as f32 - 20.0) * 0.05));
-    assert!(dose > 1.0, "the ore gives a dose: {dose:.1} mSv/h");
     let coals = g.cell_temp(idx(B_PIT[0], B_PIT[2] - 1, B_PIT[4]));
     assert!(coals > 1200.0, "forge coals are hot: {coals:.0} °C");
 }
