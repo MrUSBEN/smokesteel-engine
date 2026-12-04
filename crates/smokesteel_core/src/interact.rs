@@ -60,12 +60,14 @@ pub mod item {
     pub const OBJGUN: u16 = 8;
     pub const REMOVER: u16 = 9;
     pub const LIGHTER: u16 = 10;
-    pub const GOLD_KEY: u16 = 11;
-    pub const MIXED_METAL: u16 = 12;
+    pub const GASGUN: u16 = 11;
+    pub const PICKAXE: u16 = 12;
+    pub const GOLD_KEY: u16 = 13;
+    pub const MIXED_METAL: u16 = 14;
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 13] = [
+pub static ITEMS: [ItemDef; 15] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -174,6 +176,30 @@ pub static ITEMS: [ItemDef; 13] = [
             bx([-0.12, -0.04, -0.04], [0.12, 0.04, 0.04], 0xe0c050),
             lit([0.12, -0.06, -0.06], [0.17, 0.06, 0.06], 0xfff4d0, 1.2),
             bx([-0.1, -0.16, -0.02], [-0.04, -0.04, 0.02], 0x2a2e33),
+        ],
+    },
+    ItemDef {
+        name: "Gas gun",
+        desc: "Blows wind or sprays a gas. Q: pick.",
+        use_: Use::Tool(11),
+        stack: 1,
+        model: &[
+            bx([-0.12, -0.045, -0.045], [0.1, 0.045, 0.045], 0x6f8fa8),
+            bx([0.1, -0.03, -0.03], [0.2, 0.03, 0.03], 0x3a3f45),
+            lit([0.2, -0.035, -0.035], [0.215, 0.035, 0.035], 0xbfe6ff, 0.8),
+            bx([-0.1, -0.16, -0.02], [-0.04, -0.04, 0.02], 0x2a2e33),
+        ],
+    },
+    ItemDef {
+        name: "Pickaxe",
+        desc: "Mines rock and ore into pieces you can pick up.",
+        use_: Use::Tool(12),
+        stack: 1,
+        model: &[
+            bx([-0.02, -0.2, -0.018], [0.02, 0.16, 0.018], 0x8a5a32),
+            bx([-0.2, 0.12, -0.022], [0.2, 0.17, 0.022], 0x5d6168),
+            bx([0.2, 0.13, -0.015], [0.25, 0.15, 0.015], 0x9aa0a8),
+            bx([-0.25, 0.13, -0.015], [-0.2, 0.15, 0.015], 0x9aa0a8),
         ],
     },
     ItemDef {

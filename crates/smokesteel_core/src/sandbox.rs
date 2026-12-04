@@ -17,7 +17,7 @@ use crate::fx::hex;
 use crate::game::{Game, HintKind, Light};
 use crate::material::{class, id, material};
 use crate::math::{v3, Quat, V3};
-use crate::tools::{LIGHTER, NTOOLS, OBJGUN, PGUN, REMOVER, TOOLS};
+use crate::tools::{GASGUN, LIGHTER, NTOOLS, OBJGUN, PGUN, REMOVER, TOOLS};
 use crate::world::{idx, in_bounds, xyz, VS};
 
 // ---------------- tables ----------------
@@ -179,6 +179,7 @@ pub fn radial_options(t: usize) -> Vec<&'static str> {
         OBJGUN => OBJECTS.iter().map(|o| o.name).collect(),
         LIGHTER => LIGHT_KINDS.iter().map(|l| l.name).chain(std::iter::once("Fog volume")).collect(),
         REMOVER => REMOVE_MODES.to_vec(),
+        GASGUN => std::iter::once("Wind").chain(crate::gas::GASES.iter().map(|g| g.name)).collect(),
         _ => Vec::new(),
     }
 }
@@ -189,6 +190,7 @@ pub fn radial_colors(t: usize, light_col: usize) -> Vec<u32> {
         OBJGUN => OBJECTS.iter().map(|o| material(o.mat).color).collect(),
         LIGHTER => LIGHT_KINDS.iter().map(|_| LIGHT_COLORS[light_col].1).chain(std::iter::once(0xc8ccd0)).collect(),
         REMOVER => vec![0xff6050, 0xff2a20],
+        GASGUN => std::iter::once(0xdfe8f0).chain(crate::gas::GASES.iter().map(|g| g.color)).collect(),
         _ => Vec::new(),
     }
 }

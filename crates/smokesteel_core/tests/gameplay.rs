@@ -1500,3 +1500,43 @@ fn bare_hands_grab_and_throw() {
     let v = g.bodies[g.body_index(id).unwrap()].v;
     assert!(v.z > 8.0, "thrown forward hard: {v:?}");
 }
+
+// ---------------- round 9: gas gun ----------------
+
+/// The gas gun's wind pushes a loose ball away without harming it; its gas option fills the air ahead with that gas.
+#[test]
+fn gas_gun_wind_pushes_and_gas_sprays() {
+    let mut g = game();
+    clear_patch(&mut g);
+    let ball = smokesteel_core::sandbox::OBJECTS[0];
+    let id = g.spawn_object(&ball, v3(14.25, 0.4, 2.4), 0.0, None).unwrap();
+    run(&mut g, 0.5);
+    let p0 = g.bodies[g.body_index(id).unwrap()].pos;
+    // the gas gun lives in the backpack: hand it over directly
+    let slot = g.inv.find(smokesteel_core::interact::item::GASGUN).unwrap();
+    g.inv.swap(slot, 0);
+    g.select_slot(0);
+    assert_eq!(g.cur, GASGUN);
+    stand_and_aim(&mut g, 14.25, 1.5, p0);
+    g.mouse_down(0);
+    run(&mut g, 1.0);
+    g.mouse_up(0);
+    let b = &g.bodies[g.body_index(id).unwrap()];
+    assert!(b.pos.z > p0.z + 0.3, "the wind rolled the ball away: {:?} -> {:?}", p0, b.pos);
+    assert!(b.gm.iter().filter(|&&m| m != 0).count() > 10, "unharmed");
+    // pick carbon dioxide (option 1 + its index) and spray it
+    g.opt[GASGUN] = 1 + smokesteel_core::gas::gas::CO2 as usize;
+    g.mouse_down(0);
+    run(&mut g, 1.0);
+    g.mouse_up(0);
+    let co2 = g.gas.total[smokesteel_core::gas::gas::CO2 as usize];
+    assert!(co2 > 30.0, "about 60 litres of CO2 sprayed: {co2:.0} L");
+    // and carried downwind of the nozzle: more ahead of the player than behind
+    let (mut ahead, mut behind) = (0.0, 0.0);
+    for i in 0..8 {
+        let dz = i as f32 * 0.2;
+        ahead += g.gas.at(v3(14.25, 0.4, 1.9 + dz), smokesteel_core::gas::gas::CO2) + g.gas.at(v3(14.25, 0.8, 1.9 + dz), smokesteel_core::gas::gas::CO2);
+        behind += g.gas.at(v3(14.25, 0.4, 1.3 - dz * 0.5), smokesteel_core::gas::gas::CO2) + g.gas.at(v3(14.25, 0.8, 1.3 - dz * 0.5), smokesteel_core::gas::gas::CO2);
+    }
+    assert!(ahead > behind, "blown ahead: {ahead:.3} vs {behind:.3}");
+}

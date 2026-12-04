@@ -76,19 +76,22 @@ pub struct GasDef {
     pub burn_heat: f32,
     /// How it counts against breathable air: 1 = displaces oxygen, more = toxic at that multiple (carbon monoxide).
     pub breathe: f32,
-    /// Debug colour (sRGB).
+    /// Its tint (sRGB), and how visible it is in the game as a haze of that tint when the air is full of it (0 =
+    /// unseen: fires draw their own smoke). Real carbon dioxide and hydrogen are invisible; here every gas shows a
+    /// faint tint so you can tell which is which.
     pub color: u32,
+    pub haze: f32,
 }
 
 const fn g(name: &'static str, rise: f32, diffuse: f32, color: u32) -> GasDef {
-    GasDef { name, rise, diffuse, settle: 0.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color }
+    GasDef { name, rise, diffuse, settle: 0.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color, haze: 0.3 }
 }
 
 pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable::new([
     // soot from flames: light, settles out over half a minute
-    GasDef { settle: 0.03, ..g("Smoke", 0.2, 0.02, 0x3a3836) },
+    GasDef { settle: 0.03, haze: 0.0, ..g("Smoke", 0.2, 0.02, 0x3a3836) },
     // water vapour: lighter than air, condenses back to water below 100 °C
-    GasDef { settle: 0.25, condense_t: 100.0, wets: CELL_L * 0.0006, ..g("Steam", 0.4, 0.03, 0xe8eef4) },
+    GasDef { settle: 0.25, condense_t: 100.0, wets: CELL_L * 0.0006, haze: 0.5, ..g("Steam", 0.4, 0.03, 0xe8eef4) },
     // carbon dioxide: half again as heavy as air, pools low
     g("Carbon dioxide", -0.12, 0.02, 0x8fb070),
     // carbon monoxide from smouldering: as heavy as air, toxic, burns
@@ -188,6 +191,41 @@ impl GasGrid {
             self.hi = (self.hi.0.max(x), self.hi.1.max(y), self.hi.2.max(z));
         }
     }
+    /// Wind: carry share `frac` of the gas in the cell at `p` one cell along `d` (its main axis), through open faces.
+    pub fn push(&mut self, p: V3, d: V3, frac: f32) {
+        let (x, y, z) = gcell(p);
+        if !gin(x, y, z) {
+            return;
+        }
+        let a = if d.x.abs() >= d.y.abs() && d.x.abs() >= d.z.abs() { 0 } else if d.y.abs() >= d.z.abs() { 1 } else { 2 };
+        let s = if d.get(a) >= 0.0 { 1 } else { -1 };
+        let (mut nx, mut ny, mut nz) = (x, y, z);
+        match a {
+            0 => nx += s,
+            1 => ny += s,
+            _ => nz += s,
+        }
+        if !gin(nx, ny, nz) {
+            return;
+        }
+        let (i, j) = (gidx(x, y, z), gidx(nx, ny, nz));
+        // the face between them: stored on the lower cell
+        let f = if s > 0 { self.face[i][a] } else { self.face[j][a] };
+        let k = (frac * f).clamp(0.0, 0.9);
+        if k <= 0.0 || self.open[j] <= 0.0 {
+            return;
+        }
+        self.grow(nx, ny, nz);
+        for q in 0..NGAS {
+            let m = self.c[i][q] * k;
+            self.c[i][q] -= m;
+            self.c[j][q] += m;
+        }
+        let w = self.warm[i] * k;
+        self.warm[i] -= w;
+        self.warm[j] += w;
+    }
+
     /// Volume fraction of species `s` at `p`.
     pub fn at(&self, p: V3, s: u8) -> f32 {
         let (x, y, z) = gcell(p);

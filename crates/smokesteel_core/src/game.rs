@@ -179,6 +179,8 @@ pub struct Game {
     pub holstered: bool,
     /// A punch or throw showing (s left), and how long the current grab has been held (charges a throw).
     pub punch_t: f32,
+    /// Seconds since the last round of gas haze puffs (see `gasgun`).
+    pub haze_t: f32,
     pub throw_charge: f32,
     pub inv_open: bool,
     pub flashlight: bool,
@@ -335,6 +337,7 @@ impl Game {
             armed: true,
             holstered: false,
             punch_t: 0.0,
+            haze_t: 0.0,
             throw_charge: 0.0,
             inv_open: false,
             flashlight: false,
@@ -457,7 +460,7 @@ impl Game {
         if sandbox {
             self.sandbox = true;
             for t in 0..TOOLS.len() as u16 {
-                if !self.inv.has(t) {
+                if TOOLS[t as usize].given && !self.inv.has(t) {
                     self.inv.add(t);
                 }
             }
@@ -746,7 +749,12 @@ impl Game {
                     }
                     Kind::Spray => {
                         self.spray_on = true;
-                        self.emit_tick(dt);
+                        // a tool with a wind column blows (gas gun); the rest spray particles
+                        if t.wind > 0.0 {
+                            self.gas_gun_tick(dt);
+                        } else {
+                            self.emit_tick(dt);
+                        }
                     }
                     Kind::Spawn | Kind::Remove | Kind::Build => {
                         if self.cd <= 0.0 {
@@ -867,6 +875,7 @@ impl Game {
         }
         if !self.is_frozen(sys::GAS) {
             self.update_gas(dt);
+            self.gas_haze(dt);
         }
         if !self.is_frozen(sys::MOISTURE) {
             self.update_moisture(dt);

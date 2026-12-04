@@ -66,6 +66,11 @@ pub struct Tool {
     pub reach: f32,
     pub core_col: u32,
     pub sheath_col: u32,
+    /// Gas gun: the air speed (m/s) its jet leaves the nozzle at, like a leaf blower's (wind pushes what it meets by
+    /// its dynamic pressure, ½ρv²); the gas it sprays comes out at `exhaust_l` litres per second.
+    pub wind: f32,
+    /// Handed out in the sandbox (false: found in the world, like the pickaxe).
+    pub given: bool,
     /// Fuse (s) for explosives.
     pub fuse: f32,
     pub desc: &'static str,
@@ -74,7 +79,7 @@ pub struct Tool {
 }
 
 const fn t(name: &'static str, price: i64, kind: Kind) -> Tool {
-    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, exhaust: crate::gas::NO_GAS, exhaust_l: 0.0, fire_t: 0.0, fire_h: 0.0, tip: V3::ZERO, flame_len: 0.0, reach: 0.0, core_col: 0, sheath_col: 0, fuse: 0.0, desc: "", shop: true }
+    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, exhaust: crate::gas::NO_GAS, exhaust_l: 0.0, fire_t: 0.0, fire_h: 0.0, tip: V3::ZERO, flame_len: 0.0, reach: 0.0, core_col: 0, sheath_col: 0, wind: 0.0, given: true, fuse: 0.0, desc: "", shop: true }
 }
 
 pub const CROWBAR: usize = 0;
@@ -91,8 +96,10 @@ pub const OBJGUN: usize = 8;
 pub const REMOVER: usize = 9;
 pub const LIGHTER: usize = 10;
 /// Shop row index for AP rounds (after the tools).
-pub const AP_SHOP: usize = 11;
-pub const NTOOLS: usize = 11;
+pub const GASGUN: usize = 11;
+pub const PICKAXE: usize = 12;
+pub const AP_SHOP: usize = 13;
+pub const NTOOLS: usize = 13;
 
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
@@ -106,6 +113,8 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 12.0, cd: 0.18, desc: "Click to spawn a loose object where you aim. Hold right mouse (or Q) to pick: ball, crate, vegetables.", shop: false, ..t("Object gun", 0, Kind::Spawn) },
     Tool { range: 30.0, cd: 0.15, desc: "Click to delete what you point at: lights, fog, objects, people, fluid. Hold right mouse (or Q) for voxel mode.", shop: false, ..t("Remover", 0, Kind::Remove) },
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
+    Tool { range: 7.0, wind: 60.0, exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
+    Tool { range: 2.4, r: 0.12, p: 3, cap: 2.0, dr: 3.0, fat: 0.04, wear: 1.0, desc: "Mines rock and ore: what it breaks off comes away as pieces to pick up (E). Chips brick and concrete.", shop: false, given: false, ..t("Pickaxe", 0, Kind::Melee) },
 ]);
 
 pub const AP_PRICE: i64 = 1500;
@@ -149,11 +158,11 @@ pub fn can_break(t: usize, m: u8, p: u8) -> bool {
         return false;
     }
     match t {
-        0 | 1 | 3 | 4 => mt.class & class::METAL == 0 && mt.tier <= p,
+        0 | 1 | 3 | 4 | 12 => mt.class & class::METAL == 0 && mt.tier <= p,
         // what the torch cuts: what burns in its jet or in air
         2 => mt.chem & crate::material::chem::IRON != 0 || mt.burns,
         5 => true,
-        7..=10 => false,
+        7..=11 => false,
         _ => mt.glass,
     }
 }
@@ -180,12 +189,13 @@ mod tests {
 }
 
 /// Editable columns of `TOOLS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Tool>; 13] = {
+pub static KNOBS: [crate::live::Knob<Tool>; 14] = {
     use crate::live::Knob;
     [
         Knob { name: "range", get: |t| t.range, set: |t, v| t.range = v },
         Knob { name: "flame_len", get: |t| t.flame_len, set: |t, v| t.flame_len = v },
         Knob { name: "reach", get: |t| t.reach, set: |t, v| t.reach = v },
+        Knob { name: "wind", get: |t| t.wind, set: |t, v| t.wind = v },
         Knob { name: "cooldown", get: |t| t.cd, set: |t, v| t.cd = v },
         Knob { name: "radius", get: |t| t.r, set: |t, v| t.r = v },
         Knob { name: "power", get: |t| t.power, set: |t, v| t.power = v },

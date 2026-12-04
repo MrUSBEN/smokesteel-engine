@@ -176,6 +176,15 @@ impl Ctx {
                     self.step(DT);
                 }
             }
+            "wield" => {
+                // wield tool N (1-based) even from the backpack: swap it into the selected quick-bar slot
+                let t = (f(1)? as usize).saturating_sub(1) as u16;
+                if let Some(k) = g.inv.find(t) {
+                    let sel = g.inv.sel;
+                    g.inv.swap(k, sel);
+                    g.select_slot(sel);
+                }
+            }
             "tool" => {
                 let n = f(1)? as usize;
                 g.select(n.saturating_sub(1));
