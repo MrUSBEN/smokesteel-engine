@@ -528,27 +528,30 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
         w.clear_box(xc - 24, FLOOR, z0, xc + 24, ROOM_TOP, z0 + 2);
     }
     // ---- electricity ----
+    // every station is a lamp you can read at a glance: current shows as blue light running along what carries it,
+    // a filament in the path glows from the current's heat, and a high voltage jumps the air as an arc
     let [ex_, ey, ez] = E_SHORT;
-    // mains on a wooden stand, a copper wire across and down, a thin steel link to the bedrock: the link is the
-    // circuit's resistance, so it is where the heat goes
-    w.fill(ex_, FLOOR, ez, ex_ + 1, ey, ez + 1, WOOD, None);
-    w.set(ex_, ey, ez, MAINS);
-    w.fill(ex_ + 1, ey, ez, ex_ + 18, ey + 1, ez + 1, COPPER, None);
-    w.fill(ex_ + 17, 9, ez, ex_ + 18, ey, ez + 1, COPPER, None);
-    w.fill(ex_ + 17, FLOOR, ez, ex_ + 18, 9, ez + 1, THIN_SHEET, None);
-    exs.push(ex((ex_ + 9) as f32, ez as f32 - 6.0, 1.3, "Short to earth", "Mains → copper → thin steel → bedrock: the thin link carries it all and glows"));
-    // a battery on a rubber block wired to a steel rod into the ground: 24 V drives a little current, nothing warms
-    let (bx, bz) = (ex_ + 32, ez);
-    w.fill(bx, FLOOR, bz, bx + 2, 10, bz + 2, RUBBER, None);
-    w.fill(bx, 10, bz, bx + 2, 13, bz + 2, BATTERY, None);
-    w.fill(bx + 2, 12, bz, bx + 12, 13, bz + 1, COPPER, None);
-    w.fill(bx + 11, FLOOR, bz, bx + 12, 12, bz + 1, STEEL_PLATE, None);
-    exs.push(ex((bx + 6) as f32, bz as f32 - 6.0, 1.0, "Battery", "24 V: a current flows, too small to warm anything · Debug → Electricity"));
-    // mains on a dry wooden post: dry wood insulates; wet it with the hose and it conducts (and steams)
+    // lamp: mains on a wooden stand → copper wire → a three-cell filament → copper down → a steel stake in the ground
+    let lamp = |w: &mut World, x: i32, z: i32, src: u8| {
+        w.fill(x, FLOOR, z, x + 1, ey, z + 1, WOOD, None);
+        w.set(x, ey, z, src);
+        w.fill(x + 1, ey, z, x + 8, ey + 1, z + 1, COPPER, None);
+        w.fill(x + 8, ey, z, x + 11, ey + 1, z + 1, FILAMENT, None);
+        w.fill(x + 11, ey, z, x + 18, ey + 1, z + 1, COPPER, None);
+        w.fill(x + 17, FLOOR, z, x + 18, ey, z + 1, COPPER, None);
+        // a wooden post under the filament's middle holds nothing up: the wire spans it (copper's span)
+    };
+    lamp(w, ex_, ez, MAINS);
+    exs.push(ex((ex_ + 9) as f32, ez as f32 - 6.0, 1.3, "Lamp", "Mains → copper → filament → ground: blue shows the current, the filament glows · cut the wire and it dies"));
+    // the same lamp on a 24 V battery: the current is a fiftieth, the filament stays dark
+    let (bx, bz) = (ex_ + 24, ez);
+    lamp(w, bx, bz, BATTERY);
+    exs.push(ex((bx + 9) as f32, bz as f32 - 6.0, 1.3, "Battery lamp", "Same lamp on 24 V: a faint current, too little to light it"));
+    // mains on a dry wooden post: dry wood insulates; wet it with the particle gun's water and it conducts (and steams)
     let [wx, wy, wz] = E_WOOD;
     w.fill(wx, FLOOR, wz, wx + 2, wy, wz + 2, WOOD, None);
     w.fill(wx, wy, wz, wx + 2, wy + 1, wz + 2, MAINS, None);
-    exs.push(ex(wx as f32 + 1.0, wz as f32 - 6.0, 1.4, "Dry wood", "Insulates the mains · soak it with the hose and it conducts"));
+    exs.push(ex(wx as f32 + 1.0, wz as f32 - 6.0, 1.4, "Dry wood", "Insulates the mains: no blue · soak it with water and current runs down it"));
     // a 10 kV terminal on a rubber pillar beside a grounded steel post 25 cm away (it arcs) and one 60 cm away
     // (too far for the air to break down)
     let [ax, ay, az] = E_ARC;
@@ -556,7 +559,7 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     w.fill(ax, ay, az, ax + 2, ay + 2, az + 2, HV_TERMINAL, None);
     w.fill(ax + 7, FLOOR, az, ax + 8, ay + 3, az + 1, STEEL_PLATE, None);
     w.fill(ax + 14, FLOOR, az + 1, ax + 15, ay + 3, az + 2, STEEL_PLATE, None);
-    exs.push(ex(ax as f32 + 6.0, az as f32 - 8.0, 1.9, "Arc gap", "10 kV breaks down 33 cm of air: the near post arcs, the far one doesn't"));
+    exs.push(ex(ax as f32 + 6.0, az as f32 - 8.0, 1.9, "Arc gap", "10 kV breaks down 33 cm of air: arcs crack to the near post, the far one is out of reach"));
     let [x0, x1] = ROOMS[0];
     exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Electricity", "Conductivity, sources and earth are columns · the circuit is solved, the heat is Joule's"));
     // ---- gases ----
@@ -565,16 +568,16 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
     // open underneath (lighter than air, it stays up)
     w.shell(tx0 - 1, tz0 - 1, tx1 + 1, tz1 + 1, FLOOR, ty1, 1, GLASS, 0, 0, None);
     w.fill(tx0 - 1, FLOOR, tz0 - 1, tx1 + 1, ty0, tz1 + 1, GLASS, None);
-    exs.push(ex(((tx0 + tx1) / 2) as f32, tz0 as f32 - 4.0, 1.5, "Carbon dioxide", "Heavier than air: it sits in the tank · blow it out with the gas gun's wind"));
+    exs.push(ex(((tx0 + tx1) / 2) as f32, tz0 as f32 - 4.0, 1.5, "Carbon dioxide (lime)", "Heavier than air: it pools in the open tank · blow it out with the wind and watch it spill and sink"));
     let [hx0, hx1, hy0, hy1, hz0, hz1] = G_BELL;
     // wired glass: plain glass can't span a bell this wide on four legs
     w.shell(hx0 - 1, hz0 - 1, hx1 + 1, hz1 + 1, hy0, hy1 + 1, 1, WIRED_GLASS, WIRED_GLASS, 1, None);
     for (lx, lz) in [(hx0 - 1, hz0 - 1), (hx1, hz0 - 1), (hx0 - 1, hz1), (hx1, hz1)] {
         w.fill(lx, FLOOR, lz, lx + 1, hy0, lz + 1, STEEL_PLATE, None);
     }
-    exs.push(ex(((hx0 + hx1) / 2) as f32, hz0 as f32 - 4.0, 2.5, "Hydrogen", "Lighter than air: trapped under the bell · burns from 4 % — bring a flame"));
+    exs.push(ex(((hx0 + hx1) / 2) as f32, hz0 as f32 - 4.0, 2.5, "Hydrogen (magenta)", "Lighter than air: trapped under the open-bottomed bell · burns from 4 % — bring the torch under it"));
     let [x0, x1] = ROOMS[1];
-    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Gases", "Each gas tints the air · gas gun: wind pushes, other options spray"));
+    exs.push(ex(((x0 + x1) / 2) as f32, z0 as f32 - 2.0, 2.7, "Gases", "Colour code: lime CO₂ · magenta hydrogen · orange CO · cyan nitrogen · white steam · gas gun (Q): wind blows them, other options spray"));
     // ---- soft bodies: a steel beam on two posts to hang things from ----
     let [sx0, sx1, sy, sz] = S_BEAM;
     w.fill(sx0, sy, sz, sx1, sy + 2, sz + 2, STEEL_PLATE, None);
@@ -600,9 +603,10 @@ fn demo_wing(w: &mut World, exs: &mut Vec<Exhibit>) {
                 if d > rr as f32 {
                     continue;
                 }
-                let n = crate::world::hash(x / 3, y / 3, z / 3);
-                let vein = ((dx * 0.6 + dz * 0.8) + dy * 0.3).abs() < 1.6;
-                let m = if n > 0.82 || (vein && n > 0.3) { COPPER_ORE } else { STONE };
+                // ore in fist-sized nodules and one clear band through the mound
+                let n = crate::world::hash(x / 4, y / 4, z / 4);
+                let vein = ((dx * 0.6 + dz * 0.8) + dy * 0.3).abs() < 2.2;
+                let m = if n > 0.8 || (vein && n > 0.25) { COPPER_ORE } else { ROCK };
                 w.set(x, y, z, m);
             }
         }

@@ -25,7 +25,7 @@ const CORE: f32 = 2.5;
 const GAS_JET: f32 = 0.35;
 /// Seconds between haze puffs, and most puffs per round.
 const HAZE_TICK: f32 = 0.2;
-const HAZE_MAX: usize = 80;
+const HAZE_MAX: usize = 45;
 /// The haze is drawn within this distance of the eye.
 const HAZE_REACH: f32 = 14.0;
 
@@ -170,7 +170,7 @@ impl Game {
                     let mut col = [0.0f32; 3];
                     for (s, &f) in c.iter().enumerate() {
                         let g = GASES[s];
-                        if f < 0.008 || g.haze <= 0.0 {
+                        if f < 0.012 || g.haze <= 0.0 {
                             continue;
                         }
                         // a few percent already tints the air: the eye sees the haze long before the gas is dangerous
@@ -194,7 +194,7 @@ impl Game {
                     let r = &mut self.fx.rng;
                     let q = p + v3(r.r(GSIZE * 0.5), r.r(GSIZE * 0.5), r.r(GSIZE * 0.5));
                     let v = v3(r.r(0.05), r.r(0.05), r.r(0.05));
-                    self.smoke.spawn(q, v, col, (a * 0.55).min(0.45), GSIZE * 1.4, GSIZE * 2.2, HAZE_TICK * 7.0 * 1.6, 0.0);
+                    self.smoke.spawn(q, v, col, (a * 0.6).min(0.5), GSIZE * 1.4, GSIZE * 2.2, HAZE_TICK * 7.0 * 1.1, 0.0);
                     n += 1;
                     if n >= HAZE_MAX {
                         break 'outer;

@@ -65,6 +65,9 @@ pub struct GasDef {
     pub diffuse: f32,
     /// Fraction lost per second: soot settling out, steam condensing (only in air below `condense_t`).
     pub settle: f32,
+    /// Settling only takes gas thinner than this share of the air: a thin cloud mixes away while a dense pocket
+    /// (the tank's carbon dioxide, the bell's hydrogen) holds (above 1 = everything settles).
+    pub settle_below: f32,
     pub condense_t: f32,
     /// Water (kg) a cell full of it leaves on what it condenses on (steam at 100 °C: 0.6 g per litre).
     pub wets: f32,
@@ -78,13 +81,13 @@ pub struct GasDef {
     pub breathe: f32,
     /// Its tint (sRGB), and how visible it is in the game as a haze of that tint when the air is full of it (0 =
     /// unseen: fires draw their own smoke). Real carbon dioxide and hydrogen are invisible; here every gas shows a
-    /// faint tint so you can tell which is which.
+    /// strong, readable signal colour instead: cold = cyan, flammable = magenta, toxic = orange, stifling = lime.
     pub color: u32,
     pub haze: f32,
 }
 
 const fn g(name: &'static str, rise: f32, diffuse: f32, color: u32) -> GasDef {
-    GasDef { name, rise, diffuse, settle: 0.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color, haze: 0.3 }
+    GasDef { name, rise, diffuse, settle: 0.0, settle_below: 2.0, condense_t: f32::NEG_INFINITY, wets: 0.0, lel: 1.0, burn_t: 0.0, burn_to: NO_GAS, burn_heat: 0.0, breathe: 1.0, color, haze: 0.3 }
 }
 
 pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable::new([
@@ -93,14 +96,16 @@ pub static GASES: crate::live::LiveTable<GasDef, NGAS> = crate::live::LiveTable:
     // water vapour: lighter than air, condenses back to water below 100 °C
     GasDef { settle: 0.25, condense_t: 100.0, wets: CELL_L * 0.0006, haze: 0.5, ..g("Steam", 0.4, 0.03, 0xe8eef4) },
     // carbon dioxide: half again as heavy as air, pools low
-    g("Carbon dioxide", -0.12, 0.02, 0x8fb070),
+    // (it slowly mixes away into the room's air, so a cloud of it does not hang about for ever)
+    GasDef { settle: 0.05, settle_below: 0.3, haze: 0.7, ..g("Carbon dioxide", -0.12, 0.02, 0xb4e02a) },
     // carbon monoxide from smouldering: as heavy as air, toxic, burns
-    GasDef { lel: 0.12, burn_t: 610.0, burn_to: gas::CO2, burn_heat: 1900.0, breathe: 20.0, ..g("Carbon monoxide", 0.0, 0.02, 0xb06a48) },
+    GasDef { lel: 0.12, burn_t: 610.0, burn_to: gas::CO2, burn_heat: 1900.0, breathe: 20.0, settle: 0.05, settle_below: 0.3, haze: 0.7, ..g("Carbon monoxide", 0.0, 0.02, 0xff7a1c) },
     // hydrogen (acid on metal): very light, burns from 4 %
-    GasDef { lel: 0.04, burn_t: 560.0, burn_to: gas::STEAM, burn_heat: 2000.0, ..g("Hydrogen", 1.0, 0.08, 0xff6ad0) },
+    GasDef { lel: 0.04, burn_t: 560.0, burn_to: gas::STEAM, burn_heat: 2000.0, settle: 0.06, settle_below: 0.3, haze: 0.7, ..g("Hydrogen", 1.0, 0.08, 0xff3fd2) },
     // nitrogen boiled off liquid nitrogen: cold, so it sinks and pools while it warms
     // boiled-off nitrogen: cold and heavy at first, then it is just air again (air is 78 % nitrogen)
-    GasDef { settle: 0.12, haze: 0.12, ..g("Nitrogen", -0.2, 0.03, 0x6a8cff) },
+    // (`settle` here is it warming into plain air: about two seconds to halve)
+    GasDef { settle: 0.35, haze: 0.6, ..g("Nitrogen", -0.2, 0.03, 0x3cc8ff) },
 ]);
 
 /// Editable columns of `GASES` (see `live`).
@@ -155,6 +160,7 @@ pub struct GasGrid {
     pub active: bool,
     pub t: f32,
     open_t: f32,
+    roll: u32,
     /// Litres of each species in the grid (after the last step).
     pub total: [f32; NGAS],
     /// Litres of each species burnt since start.
@@ -175,6 +181,7 @@ impl Default for GasGrid {
             active: false,
             t: 0.0,
             open_t: 0.0,
+            roll: 0,
             total: [0.0; NGAS],
             burnt: [0.0; NGAS],
         }
@@ -382,11 +389,11 @@ impl Game {
         let hi = ((hi.0 + 2).min(GX - 1), (hi.1 + 2).min(GY - 1), (hi.2 + 2).min(GZ - 1));
         // what is open: worked out once per cell as the gas reaches it, and again inside the box now and then (blasts
         // and melting change the world)
-        let refresh = self.gas.open_t <= 0.0;
-        if refresh {
-            self.gas.open_t = 1.0;
-        }
+        // (rolling: one layer in ten each tick, so the box never pays for all of it in one frame)
+        self.gas.roll = self.gas.roll.wrapping_add(1);
+        let roll = self.gas.roll;
         for y in lo.1..=hi.1 {
+            let refresh = (y as u32 + roll) % 10 == 0;
             for z in lo.2..=hi.2 {
                 for x in lo.0..=hi.0 {
                     let i = gidx(x, y, z);
@@ -490,7 +497,7 @@ impl Game {
                     // settling and condensing
                     for s in 0..NGAS {
                         let (_, _, settle, ct) = rates[s];
-                        if settle > 0.0 && keep[s] > 0.0 && (!ct.is_finite() || tair < ct) {
+                        if settle > 0.0 && keep[s] > 0.0 && keep[s] < GASES[s].settle_below && (!ct.is_finite() || tair < ct) {
                             let m = keep[s] * (settle * tick).min(1.0);
                             keep[s] -= m;
                             lost[s] += m;
@@ -563,12 +570,14 @@ impl Game {
                     let j = li(x, y, z);
                     let mut sum = 0.0;
                     for s in 0..NGAS {
-                        let v = if nc[j][s] < 1e-6 { 0.0 } else { nc[j][s] };
+                        // traces under 0.02 % are dropped, so a spread-out cloud's box shrinks back instead of
+                        // keeping the whole room stepping
+                        let v = if nc[j][s] < 2e-4 { 0.0 } else { nc[j][s] };
                         gr.c[i][s] = v;
                         total[s] += v;
                         sum += v;
                     }
-                    gr.warm[i] = if nw[j] < 0.5 { 0.0 } else { nw[j].min(WARM_MAX) };
+                    gr.warm[i] = if nw[j] < 1.0 { 0.0 } else { nw[j].min(WARM_MAX) };
                     if sum > 0.0 || gr.warm[i] > 0.0 {
                         any = true;
                         blo = (blo.0.min(x), blo.1.min(y), blo.2.min(z));

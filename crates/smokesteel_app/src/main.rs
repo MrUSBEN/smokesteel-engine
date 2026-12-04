@@ -72,6 +72,8 @@ struct State {
     egui_state: egui_winit::State,
     egui: hud::EguiPainter,
     audio: audio::Audio,
+    /// Game time the round started (sounds stay quiet while the world settles after loading or starting).
+    start_t: Option<f32>,
     grabbed: bool,
     /// Never touch the cursor (self-test runs in a hidden window).
     no_grab: bool,
@@ -135,6 +137,14 @@ impl State {
         } else if self.dbg.step_req > 0 {
             self.dbg.step_req -= 1;
             self.game.step(1.0 / 60.0);
+        }
+        // the first moments after starting: things spawned into the world are still settling (crates landing,
+        // soft bodies dropping onto their pins) — their bumps are a burst of clicks, so they stay silent
+        if self.game.playing && self.start_t.is_none() {
+            self.start_t = Some(self.game.now);
+        }
+        if self.start_t.map_or(true, |t| self.game.now - t < 1.5) {
+            self.game.fx.sounds.clear();
         }
         self.audio.feed(&mut self.game.fx.sounds, self.game.hiss);
         self.renderer.sync(&mut self.game);
@@ -342,6 +352,7 @@ impl ApplicationHandler for App {
             egui_state,
             egui,
             audio,
+            start_t: None,
             grabbed: false,
             no_grab: self.selftest.is_some(),
             last: Instant::now(),

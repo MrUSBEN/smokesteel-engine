@@ -58,6 +58,9 @@ pub mod id {
     pub const COPPER_ORE: u8 = 50;
     pub const FORGE_COALS: u8 = 51;
     pub const MOULD_CLAY: u8 = 52;
+    pub const BLACK_GOO: u8 = 53;
+    pub const ROCK: u8 = 54;
+    pub const FILAMENT: u8 = 55;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -73,6 +76,8 @@ pub mod chem {
     pub const SILICA: u16 = 8;
     /// Copper, brass.
     pub const COPPER: u16 = 16;
+    /// What acid leaves behind (black goo): acid still dissolves it, slowly.
+    pub const RESIDUE: u16 = 32;
 }
 
 /// Material class bit flags.
@@ -463,7 +468,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 53> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 56> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
@@ -624,7 +629,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 53> = crate::live::LiveTa
         c
     },
     {
-        let mut o = chem(th(frag(phase(veins(pat(sf(m("Copper ore", 3, MASONRY, 16, 0x5b5248, 1085.0, "Pickaxe mines it into pieces · E collects them · melts to copper in a forge"), 0.85, 0.1, 0.3), Pattern::Noise { base: 90, var: 120 }), 0x2fa37a, 0.55, 14.0), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), 2), 2.6, 6.0, 350.0, 0.85), chem::COPPER);
+        let mut o = chem(th(frag(phase(veins(pat(sf(m("Copper ore", 3, MASONRY, 16, 0x9a5a2e, 1085.0, "Pickaxe mines it into pieces · E collects them · melts to copper in a forge"), 0.55, 0.45, 0.35), Pattern::Noise { base: 120, var: 130 }), 0x22e0a8, 0.9, 22.0), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), 2), 2.6, 6.0, 350.0, 0.85), chem::COPPER);
         o.collect = crate::interact::item::COPPER_ORE;
         o
     },
@@ -636,10 +641,23 @@ pub static MATERIALS: crate::live::LiveTable<Material, 53> = crate::live::LiveTa
     },
     {
         // a casting mould kept warm on the hearth, so poured metal runs into the shape before it sets
-        let mut c = th(frag(pat(sf(m("Mould clay", 3, MASONRY, 16, 0x8a6a52, NEVER, "Kept near 1000 °C by the hearth: poured metal pools into the shape before it sets"), 0.9, 0.0, 0.3), Pattern::Noise { base: 110, var: 50 }), 0), 2.0, 1.5, 0.0, 0.9);
-        c.hold_t = 1000.0;
+        let mut c = th(frag(pat(sf(m("Mould clay", 3, MASONRY, 16, 0xc8c6c1, NEVER, "Kept warm (about 550 °C) by the hearth: poured metal runs into the shape before it sets"), 0.9, 0.0, 0.12), Pattern::Noise { base: 220, var: 25 }), 0), 2.0, 1.5, 0.0, 0.9);
+        // just under a visible glow, so it reads as pale clay, not as hot metal
+        c.hold_t = 550.0;
         c
     },
+    {
+        // what acid leaves of what it ate (the placeholder product of every acid reaction, as mixed metal is of every
+        // melt): a wet black sludge, lighter than what it was, that acid keeps dissolving slowly
+        let mut g = chem(th(pat(sf(m("Black goo", 1, SOFT, 3, 0x17140f, 300.0, "Acid residue · crowbar scrapes it off · acid dissolves it slowly"), 0.25, 0.0, 0.05), Pattern::Noise { base: 200, var: 90 }), 1.8, 0.3, 0.0, 0.95), chem::RESIDUE);
+        g.bounce = 0.0;
+        g
+    },
+    // natural rock for the mine: the same stuff as stone, without the cut-block look
+    chem(th(frag(phase(pat(sf(m("Rock", 3, MASONRY, 24, 0x6e6962, 1250.0, "Pickaxe breaks it · the lance melts it to lava"), 0.92, 0.0, 0.3), Pattern::Noise { base: 70, var: 110 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
+    // a lamp filament (tungsten-like): resists current enough to turn it into heat, melts only past 3400 °C and
+    // sheds little by radiation, so it runs white-hot where steel would drip
+    cond_e(th(pat(sf(m("Filament", 3, METAL, 8, 0x8d8f96, 3400.0, "Lamp filament: current through it makes it glow · cut its wire and it goes dark"), 0.35, 0.9, 0.05), METAL_MOTTLE), 0.4, 0.3, 0.0, 0.04), 2.9),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.

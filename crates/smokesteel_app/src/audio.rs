@@ -133,7 +133,8 @@ impl Synth {
             }
             let k = v.n as f32 / v.len.max(1) as f32;
             // exponential ramp from vol to 0.001
-            let g = v.vol * (0.001 / v.vol).powf(k);
+            // with a 3 ms fade-in: a voice that starts at full level clicks
+            let g = v.vol * (0.001 / v.vol).powf(k) * (v.n as f32 / (0.003 * sr)).min(1.0);
             let x = match &mut v.kind {
                 Kind::Noise(f) => f.run(wn),
                 Kind::Tone { f0, f1, wave, phase } => {

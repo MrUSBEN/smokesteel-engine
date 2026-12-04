@@ -45,7 +45,7 @@ pub const BREAKDOWN: f32 = 30_000.0;
 const ARC_MIN: f32 = 1000.0;
 /// An arc's plasma: temperature and conductance as a flame (see `heat::flame_world`).
 const ARC_T: f32 = 6000.0;
-const ARC_H: f32 = 40.0;
+const ARC_H: f32 = 0.25;
 
 #[derive(Default)]
 pub struct Electric {
@@ -65,8 +65,9 @@ pub struct Electric {
     built_m: Vec<u8>,
     /// Potentials (V), kept between rebuilds by cell.
     pub v: Vec<f64>,
-    /// Heat (W) each node dissipated in the last tick.
+    /// Heat (W) each node dissipated in the last tick, and the current (A) through it.
     pub power: Vec<f32>,
+    pub amps: Vec<f32>,
     pub last_v: HashMap<usize, f64>,
     pub t: f32,
     rebuild_t: f32,
@@ -225,6 +226,7 @@ impl Game {
         e.built_m = built;
         e.v = v;
         e.power = vec![0.0; n];
+        e.amps = vec![0.0; n];
         if e.last_v.len() > 4 * MAX_NODES {
             e.last_v.clear();
         }
@@ -262,6 +264,19 @@ impl Game {
         }
         // a node that changed since it was built (cut, melted) means the network is stale
         let changed = self.elec.cells.iter().zip(&self.elec.built_m).any(|(&k, &m)| self.world.mat[k] != m);
+        if changed {
+            // a live conductor cut or melted through: the current snaps with a shower of blue-white sparks
+            let mut at: Vec<V3> = Vec::new();
+            for (i, (&k, &m)) in self.elec.cells.iter().zip(&self.elec.built_m).enumerate() {
+                if self.world.mat[k] != m && self.elec.amps.get(i).copied().unwrap_or(0.0) > 0.2 && at.len() < 4 {
+                    at.push(cell_pos(k));
+                }
+            }
+            for p in at {
+                self.fx.sparks(p, 16, 0xbfe0ff, 2.2, v3(0.0, 1.0, 0.0));
+                self.fx.noise(0.08, crate::fx::Filter::High, 2800.0, 0.3);
+            }
+        }
         if self.elec.dirty || changed || self.elec.rebuild_t >= REBUILD {
             self.elec.rebuild_t = 0.0;
             self.elec_rebuild();
@@ -319,13 +334,17 @@ impl Game {
             let e = &self.elec;
             let vi = e.v[i];
             let mut p = 0.0f64;
+            let mut a = 0.0f64;
             for &(j, g) in &e.links[i] {
                 let d = vi - e.v[j as usize];
                 p += 0.5 * g as f64 * d * d;
+                a += 0.5 * (g as f64 * d).abs();
             }
+            a += (e.earth[i] as f64 * vi).abs() + (e.src[i].0 as f64 * (e.src[i].1 as f64 - vi)).abs() * 0.5;
             // the contact with the earth: half its heat is in this voxel, half in the ground
             p += 0.5 * e.earth[i] as f64 * vi * vi;
             let p = p as f32;
+            self.elec.amps[i] = a as f32;
             self.elec.power[i] = p;
             total += p;
             if p > 0.5 && !freeze_heat {
@@ -458,7 +477,7 @@ impl Game {
             }
             let Some((_, b, j)) = best else { continue };
             self.elec.arcs.push((a, b, 0.12));
-            self.flame_world(k, ARC_T, ARC_H, tick);
+            // the terminal is built for it (heavy contacts): only the struck end takes the arc's heat
             match j {
                 Some(j) => {
                     self.flame_world(j, ARC_T, ARC_H, tick);

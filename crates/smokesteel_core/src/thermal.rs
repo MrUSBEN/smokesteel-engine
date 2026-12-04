@@ -589,8 +589,9 @@ fn dbg_temp(g: &Game, v: &View, out: &mut Vec<Mark>) {
     }
     for i in 0..g.water.n {
         let p = g.water.p[i];
-        if out.len() < v.budget && v.sees(p) && (g.water.temp_of(i) - g.ambient).abs() > 0.5 {
-            out.push(Mark { p, q: crate::math::Quat::IDENTITY, s: 0.04, v: g.water.temp_of(i) });
+        // only fluid that is really hot or cold: a pour a few kelvin off the room would cover every puddle in dots
+        if out.len() < v.budget && v.sees(p) && (g.water.temp_of(i) - g.ambient).abs() > 40.0 {
+            out.push(Mark { p, q: crate::math::Quat::IDENTITY, s: 0.02, v: g.water.temp_of(i) });
         }
     }
 }

@@ -585,6 +585,37 @@ fn molten_metal_sets_into_mixed_metal() {
     assert!(g.inv.count(item::MIXED_METAL) > 0, "collected");
 }
 
+/// A puddle of melt sets as one piece: setting cells are not re-melted by the melt still beside them, so the
+/// particle count only ever falls and the puddle leaves few pieces.
+#[test]
+fn melt_puddle_sets_without_remelting() {
+    use smokesteel_core::fluids::fluid;
+    for kind in [fluid::MOLTEN, fluid::LAVA] {
+        let mut g = game();
+        let (mut last, mut rises, mut back) = (0, 0, 0usize);
+        for step in 0..1500 {
+            // a stream like the particle gun's: 12 drops every 0.1 s for 4 s, from a metre up, slightly ahead
+            if step < 40 {
+                for i in 0..12 {
+                    let o = v3((i % 4) as f32 * 0.03, 0.0, (i / 4) as f32 * 0.03);
+                    g.water.add_kind(v3(14.9, 1.0, 2.3) + o, v3(0.6, -2.0, 0.0), kind, V3::ZERO);
+                }
+                last = g.water.count(kind);
+            }
+            run(&mut g, 0.1);
+            let n = g.water.count(kind);
+            if n > last {
+                rises += 1;
+                back += n - last;
+            }
+            last = n;
+        }
+        let pieces = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL || m == smokesteel_core::material::id::BASALT)).count();
+        eprintln!("kind {kind}: left {last}, re-melted {back} particles in {rises} steps, pieces {pieces}");
+        assert!(back < 10, "setting melt barely re-melts: {back} particles came back");
+    }
+}
+
 /// Whatever a process forms leaves the world as a loose piece once it has cured: a puddle of molten metal is a
 /// lump to lift, not part of the floor.
 #[test]
@@ -1261,6 +1292,91 @@ fn acid_eats_iron_and_lime_and_is_spent() {
     assert!(acid_left > 40, "and the acid stays strong: {acid_left}");
 }
 
+#[test]
+fn acid_rots_produce_into_black_goo() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::material::id::{BLACK_GOO, CABBAGE};
+    let mut g = game();
+    // a stainless basin (acid leaves it alone) with a cabbage in it
+    for z in 44..58 {
+        for x in 300..314 {
+            g.world.set(x, 4, z, ARMOR);
+            if x == 300 || x == 313 || z == 44 || z == 57 {
+                for y in 5..12 {
+                    g.world.set(x, y, z, ARMOR);
+                }
+            }
+        }
+    }
+    let cab = smokesteel_core::sandbox::OBJECTS.iter().find(|o| o.name == "Cabbage").copied().unwrap();
+    let at = v3(15.35, 0.32, 2.55);
+    g.spawn_object(&cab, at, 0.0, None);
+    run(&mut g, 1.0);
+    let cells = |g: &smokesteel_core::Game, m: u8| g.bodies.iter().map(|b| b.gm.iter().filter(|&&c| c == m).count()).sum::<usize>();
+    let c0 = cells(&g, CABBAGE);
+    assert!(c0 > 4, "a cabbage: {c0} cells");
+    for i in 0..300 {
+        let o = v3((i % 10) as f32 * 0.045 - 0.2, 0.15 + (i / 100) as f32 * 0.045, ((i / 10) % 10) as f32 * 0.045 - 0.2);
+        g.water.add_kind(at + o, V3::ZERO, fluid::ACID, V3::ZERO);
+    }
+    run(&mut g, 12.0);
+    let (c1, goo) = (cells(&g, CABBAGE), cells(&g, BLACK_GOO));
+    assert!(c1 * 10 < c0 * 9 && goo > 0 && goo + c1 < c0, "acid rotted the cabbage: {c0} → {c1} cabbage + {goo} goo");
+}
+
+#[test]
+fn electric_room_lamps_glow_and_hold_together() {
+    use smokesteel_core::level::{E_ARC, E_SHORT};
+    use smokesteel_core::material::id::{FILAMENT, HV_TERMINAL};
+    let mut g = demo_game();
+    let [x, y, z] = E_SHORT;
+    let hv0 = count(&g, HV_TERMINAL);
+    let f0 = count(&g, FILAMENT);
+    let mut temps = Vec::new();
+    for _ in 0..4 {
+        run(&mut g, 5.0);
+        let t = |g: &Game, x: i32| g.cell_temp(smokesteel_core::world::idx(x, y, z));
+        temps.push((t(&g, x + 9), t(&g, x + 24 + 9)));
+    }
+    eprintln!("filament temps (mains, battery) every 5 s: {temps:?}; arcs {:?}", g.elec.arcs.len());
+    let (mains, batt) = *temps.last().unwrap();
+    assert!(mains > 700.0 && mains < 3000.0, "the mains lamp glows: {mains:.0} °C");
+    assert!(batt < 150.0, "the battery lamp stays dark: {batt:.0} °C");
+    assert_eq!(count(&g, FILAMENT), f0, "no filament burnt out");
+    assert_eq!(count(&g, HV_TERMINAL), hv0, "the arc terminal survives its own arcs");
+    let [ax, ay, az] = E_ARC;
+    assert!(g.world.get(ax + 7, ay + 1, az) != 0, "the near post stands");
+}
+
+#[test]
+fn yanking_rope_and_cloth_never_tears_or_unpins() {
+    use smokesteel_core::soft::soft;
+    for def in [soft::ROPE, soft::CLOTH] {
+        let mut g = demo_game();
+        run(&mut g, 2.0);
+        let si = g.softs.list.iter().position(|s| s.def == def).unwrap();
+        let n = g.softs.list[si].x.len();
+        let i = if def == soft::ROPE { n - 1 } else { n - 1 - g.softs.list[si].nu / 2 };
+        let p = g.softs.list[si].x[i];
+        let pins: Vec<V3> = (0..n).filter(|&k| g.softs.list[si].pin[k]).map(|k| g.softs.list[si].x[k]).collect();
+        // stand a metre in front of it, grab it and back away fast (3 m in a second), sideways too
+        let start = v3(p.x, 0.2, p.z - 1.0);
+        g.pl.p = start;
+        run(&mut g, 0.05);
+        g.softs.held = Some((si, i, g.cam_pos.dist(p)));
+        let links0 = g.softs.list[si].links.len();
+        for k in 0..60 {
+            g.pl.p = start + v3(0.03 * k as f32, 0.0, -0.05 * k as f32);
+            run(&mut g, 1.0 / 60.0);
+        }
+        let s = &g.softs.list[si];
+        assert_eq!(s.links.len(), links0, "nothing tore ({:?})", def);
+        let slack = s.x.iter().enumerate().filter(|(k, _)| !s.pin[*k]).map(|(_, q)| pins.iter().map(|pp| pp.dist(*q)).fold(f32::MAX, f32::min)).fold(0.0f32, f32::max);
+        let reach = if def == soft::ROPE { n as f32 * 0.06 } else { (s.nu.max(s.nv)) as f32 * 0.08 * 1.2 };
+        assert!(slack < reach, "{def}: stays within its reach of the pins: {slack:.2} m (≤ {reach:.2})");
+    }
+}
+
 // ---------------- round 9: radioactivity ----------------
 
 /// Gamma dose falls with the square of distance and through whatever is in the way by its shield column: 5 cm of
@@ -1519,6 +1635,58 @@ fn bare_hands_grab_and_throw() {
     assert!(v.len() < 3.0, "set down, not thrown: {v:?}");
 }
 
+/// Carrying: a crate of vegetables with water in it, grabbed and walked three metres, keeps what is in it.
+#[test]
+fn carried_crate_keeps_its_contents() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    clear_patch(&mut g);
+    g.key_down(Key::H);
+    let def = smokesteel_core::sandbox::OBJECTS[3];
+    let id = g.spawn_object(&def, v3(12.5, 0.35, 2.6), 0.0, None).unwrap();
+    run(&mut g, 1.5);
+    let c0 = g.bodies[g.body_index(id).unwrap()].pos;
+    let potato = smokesteel_core::sandbox::OBJECTS.iter().find(|o| o.name == "Potato").copied().unwrap();
+    for (dx, dz) in [(-0.12, -0.1), (0.12, -0.1), (-0.12, 0.1), (0.12, 0.1)] {
+        g.spawn_object(&potato, c0 + v3(dx, 0.08, dz), 0.0, None);
+    }
+    run(&mut g, 1.5);
+    for i in 0..30 {
+        let o = v3((i % 5) as f32 * 0.035 - 0.07, 0.12 + (i / 25) as f32 * 0.035, ((i / 5) % 5) as f32 * 0.03 - 0.06);
+        g.water.add_kind(c0 + o, V3::ZERO, fluid::WATER, V3::ZERO);
+    }
+    run(&mut g, 1.5);
+    let inside = |g: &Game| {
+        let c = g.bodies[g.body_index(id).unwrap()].pos;
+        let veg = g.bodies.iter().filter(|b| b.id != id && b.pos.dist(c) < 0.45).count();
+        let wet = (0..g.water.n).filter(|&i| g.water.p[i].dist(c) < 0.45).count();
+        (veg, wet)
+    };
+    let (veg0, wet0) = inside(&g);
+    assert!(veg0 >= 4 && wet0 >= 20, "a full crate: {veg0} veg, {wet0} water");
+    let c = g.bodies[g.body_index(id).unwrap()].pos;
+    // by its near wall (not a potato in it)
+    stand_and_aim(&mut g, c.x - 1.2, c.z, c + v3(-0.28, 0.0, 0.0));
+    g.mouse_down(2);
+    assert_eq!(g.held.as_ref().map(|h| h.body), Some(id), "grabbed the crate");
+    let start = g.pl.p;
+    // dragged hard: 3 m in under a second, swerving side to side
+    for k in 0..120 {
+        let f = (k as f32 / 50.0).min(1.0);
+        g.pl.p = start + v3(3.0 * f, 0.0, 0.25 * (k as f32 * 0.25).sin());
+        let t = g.pl.p + v3(1.2, 0.15, 0.0);
+        aim_at(&mut g, t, DT);
+    }
+    g.mouse_up(2);
+    run(&mut g, 2.0);
+    let (veg1, wet1) = inside(&g);
+    let moved = g.bodies[g.body_index(id).unwrap()].pos.dist(c);
+    assert!(moved > 2.0, "it was carried: {moved:.2} m");
+    assert!(veg1 >= veg0, "no vegetable fell out: {veg0} → {veg1}");
+    // a hard yank sloshes some over the rim (23/30 kept); without carrying only ~8/30 stay
+    assert!(wet1 * 3 >= wet0 * 2, "most of the water stayed in: {wet0} → {wet1}");
+}
+
 // ---------------- round 10: people meet everything ----------------
 
 /// A person standing still on the plaza, for the contact tests.
@@ -1740,9 +1908,9 @@ fn demo_wing_rooms_are_live() {
     use smokesteel_core::level::{B_PIT, E_ARC, E_SHORT, G_BELL, G_TANK};
     let mut g = demo_game();
     run(&mut g, 4.0);
-    let [sx, _, sz] = E_SHORT;
-    let link = g.cell_temp(idx(sx + 17, 6, sz));
-    assert!(link > 80.0, "the thin link heats: {link:.0} °C");
+    let [sx, sy, sz] = E_SHORT;
+    let link = g.cell_temp(idx(sx + 9, sy, sz));
+    assert!(link > 80.0, "the mains lamp's filament heats: {link:.0} °C");
     let [ax, ay, az] = E_ARC;
     let post = (ay - 2..ay + 3).map(|y| g.cell_temp(idx(ax + 7, y, az))).fold(0.0, f32::max);
     assert!(!g.elec.arcs.is_empty() || post > 150.0, "the near post takes arcs: {post:.0} °C");
@@ -1791,7 +1959,7 @@ fn blacksmith_mines_smelts_and_casts() {
     }
     run(&mut g, 1.0);
     let has = |g: &Game, m: u8| g.bodies.iter().filter(|b| b.gm.iter().any(|&c| c == m)).count();
-    let (stone, ore) = (has(&g, STONE), has(&g, COPPER_ORE));
+    let (stone, ore) = (has(&g, smokesteel_core::material::id::ROCK), has(&g, COPPER_ORE));
     assert!(stone >= 3, "rock comes away in pieces: {stone}");
     assert!(ore >= 1, "and ore with it: {ore}");
     assert!(g.bodies.iter().filter(|b| b.gm.iter().any(|&c| c == COPPER_ORE)).all(|b| b.gm.iter().all(|&c| c == 0 || c == COPPER_ORE)), "ore pieces are ore only");
@@ -1863,4 +2031,54 @@ fn blacksmith_mines_smelts_and_casts() {
     run(&mut g, 60.0);
     let cast = g.bodies.iter().filter(|b| b.gm.iter().filter(|&&c| c == COPPER).count() >= 8).count();
     assert!(cast >= 1, "a copper casting came loose from the mould");
+}
+
+/// The particle gun's Lay flow sets liquid nitrogen down on a basin of water without blasting the water out.
+/// (The full Jet from 1.3 m away spills little here either, 299/300, so the two are only reported side by side.)
+#[test]
+fn laying_fluid_on_water_keeps_the_water_in() {
+    use smokesteel_core::fluids::fluid;
+    let run_flow = |flow: usize| -> (usize, usize) {
+        let mut g = game();
+        for z in 44..58 {
+            for x in 300..314 {
+                g.world.set(x, 4, z, ARMOR);
+                if x == 300 || x == 313 || z == 44 || z == 57 {
+                    for y in 5..12 {
+                        g.world.set(x, y, z, ARMOR);
+                    }
+                }
+            }
+        }
+        let c = v3(15.35, 0.25, 2.55);
+        for i in 0..300 {
+            let o = v3((i % 12) as f32 * 0.045 - 0.25, 0.04 + (i / 144) as f32 * 0.045, ((i / 12) % 12) as f32 * 0.045 - 0.25);
+            g.water.add_kind(c + o, V3::ZERO, fluid::WATER, V3::ZERO);
+        }
+        run(&mut g, 1.5);
+        let inside = |g: &Game| (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::WATER && (g.water.p[i].x - c.x).abs() < 0.33 && (g.water.p[i].z - c.z).abs() < 0.33 && g.water.p[i].y < 0.62).count();
+        let w0 = inside(&g);
+        g.select(PGUN);
+        g.opt[PGUN] = smokesteel_core::sandbox::EMITTERS.iter().position(|e| e.name == "Liquid nitrogen").unwrap();
+        g.pg_flow = flow;
+        stand_and_aim(&mut g, c.x, c.z - 1.3, c + v3(0.0, 0.1, 0.0));
+        g.mouse_down(0);
+        run(&mut g, 1.5);
+        g.mouse_up(0);
+        run(&mut g, 2.0);
+        (w0, inside(&g))
+    };
+    let (j0, j1) = run_flow(0); // for the record
+    let (l0, l1) = run_flow(2);
+    eprintln!("water in the basin: jet {j0} → {j1}, lay {l0} → {l1}");
+    assert!(l1 * 10 >= l0 * 9, "laying kept the water in: {l0} → {l1}");
+}
+
+/// Material ids are positions in the table: a row added out of order silently gives an id another row's numbers.
+#[test]
+fn material_ids_name_their_own_rows() {
+    use smokesteel_core::material::material;
+    for (id, name) in [(COPPER_ORE, "Copper ore"), (FORGE_COALS, "Forge coals"), (MOULD_CLAY, "Mould clay"), (BLACK_GOO, "Black goo"), (ROCK, "Rock"), (FILAMENT, "Filament")] {
+        assert_eq!(material(id).name, name, "id {id}");
+    }
 }

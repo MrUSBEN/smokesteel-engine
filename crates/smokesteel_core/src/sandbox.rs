@@ -31,6 +31,21 @@ pub enum Emit {
 }
 
 /// A particle gun option: what it emits, how many a second and how fast.
+/// How the particle gun lets fluid out (R cycles): share of the emitter's speed and rate, or laid at the crosshair.
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    pub name: &'static str,
+    pub note: &'static str,
+    pub speed: f32,
+    pub rate: f32,
+    pub lay: bool,
+}
+pub const FLOWS: [Flow; 3] = [
+    Flow { name: "Jet", note: "full pressure", speed: 1.0, rate: 1.0, lay: false },
+    Flow { name: "Pour", note: "a gentle stream from the nozzle", speed: 0.15, rate: 0.6, lay: false },
+    Flow { name: "Lay", note: "set down softly on whatever you aim at", speed: 0.0, rate: 0.5, lay: true },
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Emitter {
     pub name: &'static str,
@@ -244,9 +259,29 @@ impl Game {
         let n = o[self.opt[t].min(o.len() - 1)];
         if t == LIGHTER && self.opt[t] < FOG_OPTION {
             format!("{n} · {}", LIGHT_COLORS[self.light_col].0)
+        } else if t == PGUN {
+            format!("{n} · {}", FLOWS[self.pg_flow].name)
         } else {
             n.to_string()
         }
+    }
+    /// Distance along the ray from `o` along `d` to the first fluid particle within 4 cm of it (`max` if none).
+    pub fn ray_fluid(&self, o: V3, d: V3, max: f32) -> f32 {
+        let mut best = max;
+        for i in 0..self.water.n {
+            let p = self.water.p[i];
+            let t = (p - o).dot(d);
+            if t > 0.0 && t < best && (p - o - d * t).len_sq() < 0.04 * 0.04 {
+                best = t;
+            }
+        }
+        best
+    }
+    /// R with the particle gun: jet → pour → lay.
+    pub fn cycle_flow(&mut self) {
+        self.pg_flow = (self.pg_flow + 1) % FLOWS.len();
+        self.set_hint(format!("Flow: {} — {}", FLOWS[self.pg_flow].name, FLOWS[self.pg_flow].note), HintKind::Good);
+        self.fx.tone(600.0, 900.0, 0.06, 0.05, crate::fx::Wave::Square);
     }
     pub fn cycle_light_color(&mut self) {
         self.light_col = (self.light_col + 1) % LIGHT_COLORS.len();
@@ -255,6 +290,7 @@ impl Game {
     }
 
     // ---------------- particle gun ----------------
+
     /// Particle gun: a steady jet of the selected emitter from the nozzle (inherits the player's motion).
     pub(crate) fn emit_tick(&mut self, dt: f32) {
         let e = EMITTERS[self.opt[PGUN].min(EMITTERS.len() - 1)];
@@ -271,14 +307,31 @@ impl Game {
                     return;
                 }
                 let textured = FLUIDS[k as usize].look.tex.is_some();
-                self.spray_acc += dt * e.rate;
+                let fl = FLOWS[self.pg_flow.min(FLOWS.len() - 1)];
+                // laying: drops are set down just above whatever the crosshair is on (a fluid surface included),
+                // at rest, so they settle over what is there instead of blasting it aside
+                let lay_at = if fl.lay {
+                    let reach = TOOLS[self.cur].range;
+                    let solid = self.raycast(self.cam_pos, d, reach, None).map_or(reach, |h| h.t);
+                    let wet = self.ray_fluid(self.cam_pos, d, solid);
+                    Some(self.cam_pos + d * (wet.min(solid) - 0.06) + V3::Y * 0.05)
+                } else {
+                    None
+                };
+                self.spray_acc += dt * e.rate * fl.rate;
                 while self.spray_acc >= 1.0 {
                     self.spray_acc -= 1.0;
                     let r = &mut self.fx.rng;
-                    let v = d * (e.speed + r.f() * e.speed * 0.15) + v3(r.r(0.45), r.r(0.45), r.r(0.45)) + pv;
-                    let lead = r.f() * dt;
                     let tex = if textured { v3(r.r(1.0), r.r(1.0), r.r(1.0)) } else { V3::ZERO };
-                    self.water.add_kind(nozzle + v * lead, v, k, tex);
+                    if let Some(at) = lay_at {
+                        let p = at + v3(r.r(0.05), r.r(0.02), r.r(0.05));
+                        self.water.add_kind(p, v3(0.0, -0.2, 0.0), k, tex);
+                    } else {
+                        let sp = e.speed * fl.speed;
+                        let v = d * (sp + r.f() * sp * 0.15) + v3(r.r(0.45), r.r(0.45), r.r(0.45)) * fl.speed + pv * fl.speed.max(0.3);
+                        let lead = r.f() * dt;
+                        self.water.add_kind(nozzle + v * lead, v, k, tex);
+                    }
                 }
             }
             Emit::Smoke => {
@@ -293,14 +346,21 @@ impl Game {
                 }
             }
         }
-        // the jet shoves light loose pieces
+        // the jet shoves light loose pieces (a pour barely, laying not at all)
+        let push = match e.emit {
+            Emit::Fluid(_) => FLOWS[self.pg_flow.min(FLOWS.len() - 1)].speed,
+            _ => 1.0,
+        };
+        if push <= 0.0 {
+            return;
+        }
         if let Some(h) = self.raycast(self.cam_pos, d, TOOLS[self.cur].range, None) {
             if let Some(bid) = h.body {
                 let hp = self.cam_pos + d * h.t;
                 if let Some(b) = self.body_mut(bid) {
                     b.wake();
                     let r = hp - b.pos;
-                    let j = b.m.min(4.0) * 2.2 * dt;
+                    let j = b.m.min(4.0) * 2.2 * dt * push;
                     b.impulse(d, j, r);
                 }
             }
@@ -571,6 +631,10 @@ impl Game {
     /// becomes a voxel of its `freeze` material where it lies, keeping its heat. Scans a slice of the particles each
     /// frame.
     pub(crate) fn settle_fluids(&mut self, dt: f32) {
+        /// Seconds a fresh casting is shielded from re-melting by the melt beside it, and how much faster heat
+        /// evens out inside one pool of melt than plain conduction would.
+        const FRESH_CAST: f32 = 30.0;
+        const MELT_STIR: f32 = 6.0;
         // steam where hot fluid met water
         let q = std::mem::take(&mut self.water.quench);
         for (k, p) in q.into_iter().enumerate() {
@@ -603,7 +667,22 @@ impl Game {
         // lookup (only built when something in this slice is far from the world temperature)
         let mut bins: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
         let off_any = (0..budget).any(|s| (self.water.temp_of((scan + s) % n) - amb).abs() > 30.0);
-        if off_any {
+        // reactive fluids (acid) work on the loose bodies they touch whatever their temperature
+        let mut reactive = [false; 32];
+        let mut corrosive = [false; 32];
+        for r in crate::react::REACTIONS.iter() {
+            if let crate::react::Agent::Fluid(k) = r.agent {
+                reactive[k as usize & 31] = true;
+                if r.target & crate::material::chem::ORGANIC != 0 {
+                    corrosive[k as usize & 31] = true;
+                }
+            }
+        }
+        let react_any = (0..budget).any(|s| {
+            let i = (scan + s) % n;
+            reactive[self.water.kind[i] as usize & 31] && self.water.conc[i] > 0.0
+        });
+        if off_any || react_any {
             for (bi, b) in self.bodies.iter().enumerate() {
                 let r = b.rad + VS;
                 let f = |v: f32| (v * 2.0).floor() as i32;
@@ -617,27 +696,20 @@ impl Game {
             }
         }
         // heat trades (joules): into world cells, body cells and particles
-        let mut world_q: Vec<(usize, f32)> = Vec::new();
+        // (cell, joules, whether it is the solid this fluid sets into: a melt never re-melts its own casting)
+        let mut world_q: Vec<(usize, f32, bool)> = Vec::new();
         // flammable cells whose contact surface reaches their ignition temperature
         let mut lit: Vec<usize> = Vec::new();
         let mut lit_b: Vec<(usize, usize)> = Vec::new();
-        let mut body_q: Vec<(usize, usize, f32)> = Vec::new();
+        let mut body_q: Vec<(usize, usize, f32, bool)> = Vec::new();
         let mut part_q: Vec<(usize, f32)> = Vec::new();
         let mut boiled: Vec<usize> = Vec::new();
         // water soaking into porous solids: (particle, cell)
         let mut soaks: Vec<(usize, usize)> = Vec::new();
         // reactive fluids (acid) touching solids: (particle, cell)
         let mut reacts: Vec<(usize, usize)> = Vec::new();
-        let mut reactive = [false; 32];
-        let mut corrosive = [false; 32];
-        for r in crate::react::REACTIONS.iter() {
-            if let crate::react::Agent::Fluid(k) = r.agent {
-                reactive[k as usize & 31] = true;
-                if r.target & crate::material::chem::ORGANIC != 0 {
-                    corrosive[k as usize & 31] = true;
-                }
-            }
-        }
+        // the same on loose bodies: (particle, body index, cell)
+        let mut reacts_b: Vec<(usize, usize, usize)> = Vec::new();
         for s in 0..budget {
             let i = (scan + s) % n;
             let fd = &FLUIDS[self.water.kind[i] as usize];
@@ -682,11 +754,40 @@ impl Game {
                 let f = limit_g(contact_g(fd.contact, &mt.therm), ci, cc, dth) * (tk - t);
                 q += f;
                 if !fixed {
-                    world_q.push((k, -f * dth));
+                    world_q.push((k, -f * dth, fd.freeze == m));
                     // a 5 cm cell warms slowly on average, but the face the fluid lies on is near the fluid's
                     // temperature: flammables catch from that surface (piloted ignition)
                     if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tk, t) >= mt.ignite {
                         lit.push(k);
+                    }
+                }
+            }
+            // loose bodies it eats into
+            if react_any && reactive[self.water.kind[i] as usize & 31] && self.water.conc[i] > 0.0 {
+                if let Some(list) = bins.get(&((p.x * 2.0).floor() as i32, (p.y * 2.0).floor() as i32, (p.z * 2.0).floor() as i32)) {
+                    for &bi in list {
+                        let b = &self.bodies[bi];
+                        let l = b.to_grid(p);
+                        let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                        // fresh stuff first: residue only when nothing else is in reach
+                        let mut pick: Option<(usize, bool)> = None;
+                        for (a, bb, c) in [(0, 0, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -2, 0), (2, 0, 0), (-2, 0, 0), (0, 0, 2), (0, 0, -2)] {
+                            let m = b.get(lx + a, ly + bb, lz + c);
+                            let ch = if m != 0 { material(m).chem } else { 0 };
+                            if ch == 0 {
+                                continue;
+                            }
+                            let residue = ch == crate::material::chem::RESIDUE;
+                            if pick.map_or(true, |p| p.1 && !residue) {
+                                pick = Some((b.idx(lx + a, ly + bb, lz + c), residue));
+                                if !residue {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((k, _)) = pick {
+                            reacts_b.push((i, bi, k));
+                        }
                     }
                 }
             }
@@ -708,7 +809,7 @@ impl Game {
                             let tb = self.body_temp(bi, k);
                             let f = limit_g(contact_g(fd.contact, &mt.therm), ci, mt.therm.c(), dth) * (tb - t);
                             q += f;
-                            body_q.push((bi, k, -f * dth));
+                            body_q.push((bi, k, -f * dth, fd.freeze == m));
                             if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tb, t) >= mt.ignite {
                                 lit_b.push((bi, k));
                             }
@@ -731,7 +832,11 @@ impl Game {
                 if fj.contact <= 0.0 {
                     continue;
                 }
-                let g = 1.0 / (1.0 / (fd.contact * FACE) + 1.0 / (fj.contact * FACE));
+                let mut g = 1.0 / (1.0 / (fd.contact * FACE) + 1.0 / (fj.contact * FACE));
+                // a pool of one melt stirs itself (convection): it evens out its heat and cools as a whole
+                if self.water.kind[j] == self.water.kind[i] && fd.melt.is_finite() && t > fd.melt {
+                    g *= MELT_STIR;
+                }
                 let f = 0.5 * limit_g(g, ci, fj.therm.c(), dth) * (tj - t);
                 q += f;
                 part_q.push((j, -f * dth));
@@ -763,7 +868,13 @@ impl Game {
             let c = FLUIDS[self.water.kind[j] as usize].therm.c().max(1.0);
             self.water.temp[j] += q / c;
         }
-        for (k, q) in world_q {
+        for (k, mut q, own) in world_q {
+            // a setting puddle does not melt back from the melt still lying against it: it sets as one piece
+            // instead of freezing and re-melting cell by cell (a torch, or a different hotter melt, still melts it)
+            if q > 0.0 && (own || self.cast.get(&k).map_or(false, |&t0| self.now - t0 < FRESH_CAST)) {
+                let mt = material(self.world.mat[k]);
+                q = q.min(((mt.melt - self.cell_e(k)) * mt.therm.c()).max(0.0));
+            }
             self.add_heat_world(k, q);
         }
         for k in lit {
@@ -784,8 +895,16 @@ impl Game {
             }
         }
         let mut split: Vec<u32> = Vec::new();
-        for (bi, k, q) in body_q {
-            if bi < self.bodies.len() && self.add_heat_body(bi, k, q) == crate::heat::Heated::Changed {
+        for (bi, k, mut q, own) in body_q {
+            if bi >= self.bodies.len() {
+                continue;
+            }
+            if q > 0.0 && own {
+                let mt = material(self.bodies[bi].gm[k]);
+                let e = self.bodies[bi].heat.get(&k).copied().unwrap_or(amb);
+                q = q.min(((mt.melt - e) * mt.therm.c()).max(0.0));
+            }
+            if self.add_heat_body(bi, k, q) == crate::heat::Heated::Changed {
                 split.push(self.bodies[bi].id);
             }
         }
@@ -819,8 +938,39 @@ impl Game {
                 self.wake_near(p, 0.4);
             }
         }
+        let mut eaten: Vec<u32> = Vec::new();
+        for (i, bi, k) in reacts_b {
+            if i >= self.water.n || bi >= self.bodies.len() || k >= self.bodies[bi].gm.len() || self.bodies[bi].gm[k] == 0 {
+                continue;
+            }
+            let kind = self.water.kind[i];
+            let (h, used) = self.react_use(crate::react::Cell::Body(bi, k), crate::react::Agent::Fluid(kind), self.water.conc[i], dts);
+            if used > 0.0 {
+                self.water.conc[i] -= used;
+                if fizz.len() < 8 && self.fx.rng.f() < 0.1 {
+                    fizz.push(self.water.p[i]);
+                }
+                let spent = FLUIDS[kind as usize].spent;
+                if self.water.conc[i] <= 0.05 && spent != NO_FLUID {
+                    self.water.kind[i] = spent;
+                    self.water.conc[i] = 1.0;
+                }
+            }
+            if h == crate::heat::Heated::Changed {
+                eaten.push(self.bodies[bi].id);
+            }
+        }
+        eaten.sort_unstable();
+        eaten.dedup();
+        for id in eaten {
+            // what is left may have fallen into pieces, and it weighs less
+            self.split_body(id);
+        }
+        // fizz: small pale wisps where it bites (the fumes themselves are drawn by the acid's surface haze)
         for p in fizz {
-            self.fx_smoke(p + v3(0.0, 0.03, 0.0), 1, 0.02, crate::fluids::SmokeKind::Steam);
+            let r = &mut self.fx.rng;
+            let v = v3(r.r(0.05), 0.15 + r.f() * 0.1, r.r(0.05));
+            self.smoke.spawn(p + v3(0.0, 0.03, 0.0), v, [0.86, 0.92, 0.72], 0.25, 0.02, 0.09, 0.9, 0.0);
         }
         // porous things drink the water lying on them (as far as they and the cells they wick into hold it)
         for (i, k) in soaks {

@@ -235,6 +235,67 @@ fn view_models() -> Vec<Vec<Part>> {
 pub fn hex(c: u32) -> [f32; 3] {
     [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
 }
+/// Where acid fumes shimmer: acid particles binned into 0.5 m columns, each pool's surface patch raised into a box
+/// `FUME_H` tall and projected to a screen rectangle (uv; bottom edge = the surface), nearest pools first.
+fn acid_fumes(game: &Game, vp: Mat4) -> Vec<[f32; 4]> {
+    const CELL: f32 = 0.5;
+    const FUME_H: f32 = 0.45;
+    const REACH: f32 = 25.0;
+    const MIN_N: u32 = 6;
+    let w = &game.water;
+    let acid = smokesteel_core::fluids::fluid::ACID;
+    // (key) -> (count, min, max)
+    let mut bins: std::collections::HashMap<(i32, i32), (u32, V3, V3)> = std::collections::HashMap::new();
+    let cam = game.cam_pos;
+    for i in 0..w.n {
+        if w.kind[i] != acid {
+            continue;
+        }
+        let p = w.p[i];
+        if p.dist_sq(cam) > REACH * REACH {
+            continue;
+        }
+        let e = bins.entry(((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32)).or_insert((0, p, p));
+        e.0 += 1;
+        e.1 = smokesteel_core::math::v3(e.1.x.min(p.x), e.1.y.min(p.y), e.1.z.min(p.z));
+        e.2 = smokesteel_core::math::v3(e.2.x.max(p.x), e.2.y.max(p.y), e.2.z.max(p.z));
+    }
+    let mut out: Vec<(f32, [f32; 4])> = Vec::new();
+    for (_, (n, lo, hi)) in bins {
+        if n < MIN_N {
+            continue;
+        }
+        let top = hi.y + 0.02;
+        let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut behind = false;
+        for k in 0..8 {
+            let x = if k & 1 == 0 { lo.x - 0.05 } else { hi.x + 0.05 };
+            let y = if k & 2 == 0 { top } else { top + FUME_H };
+            let z = if k & 4 == 0 { lo.z - 0.05 } else { hi.z + 0.05 };
+            let c = vp * Vec4::new(x, y, z, 1.0);
+            if c.w < 0.05 {
+                behind = true;
+                break;
+            }
+            let (u, v) = (c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+            u0 = u0.min(u);
+            u1 = u1.max(u);
+            v0 = v0.min(v);
+            v1 = v1.max(v);
+        }
+        if behind || u1 < 0.0 || u0 > 1.0 || v1 < 0.0 || v0 > 1.0 {
+            continue;
+        }
+        // the bottom edge sits at the surface's own screen height (its nearest point), not the box's lowest corner
+        let mid = smokesteel_core::math::v3((lo.x + hi.x) * 0.5, top, (lo.z + hi.z) * 0.5);
+        let c = vp * Vec4::new(mid.x, mid.y, mid.z, 1.0);
+        let vs = 0.5 - c.y / c.w * 0.5;
+        out.push((mid.dist_sq(cam), [u0, v0, u1, vs.max(v0 + 1e-3).min(v1)]));
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.into_iter().take(crate::post::HAZE_N).map(|(_, r)| r).collect()
+}
+
 fn gv(v: V3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
@@ -643,6 +704,8 @@ pub struct Renderer {
     post: Post,
     /// HDR target, metering, bloom and tone mapping.
     pub postfx: crate::post::PostFx,
+    /// Shimmer over acid (off only for A/B shots).
+    pub fumes: bool,
     post_shared: PostShared,
     p_zres: wgpu::RenderPipeline,
     p_wdepth: wgpu::RenderPipeline,
@@ -964,6 +1027,12 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let smoke_smp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -980,6 +1049,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&smoke_vol.view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&smoke_smp) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&smoke_vol.tint_view) },
             ],
         });
         let layout_smoke = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1195,6 +1265,7 @@ impl Renderer {
             target: None,
             post,
             postfx,
+            fumes: true,
             post_shared,
             p_zres,
             p_wdepth,
@@ -1800,6 +1871,64 @@ impl Renderer {
                 draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: 1 });
             }
         }
+        // electricity: current as blue light running along what carries it (brighter with more amps, pulses that
+        // travel from high potential to low), arcs as jagged blue-white bolts with a soft glow
+        {
+            let e = &game.elec;
+            let vmax = e.v.iter().fold(1.0f64, |m, v| m.max(v.abs())) as f32;
+            let first = insts.len() as u32;
+            let cam = gv(game.cam_pos);
+            let t = game.now;
+            for (i, &k) in e.cells.iter().enumerate() {
+                let a = e.amps.get(i).copied().unwrap_or(0.0);
+                if a < 0.003 {
+                    continue;
+                }
+                let p = gv(smokesteel_core::probe::cell_pos(k));
+                if (p - cam).length_squared() > 30.0 * 30.0 {
+                    continue;
+                }
+                // a glowing filament shows its own light, not the current's
+                if game.heat.contains_key(&k) && game.cell_temp(k) > 450.0 {
+                    continue;
+                }
+                let vn = e.v[i] as f32 / vmax;
+                let pulse = 0.5 + 0.5 * (vn * 18.0 + t * 9.0).sin();
+                let k_a = (a / 3.0).sqrt().clamp(0.12, 1.0);
+                let b = k_a * (0.35 + 0.65 * pulse) * 0.55;
+                let m = Mat4::from_scale_rotation_translation(Vec3::splat(smokesteel_core::world::VS * 1.12), GQuat::IDENTITY, p);
+                insts.push(Inst { m: m.to_cols_array_2d(), col: [0.18 * b, 0.45 * b, 1.0 * b, 1.0], emis: [0.0; 4] });
+            }
+            for &(a, b, life) in &e.arcs {
+                let (a, b) = (gv(a), gv(b));
+                let d = b - a;
+                let len = d.length();
+                if len < 1e-3 {
+                    continue;
+                }
+                let side = d.cross(Vec3::Y).normalize_or(Vec3::X);
+                let up = side.cross(d / len);
+                let n = ((len / 0.05) as usize).clamp(3, 12);
+                let fade = (life / 0.12).clamp(0.2, 1.0);
+                let mut prev = a;
+                for s in 1..=n {
+                    let f = s as f32 / n as f32;
+                    let j = if s == n { Vec3::ZERO } else { (side * (self.flicker.f() - 0.5) + up * (self.flicker.f() - 0.5)) * len * 0.18 };
+                    let q = a + d * f + j;
+                    if let Some(m) = line(prev, q, 2.5) {
+                        insts.push(Inst { m: m.to_cols_array_2d(), col: [0.75 * fade, 0.88 * fade, 1.0 * fade, 1.0], emis: [0.0; 4] });
+                    }
+                    if let Some(m) = line(prev, q, 9.0) {
+                        insts.push(Inst { m: m.to_cols_array_2d(), col: [0.08 * fade, 0.22 * fade, 0.7 * fade, 1.0], emis: [0.0; 4] });
+                    }
+                    prev = q;
+                }
+            }
+            let n = insts.len() as u32 - first;
+            if n > 0 {
+                draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            }
+        }
         // grab tether: drawn over everything
         if let Some((_, p)) = game.held_line() {
             let hand = gv(game.cam_to_world(HAND));
@@ -2083,7 +2212,9 @@ impl Renderer {
             }
             draw_list(&mut pass, &rest[n_before_smoke..]);
         }
-        // 4. meter, bloom and tone map onto the screen
+        // 4. meter, bloom and tone map onto the screen (with fumes shimmering over acid)
+        self.postfx.haze = if self.fumes { acid_fumes(game, vp) } else { Vec::new() };
+        self.postfx.time = game.now;
         self.postfx.encode(&self.queue, &mut enc, &view);
         ts(&mut enc, 5, &self.gpu_timer);
         let rec = t_rec.elapsed().as_secs_f32() * 1000.0 - acquire_ms;

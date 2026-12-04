@@ -14,6 +14,7 @@ use crate::fluids::fluid;
 use crate::gas::{gas, NO_GAS};
 use crate::heat::Heated;
 use crate::material::{chem, material, Phase};
+const GOO: u8 = crate::material::id::BLACK_GOO;
 use crate::probe::{cell_pos, CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, View};
 
 /// What drives a reaction.
@@ -56,23 +57,28 @@ pub struct Reaction {
     pub gas_l: f32,
     /// Agent used up per cell reacted: strength (`Water::conc`) a fluid particle loses.
     pub uses: f32,
+    /// Share of fully reacted cells that become `product`; the rest are gone (mass lost as gas and solution).
+    pub keep: f32,
 }
 
 /// Every reaction. Iron burning in oxygen gives about 4.8 MJ per kilogram of steel: 10 000 K of steel's heat
 /// capacity per cell, far more than melting it takes, which is why an oxy-fuel torch cuts steel it could never melt
 /// with its flame alone.
 /// Acid on iron: about 400 litres of hydrogen per 5 cm cell of steel; on lime, about 80 litres of carbon dioxide.
-pub static REACTIONS: crate::live::LiveTable<Reaction, 4> = crate::live::LiveTable::new([
-    Reaction { name: "Iron burns in an oxygen jet", agent: Agent::Jet, target: chem::IRON, min_t: 870.0, rate: 1.0, heat_k: 10000.0, product: Product::Phase, gas: NO_GAS, gas_l: 0.0, uses: 0.0 },
-    Reaction { name: "Acid eats iron", agent: Agent::Fluid(fluid::ACID), target: chem::IRON, min_t: -30.0, rate: 0.2, heat_k: 60.0, product: Product::Gone, gas: gas::H2, gas_l: 400.0, uses: 2.0 },
-    Reaction { name: "Acid fizzes through lime", agent: Agent::Fluid(fluid::ACID), target: chem::CARBONATE, min_t: -30.0, rate: 0.35, heat_k: 20.0, product: Product::Gone, gas: gas::CO2, gas_l: 80.0, uses: 1.5 },
-    Reaction { name: "Acid chars organics", agent: Agent::Fluid(fluid::ACID), target: chem::ORGANIC, min_t: -30.0, rate: 0.05, heat_k: 30.0, product: Product::Gone, gas: gas::STEAM, gas_l: 20.0, uses: 3.0 },
+pub static REACTIONS: crate::live::LiveTable<Reaction, 5> = crate::live::LiveTable::new([
+    Reaction { name: "Iron burns in an oxygen jet", agent: Agent::Jet, target: chem::IRON, min_t: 870.0, rate: 1.0, heat_k: 10000.0, product: Product::Phase, gas: NO_GAS, gas_l: 0.0, uses: 0.0, keep: 1.0 },
+    // acid: what it eats turns partly to black goo (lighter: the rest went off as gas and into the acid)
+    Reaction { name: "Acid eats iron", agent: Agent::Fluid(fluid::ACID), target: chem::IRON, min_t: -30.0, rate: 0.25, heat_k: 60.0, product: Product::Material(GOO), gas: gas::H2, gas_l: 400.0, uses: 1.5, keep: 0.15 },
+    Reaction { name: "Acid fizzes through lime", agent: Agent::Fluid(fluid::ACID), target: chem::CARBONATE, min_t: -30.0, rate: 0.35, heat_k: 20.0, product: Product::Material(GOO), gas: gas::CO2, gas_l: 80.0, uses: 1.5, keep: 0.1 },
+    Reaction { name: "Acid rots organics to goo", agent: Agent::Fluid(fluid::ACID), target: chem::ORGANIC, min_t: -30.0, rate: 2.0, heat_k: 30.0, product: Product::Material(GOO), gas: NO_GAS, gas_l: 0.0, uses: 0.25, keep: 0.6 },
+    Reaction { name: "Acid dissolves goo", agent: Agent::Fluid(fluid::ACID), target: chem::RESIDUE, min_t: -30.0, rate: 0.02, heat_k: 10.0, product: Product::Gone, gas: NO_GAS, gas_l: 0.0, uses: 1.0, keep: 0.0 },
 ]);
 
 /// Editable columns of `REACTIONS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Reaction>; 5] = {
+pub static KNOBS: [crate::live::Knob<Reaction>; 6] = {
     use crate::live::Knob;
     [
+        Knob { name: "keep", get: |r| r.keep, set: |r, v| r.keep = v },
         Knob { name: "min_t", get: |r| r.min_t, set: |r, v| r.min_t = v },
         Knob { name: "rate", get: |r| r.rate, set: |r, v| r.rate = v },
         Knob { name: "heat_k", get: |r| r.heat_k, set: |r, v| r.heat_k = v },
@@ -152,7 +158,10 @@ impl Game {
             }
             if done {
                 self.reacting.map.remove(&key);
-                self.react_product(at, m, r.product);
+                // a fixed share of cells leaves the product, picked by a hash of the cell so it does not flicker
+                let roll = crate::world::hash(key.1 as i32, key.0 as i32, 77);
+                let product = if roll < r.keep { r.product } else { Product::Gone };
+                self.react_product(at, m, product);
                 self.events.log(self.now, "React", "react", self.cell_at(at), || format!("{}: {} fully reacted", r.name, mt.name));
                 return (Heated::Changed, used);
             }

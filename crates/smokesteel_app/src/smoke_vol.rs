@@ -31,19 +31,23 @@ impl Box3 {
 pub struct SmokeVol {
     pub view: wgpu::TextureView,
     tex: wgpu::Texture,
+    /// Albedo colour per voxel (rgb), so tinted gases keep their tint.
+    pub tint_view: wgpu::TextureView,
+    tint: wgpu::Texture,
+    out_tint: Vec<[u8; 4]>,
     last: Option<Box3>,
     sig: Vec<f32>,
-    alb: Vec<f32>,
+    alb: Vec<[f32; 3]>,
     out: Vec<[u8; 4]>,
     parts: Vec<(V3, f32, [f32; 4])>,
     /// (centre, radius, peak extinction, albedo) per puff; kept between frames so the hot path does not allocate.
-    sp: Vec<(V3, f32, f32, f32)>,
+    sp: Vec<(V3, f32, f32, [f32; 3])>,
 }
 
 impl SmokeVol {
     pub fn new(device: &wgpu::Device) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("smoke volume"),
+        let mk = |label| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
             size: wgpu::Extent3d { width: GX as u32, height: GY as u32, depth_or_array_layers: GZ as u32 },
             mip_level_count: 1,
             sample_count: 1,
@@ -52,7 +56,21 @@ impl SmokeVol {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        SmokeVol { view: tex.create_view(&Default::default()), tex, last: None, sig: Vec::new(), alb: Vec::new(), out: Vec::new(), parts: Vec::new(), sp: Vec::new() }
+        let tex = mk("smoke volume");
+        let tint = mk("smoke tint");
+        SmokeVol {
+            view: tex.create_view(&Default::default()),
+            tex,
+            tint_view: tint.create_view(&Default::default()),
+            tint,
+            out_tint: Vec::new(),
+            last: None,
+            sig: Vec::new(),
+            alb: Vec::new(),
+            out: Vec::new(),
+            parts: Vec::new(),
+            sp: Vec::new(),
+        }
     }
 
     /// Rebuild and upload the volume from the smoke sprites. Returns the world-space box holding smoke, if any.
@@ -77,7 +95,7 @@ impl SmokeVol {
                 lo[k] = lo[k].min(p.get(k) - re);
                 hi[k] = hi[k].max(p.get(k) + re);
             }
-            sp.push((p, re, peak, (c[0] + c[1] + c[2]) / 3.0));
+            sp.push((p, re, peak, [c[0], c[1], c[2]]));
         }
         let dims = [GX, GY, GZ];
         let cur = if sp.is_empty() {
@@ -103,11 +121,11 @@ impl SmokeVol {
         self.sig.clear();
         self.sig.resize(n, 0.0);
         self.alb.clear();
-        self.alb.resize(n, 0.0);
+        self.alb.resize(n, [0.0; 3]);
         // splat, one z-slice per task
         {
             let slab = sx * sy;
-            let mut slices: Vec<(&mut [f32], &mut [f32])> = self.sig.chunks_mut(slab).zip(self.alb.chunks_mut(slab)).collect();
+            let mut slices: Vec<(&mut [f32], &mut [[f32; 3]])> = self.sig.chunks_mut(slab).zip(self.alb.chunks_mut(slab)).collect();
             let sp = &sp;
             par_for(&mut slices, |zi, (sig, alb)| {
                 let z = region.lo[2] + zi;
@@ -136,7 +154,9 @@ impl SmokeVol {
                                 let w = (1.0 - q) * (1.0 - q) * peak;
                                 let i = row + x - region.lo[0];
                                 sig[i] += w;
-                                alb[i] += w * al;
+                                alb[i][0] += w * al[0];
+                                alb[i][1] += w * al[1];
+                                alb[i][2] += w * al[2];
                             }
                         }
                     }
@@ -147,6 +167,8 @@ impl SmokeVol {
         // sun transmittance through the smoke, then encode
         self.out.clear();
         self.out.resize(n, [0; 4]);
+        self.out_tint.clear();
+        self.out_tint.resize(n, [0; 4]);
         {
             let (sig, alb) = (&self.sig, &self.alb);
             let at = |x: f32, y: f32, z: f32| -> f32 {
@@ -156,7 +178,8 @@ impl SmokeVol {
                 }
                 sig[(cz as usize * sy + cy as usize) * sx + cx as usize]
             };
-            par_for(&mut self.out, |i, o| {
+            let mut pairs: Vec<(&mut [u8; 4], &mut [u8; 4])> = self.out.iter_mut().zip(self.out_tint.iter_mut()).collect();
+            par_for(&mut pairs, |i, (o, ot)| {
                 let s = sig[i];
                 if s <= 1e-4 {
                     return;
@@ -178,20 +201,24 @@ impl SmokeVol {
                     }
                 }
                 let enc = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                *o = [enc((s / SIGMA_MAX).sqrt()), enc(alb[i] / s), enc((-od).exp()), 255];
+                let al = alb[i];
+                **o = [enc((s / SIGMA_MAX).sqrt()), enc((al[0] + al[1] + al[2]) / (3.0 * s)), enc((-od).exp()), 255];
+                **ot = [enc(al[0] / s), enc(al[1] / s), enc(al[2] / s), 255];
             });
         }
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: region.lo[0] as u32, y: region.lo[1] as u32, z: region.lo[2] as u32 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&self.out),
-            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(sx as u32 * 4), rows_per_image: Some(sy as u32) },
-            wgpu::Extent3d { width: sx as u32, height: sy as u32, depth_or_array_layers: sz as u32 },
-        );
+        for (tex, data) in [(&self.tex, &self.out), (&self.tint, &self.out_tint)] {
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: region.lo[0] as u32, y: region.lo[1] as u32, z: region.lo[2] as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(data),
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(sx as u32 * 4), rows_per_image: Some(sy as u32) },
+                wgpu::Extent3d { width: sx as u32, height: sy as u32, depth_or_array_layers: sz as u32 },
+            );
+        }
         let c = cur?;
         Some((v3(c.lo[0] as f32 * G, c.lo[1] as f32 * G, c.lo[2] as f32 * G), v3(c.hi[0] as f32 * G, c.hi[1] as f32 * G, c.hi[2] as f32 * G)))
     }

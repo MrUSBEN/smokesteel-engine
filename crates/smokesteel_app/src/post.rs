@@ -73,8 +73,16 @@ pub struct PostFx {
     pub metered: f32,
     /// Share of the view brighter than white (centre-weighted).
     pub hot: f32,
+    /// Fume shimmer this frame (acid): screen rectangles in uv (left, top, right, bottom = the liquid's surface),
+    /// at most `HAZE_N`, nearest first; the tone pass wobbles the image inside them, strongest at the bottom edge.
+    pub haze: Vec<[f32; 4]>,
+    /// Seconds, to animate the shimmer.
+    pub time: f32,
     last: std::time::Instant,
 }
+
+/// Fume rectangles the tone pass takes (its uniform slot holds two header rows and these).
+pub const HAZE_N: usize = 14;
 
 const SLOT: u64 = 256;
 
@@ -95,7 +103,7 @@ impl PostFx {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: S::FRAGMENT,
-                    ty: B::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(32) },
+                    ty: B::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(SLOT) },
                     count: None,
                 },
                 tex(3),
@@ -199,6 +207,8 @@ impl PostFx {
             view_k: 1.0,
             metered: 0.3,
             hot: 0.0,
+            haze: Vec::new(),
+            time: 0.0,
             last: std::time::Instant::now(),
         }
     }
@@ -234,7 +244,7 @@ impl PostFx {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: wgpu::BufferSize::new(32) }) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: wgpu::BufferSize::new(SLOT) }) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(b) },
                 ],
             })
@@ -332,7 +342,14 @@ impl PostFx {
         let bloom_on = s.bloom > 0.0;
         // params: slot 0 tone, 1.. down passes, then up passes
         let (w0, h0) = self.hdr_size();
-        let mut slots: Vec<[f32; 8]> = vec![[self.view_k * s.brightness, if bloom_on { s.bloom } else { 0.0 }, s.shoulder, 0.0, 1.0 / w0 as f32, 1.0 / h0 as f32, s.vignette, 0.0]];
+        let n = self.haze.len().min(HAZE_N);
+        let mut tone = [0f32; 64];
+        tone[..8].copy_from_slice(&[self.view_k * s.brightness, if bloom_on { s.bloom } else { 0.0 }, s.shoulder, self.time, 1.0 / w0 as f32, 1.0 / h0 as f32, s.vignette, n as f32]);
+        for (k, r) in self.haze.iter().take(n).enumerate() {
+            tone[8 + k * 4..12 + k * 4].copy_from_slice(r);
+        }
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&tone));
+        let mut slots: Vec<[f32; 8]> = Vec::new();
         for k in 0..MIPS {
             let (sw, sh) = if k == 0 { (w0, h0) } else { (self.t.mips[k - 1].1, self.t.mips[k - 1].2) };
             slots.push([1.0, 0.0, 0.0, if k == 0 { 1.0 } else { 0.0 }, 1.0 / sw as f32, 1.0 / sh as f32, 0.0, 0.0]);
@@ -342,7 +359,7 @@ impl PostFx {
             slots.push([1.0, 0.0, 0.0, 0.0, 1.0 / sw as f32, 1.0 / sh as f32, 0.0, 0.0]);
         }
         for (k, row) in slots.iter().enumerate() {
-            queue.write_buffer(&self.params, k as u64 * SLOT, bytemuck::cast_slice(row));
+            queue.write_buffer(&self.params, (k + 1) as u64 * SLOT, bytemuck::cast_slice(row));
         }
         // meter
         if s.view_metering {

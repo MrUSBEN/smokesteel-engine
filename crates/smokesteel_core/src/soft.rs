@@ -70,6 +70,10 @@ const SHEET_CD: f32 = 0.3;
 /// A held point lets go (slips from the hand) when a link at it is pulled past this many times its length, before
 /// the hand can tear what it holds.
 const GRIP_SLIP: f32 = 1.6;
+/// A held point slips once the hand is this far (m) past where the pins let the point go.
+const GRIP_REACH: f32 = 0.45;
+/// Cloth may stretch this much past its grid distance from a pin.
+const SHEET_SLACK: f32 = 1.06;
 
 pub static SOFTS: crate::live::LiveTable<SoftDef, 7> = crate::live::LiveTable::new([
     // hemp rope: light, limp, burns through
@@ -132,6 +136,32 @@ pub struct Soft {
     /// Points tied to loose bodies: (point, body id, point in the body's frame).
     pub ties: Vec<(usize, u32, V3)>,
     pub asleep: bool,
+}
+
+impl Soft {
+    /// Distance between points `a` and `b` along the grid (sheets: across the grid; strands: along the line), in
+    /// spacings.
+    fn grid_dist(nu: usize, a: usize, b: usize) -> f32 {
+        let (au, av, bu, bv) = ((a % nu) as f32, (a / nu) as f32, (b % nu) as f32, (b / nu) as f32);
+        ((au - bu) * (au - bu) + (av - bv) * (av - bv)).sqrt()
+    }
+    /// Where point `i` can be taken toward `t` without stretching past any pin's reach.
+    fn reach_clamp(&self, i: usize, mut t: V3, seg: f32) -> V3 {
+        let strand = self.nv <= 1;
+        let rest = self.links.iter().find(|l| l.kind == 0).map_or(seg, |l| l.rest);
+        for f in 0..self.x.len() {
+            if !self.pin[f] || f == i {
+                continue;
+            }
+            let maxd = if strand { (i as f32 - f as f32).abs() * rest } else { Soft::grid_dist(self.nu.max(1), i, f) * seg * SHEET_SLACK };
+            let d = t - self.x[f];
+            let l = d.len();
+            if l > maxd && l > 1e-6 {
+                t = self.x[f] + d * (maxd / l);
+            }
+        }
+        t
+    }
 }
 
 #[derive(Default)]
@@ -300,10 +330,12 @@ impl Game {
                 self.step_soft(si, h, held.filter(|x| x.0 == si).map(|x| x.1), hold_target);
             }
         }
-        // a hand can't hold what pulls harder than a grip: past `GRIP_SLIP` stretch at the held point it slips
+        // a hand can't hold what pulls harder than a grip: past `GRIP_SLIP` stretch at the held point, or with the
+        // hand well past where the pins let the point go, it slips
         if let Some((si, i, _)) = self.softs.held {
             let s = &self.softs.list[si];
-            let over = s.links.iter().any(|l| l.kind == 0 && (l.a as usize == i || l.b as usize == i) && s.x[l.a as usize].dist(s.x[l.b as usize]) > l.rest * GRIP_SLIP);
+            let far = hold_target.map_or(false, |t| s.x[i].dist(t) > GRIP_REACH);
+            let over = far || s.links.iter().any(|l| l.kind == 0 && (l.a as usize == i || l.b as usize == i) && s.x[l.a as usize].dist(s.x[l.b as usize]) > l.rest * GRIP_SLIP);
             if over {
                 self.softs.held = None;
                 self.set_hint("It slips from your grip", crate::game::HintKind::Plain);
@@ -345,6 +377,12 @@ impl Game {
         }
         // a tied point is held by its body (far heavier) while the links are solved
         let tied: Vec<usize> = ties.iter().map(|t| t.0).collect();
+        // the hand can only take a held point as far as the cloth or strand reaches from its pins: past that the
+        // target stops at the reach (and the grip slips, see `update_softs`) instead of tearing it apart
+        let hold_target = match (held, hold_target) {
+            (Some(i), Some(t)) => Some(self.softs.list[si].reach_clamp(i, t, def.seg)),
+            _ => hold_target,
+        };
         for _ in 0..ITERS {
             let s = &mut self.softs.list[si];
             if let (Some(i), Some(t)) = (held, hold_target) {
@@ -429,6 +467,31 @@ impl Game {
                         b.impulse(dir, j, r);
                         b.pos += dir * (st * 0.5);
                         b.wake();
+                    }
+                }
+            }
+        }
+        // cloth doesn't stretch past its pins either: every point stays within its grid distance of each pin (a
+        // little slack), so wind or a hard pull can't drag the sheet off its rod or make it flicker long
+        if def.kind == SoftKind::Sheet {
+            let s = &mut self.softs.list[si];
+            let nu = s.nu.max(1);
+            let pins: Vec<usize> = (0..s.x.len()).filter(|&i| s.pin[i] || Some(i) == held).collect();
+            if !pins.is_empty() && pins.len() < s.x.len() {
+                for i in 0..s.x.len() {
+                    if s.pin[i] || Some(i) == held {
+                        continue;
+                    }
+                    for &f in &pins {
+                        let maxd = Soft::grid_dist(nu, i, f) * def.seg * SHEET_SLACK;
+                        let d = s.x[i] - s.x[f];
+                        let l = d.len();
+                        if l > maxd && l > 1e-6 {
+                            let to = s.x[f] + d * (maxd / l);
+                            // move it back, and take the outward speed with it (no spring back and forth)
+                            s.px[i] += to - s.x[i];
+                            s.x[i] = to;
+                        }
                     }
                 }
             }

@@ -5,10 +5,13 @@
 //   tone:   view exposure, bloom, then a soft shoulder instead of a hard clip (hue kept, the brightest go to white)
 
 struct PostParams {
-    // x = view exposure, y = bloom strength, z = shoulder start, w = 1 on the first downsample (threshold)
+    // x = view exposure, y = bloom strength, z = shoulder start, w = 1 on the first downsample (threshold); in the
+    // tone pass w = time (s)
     a: vec4<f32>,
-    // x = texel size of the source (u), y = (v), z = vignette, w = unused
+    // x = texel size of the source (u), y = (v), z = vignette, w = fume rectangles in use (tone pass)
     b: vec4<f32>,
+    // fume shimmer over acid (tone pass only): uv rectangles (left, top, right, bottom = the liquid's surface)
+    haze: array<vec4<f32>, 14>,
 };
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -109,9 +112,39 @@ fn shoulder(x: f32, s: f32) -> f32 {
     return s + r * (1.0 - exp(-(x - s) / r));
 }
 
+/// Fume shimmer: how much of the fumes this pixel looks through (0..1) and the wobble it sees the scene with.
+fn fumes(uv: vec2<f32>) -> vec3<f32> {
+    let n = u32(pp.b.w);
+    let t = pp.a.w;
+    var w = 0.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let r = pp.haze[k];
+        let size = max(r.zw - r.xy, vec2<f32>(1e-4));
+        let l = (uv - r.xy) / size;
+        if (l.x < 0.0 || l.x > 1.0 || l.y < 0.0 || l.y > 1.08) {
+            continue;
+        }
+        // soft at the sides, thickest just over the surface, thinning as it rises
+        let side = smoothstep(0.0, 0.25, l.x) * smoothstep(1.0, 0.75, l.x);
+        let rise = smoothstep(0.0, 0.9, l.y) * smoothstep(1.08, 0.97, l.y);
+        w = max(w, side * rise);
+    }
+    if (w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    // rising, twisting ripples (in screen space: cheap, and fumes have no hard shape anyway)
+    let p = uv * vec2<f32>(260.0, 170.0);
+    let dx = sin(p.y * 0.9 + t * 7.0 + sin(p.x * 0.35 + t * 2.3) * 2.0) + 0.5 * sin(p.y * 2.3 + p.x * 0.6 + t * 11.0);
+    let dy = cos(p.x * 0.7 - t * 5.0 + sin(p.y * 0.4 - t * 1.7) * 2.0);
+    return vec3<f32>(w, vec2<f32>(dx, dy * 0.6) * 0.0022 * w);
+}
+
 @fragment
 fn fs_tone(i: FOut) -> @location(0) vec4<f32> {
-    var c = textureSampleLevel(src, smp, i.uv, 0.0).rgb * pp.a.x;
+    let f = fumes(i.uv);
+    var c = textureSampleLevel(src, smp, i.uv + f.yz, 0.0).rgb * pp.a.x;
+    // a sickly yellow-green cast where the fumes hang
+    c *= mix(vec3<f32>(1.0), vec3<f32>(0.92, 1.06, 0.78), f.x * 0.35);
     if (pp.a.y > 0.0) {
         c += textureSampleLevel(bloom, smp, i.uv, 0.0).rgb * pp.a.y;
     }

@@ -311,6 +311,7 @@ impl Ctx {
             "exposure" => self.r.gi.auto_exposure = parts.get(1) != Some(&"off"),
             "reflections" => self.r.reflections = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(2),
             "lshadow" => self.r.lshadow.on = parts.get(1) != Some(&"off"),
+            "fumes" => self.r.fumes = parts.get(1) != Some(&"off"),
             "meter" => self.r.postfx.settings.view_metering = parts.get(1) != Some(&"off"),
             "bloom" => self.r.postfx.settings.bloom = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.05),
             "gi" => match parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
@@ -332,6 +333,7 @@ impl Ctx {
             "overlay" => {
                 let id = parts.get(1).copied().unwrap_or("off");
                 self.dbg.on = id != "off";
+                self.dbg.auto = false;
                 self.dbg.field = smokesteel_core::probe::find_field(id).map(|f| f.id);
                 self.dbg.range = None;
             }

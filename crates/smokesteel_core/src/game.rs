@@ -230,6 +230,10 @@ pub struct Game {
     pub opt: [usize; crate::tools::NTOOLS],
     pub radial: Option<crate::sandbox::Radial>,
     pub light_col: usize,
+    /// Particle gun flow (`sandbox::FLOWS` row): jet, pour, or lay on the surface.
+    pub pg_flow: usize,
+    /// Awake bodies' poses at the start of the frame (see `carry`).
+    pub carry_prev: Vec<crate::carry::Pose>,
     pub lamps: Vec<crate::sandbox::Lamp>,
     pub fogs: Vec<crate::sandbox::FogBox>,
     pub(crate) sand_t: f32,
@@ -386,6 +390,8 @@ impl Game {
             opt: crate::sandbox::NO_OPTS,
             radial: None,
             light_col: 0,
+            pg_flow: 0,
+            carry_prev: Vec::new(),
             lamps: Vec::new(),
             fogs: Vec::new(),
             sand_t: 0.0,
@@ -593,6 +599,7 @@ impl Game {
             // R with a piece in hand turns the wrist (see `update_held`)
             Key::R if self.held.is_some() => {}
             Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
+            Key::R if self.cur == crate::tools::PGUN => self.cycle_flow(),
             Key::R if self.cur == crate::tools::RIFLE => {
                 if self.ap_owned {
                     self.ammo_ap = !self.ammo_ap;
@@ -764,6 +771,7 @@ impl Game {
             *t = std::time::Instant::now();
             e
         };
+        self.carry_begin();
         if self.playing {
             self.move_player(dt);
             self.cd -= dt;
@@ -861,6 +869,7 @@ impl Game {
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {
             self.update_bodies(dt);
+            self.carry_apply(dt);
         }
         self.prof.bodies = lap(&mut t);
         if !self.is_frozen(sys::THERMAL) {

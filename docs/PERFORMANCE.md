@@ -73,6 +73,14 @@ Target: 144 fps (6.9 ms) on this machine, 60 fps on a mid GPU at 1080p — keep 
 | Every chunk drawn every frame | No culling | Camera frustum culling for chunk draws, sun-box culling for shadow draws | scales with level size; F3 shows "chunks culled" |
 | Per-frame allocation in smoke splat | `Vec` built each frame | Kept as a field | — |
 
+## [round11] Round 11 costs
+- Gas grid: face/open masks refreshed one layer in ten per tick (rolling) instead of all layers; trace cutoff 2e-4 and
+  warm cutoff 1 K let thin clouds end on time (nitrogen/acid clouds were lingering and lagging).
+- Haze puffs capped at 45 live (`HAZE_MAX`), spawned only above 1.2 % concentration.
+- Carrying: one pass over awake bodies + fluid per moving upright carrier (only while something is dragged).
+- Acid fumes: CPU binning of acid particles (hash map, ≤ 25 m), ≤ 14 rectangles in the tone pass uniform.
+- Electric shells: one additive cube per live node within 30 m.
+
 ## [teardown] What Teardown does (Dennis Gustafsson / Tuxedo Labs)
 From two reverse-engineered frame breakdowns ([acko.net](https://acko.net/blog/teardown-frame-teardown/),
 [juandiegomontoya](https://juandiegomontoya.github.io/teardown_breakdown.html)) and interviews

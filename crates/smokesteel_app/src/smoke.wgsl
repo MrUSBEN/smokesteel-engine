@@ -5,6 +5,8 @@
 
 @group(2) @binding(0) var t_smoke: texture_3d<f32>;
 @group(2) @binding(1) var s_smoke: sampler;
+// albedo colour (rgb) per voxel: tinted gases keep their tint
+@group(2) @binding(2) var t_tint: texture_3d<f32>;
 
 const SIGMA_MAX: f32 = 60.0;
 const ROOM: vec3<f32> = vec3<f32>(24.0, 4.0, 25.6);
@@ -106,7 +108,8 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                 let lm = max(light.r, max(light.g, light.b));
                 light *= 1.0 / (1.0 + max(lm - SMOKE_KNEE, 0.0) / SMOKE_KNEE);
                 let ts = exp(-sig * dt);
-                acc += tr * (1.0 - ts) * s.g * light;
+                let tint = textureSampleLevel(t_tint, s_smoke, wp / ROOM, 0.0).rgb;
+                acc += tr * (1.0 - ts) * tint * light;
                 tr *= ts;
             }
         }

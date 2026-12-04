@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod bodies;
+pub mod carry;
 pub mod cast;
 pub mod contact;
 pub mod character;

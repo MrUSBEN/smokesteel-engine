@@ -523,6 +523,34 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
 - Soft things: a held point slips from the hand past `GRIP_SLIP` 1.6× stretch (links at the held point never tear);
   sheets catch wind at `SHEET_CD` 0.3 of their area and take at most 35 % of the wind's speed per step.
 
+## [round11] Round 11 rules (Built, Tested)
+- **Carrying** (`carry.rs`): a loose body that moved this frame while upright (up axis within ~40°, `UPRIGHT`) is a
+  carrier; loose bodies whose centre, and fluid particles, sit in its cup (over one of its own columns, at most `ABOVE`
+  0.2 m over its top) keep their pose relative to it and take its velocity at their point. No state: worked out each
+  frame from the poses at its start (`carry_begin` before the sim, `carry_apply` after the bodies step). Tipped past 40°
+  it pours. Heaviest carrier first (a crate on a truck bed rides the bed). Fluid is placed `v·dt` short of the carried
+  spot because the fluid step still moves it. Hard yank (3 m in 0.8 s, swerving): 23/30 water and every vegetable stay
+  (without the rule 8/30).
+- **Reactions** keep: when a cell is fully reacted, `keep` is the share that becomes the product (else gone). Acid turns
+  iron, lime and organics into **black goo** (`BLACK_GOO`, chem `RESIDUE`, a placeholder residue like mixed metal), and
+  dissolves goo itself slowly (rate 0.02). Acid now reacts with loose-body cells too (`reacts_b`), fresh cells before
+  residue; eaten bodies are split.
+- **Gas**: `settle_below` per gas (light gases settle only while thin), rolling face/open refresh (1 layer in 10 a
+  tick), trace cutoff 2e-4. Tints are meaningful, not realistic: CO₂ lime, CO orange, H₂ magenta, N₂ cyan, steam white.
+  The smoke volume has an RGB tint texture so haze shows its gas's colour.
+- **Electricity** looks like it: every node carrying > 3 mA draws a pulsing blue additive shell (brightness √(A/3));
+  arcs are jagged bolts (white core + blue glow); a live node removed while carrying > 0.2 A throws sparks. Arcs heat
+  only the struck end (`ARC_H` 0.25). Lamps: copper → `FILAMENT` (3 cells) → copper → stake to earth.
+- **Melt sets at once**: heat flowing into a cell of the fluid's own solid, or into a fresh cast (< 30 s), is capped at
+  what brings it to the melt point (no re-melting by the remaining pool); liquid pairs of one kind conduct 6× faster
+  (`MELT_STIR`) so a puddle cools as one.
+- **Particle gun flows** (`FLOWS`, R cycles): Jet (full), Pour (15 % speed, 60 % rate), Lay (set at rest just over the
+  surface or fluid under the crosshair). The gun's push on loose bodies scales with the flow's speed.
+- **Acid fumes**: acid particles binned into 0.5 m columns; each pool's surface + 0.45 m projects to a screen rectangle
+  (≤ 14, nearest first) that the tone pass wobbles (animated screen-space ripples) with a yellow-green cast.
+- **Soft grips**: a hold target is clamped to the pins' reach (`reach_clamp`); sheets are tethered to every pin and
+  held point by grid distance × seg × 1.06; the grip slips past 0.45 m.
+
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.
@@ -593,6 +621,11 @@ Edits remesh only touched chunks; stability runs regionally.
 - **Bash on Windows:** `cat > file` with no heredoc blocks on stdin forever; write scripts to the scratchpad with a heredoc.
 - **Measure in the real loop:** the "outside frame" figure (wall time minus own work) found the input-starvation bug that per-system
   timers could not see.
+
+- **A test must fail without the feature:** the first carry test passed with carrying switched off (a gentle walk
+  spills nothing). Run every new test once with the rule disabled; a hard yank told them apart (8 vs 23 of 30).
+- **Moving fluid by hand before the fluid step:** if you set both position and velocity, the step moves it again;
+  place it `v·dt` short.
 
 ## [prototype-map] Where things live in the prototype
 `MAT` materials · `TOOLS`, `AMMO` · `build()` level · `stab()` support · `deformSheet`, `rasterSheet` · `chipAt`/`wear` · heat (`heatAt`, glow) ·
