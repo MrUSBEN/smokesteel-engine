@@ -190,10 +190,18 @@ impl Game {
         let tl = TOOLS[self.cur];
         let lance = self.cur == LANCE;
         let spool = if tl.spool > 0.0 { self.lance_spool } else { 1.0 };
-        let (cp, cd) = (self.cam_pos, self.cam_dir);
-        let h = self.raycast(cp, cd, tl.range, None);
+        // the flame is physical: it starts at the nozzle (where the arm has brought it) and is `flame_len` long; only
+        // what lies within it is heated, fully in its inner 60 %, fading to nothing at its tip
+        let (cp, cd) = (self.nozzle(), self.flame_dir());
+        let tip_t = tl.flame_len;
+        let h = self.raycast(cp, cd, tip_t, None);
+        let contact = |t: f32| {
+            let d = t / tl.flame_len.max(1e-3);
+            if d <= 0.6 { 1.0 } else { ((1.0 - d) / 0.4).clamp(0.0, 1.0) }
+        };
         self.torch.intensity = 0.0;
-        self.beam_end = cp + cd * h.map_or(tl.range, |h| h.t);
+        self.beam_end = cp + cd * h.map_or(tip_t, |h| h.t);
+        self.flame_contact = h.is_some();
         if tl.spool > 0.0 && self.lance_spool < 0.35 {
             if self.fx.rng.f() < 0.5 {
                 self.fx.sparks(self.beam_end, 1, 0xffe0a0, 1.0, V3::ZERO);
@@ -201,9 +209,11 @@ impl Game {
             return;
         }
         // a person in the way takes the flame first (same heat rule as the world, tissue numbers instead)
-        if let Some(ch) = self.raycast_chars(cp, cd, h.as_ref().map_or(tl.range, |h| h.t)) {
+        if let Some(ch) = self.raycast_chars(cp, cd, h.as_ref().map_or(tip_t, |h| h.t)) {
             let hp = cp + cd * ch.t;
             self.beam_end = hp;
+            self.flame_contact = true;
+            let el = el * contact(ch.t);
             // the same flame as on anything: power, capped by what its heat transfer passes into a body-warm surface
             let q = tl.power.min(tl.flame_h * 3.0 * crate::thermal::FACE * (tl.flame_t - 37.0).max(0.0)) * crate::thermal::THERM_SPEED;
             self.heat_char(ch.c, hp + cd * 0.02, tl.r, q * el * spool / crate::heat::CHAR_J, tl.flame_t / crate::heat::CHAR_TEMP_K);
@@ -219,10 +229,24 @@ impl Game {
             }
             return;
         }
-        let Some(h) = h else { return };
+        let Some(h) = h else {
+            // burning in the air: its exhaust and heat go up, nothing is touched
+            let end = self.beam_end;
+            self.emit_gas(end, tl.exhaust, tl.exhaust_l * el * spool, tl.flame_t * 0.3);
+            self.torch.pos = end;
+            self.torch.color = hex(tl.sheath_col);
+            self.torch.intensity = (if lance { 2.5 * self.lance_spool } else { 1.0 }) * (0.7 + self.fx.rng.f() * 0.6);
+            self.beam_watch = (self.now, 0.0);
+            if self.now - self.beam_hint_t > 2.5 {
+                self.beam_hint_t = self.now;
+                self.set_hint(format!("Out of reach — the {}'s flame ends {:.0} cm past the nozzle", low(tl.name), tl.flame_len * 100.0), HintKind::Plain);
+            }
+            return;
+        };
         let hp = self.beam_end;
         let c = hp + cd * 0.02;
         let n = h.n;
+        let el = el * contact(h.t);
         let res = self.heat_at(&h, c, tl.r, self.cur, el);
         // the flame's exhaust and heat go into the air
         self.emit_gas(hp + n * 0.1, tl.exhaust, tl.exhaust_l * el * spool, tl.flame_t * 0.3);

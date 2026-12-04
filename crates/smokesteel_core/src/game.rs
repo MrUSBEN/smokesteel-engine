@@ -243,6 +243,14 @@ pub struct Game {
     pub swing: Option<Swing>,
     pub lance_spool: f32,
     pub beam_end: V3,
+    /// How far the arm has reached out past its rest pose to bring a flame tool's flame to what is aimed at (m; less
+    /// than 0 pulls it back from something close), and whether the flame touches anything.
+    pub arm_ext: f32,
+    pub flame_contact: bool,
+    /// Where the hand holding a flame tool is (camera space, smoothed) and how far along the aim the flame is pointed
+    /// (m from the eye: what is aimed at, or as far as it could reach).
+    pub arm_grip: V3,
+    pub flame_aim_t: f32,
     /// Velocity a beam's gas jet gives the melt it makes (zero outside `heat_at`): the melt is blown out of the kerf.
     pub(crate) melt_push: V3,
     /// Debug: systems held still (`probe::sys` bits) and the event log.
@@ -378,6 +386,10 @@ impl Game {
             swing: None,
             lance_spool: 0.0,
             beam_end: V3::ZERO,
+            arm_ext: 0.0,
+            flame_contact: false,
+            arm_grip: v3(REST[0], REST[1], REST[2]),
+            flame_aim_t: 1.0,
             melt_push: V3::ZERO,
             frozen: 0,
             events: crate::probe::Events::default(),
@@ -945,8 +957,35 @@ impl Game {
         if rifle {
             pos.z += self.recoil * 0.06;
         }
-        self.vm_pos = pos;
-        self.vm_q = Quat::from_euler_xyz(p[3] + self.recoil * 0.35, p[4] - self.sway_x, p[5]);
+        let base_q = Quat::from_euler_xyz(p[3] + self.recoil * 0.35, p[4] - self.sway_x, p[5]);
+        // flame tools: an invisible arm brings the nozzle to half a flame's length from what is aimed at, as far as
+        // the tool's reach allows, and points the tool at it, so the flame drawn is the flame that heats
+        let tl = crate::tools::TOOLS[self.cur];
+        if tl.flame_len > 0.0 && self.held.is_none() {
+            let rest = pos;
+            let tip_len = tl.tip.len().max(0.05);
+            let rest_noz = rest + v3(0.0, 0.0, -tip_len);
+            let far = -rest_noz.z + tl.reach + tl.flame_len;
+            let aim_t = self.raycast(self.cam_pos, self.cam_dir, far, None).map_or(far, |h| h.t);
+            self.flame_aim_t = aim_t;
+            let a = v3(0.0, 0.0, -aim_t);
+            let noz = a + (rest_noz - a).norm() * (tl.flame_len * 0.5);
+            let mut grip = noz - (a - noz).norm() * tip_len;
+            let off = grip - rest;
+            if off.len() > tl.reach {
+                grip = rest + off.norm() * tl.reach;
+            }
+            self.arm_grip = self.arm_grip + (grip - self.arm_grip) * (raw * 8.0).min(1.0);
+            self.arm_ext = (self.arm_grip - rest).len();
+            let dir = (a - self.arm_grip).norm();
+            self.vm_pos = self.arm_grip + (pos - rest);
+            self.vm_q = Quat::from_unit_vectors(v3(0.0, 0.0, -1.0), dir).mul(base_q);
+        } else {
+            self.arm_grip = pos;
+            self.arm_ext = 0.0;
+            self.vm_pos = pos;
+            self.vm_q = base_q;
+        }
     }
 
     fn update_camera(&mut self, raw: f32) {
@@ -962,6 +1001,14 @@ impl Game {
         );
         self.cam_dir = self.cam_q.rot(v3(0.0, 0.0, -1.0));
         self.fov = self.base_fov + self.fov_k;
+    }
+
+    /// A flame tool's nozzle in the world (where its flame starts) and the way its flame points.
+    pub fn nozzle(&self) -> V3 {
+        self.vm_to_world(v3(0.0, 0.0, -crate::tools::TOOLS[self.cur].tip.len()))
+    }
+    pub fn flame_dir(&self) -> V3 {
+        (self.cam_pos + self.cam_dir * self.flame_aim_t - self.nozzle()).norm()
     }
 
     /// A point given in view-model space (relative to the held tool) in world space.

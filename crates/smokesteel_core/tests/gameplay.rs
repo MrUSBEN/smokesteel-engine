@@ -1387,3 +1387,39 @@ fn high_voltage_arcs_to_a_grounded_post() {
     let hot = g.cell_temp(idx(264, 14, 50)).max(g.cell_temp(idx(264, 13, 50)));
     assert!(g.elec.arcs.len() > 0 || hot > 200.0, "it arcs 20 cm to the post: {hot:.0} °C");
 }
+
+// ---------------- round 9: physical flames ----------------
+
+/// A flame tool's flame has a set length from its nozzle; the arm reaches out to bring it to what is aimed at, but
+/// only so far: a brick wall 3 m away stays cold, the same wall at 1.7 m heats (the arm reaches, the flame touches).
+#[test]
+fn torch_flame_must_reach_to_heat() {
+    let mut g = game();
+    clear_patch(&mut g);
+    for y in 4..40 {
+        for z in 8..30 {
+            for x in 230..320 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+    for y in 4..30 {
+        for x in 270..300 {
+            g.world.set(x, y, 68, BRICK);
+        }
+    }
+    let k = idx(285, 14, 68);
+    let target = v3(14.25, 0.725, 3.4);
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.25, 0.6, target);
+    g.mouse_down(0);
+    aim_at(&mut g, target, 1.5);
+    g.mouse_up(0);
+    assert!(!g.flame_contact && g.cell_temp(k) < 60.0, "3 m away: the flame doesn't reach ({:.0} °C)", g.cell_temp(k));
+    stand_and_aim(&mut g, 14.25, 2.1, target);
+    g.mouse_down(0);
+    aim_at(&mut g, target, 1.5);
+    assert!(g.flame_contact, "1.5 m away: the arm brings the flame to it (reach {:.2} m)", g.arm_ext);
+    g.mouse_up(0);
+    assert!(g.cell_temp(k) > 300.0, "it heats: {:.0} °C", g.cell_temp(k));
+}

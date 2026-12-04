@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat as GQuat, Vec3, Vec4};
-use smokesteel_core::actions::{HAND, LANCE_TIP};
+use smokesteel_core::actions::HAND;
 use smokesteel_core::math::{Quat, V3};
 use smokesteel_core::tools::{BOMB, LANCE, TORCH};
 use smokesteel_core::world::{CX, CY, CZ, NX, NZ, VS};
@@ -1690,22 +1690,29 @@ impl Renderer {
             }
             draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: self.tmp_mats.len() as u32 });
         }
-        if game.cur == LANCE && game.beam_on && game.lance_spool > 0.35 {
-            let tip = gv(game.vm_to_world(LANCE_TIP));
+        // a flame tool's flame: from its nozzle to where it ends (its own length, or what it touches)
+        let tl = smokesteel_core::tools::TOOLS[game.cur];
+        let s = if tl.spool > 0.0 { game.lance_spool } else { 1.0 };
+        if tl.flame_len > 0.0 && game.beam_on && s > 0.35 {
+            let tip = gv(game.nozzle());
             let d = gv(game.beam_end) - tip;
             let l = d.length();
             if l > 0.01 {
                 let q = y_to(d / l);
                 let mid = tip + d * 0.5;
-                let s = game.lance_spool;
                 let wc = (1.0 + self.flicker.f() * 0.6) * s;
                 let ws = (0.7 + self.flicker.f() * 0.8) * s;
-                let sheath_a = 0.3 + self.flicker.f() * 0.25;
+                let sheath_a = 0.18 + self.flicker.f() * 0.18;
+                // flames thin with the tool's spot: a torch's is a pencil, a lance's a fat jet
+                let wc = wc * tl.r / 0.15;
+                let ws = ws * tl.r / 0.15 * 0.7;
+                // the bright core is the inner part of the flame; the sheath runs its whole length
+                let lc = l.min(tl.flame_len * 0.6);
                 let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.007 * wc, l, 0.007 * wc), q, mid), hex(0xfff6dc), 1.0, [0.0; 3], 0.0));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.007 * wc, lc, 0.007 * wc), q, tip + d / l * (lc * 0.5)), hex(tl.core_col), 1.0, [0.0; 3], 0.0));
                 draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::OCyl6), first, count: 1 });
                 let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.03 * ws, l, 0.03 * ws), q, mid), hex(0xff6a10), sheath_a, [0.0; 3], 0.0));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.03 * ws, l, 0.03 * ws), q, mid), hex(tl.sheath_col), sheath_a, [0.0; 3], 0.0));
                 draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::OCyl8), first, count: 1 });
             }
         }

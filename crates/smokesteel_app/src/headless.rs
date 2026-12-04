@@ -179,6 +179,12 @@ impl Ctx {
                 let n = f(1)? as usize;
                 g.select(n.saturating_sub(1));
             }
+            "firing" => {
+                // keep the trigger held through the shot
+                let s = f(1)?;
+                g.mouse_down(0);
+                self.step(s);
+            }
             "fire" | "alt" => {
                 let b = if parts[0] == "fire" { 0 } else { 2 };
                 let s = f(1)?;
