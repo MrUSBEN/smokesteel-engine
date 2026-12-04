@@ -1672,6 +1672,33 @@ fn thrown_brick_shatters_glass_not_concrete() {
     assert_eq!(count_box(&g, CONCRETE, 270, 300, 4, 30, 60, 61), c0, "concrete unharmed");
 }
 
+/// Ice thrown at a wall shatters without crashing (a shattering piece used to leave its index stale: the game
+/// crashed writing to a body that was gone). Blocks of several sizes and speeds, at concrete and glass, and at each
+/// other.
+#[test]
+fn thrown_ice_shatters_without_crashing() {
+    for wall_m in [CONCRETE, GLASS] {
+        let mut g = game();
+        clear_patch(&mut g);
+        for y in 4..30 {
+            for x in 270..300 {
+                g.world.set(x, y, 60, wall_m);
+            }
+        }
+        for (k, (size, speed)) in [([0.1, 0.1, 0.1], 14.0), ([0.15, 0.05, 0.1], 20.0), ([0.05, 0.05, 0.05], 25.0), ([0.2, 0.1, 0.1], 10.0)].into_iter().enumerate() {
+            let o = smokesteel_core::sandbox::ObjDef { name: "Ice", mat: ICE, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size, fill: 0 };
+            g.spawn_object(&o, v3(14.0 + k as f32 * 0.2, 0.8, 2.3), 0.3 * k as f32, Some(v3(0.0, -1.0, speed)));
+            run(&mut g, 0.4);
+        }
+        // a volley: several at once, so they shatter against the wall and each other in the same steps
+        for k in 0..6 {
+            let o = smokesteel_core::sandbox::ObjDef { name: "Ice", mat: ICE, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.1, 0.1, 0.1], fill: 0 };
+            g.spawn_object(&o, v3(14.1 + (k % 3) as f32 * 0.12, 0.6 + (k / 3) as f32 * 0.12, 2.4 + (k % 2) as f32 * 0.05), 0.0, Some(v3(0.0, 0.0, 18.0)));
+        }
+        run(&mut g, 2.0);
+    }
+}
+
 /// Bare hands: grab a loose piece with the right button and let go after holding it: it flies where you aim,
 /// faster the longer it was held; a quick grab and let go just drops it.
 #[test]

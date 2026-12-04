@@ -562,7 +562,10 @@ impl Game {
         for (p, s) in impacts {
             self.impact_fx(bi, p, s);
         }
+        // a strike can shatter or split bodies: find this one again by id each time
+        let id = self.bodies[bi].id;
         for (p, n, s) in strikes {
+            let Some(bi) = self.body_index(id) else { break };
             self.impact_damage(bi, p, n, s, None);
         }
         hits
@@ -650,8 +653,12 @@ impl Game {
         for (p, s) in impacts {
             self.impact_fx(ai, p, s);
         }
+        // a strike can shatter or split bodies: find both again by id each time
+        let (ida, idb) = (self.bodies[ai].id, self.bodies[bi].id);
         for (p, n, s) in strikes {
-            self.impact_damage(ai, p, n, s, Some(bi));
+            let Some(ai) = self.body_index(ida) else { break };
+            let other = self.body_index(idb);
+            self.impact_damage(ai, p, n, s, other);
         }
         hits
     }
@@ -691,11 +698,16 @@ impl Game {
                 None
             }
         };
+        // (the first hit may have shattered or split bodies: indices move, ids do not)
         if let Some(h) = own {
-            any |= self.impact_on(&h, p, -d, e);
+            if self.body_index(id).is_some() {
+                any |= self.impact_on(&h, p, -d, e);
+            }
         }
         if any {
-            self.bodies[bi].bump = now;
+            if let Some(bi) = self.body_index(id) {
+                self.bodies[bi].bump = now;
+            }
         }
     }
 
@@ -748,15 +760,23 @@ impl Game {
             if self.held.is_some() {
                 self.update_held(h);
             }
-            for i in 0..self.bodies.len() {
+            // (a hit can shatter a body or split it: the list may shrink as we go)
+            let mut i = 0;
+            while i < self.bodies.len() {
                 if !self.bodies[i].sleep {
                     let n = self.world_contacts(i);
-                    self.bodies[i].hits += n;
+                    if let Some(b) = self.bodies.get_mut(i) {
+                        b.hits += n;
+                    }
                 }
+                i += 1;
             }
             let n = self.bodies.len();
             for i in 0..n {
                 for j in i + 1..n {
+                    if j >= self.bodies.len() {
+                        break;
+                    }
                     let (a, b) = (&self.bodies[i], &self.bodies[j]);
                     if a.sleep && b.sleep {
                         continue;
@@ -767,11 +787,15 @@ impl Game {
                     }
                     if !self.bodies[i].sleep {
                         let k = self.body_contacts(i, j);
-                        self.bodies[i].hits += k;
+                        if let Some(b) = self.bodies.get_mut(i) {
+                            b.hits += k;
+                        }
                     }
-                    if !self.bodies[j].sleep {
+                    if j < self.bodies.len() && i < self.bodies.len() && !self.bodies[j].sleep {
                         let k = self.body_contacts(j, i);
-                        self.bodies[j].hits += k;
+                        if let Some(b) = self.bodies.get_mut(j) {
+                            b.hits += k;
+                        }
                     }
                 }
             }
