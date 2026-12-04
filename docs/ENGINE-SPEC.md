@@ -411,14 +411,21 @@ reactions every 0.35 s. Hot fluids (lava, molten metal) burn people through the 
   2400, brass 930, copper 1085, concrete 1500, wood 600 burn-away, ice 0); `ignite` °C (wood 300, velvet 250, rubber 320).
 - **World temperature** `Game::ambient` (°C, Settings → World, headless `ambient X`): cells not in `Game::heat` / `Body::heat`
   are at it; new fluid with `t0` NaN (water uses 15) starts at it.
+- **Time scale** `THERM_SPEED` 30: every exchange below runs 30 real seconds per game second, because the sources (tools,
+  fire) are tuned to game pace; with real-time sinks a melt sat liquid for minutes while a torch melted a cell in 0.3 s.
+  `limit_g` caps each pair's conductance (and `air_loss_dt` each face) so one step closes at most 15 % of the gap: stable
+  for copper at this scale. Fluid–solid contact goes through the solid's thermal skin `SKIN` 5 mm, not half a cell.
 - **Exchange** every `THERM_TICK` 0.1 s: listed cells conduct to 6 neighbours (series conductance of two half cells), lose heat
   from open faces by convection `H_AIR` 10 W/m²K + radiation εσ(T⁴−Ta⁴); neighbours join the list when changed by > 0.02 K; cells
   within 0.5 K of ambient leave it. Particles (`settle_fluids`) trade with touching cells (`contact_g`: fluid `contact` h in series
   with the cell's half conductance), nearby bodies, neighbour particles and the air (open faces estimated from neighbours).
 - **Sources** give "kelvin per second on steel" (`REF_CAP` 3.8), scaled by `3.8 / cap`: torch 6000 to 1550 °C, lance 5000 to
   3500 °C. `heat_world(k, add, max)` can push past `melt` only if `max ≥ melt` (so the torch never melts armor or vault).
-- **Timescales** (25-particle puddles, 20 °C room): molten metal sets in ~5–10 min, slag ~6 min, lava ~7 min; liquid nitrogen
-  boils ~2.5 particles per water particle frozen; a lance kerf in thick plate stays liquid long enough to pull the pieces apart.
+  Tool row `heats` (class bits) says what a beam heats besides what burns: torch metal | soft | grain (glass, sand; not
+  boards that only decompose), lance everything — masonry shrugs off the torch. A beam's gas jet (`JET` 2.5 m/s along the
+  beam) blows the melt it makes out of the kerf, and no fluid sets before `SET_AGE` 0.6 s, so a cut never re-welds.
+- **Timescales** (25-particle puddles on the floor, 20 °C room, tested): molten metal sets in ~16 s and stops glowing at ~50 s,
+  lava/slag set in ~10 s and go dark at ~30 s; 25 particles of liquid nitrogen boil off in ~20 s.
 - Lava (1200 °C) ignites wood but cannot melt steel (1480 °C). Ignition by contact uses the face temperature (`surface_temp`:
   fluid film and half cell in series), not the cell average: a 5 cm wood cell barely warms, its face reaches the lava's heat.
 Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours toward `FLAME_T` 500 °C (`SPREAD_UP`
@@ -438,7 +445,7 @@ cast (a ball frozen in); what it merely set against (the crate around the water,
 ## [cold] Cold, ice and snow (Built, Tested)
 Cold is the same heat model: liquid nitrogen (t0 −196 °C, boils at −196 taking 161 MJ/m³, contact 5000) draws heat from what it
 touches until it boils off; water (melt 0, latent 334 MJ/m³) freezes to ICE once at rest and its latent heat is out. Freezing a
-crate of water takes about 2.5 particles of nitrogen per water particle and minutes, not seconds; a world temperature below 0 °C
+crate of water takes about 2.5 particles of nitrogen per water particle and some seconds (game pace, see `THERM_SPEED`); a world temperature below 0 °C
 freezes standing water slowly through the air. Ice (clear glass material, melt 0) thaws back to water above 0 °C. Snow (fluid row →
 grain SNOW, t0 −5) settles like sand and thaws into water (`thaw`). Ice is a cast: it lifts out whole once no water is setting
 against it, leaving the crate behind (see [thermo] cast rule).

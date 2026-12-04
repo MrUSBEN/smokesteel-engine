@@ -290,6 +290,8 @@ impl Smoke {
 }
 
 pub const WMAX: usize = 10000;
+/// Pool slots only grains knocked loose may take (see `Water::full`).
+pub const GRAIN_RESERVE: usize = 2000;
 /// Kernel radius: two particle spacings (particles start one per 5 cm cell).
 const H: f32 = 0.1;
 const H2: f32 = H * H;
@@ -869,8 +871,10 @@ impl Water {
             scan2: 0,
         }
     }
+    /// Whether a pour (particle gun, taps) should stop: the last `GRAIN_RESERVE` slots are kept for grains knocked
+    /// loose, so a pool full of poured fluid never makes a sand pile blast-proof.
     pub fn full(&self) -> bool {
-        self.n >= WMAX
+        self.n + GRAIN_RESERVE >= WMAX
     }
     pub fn add(&mut self, p: V3, v: V3) {
         self.add_kind(p, v, fluid::WATER, V3::ZERO);
@@ -937,6 +941,9 @@ impl Water {
                 let turn = t.spin * t.t;
                 let ring_off = (u * turn.cos() + w * turn.sin()) * t.radius;
                 for k in 0..m {
+                    if self.full() {
+                        break;
+                    }
                     let r = if m == 1 { 0.0 } else { disc * ((k as f32 + 0.5) / m as f32).sqrt() };
                     let th = k as f32 * 2.399_963;
                     let ang = th + turn;

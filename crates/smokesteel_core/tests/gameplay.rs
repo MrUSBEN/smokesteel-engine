@@ -565,14 +565,14 @@ fn molten_metal_sets_into_mixed_metal() {
     g.mouse_up(0);
     let molten = g.water.count(fluid::MOLTEN);
     assert!(molten > 0, "melt became molten metal");
-    // molten steel holds its latent heat: it is still runny half a minute later, and sets over minutes
-    run(&mut g, 30.0);
-    assert!(g.water.count(fluid::MOLTEN) > 0, "still liquid after 30 s");
-    run(&mut g, 400.0);
+    // molten steel holds its latent heat: it is still runny a few seconds later, and sets within half a minute
+    run(&mut g, 3.0);
+    assert!(g.water.count(fluid::MOLTEN) > 0, "still liquid after 3 s");
+    run(&mut g, 40.0);
     let mixed = count_all(&g, MIXED_METAL);
     assert!(mixed > 0, "set into mixed metal: {mixed}");
     let m1 = g.water.count(fluid::MOLTEN);
-    run(&mut g, 300.0);
+    run(&mut g, 60.0);
     assert!(g.water.count(fluid::MOLTEN) < m1.max(1), "it keeps setting: {} -> {}", m1, g.water.count(fluid::MOLTEN));
     // the cured casting is a loose lump: collect it
     let b = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).max_by_key(|b| b.gm.iter().filter(|&&m| m == MIXED_METAL).count()).expect("a mixed-metal lump");
@@ -595,7 +595,7 @@ fn cast_solids_come_loose() {
             g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.25, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::MOLTEN, V3::ZERO);
         }
     }
-    run(&mut g, 900.0);
+    run(&mut g, 120.0);
     assert_eq!(g.water.count(fluid::MOLTEN), 0, "all set");
     assert_eq!(count(&g, MIXED_METAL), 0, "none fused to the floor");
     let lumps = g.bodies.iter().filter(|b| b.gm.iter().any(|&m| m == MIXED_METAL)).count();
@@ -918,6 +918,78 @@ fn melted_concrete_runs_off_as_slag() {
         made = made.max(g.water.count(fluid::SLAG));
     }
     assert!(made > 5, "the melt ran as slag: {made}");
-    run(&mut g, 600.0);
+    run(&mut g, 120.0);
     assert!(count_all(&g, SLAG) > 5, "it set into slag: {}", count_all(&g, SLAG));
+}
+
+/// Heat sinks run at the same game pace as the tools: a puddle of molten metal sets within half a minute and stops
+/// glowing within a minute and a half; liquid nitrogen on the floor boils off within half a minute.
+#[test]
+fn melts_cool_and_nitrogen_boils_off_at_game_pace() {
+    use smokesteel_core::fluids::fluid;
+    let hottest = |g: &Game| {
+        let mut t = g.ambient;
+        for &k in g.heat.keys() {
+            t = t.max(g.cell_temp(k));
+        }
+        for bi in 0..g.bodies.len() {
+            for &k in g.bodies[bi].heat.keys() {
+                t = t.max(g.body_temp(bi, k));
+            }
+        }
+        t
+    };
+    for kind in [fluid::MOLTEN, fluid::NITROGEN] {
+        let mut g = game();
+        for z in 48..53 {
+            for x in 300..305 {
+                g.water.add_kind(v3((x as f32 + 0.5) * 0.05, 0.25, (z as f32 + 0.5) * 0.05), V3::ZERO, kind, V3::ZERO);
+            }
+        }
+        run(&mut g, 30.0);
+        assert_eq!(g.water.count(kind), 0, "fluid {kind} gone within 30 s: {} left", g.water.count(kind));
+        if kind == fluid::MOLTEN {
+            run(&mut g, 60.0);
+            assert!(hottest(&g) < 480.0, "the casting stops glowing: {:.0} °C", hottest(&g));
+        }
+    }
+}
+
+/// The torch flame only scorches masonry: concrete needs a bomb or the lance.
+#[test]
+fn torch_cannot_melt_concrete() {
+    let mut g = game();
+    for y in 4..30 {
+        for z in 40..60 {
+            g.world.set(300, y, z, CONCRETE);
+        }
+    }
+    let c0 = count(&g, CONCRETE);
+    g.select(TORCH);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    hold_fire(&mut g, 4.0);
+    g.mouse_up(0);
+    assert_eq!(count(&g, CONCRETE), c0, "concrete untouched by the torch");
+    g.select(LANCE);
+    stand_and_aim(&mut g, 14.2, 2.5, v3(15.0, 0.9, 2.5));
+    hold_fire(&mut g, 4.0);
+    g.mouse_up(0);
+    assert!(count(&g, CONCRETE) < c0, "the lance melts it");
+}
+
+/// Poured fluid can't use up the pool slots grains need: with the particle gun's share full, a bomb still throws the
+/// sand pile.
+#[test]
+fn a_full_pool_still_lets_sand_fly() {
+    use smokesteel_core::fluids::fluid;
+    let mut g = game();
+    let mut k = 0;
+    while !g.water.full() {
+        let (x, y, z) = (k % 40, (k / 1600) % 20, (k / 40) % 40);
+        g.water.add_kind(v3(18.0 + x as f32 * 0.05, 0.3 + y as f32 * 0.05, 4.0 + z as f32 * 0.05), V3::ZERO, fluid::WATER, V3::ZERO);
+        k += 1;
+    }
+    g.explode(v3(12.5, 0.6, 2.5), BOMB, None);
+    let flying = g.water.count(fluid::SAND);
+    assert!(flying > 50, "sand thrown as grains: {flying}");
 }

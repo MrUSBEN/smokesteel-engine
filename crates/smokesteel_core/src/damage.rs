@@ -809,7 +809,7 @@ impl Game {
     /// (which lands, comes to rest and settles back into a voxel). Returns false, leaving the voxel, when the fluid
     /// pool is too full to take it.
     pub(crate) fn knock_loose(&mut self, i: usize, p: V3, m: u8, v: V3) -> bool {
-        if self.water.n + LOOSE_RESERVE >= crate::fluids::WMAX {
+        if self.water.n >= crate::fluids::WMAX {
             return false;
         }
         let r = &mut self.fx.rng;
@@ -822,8 +822,6 @@ impl Game {
     }
 }
 
-/// Fluid slots kept free when grains are knocked loose (a blast in a sand pile can't fill the pool).
-const LOOSE_RESERVE: usize = 2000;
 
 pub fn cell_center(x: i32, y: i32, z: i32) -> V3 {
     v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)

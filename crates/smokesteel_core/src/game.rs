@@ -243,6 +243,8 @@ pub struct Game {
     pub swing: Option<Swing>,
     pub lance_spool: f32,
     pub beam_end: V3,
+    /// Velocity a beam's gas jet gives the melt it makes (zero outside `heat_at`): the melt is blown out of the kerf.
+    pub(crate) melt_push: V3,
     pub beam_hint_t: f32,
     pub flash: Light,
     pub torch: Light,
@@ -364,6 +366,7 @@ impl Game {
             swing: None,
             lance_spool: 0.0,
             beam_end: V3::ZERO,
+            melt_push: V3::ZERO,
             beam_hint_t: -10.0,
             flash: Light { color: [1.0, 0.627, 0.251], range: 10.0, ..Default::default() },
             torch: Light { color: [1.0, 0.541, 0.188], range: 3.5, ..Default::default() },

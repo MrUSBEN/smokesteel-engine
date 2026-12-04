@@ -19,8 +19,14 @@ use crate::game::Game;
 use crate::material::{material, Therm};
 use crate::world::{idx, in_bounds, xyz, VS};
 
-/// Seconds between thermal steps (conduction is slow at 5 cm: this is far inside the stable step).
+/// Seconds between thermal steps.
 pub const THERM_TICK: f32 = 0.1;
+/// Game time compression for heat exchange (conduction, air, fluid contact): heat sources (tools, fire) are tuned to
+/// game pace, so what takes heat away must run at the same pace or a melt sits liquid for real-world minutes. Each
+/// game second exchanges `THERM_SPEED` seconds of real heat flow; `limit_g` keeps the explicit step stable.
+pub const THERM_SPEED: f32 = 30.0;
+/// Most of a temperature gap one exchange may close in one step (per pair, per face).
+const STEP_SHARE: f32 = 0.15;
 /// Still-air convection (W/m²·K).
 pub const H_AIR: f32 = 10.0;
 /// Stefan–Boltzmann (W/m²·K⁴).
@@ -64,6 +70,21 @@ pub fn air_loss(t: f32, amb: f32, emis: f32) -> f32 {
     FACE * (H_AIR * (t - amb) + emis * SIGMA * (a * a * a * a - b * b * b * b))
 }
 
+/// Conductance `g` (W/K) capped so one step of `dt` seconds closes at most `STEP_SHARE` of the gap between heat
+/// capacities `ca` and `cb` (J/K; INFINITY for a fixed reservoir): stable at any time scale, exact while slow.
+#[inline]
+pub fn limit_g(g: f32, ca: f32, cb: f32, dt: f32) -> f32 {
+    g.min(STEP_SHARE * ca.min(cb) / dt.max(1e-6))
+}
+
+/// `air_loss` for something of heat capacity `c` (J/K) over a step of `dt`, never cooling past the air.
+#[inline]
+pub fn air_loss_dt(t: f32, amb: f32, emis: f32, c: f32, dt: f32) -> f32 {
+    let q = air_loss(t, amb, emis);
+    let cap = STEP_SHARE * c * (t - amb).abs() / dt.max(1e-6);
+    q.clamp(-cap, cap)
+}
+
 /// Conductance (W/K) between the centres of two touching voxels.
 #[inline]
 pub fn cond_between(a: &Therm, b: &Therm) -> f32 {
@@ -75,13 +96,17 @@ pub fn cond_between(a: &Therm, b: &Therm) -> f32 {
     1.0 / r
 }
 
+/// Depth (m) of solid a fluid lying on it trades heat through over a few seconds (the thermal skin, √(α t)): a cold
+/// or hot fluid works on the face of a cell first, not through half of it.
+pub const SKIN: f32 = 0.005;
+
 /// Conductance (W/K) between a fluid particle (surface coefficient `h`) and the solid voxel it touches.
 #[inline]
 pub fn contact_g(h: f32, solid: &Therm) -> f32 {
     if h <= 0.0 || solid.cond <= 0.0 {
         return 0.0;
     }
-    1.0 / (1.0 / (h * FACE) + 0.5 * VS / (solid.cond * FACE))
+    1.0 / (1.0 / (h * FACE) + SKIN / (solid.cond * FACE))
 }
 
 /// Temperature of the face where a fluid (surface coefficient `h`, at `tf`) lies on a solid voxel whose centre is at
@@ -91,7 +116,7 @@ pub fn surface_temp(h: f32, solid: &Therm, tc: f32, tf: f32) -> f32 {
     if h <= 0.0 || solid.cond <= 0.0 {
         return tc;
     }
-    let rs = 0.5 * VS / (solid.cond * FACE);
+    let rs = SKIN / (solid.cond * FACE);
     let rh = 1.0 / (h * FACE);
     tc + (tf - tc) * rs / (rs + rh)
 }
@@ -120,7 +145,7 @@ impl Game {
         if self.therm_t < THERM_TICK {
             return;
         }
-        let dt = self.therm_t;
+        let dt = self.therm_t * THERM_SPEED;
         self.therm_t = 0.0;
         self.thermal_world(dt);
         self.thermal_bodies(dt);
@@ -148,13 +173,13 @@ impl Game {
             for &(a, b, c) in &NB6 {
                 let (nx, ny, nz) = (x + a, y + b, z + c);
                 if !in_bounds(nx, ny, nz) {
-                    q -= air_loss(t, amb, th.emis);
+                    q -= air_loss_dt(t, amb, th.emis, th.c(), dt);
                     continue;
                 }
                 let j = idx(nx, ny, nz);
                 let mj = w.mat[j];
                 if mj == 0 {
-                    q -= air_loss(t, amb, th.emis);
+                    q -= air_loss_dt(t, amb, th.emis, th.c(), dt);
                     continue;
                 }
                 // each listed pair once: from the lower index (an unlisted neighbour only from this side)
@@ -163,7 +188,7 @@ impl Game {
                 }
                 let mtj = material(mj);
                 let tj = temp(e_of(j), mtj.melt, mtj.therm.lk());
-                let f = cond_between(&th, &mtj.therm) * (tj - t);
+                let f = limit_g(cond_between(&th, &mtj.therm), th.c(), mtj.therm.c(), dt) * (tj - t);
                 q += f;
                 *de.entry(j).or_insert(0.0) -= f * dt;
             }
@@ -240,7 +265,7 @@ impl Game {
                 for &(a, bb, c) in &NB6 {
                     let mj = b.get(x + a, y + bb, z + c);
                     if mj == 0 {
-                        q -= air_loss(t, amb, th.emis);
+                        q -= air_loss_dt(t, amb, th.emis, th.c(), dt);
                         continue;
                     }
                     let j = b.idx(x + a, y + bb, z + c);
@@ -249,7 +274,7 @@ impl Game {
                     }
                     let mtj = material(mj);
                     let tj = temp(b.heat.get(&j).copied().unwrap_or(amb), mtj.melt, mtj.therm.lk());
-                    let f = cond_between(&th, &mtj.therm) * (tj - t);
+                    let f = limit_g(cond_between(&th, &mtj.therm), th.c(), mtj.therm.c(), dt) * (tj - t);
                     q += f;
                     *de.entry(j).or_insert(0.0) -= f * dt;
                 }

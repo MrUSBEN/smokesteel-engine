@@ -17,6 +17,8 @@ pub const CHAR_TEMP_K: f32 = 125.0;
 
 /// How far past its melting point (K) a voxel's melt runs off.
 const MELT_SUPERHEAT: f32 = 40.0;
+/// Speed (m/s) of a beam's gas jet blowing fresh melt out along the beam (torch and lance cut, not just melt).
+const JET: f32 = 2.5;
 
 /// The temperature a beam works toward on material `m`: its melting point, or its ignition point if it burns first.
 fn goal_t(m: u8) -> f32 {
@@ -32,17 +34,16 @@ pub struct HeatResult {
     pub cold_m: u8,
 }
 
-/// Whether beam tool `t` can heat material `m` at all. The lance heats anything; the torch heats what heat does
-/// something to within its reach: metals, what burns, and what changes phase below its top heat (sand, glass).
+/// Whether beam tool `t` can heat material `m` at all: what burns, and the material classes in its `heats` row
+/// (the torch: metals, glass, sand; the lance: everything). Masonry shrugs the torch off.
 fn heatable(t: usize, m: u8) -> bool {
     if m == 0 || m == id::BEDROCK || material(m).class & class::LOOT != 0 {
         return false;
     }
-    if t == LANCE {
-        return true;
-    }
     let mt = material(m);
-    mt.class & class::METAL != 0 || mt.ignite > 0.0 || (mt.phase != Phase::Gone && mt.melts() && mt.melt <= TOOLS[t].max_t)
+    let hs = TOOLS[t].heats;
+    // a flame only works on what it melts: boards that merely decompose (drywall, plaster) need the lance
+    mt.ignite > 0.0 || (mt.class & hs != 0 && (hs == 0xff || mt.class & class::METAL != 0 || mt.phase != Phase::Gone))
 }
 
 /// What heating one voxel did.
@@ -74,10 +75,18 @@ pub fn glow_color(t: f32) -> [f32; 3] {
 impl Game {
     /// Heat a sphere of radius r at point c with tool t for dt seconds.
     pub fn heat_at(&mut self, h: &Hit, c: V3, r: f32, t: usize, dt: f32) -> HeatResult {
-        let tl = TOOLS[t];
         let rr = r / VS;
         let spool = if t == LANCE { self.lance_spool } else { 1.0 };
         let mut res = HeatResult { melted: 0, max_r: 0.0, cold: 0, cold_m: 0 };
+        let d = c - self.cam_pos;
+        self.melt_push = if d.len_sq() > 1e-6 { d.norm() * JET } else { V3::ZERO };
+        self.heat_at_inner(h, c, rr, t, dt, spool, &mut res);
+        self.melt_push = V3::ZERO;
+        res
+    }
+
+    fn heat_at_inner(&mut self, h: &Hit, c: V3, rr: f32, t: usize, dt: f32, spool: f32, res: &mut HeatResult) {
+        let tl = TOOLS[t];
         match h.body {
             None => {
                 let (lx, ly, lz) = (c.x / VS, c.y / VS, c.z / VS);
@@ -118,7 +127,7 @@ impl Game {
                 }
             }
             Some(bid) => {
-                let Some(bi) = self.body_index(bid) else { return res };
+                let Some(bi) = self.body_index(bid) else { return };
                 let l = self.bodies[bi].to_grid(c);
                 let (lx, ly, lz) = (l.x / VS, l.y / VS, l.z / VS);
                 let mut cells = Vec::new();
@@ -163,7 +172,6 @@ impl Game {
                 }
             }
         }
-        res
     }
 
     /// Heat world cell `k` by `add` kelvin-on-steel (see `thermal::REF_CAP`), never past temperature `max` and never
@@ -322,7 +330,7 @@ impl Game {
     pub fn pour_melt(&mut self, p: V3, m: u8) {
         let Phase::Fluid(kind) = material(m).phase else { return };
         let r = &mut self.fx.rng;
-        let v = v3(r.r(0.25), -0.3 - r.f() * 0.3, r.r(0.25));
+        let v = v3(r.r(0.25), -0.3 - r.f() * 0.3, r.r(0.25)) + self.melt_push;
         let n = self.water.n;
         self.water.add_kind(p, v, kind, V3::ZERO);
         let fd = &crate::fluids::FLUIDS[kind as usize];

@@ -8,7 +8,9 @@
 
 use crate::bodies::{Cell, Frame};
 use crate::fluids::{fluid, FLUIDS, NO_FLUID};
-use crate::thermal::{air_loss, contact_g, liquid_e, surface_temp, FACE};
+/// Seconds a fluid stays liquid at the least before it can set.
+const SET_AGE: f32 = 0.6;
+use crate::thermal::{air_loss_dt, contact_g, limit_g, liquid_e, surface_temp, FACE, THERM_SPEED};
 use crate::fx::hex;
 use crate::game::{Game, HintKind, Light};
 use crate::material::{class, id, material};
@@ -580,6 +582,8 @@ impl Game {
         // each particle is visited every n / budget frames: the heat it trades scales up to match
         let span = n as f32 / budget as f32;
         let dts = dt * span;
+        // heat flows at the thermal time scale (see `thermal::THERM_SPEED`); ages stay in game seconds
+        let dth = dts * THERM_SPEED;
         let mut gone: Vec<usize> = Vec::new();
         let chars: Vec<(usize, V3)> = self.chars.iter().enumerate().map(|(i, c)| (i, c.center())).collect();
         let mut burns: Vec<(usize, V3, f32, f32)> = Vec::new();
@@ -623,6 +627,7 @@ impl Game {
                 continue;
             }
             let t = self.water.temp_of(i);
+            let ci = fd.therm.c().max(1.0);
             let mut q = 0.0f32;
             let mut faces = 0.0f32;
             // what it lies against
@@ -643,10 +648,11 @@ impl Game {
                 if (tk - t).abs() < 0.5 {
                     continue;
                 }
-                let f = contact_g(fd.contact, &mt.therm) * (tk - t);
+                let cc = if fixed { f32::INFINITY } else { mt.therm.c() };
+                let f = limit_g(contact_g(fd.contact, &mt.therm), ci, cc, dth) * (tk - t);
                 q += f;
                 if !fixed {
-                    world_q.push((k, -f * dts));
+                    world_q.push((k, -f * dth));
                     // a 5 cm cell warms slowly on average, but the face the fluid lies on is near the fluid's
                     // temperature: flammables catch from that surface (piloted ignition)
                     if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tk, t) >= mt.ignite {
@@ -670,9 +676,9 @@ impl Game {
                             faces += 1.0;
                             let mt = material(m);
                             let tb = self.body_temp(bi, k);
-                            let f = contact_g(fd.contact, &mt.therm) * (tb - t);
+                            let f = limit_g(contact_g(fd.contact, &mt.therm), ci, mt.therm.c(), dth) * (tb - t);
                             q += f;
-                            body_q.push((bi, k, -f * dts));
+                            body_q.push((bi, k, -f * dth));
                             if mt.ignite > 0.0 && t > mt.ignite && surface_temp(fd.contact, &mt.therm, tb, t) >= mt.ignite {
                                 lit_b.push((bi, k));
                             }
@@ -696,14 +702,14 @@ impl Game {
                     continue;
                 }
                 let g = 1.0 / (1.0 / (fd.contact * FACE) + 1.0 / (fj.contact * FACE));
-                let f = 0.5 * g * (tj - t);
+                let f = 0.5 * limit_g(g, ci, fj.therm.c(), dth) * (tj - t);
                 q += f;
-                part_q.push((j, -f * dts));
+                part_q.push((j, -f * dth));
             }
             // the air on its open sides
             let open = (6.0 - faces - nb.n as f32 * 0.5).clamp(0.3, 5.0);
-            q -= open * air_loss(t, amb, fd.therm.emis);
-            part_q.push((i, q * dts));
+            q -= open * air_loss_dt(t, amb, fd.therm.emis, ci, dth);
+            part_q.push((i, q * dth));
             if t > 70.0 {
                 let hu = (t - 40.0) / 125.0;
                 for &(ci, cc) in &chars {
@@ -779,7 +785,8 @@ impl Game {
             } else if fd.dry > 0.0 {
                 self.water.age[i] >= fd.dry
             } else {
-                fd.melt.is_finite() && e <= fd.melt
+                // a drop sets only once it has had a moment to fall or run (a fresh melt never re-welds its kerf)
+                fd.melt.is_finite() && e <= fd.melt && self.water.age[i] >= SET_AGE
             };
             if !sets {
                 continue;
