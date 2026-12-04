@@ -565,6 +565,14 @@ Edits remesh only touched chunks; stability runs regionally.
   GI/occupancy with the wrong stride everywhere (black patches, dark water). `render::check_shader_dims` now asserts
   them at start.
 - `Body::impulse` takes cell-mass units: an impulse in N·s must be divided by `KG_PER_M` (punches were 8× too weak).
+- Grips must slip before anything tears: a held point pulled past `GRIP_SLIP` lets go, and links at the held point never
+  tear. Otherwise every grab rips cloth and rope.
+- Tune cloth against wind with a drag coefficient and a cap on how much of the wind speed a step can give, not with
+  stiffness: stiff cloth still whips.
+- Test hits on solid targets: a punch ray entered an open-topped crate and hit nothing, which looked like a weak punch.
+- One input per intent: a grab that throws on release made people throw (and break) the crucible by accident. Grab and
+  release = put down; throwing is its own deliberate hold.
+- Time-box tuning of a single emergent result (the knife casting): mark the test `#[ignore]`, log the limit, move on.
 - **Water:** plain SPH-lite was stiff; position-based fluids fixed feel. PBF compresses ~25% against walls unless solid voxels act
   as boundary particles in the density sum. Collide with an axis sweep, never a point test (fast jets tunnel). Spawning threads per
   parallel loop cost more than the loop: use the persistent pool.
