@@ -94,12 +94,14 @@ impl Stability {
     /// Recompute support inside `r` and return every unsupported connected component (cell indices).
     /// The caller removes those cells from the world (they become loose bodies).
     pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<u32>> {
-        self.run_mat(&w.mat, r, true)
+        self.run_mat(&w.mat, &w.floor, r, true)
     }
 
     /// `run` on a bare window-sized material array. `par` uses the shared pool (main thread); off the main thread
     /// (a window move preparing its next cells) it uses threads of its own.
-    pub fn run_mat(&mut self, mat: &[u8], r: Region, par: bool) -> Vec<Vec<u32>> {
+    /// `floor` is what lies under the window per column (`World::floor`): a column only stands on the window floor
+    /// where that is solid (a big-world window up in the air holds nothing up).
+    pub fn run_mat(&mut self, mat: &[u8], floor: &[u8], r: Region, par: bool) -> Vec<Vec<u32>> {
         if let Some(l) = &mut self.log {
             l.push(r);
         }
@@ -121,7 +123,7 @@ impl Stability {
         let rw = (bx1 - bx0 + 1).max(0) as usize;
         par_run(par, bands, &|bi| {
             let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
-            let mut grounded = vec![true; rw * (z1 - z0 + 1) as usize];
+            let mut grounded: Vec<bool> = (z0..=z1).flat_map(|z| (bx0..=bx1).map(move |x| floor[(x + NX * z) as usize] != 0)).collect();
             let mut out = Vec::new();
             for y in 0..NY {
                 for z in z0..=z1 {

@@ -39,6 +39,7 @@ pub mod gasgun;
 pub mod soft;
 pub mod ragdoll;
 pub mod raycast;
+pub mod rocket;
 pub mod sandbox;
 pub mod sheet;
 pub mod stability;

@@ -240,11 +240,13 @@ pub struct Events {
     pub cap: usize,
     /// Total logged since start (also counts what fell out of the ring).
     pub total: u64,
+    /// Entries pushed (merged repeats not counted): readers compare it to find new entries.
+    pub seq: u64,
 }
 
 impl Default for Events {
     fn default() -> Self {
-        Events { on: false, buf: VecDeque::new(), cap: 2000, total: 0 }
+        Events { on: false, buf: VecDeque::new(), cap: 2000, total: 0, seq: 0 }
     }
 }
 
@@ -267,6 +269,7 @@ impl Events {
             self.buf.pop_front();
         }
         self.buf.push_back(Event { t, sys, kind, p, msg, n: 1 });
+        self.seq += 1;
     }
 }
 

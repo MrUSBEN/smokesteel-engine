@@ -484,4 +484,50 @@ impl Store {
         w.clear_edits();
         changed
     }
+
+    /// Edit stored cells directly, without the window (a far blast): `f(x, y, z, m)` returns each cell's new
+    /// material over the global cell box `lo..hi`. Changed chunks are kept and
+    /// queued in `saved`, so the far LOD and far terrain redraw them. Returns how many cells changed.
+    pub fn edit_box(&mut self, lo: [i32; 3], hi: [i32; 3], mut f: impl FnMut(i32, i32, i32, u8) -> u8) -> usize {
+        if (0..3).any(|a| hi[a] <= lo[a]) {
+            return 0;
+        }
+        let (a, b) = (Self::key_of(lo[0], lo[1], lo[2]), Self::key_of(hi[0] - 1, hi[1] - 1, hi[2] - 1));
+        let mut n = 0;
+        for ky in a.1..=b.1 {
+            for kz in a.2..=b.2 {
+                for kx in a.0..=b.0 {
+                    let k = (kx, ky, kz);
+                    let o = [kx * SC, ky * SC, kz * SC];
+                    let mut v: Box<[u8]> = match self.chunk(k) {
+                        Chunk::Uniform(m) => vec![m; SC3].into_boxed_slice(),
+                        Chunk::Dense(v) => v,
+                    };
+                    let mut changed = 0;
+                    for y in lo[1].max(o[1])..hi[1].min(o[1] + SC) {
+                        for z in lo[2].max(o[2])..hi[2].min(o[2] + SC) {
+                            for x in lo[0].max(o[0])..hi[0].min(o[0] + SC) {
+                                let i = ((x - o[0]) + SC * ((z - o[2]) + SC * (y - o[1]))) as usize;
+                                let m = f(x, y, z, v[i]);
+                                if m != v[i] {
+                                    v[i] = m;
+                                    changed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if changed == 0 {
+                        continue;
+                    }
+                    n += changed;
+                    // kept even if it happens to match the terrain again (rare; skips generating it twice)
+                    self.edited.insert(k, Chunk::compact(v));
+                    if !self.saved.contains(&k) {
+                        self.saved.push(k);
+                    }
+                }
+            }
+        }
+        n
+    }
 }

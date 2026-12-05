@@ -296,15 +296,7 @@ impl World {
     pub fn shifted(&mut self, d: (i32, i32, i32)) {
         // floor values move with the columns (new columns are filled by the caller)
         if d.0 != 0 || d.2 != 0 {
-            let old = self.floor.clone();
-            for z in 0..NZ {
-                for x in 0..NX {
-                    let (sx, sz) = (x + d.0, z + d.2);
-                    if sx >= 0 && sz >= 0 && sx < NX && sz < NZ {
-                        self.floor[(x + NX * z) as usize] = old[(sx + NX * sz) as usize];
-                    }
-                }
-            }
+            self.floor = shift_floor(&self.floor, d);
         }
         // pending support boxes follow the cells
         let mut boxes = std::mem::take(&mut self.stab_boxes);
@@ -405,7 +397,12 @@ impl World {
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
         if y < 0 {
-            id::BEDROCK
+            // what lies under the window: bedrock in a room, the stored ground (or air, high up) in a big world
+            if x >= 0 && z >= 0 && x < NX && z < NZ {
+                self.floor[(x + NX * z) as usize]
+            } else {
+                id::BEDROCK
+            }
         } else if in_bounds(x, y, z) {
             self.mat[idx(x, y, z)]
         } else {
@@ -589,4 +586,18 @@ pub fn shift_grid<T: Copy>(a: &mut [T], d: (i32, i32, i32)) {
             a.copy_within(src..src + len, dst);
         }
     }
+}
+
+/// The floor row after the window moved by `d` cells (columns that came in keep their old value until written).
+pub fn shift_floor(src: &[u8], d: (i32, i32, i32)) -> Vec<u8> {
+    let mut out = src.to_vec();
+    for z in 0..NZ {
+        for x in 0..NX {
+            let (sx, sz) = (x + d.0, z + d.2);
+            if sx >= 0 && sz >= 0 && sx < NX && sz < NZ {
+                out[(x + NX * z) as usize] = src[(sx + NX * sz) as usize];
+            }
+        }
+    }
+    out
 }

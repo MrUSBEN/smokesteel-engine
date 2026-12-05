@@ -289,12 +289,20 @@ impl Gi {
         let p = self.gpu_shift.unwrap_or([0; 3]);
         self.gpu_shift = Some([p[0] + dg[0], p[1] + dg[1], p[2] + dg[2]]);
         // hot boxes follow (they re-trace around recent edits)
-        for h in &mut self.hot {
+        // (moved, then cut to the grid; a box that left it is dropped)
+        self.hot.retain_mut(|h| {
             for a in 0..3 {
-                h.lo[a] = (h.lo[a] as i32 - dg[a]).clamp(0, dims[a] - 1) as u32;
-                h.size[a] = h.size[a].min(dims[a] as u32 - h.lo[a]);
+                let lo = (h.lo[a] as i32 - dg[a]).max(0);
+                let hi = (h.lo[a] as i32 + h.size[a] as i32 - dg[a]).min(dims[a]);
+                if hi <= lo {
+                    return false;
+                }
+                h.lo[a] = lo as u32;
+                h.size[a] = (hi - lo) as u32;
             }
-        }
+            h.cur %= h.size[2];
+            true
+        });
     }
 
     /// Copy the overlap of a shifted box: `src` cells `x + dg` land at `x` in `dst`. `rows` stacks `n` slices of
@@ -325,13 +333,43 @@ impl Gi {
 
     /// Apply a pending window shift on the GPU (summaries through the scratch texture, probe light into the other
     /// ping-pong texture).
-    fn encode_shift(&mut self, enc: &mut wgpu::CommandEncoder) {
+    fn encode_shift(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
         let Some(dg) = self.gpu_shift.take() else { return };
         for t in [&self.occ, &self.emi] {
             Self::copy_shifted(enc, t, &self.scratch, dg, 1);
             Self::copy_shifted(enc, &self.scratch, t, [0; 3], 1);
         }
         let (src, dst) = (self.cur, 1 - self.cur);
+        // cells new to the grid start empty (weight 0: the shader lights them with open sky until traced), not with
+        // whatever the spare texture held: zero the bands the copy will not cover (queued writes land before the copy)
+        let dims = [GX, GY, GZ];
+        for a in 0..3 {
+            let d = dg[a];
+            if d == 0 || a == 1 {
+                // (y bands: the slices stack along y, so a y band is zeroed per slice below)
+                if !(a == 1 && d != 0) {
+                    continue;
+                }
+            }
+            let w = (d.unsigned_abs()).min(dims[a]);
+            let start = if d > 0 { dims[a] - w } else { 0 };
+            let slices: Vec<(u32, u32)> = if a == 1 { (0..7).map(|k| (k * GY + start, w)).collect() } else { vec![(0, GY * 7)] };
+            for (y0, h) in slices {
+                let mut org = [0u32, y0, 0];
+                let mut size = [GX, h, GZ];
+                if a != 1 {
+                    org[a] = start;
+                    size[a] = w;
+                }
+                let zeros = vec![0u8; (size[0] * size[1] * size[2] * 8) as usize];
+                queue.write_texture(
+                    wgpu::ImageCopyTexture { texture: &self.tex[dst], mip_level: 0, origin: wgpu::Origin3d { x: org[0], y: org[1], z: org[2] }, aspect: wgpu::TextureAspect::All },
+                    &zeros,
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(size[0] * 8), rows_per_image: Some(size[1]) },
+                    wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: size[2] },
+                );
+            }
+        }
         Self::copy_shifted(enc, &self.tex[src], &self.tex[dst], dg, 7);
         self.cur = dst;
     }
@@ -453,7 +491,7 @@ impl Gi {
     /// that samples `tex[i]`.
     pub fn encode(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, main: &[wgpu::BindGroup; 2]) {
         self.probes = 0;
-        self.encode_shift(enc);
+        self.encode_shift(queue, enc);
         let Some(pipe) = &self.pipe else { return };
         if !self.on {
             return;
@@ -475,6 +513,10 @@ impl Gi {
             self.hot.sort_by(|a, b| b.left.total_cmp(&a.left));
             for h in &mut self.hot {
                 let area = h.size[0] * h.size[1];
+                if h.size[2] <= h.cur || area == 0 {
+                    h.left = 0.0;
+                    continue;
+                }
                 if budget < area {
                     break;
                 }

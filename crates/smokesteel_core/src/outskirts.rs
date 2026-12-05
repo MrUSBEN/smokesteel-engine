@@ -261,6 +261,11 @@ impl Game {
                 v
             };
             let mat = std::mem::take(&mut t.next[0]);
+            // the floor row the new window will have
+            let mut floor = crate::world::shift_floor(&self.world.floor, d);
+            if let Some(p) = &t.prep {
+                p.write_floor(&mut floor);
+            }
             let mut st = os.stab2.take().unwrap_or_default();
             st.dist = std::mem::take(&mut t.next_dist);
             st.log = None;
@@ -269,7 +274,7 @@ impl Game {
                 .name("smokesteel-support".into())
                 .spawn(move || {
                     for r in regions {
-                        st.run_mat(&mat, r, false);
+                        st.run_mat(&mat, &floor, r, false);
                     }
                     let _ = tx.send((mat, st));
                 })
@@ -378,6 +383,55 @@ impl Game {
     }
 
     /// Bring parked things whose position the window now covers back into it.
+    /// Things parked outside the window still fall (ENGINE-SPEC `[simlod]`, plausible not exact): a parked body or
+    /// item that is not resting drops under gravity onto the stored world (edits included) below its lowest point,
+    /// then rests until it comes back into the window, where full physics takes over.
+    pub fn sim_parked(&mut self, dt: f32) {
+        let Some(os) = self.outskirts.as_mut() else { return };
+        let (store, pk) = (&os.store, &mut os.parked);
+        // top of the first solid cell at or below `y` (global m) within `down` m, in the column at (x, z)
+        let ground = |x: f32, y: f32, z: f32, down: f32| -> Option<f32> {
+            let (cx, cz) = ((x / VS).floor() as i32, (z / VS).floor() as i32);
+            let y0 = (y / VS).floor() as i32;
+            let n = (down / VS).ceil() as i32 + 1;
+            (0..n).map(|k| y0 - k).find(|&cy| store.cell(cx, cy, cz) != 0).map(|cy| (cy + 1) as f32 * VS)
+        };
+        const G: f32 = 9.81;
+        for b in &mut pk.bodies {
+            if b.sleep {
+                continue;
+            }
+            let low = b.samp.iter().map(|s| b.q.rot(*s).y).fold(0.0f32, f32::min).min(-VS);
+            b.v.y = (b.v.y - G * dt).max(-55.0);
+            b.v.x *= 0.98;
+            b.v.z *= 0.98;
+            let step = b.v * dt;
+            let bottom = b.pos.y + low;
+            match ground(b.pos.x + step.x, bottom, b.pos.z + step.z, (-step.y).max(0.0) + VS) {
+                Some(top) if bottom + step.y <= top => {
+                    b.pos = v3(b.pos.x + step.x, top - low, b.pos.z + step.z);
+                    b.v = V3::ZERO;
+                    b.wv = V3::ZERO;
+                    b.sleep = true;
+                }
+                _ => b.pos += step,
+            }
+        }
+        for it in &mut pk.items {
+            // items have no velocity: they settle at a steady drop speed
+            if let Some(top) = ground(it.p.x, it.p.y - 0.1, it.p.z, 0.05) {
+                if it.p.y - 0.1 <= top + 0.001 {
+                    continue;
+                }
+            }
+            let fall = 6.0 * dt;
+            match ground(it.p.x, it.p.y - 0.1, it.p.z, fall + VS) {
+                Some(top) if it.p.y - 0.1 - fall <= top => it.p.y = top + 0.1,
+                _ => it.p.y -= fall,
+            }
+        }
+    }
+
     fn unpark(&mut self, os: &mut Outskirts) {
         let om = os.origin_m();
         let (wx, wz) = (NX as f32 * VS, NZ as f32 * VS);

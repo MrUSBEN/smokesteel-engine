@@ -582,7 +582,7 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
 - **Charges on people** (round 13): the planting ray checks people before the wall behind; the charge keeps
   (character id, part, local point, local normal), rides that part and goes off 2 cm out from it.
 
-## [simlod] Region LOD for big worlds (Draft, Planned M5–M6)
+## [simlod] Region LOD for big worlds (Draft, Planned M5–M6; first world-side pieces built 2026-12-05: rockets, far blasts, parked fall — `[bigworld]` phase 6)
 Today the whole world is one dense 480×80×512 grid, fully simulated wherever something is active; only frustum culling and
 chunked meshing exist. Big maps need the simulation itself to have levels of detail. Every region (a chunk group) is always in
 one of three states, with converters between them:
@@ -754,6 +754,46 @@ results under a per-frame budget, let coarse LOD cover anything not loaded yet; 
 - **Next:** window walls when digging at the window edge (side cells come from the store), collisions when outrunning
   the window in flight, flight frame time (CPU render side), taller window, crater holes in far LOD (only additions are
   drawn), greedy LOD meshes, `.vox` prefabs, time of day.
+
+### Phase 6 (Built 2026-12-05): the world does not wait for the player
+User direction (round 6): "the world should not care about the player"; the active window is only the high-detail
+simulation zone, and what happens outside it must still happen, coarser but not visibly so. Test case: a rocket fired
+far away hits a building outside the window and really damages it.
+- **Crash fix:** GI hot boxes are intersected with the grid on a texture shift (a box that left it is dropped); a box
+  clamped to a bad size panicked in `encode` ("min > max") after a few hundred metres of travel. New GI bands are zeroed
+  with `queue.write_texture` (no CLEAR_TEXTURE feature); fresh probes fall back to the hemisphere, which removed the
+  brief black rectangles while flying.
+- **Rockets** (`rocket.rs`, tool `RPG`, item 13, `Kind::Launcher`): `Rocket` lives in global metres on `Game`, flies on
+  its motor (`ROCKETS` table: launch 70 m/s, 170 m/s² to 250 m/s, 6 s burn, self-destruct at 9 s, 2.5 m/s² sag) and is
+  stepped every frame wherever it is. Hit test per step is one DDA (`rocket_cast`): window cells inside the window, the
+  sparse store outside it (`Store::cell`), plus loose bodies and people. Near or inside the window it goes off with the
+  full `explode`; the stored world outside the window is carved either way (`far_carve` → `Store::edit_box`, same
+  `can_break` tiers as near blasts, outer shell one tier weaker), parked bodies in reach are thrown and fall again, and
+  far away it shows as a fireball, flash, rising cloud, dust ring and a boom delayed by distance. Far blasts during a
+  window move wait in `far_blasts` until the move finishes. Saved chunks redraw in far LOD and far terrain.
+- **Puffs** (`rocket::PUFFS` table): soft smoke sprites in global metres, drawn at any distance (`vs_puff`/`fs_puff`:
+  lumpy disc lit as a sphere by sun and sky, then the same aerial perspective as the land, back to front). Rocket
+  trail: no lift, little growth for 2.6 s (holds its line), then spreads fast and thins with its spread and age (gone
+  by ~6 s), riding a light wind. Blast cloud rises; dust ring rolls out; back-blast behind the tube.
+- **Gravity everywhere:** parked bodies and items that are not resting fall onto the stored world (edits included) and
+  rest (`sim_parked`); the window bottom is no longer an invisible floor (`World::get(y < 0)` returns `floor`, support
+  seeds from it), so a crate placed in the air above the window falls.
+- **Full-detail ring:** LOD level 0 (new) meshes clusters within `FINE_REACH` (40 m) from their full 5 cm cells, shaded
+  like the window (`shade_for`), chunk by chunk; 20/40/80 cm levels beyond. Silos, chimneys and houses above, below or
+  beside the 4 m window keep their brick courses and patterns instead of a coarse band. ~1 ms a frame extra when flying
+  low over a village.
+- **Far terrain shows edits:** `far::column_tops` scans each edited store column for its top solid smooth cell; the far
+  mesh uses it for height and material, so craters and mounds show from far away. Far rings snap to global grid lines
+  (`axis`), so a rebuild no longer morphs the mountains.
+- **Dev run log** (`devlog.rs`): every run writes `logs/run-YYYYMMDD-HHMMSS.log` next to the exe (last 3 kept;
+  `--nolog` turns it off; selftest writes `logs-selftest/`): build, system, GPU, settings, input commands, game events,
+  level changes, window moves, hitches over 25 ms with the top systems, a once-a-second stat line (fps, worst frame,
+  memory working set/peak/private, triangles, GPU, bodies, people, water, smoke, global position, store size, LOD,
+  parked), an F3 report every 30 s, GPU validation errors and panics.
+- **Next:** roads and ground near the window still come from the 1 m heightfield (jagged next to the voxel road): mesh
+  the natural ground at full detail in the same ring; taller window (NY 80 → 160 costs ~2× memory and sim); far
+  structural collapse (a blasted house keeps floating parts); far people hurt by far blasts; far blasts carve on the
+  main thread (~7 ms for 6 chunks: move to a worker).
 
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:

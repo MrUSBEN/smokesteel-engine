@@ -94,6 +94,10 @@ fn gi_slab(p: vec3<f32>, slab: f32) -> vec4<f32> {
     let uvw = vec3<f32>((c.x + 0.5) / GI_DIM.x, (c.y + 0.5 + slab * GI_DIM.y) / (GI_DIM.y * 7.0), (c.z + 0.5) / GI_DIM.z);
     return textureSampleLevel(gi_tex, gi_smp, uvw, 0.0);
 }
+/// Set by `fs_main` for far terrain / far LOD fragments: they take open-sky light, never the window's probes (inside
+/// the window those probes may still be empty right after a move: black flashes).
+var<private> far_frag: bool = false;
+
 /// Light arriving at `p` from around normal `n` (sky, bounce and glow), from the irradiance volume.
 fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (g.misc.y < 0.5) {
@@ -104,7 +108,7 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     // the last metre inside (edge probes see past the window and read dark)
     let e3 = max(-p, p - GI_DIM * GI_CELL);
     let k_out = select(0.0, clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), g.fog_far.w > 100.0);
-    if (k_out >= 1.0) {
+    if (k_out >= 1.0 || far_frag) {
         return hemi;
     }
     let q = p + n * 0.1;
@@ -112,7 +116,9 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var s = n2.x * gi_slab(q, select(1.0, 0.0, n.x > 0.0));
     s += n2.y * gi_slab(q, select(3.0, 2.0, n.y > 0.0));
     s += n2.z * gi_slab(q, select(5.0, 4.0, n.z > 0.0));
-    return mix(s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w), hemi, k_out);
+    // probes not traced yet (fresh cells after a window move) carry no weight: open-sky light until they are
+    let fresh = 1.0 - clamp(s.a * 6.0, 0.0, 1.0);
+    return mix(s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w), hemi, max(k_out, fresh));
 }
 
 fn vh3(p: vec3<f32>) -> f32 {
@@ -595,8 +601,11 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
-    if (abs(i.emis.w - FAR_FLAG) < 0.02 && far_hidden(i.wpos)) {
-        discard;
+    if (abs(i.emis.w - FAR_FLAG) < 0.02) {
+        if (far_hidden(i.wpos)) {
+            discard;
+        }
+        far_frag = true;
     }
     let n = normalize(i.nrm);
     let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + i.emis.rgb;
@@ -636,6 +645,46 @@ fn vs_sprite(v: SIn) -> SOut {
     o.uv = v.corner.xy;
     o.col = v.col;
     return o;
+}
+
+// ---------------- smoke puffs (rocket trails, far blast clouds) ----------------
+struct POut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) col: vec4<f32>,
+    @location(2) wpos: vec3<f32>,
+    @location(3) seed: f32,
+};
+
+@vertex
+fn vs_puff(v: SIn) -> POut {
+    var o: POut;
+    let h = v.center.w * 0.5;
+    let wp = v.center.xyz + g.cam_right.xyz * (v.corner.x * h) + g.cam_up.xyz * (v.corner.y * h);
+    o.clip = g.view_proj * vec4<f32>(wp, 1.0);
+    o.uv = v.corner.xy;
+    o.col = v.col;
+    o.wpos = wp;
+    o.seed = dh21(floor(v.center.xz * 7.0) + vec2<f32>(v.center.y * 3.1, 0.0));
+    return o;
+}
+
+// A soft, lumpy ball of smoke, lit as a sphere by sun and sky, then given the same aerial perspective as the land.
+@fragment
+fn fs_puff(i: POut) -> @location(0) vec4<f32> {
+    let s = vec2<f32>(i.seed * 37.0, i.seed * 11.0);
+    let r = length(i.uv) * (0.85 + 0.3 * dnoise(i.uv * 2.2 + s));
+    if (r >= 1.0) {
+        discard;
+    }
+    let dens = (1.0 - smoothstep(0.25, 1.0, r)) * (0.75 + 0.25 * dnoise(i.uv * 5.0 + s.yx));
+    let z = sqrt(max(1.0 - r * r, 0.0));
+    let n = normalize(g.cam_right.xyz * i.uv.x + g.cam_up.xyz * i.uv.y - g.cam_fwd.xyz * z);
+    let sun = 0.55 + 0.45 * dot(n, g.sun_dir.xyz);
+    let sky = mix(GROUND_AMB, SKY_AMB, 0.5 + 0.5 * n.y);
+    let lit = i.col.rgb * (sky * 0.95 + SUN_COL * 0.75 * sun);
+    let c = fog_mix(lit, i.wpos);
+    return vec4<f32>(c, clamp(i.col.a * dens, 0.0, 1.0));
 }
 
 // ---------------- shadow ----------------

@@ -33,44 +33,111 @@ const STEP0: f32 = CS as f32 * VS;
 /// River water colour (sRGB) and how far below the water line a quad must dip to get a water surface.
 const WATER: [f32; 3] = [0.24, 0.34, 0.38];
 
-/// Offsets from the centre along one axis: fine steps out to 16 m, then each doubling of distance doubles the step.
-fn axis() -> Vec<f32> {
-    let mut pos = vec![0.0f32];
-    let (mut x, mut s, mut lim) = (0.0f32, STEP0, 16.0f32);
-    while x < REACH {
-        x += s;
-        pos.push(x);
-        if x >= lim - 1e-3 {
-            s *= 2.0;
-            lim *= 2.0;
+/// Global grid lines along one axis around `c`: 0.8 m steps out to 16 m, then each doubling of distance doubles the
+/// step. Every ring's points are global multiples of its step and its edges multiples of the next coarser step, so a
+/// rebuild for a new centre samples the terrain at the same places (distant mountains keep their shape; only a ring
+/// edge moves, by one coarse step) and neighbouring rings still meet without cracks.
+fn axis(c: f32) -> Vec<f32> {
+    let mut pts: Vec<f32> = Vec::new();
+    let (mut s, mut lim) = (STEP0, 16.0f32);
+    let mut inner: Option<(f32, f32)> = None;
+    loop {
+        let big = s * 2.0;
+        let lo = ((c - lim) / big).floor() * big;
+        let hi = ((c + lim) / big).ceil() * big;
+        let mut k = (lo / s).round() as i64;
+        let k1 = (hi / s).round() as i64;
+        while k <= k1 {
+            let x = k as f32 * s;
+            if inner.map_or(true, |(a, b)| x <= a || x >= b) {
+                pts.push(x);
+            }
+            k += 1;
+        }
+        inner = Some((lo, hi));
+        if hi - c >= REACH && c - lo >= REACH {
+            break;
+        }
+        s = big;
+        lim *= 2.0;
+    }
+    pts.sort_by(|a, b| a.total_cmp(b));
+    pts.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    pts
+}
+
+/// Ground surface of edited store columns: per store-chunk column (kx, kz), one (top height m, top material) per
+/// 5 cm column (`x + SC * z`), NaN height where the edits left the natural surface as it was.
+pub type Tops = std::collections::HashMap<(i32, i32), std::sync::Arc<[(f32, u8)]>>;
+
+/// The natural-ground surface of store column (kx, kz) after edits: the highest smooth (soil, rock, sand…) cell, so
+/// craters dip and heaps rise in the far terrain; built things are left to the far LOD.
+pub fn column_tops(store: &smokesteel_core::store::Store, kx: i32, kz: i32) -> std::sync::Arc<[(f32, u8)]> {
+    use smokesteel_core::store::SC;
+    let kys: Vec<i32> = store.edited.keys().filter(|k| k.0 == kx && k.2 == kz).map(|k| k.1).collect();
+    let mut out = vec![(f32::NAN, 0u8); (SC * SC) as usize];
+    let (Some(&lo), Some(&hi)) = (kys.iter().min(), kys.iter().max()) else { return out.into() };
+    let t = &store.terrain;
+    for z in 0..SC {
+        for x in 0..SC {
+            let (cx, cz) = (kx * SC + x, kz * SC + z);
+            let (wx, wz) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
+            let h = t.height(wx, wz);
+            let hc = (h / VS).floor() as i32;
+            let y0 = ((hi + 1) * SC).max(hc + 2);
+            let y1 = lo * SC - 64;
+            let mut y = y0;
+            while y >= y1 {
+                let m = store.cell(cx, y, cz);
+                if m != 0 && smokesteel_core::material::material(m).smooth {
+                    break;
+                }
+                y -= 1;
+            }
+            if y >= y1 && (y + 1 - (hc + 1)).abs() > 0 {
+                out[(x + SC * z) as usize] = ((y + 1) as f32 * VS, store.cell(cx, y, cz));
+            }
         }
     }
-    let mut v: Vec<f32> = pos.iter().skip(1).rev().map(|p| -p).collect();
-    v.extend(pos);
-    v
+    out.into()
 }
 
 /// Build the far mesh in window-local metres.
-pub fn build(os: &Outskirts) -> MeshData {
-    build_at(&os.store.terrain, os.origin, true)
+pub fn build(os: &Outskirts, tops: &Tops) -> MeshData {
+    build_at(&os.store.terrain, os.origin, true, tops)
 }
 
 /// Build the far mesh for a window at global cell origin `o`, in that window's local metres. `par` uses the shared
 /// pool (main thread only); a streaming worker builds it serially.
-pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool) -> MeshData {
+pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> MeshData {
+    use smokesteel_core::store::SC;
+    // the ground as edited: heights and top materials from `tops` where the edits changed them
+    let edited = |x: f32, z: f32| -> Option<(f32, u8)> {
+        if tops.is_empty() {
+            return None;
+        }
+        let (cx, cz) = ((x / VS).floor() as i32, (z / VS).floor() as i32);
+        let v = tops.get(&(cx.div_euclid(SC), cz.div_euclid(SC)))?;
+        let e = v[(cx.rem_euclid(SC) + SC * cz.rem_euclid(SC)) as usize];
+        (!e.0.is_nan()).then_some(e)
+    };
     let om = smokesteel_core::math::v3(o.0 as f32 * VS, o.1 as f32 * VS, o.2 as f32 * VS);
     // centre on a grid line: the window centre is a whole number of render chunks from its origin
     let (cx, cz) = (om.x + ((NX / CS / 2) * CS) as f32 * VS, om.z + ((NZ / CS / 2) * CS) as f32 * VS);
-    let ax = axis();
-    let xs: Vec<f32> = ax.iter().map(|o| cx + o).collect();
-    let zs: Vec<f32> = ax.iter().map(|o| cz + o).collect();
+    let xs = axis(cx);
+    let zs = axis(cz);
     let (nx, nz) = (xs.len(), zs.len());
     // the terrain function is evaluated on the pool (this is most of the build, and it runs on every window move)
     let mut hm = vec![(0.0f32, 0u8); nx * nz];
     each(par, &mut hm, |k, o| {
         let (i, j) = (k % nx, k / nx);
-        let c = t.column(xs[i], zs[j]);
-        *o = (c.h, t.mat_below(&c, xs[i], zs[j], 0.02));
+        *o = match edited(xs[i], zs[j]) {
+            Some(e) => e,
+            None => {
+                let c = t.column(xs[i], zs[j]);
+                (c.h, t.mat_below(&c, xs[i], zs[j], 0.02))
+            }
+        };
     });
     let h: Vec<f32> = hm.iter().map(|v| v.0).collect();
     let mat: Vec<u8> = hm.iter().map(|v| v.1).collect();
@@ -93,8 +160,14 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool) -> MeshData {
                 let mut acc = [0.0f32; 3];
                 for (a, b) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25), (0.0, 0.0)] {
                     let (x, z) = (xs[i] + a * sx * 0.5, zs[j] + b * sz * 0.5);
-                    let c = t.column(x, z);
-                    let cc = color_of(t.mat_below(&c, x, z, 0.02), 128, 0, 0);
+                    let m = match edited(x, z) {
+                        Some(e) => e.1,
+                        None => {
+                            let c = t.column(x, z);
+                            t.mat_below(&c, x, z, 0.02)
+                        }
+                    };
+                    let cc = color_of(m, 128, 0, 0);
                     (0..3).for_each(|q| acc[q] += cc[q] * 0.2);
                 }
                 acc

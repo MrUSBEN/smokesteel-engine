@@ -174,6 +174,28 @@ pub struct Prof {
     pub fire: f32,
 }
 
+impl Prof {
+    /// (name, ms) per system, for logs.
+    pub fn rows(&self) -> Vec<(&'static str, f32)> {
+        vec![
+            ("tools", self.tools),
+            ("explosives", self.explosives),
+            ("bodies", self.bodies),
+            ("heat", self.heat),
+            ("water", self.water),
+            ("smoke", self.smoke),
+            ("stability", self.stability),
+            ("fx", self.fx),
+            ("chars", self.chars),
+            ("blood", self.blood),
+            ("gas", self.gas),
+            ("softs", self.softs),
+            ("therm", self.therm),
+            ("fire", self.fire),
+        ]
+    }
+}
+
 pub struct Game {
     pub world: World,
     pub sheets: Sheets,
@@ -253,6 +275,8 @@ pub struct Game {
     pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
     pub prof: Prof,
+    /// When `Some`, the player's commands (no mouse look) are collected here with the game time (developer log).
+    pub cmd_log: Option<Vec<(f32, crate::input::Cmd)>>,
     pub(crate) spray_acc: f32,
     pub money: i64,
     pub shown_money: f32,
@@ -275,6 +299,11 @@ pub struct Game {
     pub fogs: Vec<crate::sandbox::FogBox>,
     pub(crate) sand_t: f32,
     pub bombs: Vec<Bomb>,
+    /// Rockets in flight and smoke puffs (global metres: they live in the world, not the window; see `rocket`).
+    pub rockets: Vec<crate::rocket::Rocket>,
+    pub puffs: Vec<crate::rocket::Puff>,
+    /// Far blasts waiting for a window move to finish before they edit the store.
+    pub far_blasts: Vec<(V3, usize)>,
     pub charges: Vec<Charge>,
     pub tracers: Vec<Tracer>,
 
@@ -475,6 +504,9 @@ impl Game {
             fogs: Vec::new(),
             sand_t: 0.0,
             bombs: Vec::new(),
+            rockets: Vec::new(),
+            puffs: Vec::new(),
+            far_blasts: Vec::new(),
             charges: Vec::new(),
             tracers: Vec::new(),
             hint: String::new(),
@@ -503,6 +535,7 @@ impl Game {
             flame_aim_t: 1.0,
             melt_push: V3::ZERO,
             frozen: 0,
+            cmd_log: None,
             events: crate::probe::Events::default(),
             reacting: Default::default(),
             gas: Default::default(),
@@ -869,6 +902,7 @@ impl Game {
         if self.playing {
             self.move_player(dt);
             self.stream_window();
+            self.sim_parked(dt);
             self.cd -= dt;
             self.beam_on = false;
             self.spray_on = false;
@@ -924,6 +958,14 @@ impl Game {
                             self.cd = t.cd;
                         }
                     }
+                    Kind::Launcher => {
+                        if self.cd <= 0.0 {
+                            self.fire_rocket();
+                            self.cd = t.cd;
+                        }
+                        // one rocket per click
+                        self.firing = false;
+                    }
                     _ => {
                         if self.swing.is_none() && self.cd <= 0.0 {
                             self.start_swing();
@@ -960,6 +1002,8 @@ impl Game {
         }
         self.prof.tools = lap(&mut t);
         self.update_explosives(dt);
+        self.update_rockets(dt);
+        self.update_puffs(dt);
         self.prof.explosives = lap(&mut t);
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {

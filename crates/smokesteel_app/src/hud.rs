@@ -317,6 +317,7 @@ fn hud(ctx: &egui::Context, game: &Game) {
                 Kind::Gun => format!("{} rounds", if game.ammo_ap { "AP" } else { "FMJ" }),
                 Kind::Melee => "swing".to_string(),
                 Kind::Spawn | Kind::Remove | Kind::Build => String::new(),
+                Kind::Launcher => if game.rockets.is_empty() { "click: launch".to_string() } else { format!("{} in flight", game.rockets.len()) },
             },
             Use::Key(_) => "opens a lock: E on it".to_string(),
             Use::Stuff => format!("×{}", game.inv.count(st.item)),

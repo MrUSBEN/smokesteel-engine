@@ -17,6 +17,8 @@ pub enum Kind {
     Remove,
     /// Click to place the light or fog volume picked in its radial menu (light tool).
     Build,
+    /// Click to launch a rocket (`rocket`): a physical projectile that flies on in the world wherever it goes.
+    Launcher,
 }
 
 use crate::math::{v3, V3};
@@ -98,8 +100,9 @@ pub const LIGHTER: usize = 10;
 /// Shop row index for AP rounds (after the tools).
 pub const GASGUN: usize = 11;
 pub const PICKAXE: usize = 12;
-pub const AP_SHOP: usize = 13;
-pub const NTOOLS: usize = 13;
+pub const RPG: usize = 13;
+pub const AP_SHOP: usize = 14;
+pub const NTOOLS: usize = 14;
 
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
@@ -115,6 +118,7 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
     Tool { range: 8.0, wind: 90.0, tip: v3(0.0, 0.0, -0.51), exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
     Tool { range: 2.4, r: 0.12, p: 3, cap: 2.0, dr: 3.0, fat: 0.04, wear: 1.0, desc: "Mines rock and ore: what it breaks off comes away as pieces to pick up (E). Chips brick and concrete.", shop: false, given: false, ..t("Pickaxe", 0, Kind::Melee) },
+    Tool { range: 1000.0, cd: 1.8, r: 1.3, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Click to launch a rocket. It flies on its own motor and keeps flying wherever it goes, near or far: a hit anywhere in the world blows a hole through reinforced concrete, rips steel plate. Its smoke trail hangs in the air, then thins out.", ..t("RPG", 2500, Kind::Launcher) },
 ]);
 
 pub const AP_PRICE: i64 = 1500;
@@ -158,7 +162,7 @@ pub fn can_break(t: usize, m: u8, p: u8) -> bool {
         return false;
     }
     match t {
-        0 | 1 | 3 | 4 | 12 => mt.class & class::METAL == 0 && mt.tier <= p,
+        0 | 1 | 3 | 4 | 12 | 13 => mt.class & class::METAL == 0 && mt.tier <= p,
         // what the torch cuts: what burns in its jet or in air
         2 => mt.chem & crate::material::chem::IRON != 0 || mt.burns,
         5 => true,

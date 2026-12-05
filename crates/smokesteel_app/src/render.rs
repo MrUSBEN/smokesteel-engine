@@ -234,6 +234,15 @@ fn view_models() -> Vec<Vec<Part>> {
             bx(0.025, 0.06, 0.03, 0x9aa0a8, 0, [0.0, 0.23, -0.58], 0.0),
             bx(0.025, 0.06, 0.03, 0x9aa0a8, 0, [0.0, -0.23, -0.58], 0.0),
         ],
+        // RPG: olive tube over the shoulder, the warhead cone at the front, two grips below
+        vec![
+            cy(0.05, 1.0, 0x4b5a32, [0.0, 0.04, -0.2], HP),
+            cy(0.056, 0.05, 0x2a2e33, [0.0, 0.04, 0.28], HP),
+            Part { prim: Prim::Cone, size: [0.075, 0.22, 0.075], col: 0x5f6b3a, emis: 0, pos: [0.0, 0.04, -0.82], rot: [-HP, 0.0, 0.0], beam_only: false },
+            bx(0.035, 0.11, 0.045, 0x2a2e33, 0, [0.0, -0.04, -0.12], 0.25),
+            bx(0.035, 0.1, 0.045, 0x2a2e33, 0, [0.0, -0.04, -0.4], 0.25),
+            bx(0.02, 0.05, 0.08, 0x111111, 0, [0.03, 0.1, -0.3], 0.0),
+        ],
     ]
 }
 
@@ -714,6 +723,8 @@ pub struct Renderer {
     pub width: u32,
     pub height: u32,
     pub adapter_name: String,
+    /// Adapter, backend and driver (developer log).
+    pub adapter_info: String,
     pub window: Option<Arc<Window>>,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     /// Headless render target (read back after each frame).
@@ -743,6 +754,8 @@ pub struct Renderer {
     big_sky: bool,
     glass: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
+    /// Soft smoke puffs (rocket trails, far blast clouds): alpha sprites, depth-tested.
+    p_puff: wgpu::RenderPipeline,
     flat: wgpu::RenderPipeline,
     tint: wgpu::RenderPipeline,
     /// Debug-layer instances to draw this frame (filled by the app's `dbgview`).
@@ -783,6 +796,11 @@ pub struct Renderer {
     lod: Option<crate::lod::Lod>,
     lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
     lod_todo: Vec<crate::lod::Built>,
+    /// Edited ground for the far terrain (`far::column_tops`), store columns still to scan, and whether the far
+    /// mesh should be rebuilt with new tops.
+    far_tops: crate::far::Tops,
+    tops_todo: Vec<(i32, i32)>,
+    far_force: bool,
     bodies: HashMap<u32, GpuBody>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
     parts: HashMap<(u32, usize), GpuBody>,
@@ -862,7 +880,9 @@ impl Renderer {
     fn build(adapter: &wgpu::Adapter, surf_format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         // the scene renders into a float target; only the tone pass (post.rs) writes the surface format
         let format = crate::post::HDR;
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let adapter_name = info.name.clone();
+        let adapter_info = format!("{} · {:?} · {:?} · driver {} {}", info.name, info.backend, info.device_type, info.driver, info.driver_info);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("smokesteel"),
@@ -873,6 +893,11 @@ impl Renderer {
             None,
         ))
         .expect("request device");
+        device.on_uncaptured_error(Box::new(|e| {
+            crate::devlog::line("GPU", format!("error: {e}"));
+            crate::devlog::flush();
+            panic!("wgpu error: {e}");
+        }));
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -1040,6 +1065,7 @@ impl Renderer {
             cache: None,
         });
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
+        let p_puff = make("vs_puff", "fs_puff", true, alpha, false, wgpu::CompareFunction::LessEqual, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
         let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
         let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
@@ -1324,6 +1350,9 @@ impl Renderer {
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
+            far_tops: Default::default(),
+            tops_todo: Vec::new(),
+            far_force: false,
             bodies: HashMap::new(),
             parts: HashMap::new(),
             hinges: HashMap::new(),
@@ -1335,6 +1364,7 @@ impl Renderer {
             width: w.max(1),
             height: h.max(1),
             adapter_name,
+            adapter_info,
             window: None,
             surface: None,
             target: None,
@@ -1359,6 +1389,7 @@ impl Renderer {
             big_sky: false,
             glass,
             add,
+            p_puff,
             flat,
             tint,
             debug: Vec::new(),
@@ -1533,13 +1564,15 @@ impl Renderer {
         if let Some(os) = game.outskirts.as_ref() {
             let o = os.origin;
             let away = self.far_anchor.map_or(f32::MAX, |a| ((a.0 - o.0) as f32).hypot((a.2 - o.2) as f32) * VS + ((a.1 - o.1) as f32 * VS).abs());
-            if self.far_job.is_none() && self.far_done.is_none() && away > crate::far::REANCHOR {
+            if self.far_job.is_none() && self.far_done.is_none() && (away > crate::far::REANCHOR || (self.far_force && self.tops_todo.is_empty())) {
+                self.far_force = false;
                 let terrain = os.store.terrain.clone();
+                let tops = self.far_tops.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::Builder::new()
                     .name("smokesteel-far".into())
                     .spawn(move || {
-                        let _ = tx.send(crate::far::build_at(&terrain, o, false));
+                        let _ = tx.send(crate::far::build_at(&terrain, o, false, &tops));
                     })
                     .expect("spawn far worker");
                 self.far_job = Some((o, rx));
@@ -1579,12 +1612,36 @@ impl Renderer {
     }
 
 
+    /// Far LOD clusters drawn, and finished meshes waiting to upload.
+    pub fn lod_counts(&self) -> (usize, usize) {
+        (self.lod_mesh.len(), self.lod_todo.len())
+    }
+
     /// Far LOD: feed the worker, upload what it finished within a small budget.
     fn lod_step(&mut self, game: &mut Game) {
         let Some(os) = game.outskirts.as_mut() else { return };
         let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
         let om = os.origin_m();
         let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+        // edited store columns: rescan their ground surface for the far terrain (a little each frame)
+        for k in &os.store.saved {
+            if !self.tops_todo.contains(&(k.0, k.2)) {
+                self.tops_todo.push((k.0, k.2));
+            }
+        }
+        if !self.tops_todo.is_empty() {
+            let t = std::time::Instant::now();
+            while let Some(c) = self.tops_todo.pop() {
+                let v = crate::far::column_tops(&os.store, c.0, c.1);
+                if v.iter().any(|e| !e.0.is_nan()) || self.far_tops.contains_key(&c) {
+                    self.far_tops.insert(c, v);
+                    self.far_force = true;
+                }
+                if t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                    break;
+                }
+            }
+        }
         let done = lod.step(&mut os.store, cam);
         self.lod_todo.extend(done);
         let t = std::time::Instant::now();
@@ -1616,7 +1673,17 @@ impl Renderer {
         let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
         self.lshadow.chunks_changed(&all);
         let t_gi = t.elapsed();
-        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os)));
+        self.far_tops.clear();
+        self.tops_todo = game.outskirts.as_ref().map(|os| {
+            let mut v: Vec<(i32, i32)> = os.store.edited.keys().map(|k| (k.0, k.2)).collect();
+            v.sort();
+            v.dedup();
+            v
+        }).unwrap_or_default();
+        self.far_force = !self.tops_todo.is_empty();
+        let tops = std::mem::take(&mut self.far_tops);
+        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os, &tops)));
+        self.far_tops = tops;
         self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
         self.win_origin = game.outskirts.as_ref().map(|os| os.origin);
         self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
@@ -2076,6 +2143,19 @@ impl Renderer {
             }
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: self.tmp_mats.len() as u32 });
         }
+        // rockets in flight (global metres: drawn wherever they are)
+        let om = game.world_origin();
+        for r in &game.rockets {
+            let p = gv(r.p - om);
+            let d = gv(r.v).normalize_or_zero();
+            let q = y_to(d);
+            let first = insts.len() as u32;
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.045, 0.7, 0.045), q, p - d * 0.2), hex(0x4b5a32), 1.0, [0.0; 3], NO_RECV));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
+            let first = insts.len() as u32;
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.07, 0.22, 0.07), q, p + d * 0.24), hex(0x5f6b3a), 1.0, [0.0; 3], NO_RECV));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cone), first, count: 1 });
+        }
         // thrown pipe bombs
         for b in &game.bombs {
             let first = insts.len() as u32;
@@ -2171,6 +2251,30 @@ impl Renderer {
         for (p, d, c) in &self.tmp_sprites {
             sprites.push(SpriteInst { center: [p.x, p.y, p.z, *d], col: *c });
         }
+        // smoke puffs, farthest first (alpha blended)
+        let puff_range = {
+            let om = game.world_origin();
+            let cam = game.cam_pos;
+            let mut ps: Vec<(f32, SpriteInst)> = game
+                .puffs
+                .iter()
+                .filter_map(|p| {
+                    let a = p.alpha();
+                    if a < 0.01 {
+                        return None;
+                    }
+                    let k = &smokesteel_core::rocket::PUFFS[p.kind as usize];
+                    let lp = p.p - om;
+                    let shade = 0.9 + 0.2 * p.seed;
+                    let c = [k.col[0] * shade, k.col[1] * shade, k.col[2] * shade, a];
+                    Some((lp.dist_sq(cam), SpriteInst { center: [lp.x, lp.y, lp.z, p.r * 2.0], col: c }))
+                })
+                .collect();
+            ps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let start = sprites.len() as u32;
+            sprites.extend(ps.into_iter().map(|(_, s)| s));
+            (start, sprites.len() as u32 - start)
+        };
         draws.extend(decal_draw);
         // glass: world then bodies
         for i in 0..self.chunks.len() {
@@ -2192,6 +2296,24 @@ impl Renderer {
                 insts.push(Inst { m: *m, col: [c[0], c[1], c[2], 1.0], emis: [0.0; 4] });
             }
             draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: self.tmp_mats.len() as u32 });
+        }
+        // rocket motors: a bright exhaust glow, kept a few pixels wide however far the rocket is
+        {
+            let om = game.world_origin();
+            let first = insts.len() as u32;
+            for r in game.rockets.iter().filter(|r| r.burning()) {
+                let p = gv(r.p - om);
+                let d = gv(r.v).normalize_or_zero();
+                let dist = (p - gv(game.cam_pos)).length();
+                let s = (dist * 0.006).max(0.16);
+                let flick = 0.85 + 0.15 * ((game.now * 61.0 + r.age * 17.0).sin());
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(s * flick), GQuat::IDENTITY, p - d * (0.5 + s * 0.4)), [1.0, 0.75, 0.4], 1.6, [0.0; 3], 0.0));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s * 0.6, s * 2.2, s * 0.6), y_to(-d), p - d * (0.5 + s * 1.4)), [1.0, 0.45, 0.12], 1.0, [0.0; 3], 0.0));
+            }
+            let n = insts.len() as u32 - first;
+            if n > 0 {
+                draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Sph86), first, count: n });
+            }
         }
         // a flame tool's flame: from its nozzle to where it ends (its own length, or what it touches)
         let tl = smokesteel_core::tools::TOOLS[game.cur];
@@ -2598,6 +2720,13 @@ impl Renderer {
                 pass.set_bind_group(1, &pp.bg_comp, &[]);
                 pass.set_bind_group(2, &self.fog.bind_fs, &[]);
                 pass.draw(0..3, 0..1);
+            }
+            if puff_range.1 > 0 {
+                pass.set_pipeline(&self.p_puff);
+                pass.set_vertex_buffer(0, self.quad.vbuf.slice(..));
+                pass.set_vertex_buffer(1, self.sprite_buf.slice(..));
+                pass.set_index_buffer(self.quad.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.quad.count, 0, puff_range.0..puff_range.0 + puff_range.1);
             }
             draw_list(&mut pass, &rest[n_before_smoke..]);
         }

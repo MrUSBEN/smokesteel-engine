@@ -349,3 +349,97 @@ fn structures_are_placed_and_stand() {
         assert!(loose.is_empty(), "{} has {} loose cells", st.kind, loose.len());
     }
 }
+
+#[test]
+fn things_above_or_outside_the_window_still_fall() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(5);
+    g.start(true);
+    let ground_g = |g: &Game, p: smokesteel_core::V3| {
+        let os = g.outskirts.as_ref().unwrap();
+        let gp = os.to_global(p);
+        os.store.terrain.height(gp.x, gp.z)
+    };
+    // a crate placed well above the window top falls back down onto the ground
+    let p = g.pl.p + v3(1.5, 6.0, 0.0);
+    let id = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[0], p, 0.0, None).expect("crate");
+    for _ in 0..360 {
+        g.step(1.0 / 60.0);
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    let gy = match g.bodies.iter().find(|b| b.id == id) {
+        Some(b) => os.to_global(b.pos).y,
+        None => os.parked.bodies.iter().find(|b| b.id == id).expect("crate kept somewhere").pos.y,
+    };
+    let floor = ground_g(&g, p);
+    assert!(gy < floor + 1.0, "crate came down: at {gy:.2} m, ground {floor:.2} m");
+    // one parked far away in the air falls onto the stored ground there and rests
+    let o = g.outskirts.as_ref().unwrap().origin;
+    let id2 = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[0], g.pl.p + v3(0.0, 1.0, 0.0), 0.0, None).expect("crate");
+    let b = g.bodies.iter().position(|b| b.id == id2).unwrap();
+    let mut body = g.bodies.remove(b);
+    let gx = (o.0 as f32 + 3000.0) * VS;
+    let gz = o.2 as f32 * VS + 5.0;
+    let h = g.outskirts.as_ref().unwrap().store.terrain.height(gx, gz);
+    body.pos = v3(gx, h + 12.0, gz);
+    body.sleep = false;
+    g.outskirts.as_mut().unwrap().parked.bodies.push(body);
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    let pb = g.outskirts.as_ref().unwrap().parked.bodies.iter().find(|b| b.id == id2).expect("still parked");
+    assert!(pb.sleep && (pb.pos.y - h).abs() < 1.0, "parked crate landed: y {:.2}, ground {h:.2}", pb.pos.y);
+}
+
+#[test]
+fn a_rocket_far_outside_the_window_blows_a_hole_in_a_house() {
+    struct House {
+        lo: [i32; 3],
+        hi: [i32; 3],
+    }
+    use smokesteel_core::rocket::Rocket;
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    g.outskirts.as_mut().unwrap().hold = true;
+    let os = g.outskirts.as_ref().unwrap();
+    let me = os.to_global(g.pl.p);
+    // the nearest house that is wholly outside the window
+    let st = os.store.terrain.structures.list.iter().filter(|s| s.kind == "house").min_by(|a, b| {
+        let d = |s: &smokesteel_core::structures::Structure| v3((s.lo[0] + s.hi[0]) as f32 * 0.5 * VS, 0.0, (s.lo[2] + s.hi[2]) as f32 * 0.5 * VS).dist(v3(me.x, 0.0, me.z));
+        d(a).total_cmp(&d(b))
+    }).map(|s| (s.lo, s.hi)).unwrap();
+    let st = House { lo: st.0, hi: st.1 };
+    let (cx, cz) = ((st.lo[0] + st.hi[0]) as f32 * 0.5 * VS, (st.lo[2] + st.hi[2]) as f32 * 0.5 * VS);
+    let c = v3(cx, g.outskirts.as_ref().unwrap().store.terrain.height(cx, cz) + 2.0, cz);
+    let solid = |g: &Game| {
+        let s = &g.outskirts.as_ref().unwrap().store;
+        let mut n = 0;
+        for y in st.lo[1]..st.hi[1] {
+            for z in st.lo[2]..st.hi[2] {
+                for x in st.lo[0]..st.hi[0] {
+                    if s.cell(x, y, z) != 0 {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    };
+    let before = solid(&g);
+    // fired from just outside its wall straight at the house's middle (neighbours stand close)
+    let from = c + v3((st.hi[0] - st.lo[0]) as f32 * 0.5 * VS + 6.0, 0.5, 0.0);
+    let v = (c - from).norm() * 150.0;
+    g.rockets.push(Rocket { kind: 0, p: from, v, age: 0.0, trail: 0.0 });
+    for _ in 0..120 {
+        g.step(1.0 / 60.0);
+        if g.rockets.is_empty() {
+            break;
+        }
+    }
+    assert!(g.rockets.is_empty(), "rocket went off");
+    let after = solid(&g);
+    eprintln!("house {} m from the player: {} solid cells before, {} after", c.dist(me) as i32, before, after);
+    assert!(before - after > 2000, "a real hole: {} cells gone", before - after);
+    assert!(!g.puffs.is_empty(), "smoke where it went off");
+}

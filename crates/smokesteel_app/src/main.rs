@@ -6,6 +6,7 @@
 mod audio;
 mod dbgview;
 mod debug;
+mod devlog;
 mod far;
 mod fog;
 mod lod;
@@ -88,6 +89,8 @@ struct State {
     quit: bool,
     fps_t: f32,
     fps_n: u32,
+    /// Developer run log bookkeeping (`devlog.rs`).
+    devlog: devlog::Frames,
 }
 
 impl State {
@@ -141,6 +144,7 @@ impl State {
             self.dbg.step_req -= 1;
             self.game.step(1.0 / 60.0);
         }
+        let t_step = now.elapsed().as_secs_f32() * 1000.0;
         // the first moments after starting: things spawned into the world are still settling (crates landing,
         // soft bodies dropping onto their pins) — their bumps are a burst of clicks, so they stay silent
         if self.game.playing && self.start_t.is_none() {
@@ -151,6 +155,7 @@ impl State {
         }
         self.audio.feed(&mut self.game.fx.sounds, self.game.hiss);
         self.renderer.sync(&mut self.game);
+        let t_sync = now.elapsed().as_secs_f32() * 1000.0;
         let size = (self.renderer.width, self.renderer.height);
         let vp = self.renderer.view_proj(&self.game);
         let input = self.egui_state.take_egui_input(&self.window);
@@ -207,7 +212,14 @@ impl State {
         std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
         let egui = &mut self.egui;
         self.renderer.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, size));
-        self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work: now.elapsed().as_secs_f32() * 1000.0 });
+        let work = now.elapsed().as_secs_f32() * 1000.0;
+        self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work });
+        {
+            let dbg = &self.debug;
+            let lod = self.renderer.lod_counts();
+            let tris = self.renderer.triangle_count() as usize;
+            self.devlog.frame(&mut self.game, &self.renderer.stats, tris, lod, real * 1000.0, (t_step, t_sync - t_step, work - t_sync), &mut || dbg.report(&counts));
+        }
         self.fps_t += raw;
         self.fps_n += 1;
         if self.fps_t >= 1.0 {
@@ -349,6 +361,8 @@ impl ApplicationHandler for App {
         let mut renderer = render::Renderer::new_window(window.clone());
         renderer.load_world(&mut game);
         println!("smokesteel: GPU {} | {} triangles", renderer.adapter_name, renderer.triangle_count());
+        devlog::line("GPU", &renderer.adapter_info);
+        devlog::line("WIN", format!("{}x{} · scale {:.2}", renderer.width, renderer.height, window.scale_factor()));
         let mut hud = hud::Hud::new();
         let audio = audio::Audio::new();
         hud.settings = settings::Settings::load();
@@ -374,7 +388,14 @@ impl ApplicationHandler for App {
             quit: false,
             fps_t: 0.0,
             fps_n: 0,
+            devlog: devlog::Frames::default(),
         });
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(st) = self.state.as_ref() {
+            devlog::end(st.devlog.frames());
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -542,7 +563,8 @@ fn crash_log() {
 
 {bt}
 ");
-        let _ = std::fs::write(&path, text);
+        let _ = std::fs::write(&path, &text);
+        devlog::panic(&text);
         prev(info);
     }));
 }
@@ -553,6 +575,9 @@ fn main() {
     if args.iter().any(|a| a == "--shot") {
         headless::main(&args);
         return;
+    }
+    if !args.iter().any(|a| a == "--nolog") {
+        devlog::start(&args, if args.iter().any(|a| a == "--selftest") { "logs-selftest" } else { "logs" });
     }
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);

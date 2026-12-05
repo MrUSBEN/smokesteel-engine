@@ -227,6 +227,36 @@ impl Ctx {
                     self.step(DT);
                 }
             }
+            "structs" => {
+                // big world: the nearest N structures (kind, centre and size in global metres)
+                let os = g.outskirts.as_ref().ok_or("structs needs the outskirts")?;
+                let me = os.to_global(g.pl.p);
+                let vs = smokesteel_core::world::VS;
+                let mut l: Vec<(f32, String)> = os.store.terrain.structures.list.iter().map(|s| {
+                    let c = v3((s.lo[0] + s.hi[0]) as f32 * 0.5 * vs, (s.lo[1] + s.hi[1]) as f32 * 0.5 * vs, (s.lo[2] + s.hi[2]) as f32 * 0.5 * vs);
+                    (c.dist(me), format!("{} at ({:.1}, {:.1}, {:.1}) size ({:.1}, {:.1}, {:.1}) dist {:.0}", s.kind, c.x, c.y, c.z, (s.hi[0] - s.lo[0]) as f32 * vs, (s.hi[1] - s.lo[1]) as f32 * vs, (s.hi[2] - s.lo[2]) as f32 * vs, c.dist(me)))
+                }).collect();
+                l.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for (_, t) in l.into_iter().take(f(1).unwrap_or(8.0) as usize) {
+                    self.log.push(t);
+                }
+            }
+            "rockets" => {
+                let line = format!("rockets {} {:?} · last boom {:?} origin {:?} · puffs {} · store chunks {}", g.rockets.len(), g.rockets.iter().map(|r| (r.p, r.age)).collect::<Vec<_>>(), g.last_boom, g.world_origin(), g.puffs.len(), g.outskirts.as_ref().map_or(0, |o| o.store.edited.len()));
+                self.log.push(line);
+            }
+            "gaim" => {
+                // big world: aim at a point in global metres
+                let om = g.outskirts.as_ref().ok_or("gaim needs the outskirts")?.origin_m();
+                let t = v3(f(1)?, f(2)?, f(3)?) - om;
+                for _ in 0..3 {
+                    let e = self.game.cam_pos;
+                    let d = (t - e).norm();
+                    self.game.pl.yaw = (-d.x).atan2(-d.z);
+                    self.game.pl.pitch = d.y.asin();
+                    self.step(DT);
+                }
+            }
             "soft" => {
                 // soft NAME x y z: hang or drop a soft thing (row name substring)
                 let name = parts.get(1).copied().unwrap_or("").to_lowercase();

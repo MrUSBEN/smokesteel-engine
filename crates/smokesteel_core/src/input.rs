@@ -49,6 +49,11 @@ impl Game {
             self.foreign_cmds += 1;
             return;
         }
+        if let Some(l) = &mut self.cmd_log {
+            if !matches!(cmd, Cmd::Look(..)) && l.len() < 4096 {
+                l.push((self.now, cmd));
+            }
+        }
         match cmd {
             Cmd::KeyDown(k) => self.key_down(k),
             Cmd::KeyUp(k) => self.key_up(k),

@@ -14,6 +14,8 @@ target/release/smokesteel --shot out.png --script "outskirts; winfo"            
 target/release/smokesteel --selftest      # 300 frames in a hidden window, writes selftest.log
 ```
 
+Every run writes a developer log to `logs/` next to the exe (last 3 runs kept; `--nolog` turns it off).
+
 Controls (same as the prototype): WASD move, Shift sprint, Space jump, hold C crouch, mouse aim, left click/hold use the tool,
 right mouse grab and flick (left click throws), E grab loot, B tool shop, 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
 hold V pour water, Esc pause. Clicking Start captures the mouse.

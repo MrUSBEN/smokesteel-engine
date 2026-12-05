@@ -76,6 +76,12 @@ impl Game {
             best = Some(Hit { body: None, x, y, z, t, n: v3(n[0] as f32, n[1] as f32, n[2] as f32), ln: n });
             max = t;
         }
+        self.raycast_bodies(o, d, max, skip, best)
+    }
+
+    /// Loose bodies only, nearer than `max` (and than `best`, the hit so far).
+    pub fn raycast_bodies(&self, o: V3, d: V3, max: f32, skip: Option<u32>, best: Option<Hit>) -> Option<Hit> {
+        let (mut max, mut best) = (max, best);
         for b in &self.bodies {
             if Some(b.id) == skip {
                 continue;

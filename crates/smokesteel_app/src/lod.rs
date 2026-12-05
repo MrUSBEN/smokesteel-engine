@@ -5,7 +5,9 @@
 //! The world is cut into clusters of 4³ store chunks (6.4 m). A cluster has content when a structure reaches into it
 //! or it holds an edited chunk. Each content chunk is reduced once to an 8³ grid of 20 cm cells (cached; only the
 //! parts above the natural ground count, so the heightfield is not drawn twice), and a cluster is meshed from those at
-//! 20, 40 or 80 cm by its distance from the camera. All of it runs on a worker thread; the renderer uploads finished
+//! 20, 40 or 80 cm by its distance from the camera. Near the window (level 0) a cluster is meshed from its full 5 cm
+//! voxels instead, shaded like the window, so a silo or house reaching above or beside the window keeps its detail
+//! and the window's edge does not show. All of it runs on a worker thread; the renderer uploads finished
 //! meshes and draws them moved into the window's frame, hidden per pixel where the voxel window has real chunks (the
 //! far terrain's flag), so walking up to a house swaps LOD for voxels without a seam.
 
@@ -26,15 +28,19 @@ const N0: i32 = SC / BASE;
 
 pub type CKey = (i32, i32, i32);
 
-/// Detail level for a cluster `d` m from the camera: 0 = 20 cm, 1 = 40 cm, 2 = 80 cm. `cur` adds hysteresis so a
-/// cluster on a boundary does not flip every frame.
+/// Distance (m) out to which clusters are meshed from full 5 cm voxels.
+pub const FINE_REACH: f32 = 40.0;
+
+/// Detail level for a cluster `d` m from the camera: 0 = 5 cm (full voxels), 1 = 20 cm, 2 = 40 cm, 3 = 80 cm. `cur`
+/// adds hysteresis so a cluster on a boundary does not flip every frame.
 pub fn level_for(d: f32, cur: Option<u8>) -> u8 {
-    let edge = [170.0f32, 520.0];
+    let edge = [FINE_REACH, 170.0f32, 520.0];
     let mut l = 0u8;
     for (k, &e) in edge.iter().enumerate() {
+        let h = if k == 0 { 6.0 } else { 12.0 };
         let slack = match cur {
-            Some(c) if c as usize > k => -12.0,
-            Some(_) => 12.0,
+            Some(c) if c as usize > k => -h,
+            Some(_) => h,
             None => 0.0,
         };
         if d > e + slack {
@@ -180,20 +186,32 @@ type Grid = Option<Box<[u8]>>;
 
 fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<Built>>) {
     let mut cache: HashMap<Key, Grid> = HashMap::new();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 6);
+    // full 5 cm cells above the natural ground, for clusters built at level 0
+    let mut fine: HashMap<Key, Grid> = HashMap::new();
+    let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(2, 4);
     while let Ok(req) = rx.recv() {
         for k in &req.forget {
             cache.remove(k);
+            fine.remove(k);
+        }
+        // the fine cache only needs what is near: drop it all when it grows big (it is rebuilt from the store)
+        if fine.values().filter(|g| g.is_some()).count() > 2000 || fine.len() > 30000 {
+            fine.clear();
         }
         let view = Store { terrain: terrain.clone(), edited: req.edited, saved: Vec::new() };
         // reduce the chunks not cached yet, in parallel
         let mut need: Vec<Key> = Vec::new();
-        for &(c, _) in &req.builds {
+        let mut need_fine: Vec<Key> = Vec::new();
+        for &(c, l) in &req.builds {
             for y in 0..CL {
                 for z in 0..CL {
                     for x in 0..CL {
                         let k = (c.0 * CL + x, c.1 * CL + y, c.2 * CL + z);
-                        if !cache.contains_key(&k) && !need.contains(&k) {
+                        if l == 0 {
+                            if !fine.contains_key(&k) && !need_fine.contains(&k) {
+                                need_fine.push(k);
+                            }
+                        } else if !cache.contains_key(&k) && !need.contains(&k) {
                             need.push(k);
                         }
                     }
@@ -204,8 +222,12 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         for (k, g) in need.into_iter().zip(grids) {
             cache.insert(k, g);
         }
-        let cache_ref = &cache;
-        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: mesh_cluster(cache_ref, c, l) });
+        let grids = par_map(threads, &need_fine, |&k| fine_grid(&view, k));
+        for (k, g) in need_fine.into_iter().zip(grids) {
+            fine.insert(k, g);
+        }
+        let (cache_ref, fine_ref) = (&cache, &fine);
+        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: if l == 0 { mesh_fine(fine_ref, c) } else { mesh_cluster(cache_ref, c, l) } });
         if tx.send(built).is_err() {
             return;
         }
@@ -287,9 +309,76 @@ fn reduce(view: &Store, k: Key) -> Grid {
     g.iter().any(|&m| m != 0).then_some(g)
 }
 
-/// Mesh cluster `c` at level `l` (cell 20 cm · 2^l) in metres from the cluster's corner.
+/// Chunk `k`'s full 5 cm cells above the natural ground (None when nothing stands there): structures and edits.
+fn fine_grid(view: &Store, k: Key) -> Grid {
+    let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
+    if !view.edited.contains_key(&k) && view.terrain.structures.overlapping([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]).is_empty() {
+        return None;
+    }
+    let ch = view.chunk(k);
+    if matches!(ch, Chunk::Uniform(0)) {
+        return None;
+    }
+    let mut v = vec![0u8; (SC * SC * SC) as usize].into_boxed_slice();
+    let mut any = false;
+    let t = &view.terrain;
+    for z in 0..SC {
+        for x in 0..SC {
+            let h = t.height((x0 + x) as f32 * VS + VS * 0.5, (z0 + z) as f32 * VS + VS * 0.5);
+            let ystart = (((h / VS) as i32) - y0 + 1).clamp(0, SC);
+            for y in ystart..SC {
+                let m = ch.get(x, y, z);
+                if m != 0 {
+                    v[(x + SC * (z + SC * y)) as usize] = m;
+                    any = true;
+                }
+            }
+        }
+    }
+    any.then_some(v)
+}
+
+/// Mesh cluster `c` from full 5 cm cells, chunk by chunk (only chunks holding something), coloured like the window.
+fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey) -> MeshData {
+    let n = CLC;
+    let nu = n as usize;
+    let mut g = vec![0u8; nu * nu * nu];
+    let mut full: Vec<(i32, i32, i32)> = Vec::new();
+    for cy in 0..CL {
+        for cz in 0..CL {
+            for cx in 0..CL {
+                let Some(Some(grid)) = fine.get(&(c.0 * CL + cx, c.1 * CL + cy, c.2 * CL + cz)) else { continue };
+                full.push((cx, cy, cz));
+                for y in 0..SC {
+                    for z in 0..SC {
+                        let src = (SC * (z + SC * y)) as usize;
+                        let dst = ((cx * SC) + n * ((cz * SC + z) + n * (cy * SC + y))) as usize;
+                        g[dst..dst + SC as usize].copy_from_slice(&grid[src..src + SC as usize]);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = MeshData::default();
+    if full.is_empty() {
+        return out;
+    }
+    let get = |x: i32, y: i32, z: i32| if x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n { 0 } else { g[(x + n * (z + n * y)) as usize] };
+    let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
+    let col = |x: i32, y: i32, z: i32, m: u8| color_of(m, smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z), 0, 0);
+    let mut glass = MeshData::default();
+    for (cx, cy, cz) in full {
+        mesh_grid(&get, &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
+    }
+    let b = out.verts.len() as u32;
+    out.verts.extend(glass.verts);
+    out.idx.extend(glass.idx.iter().map(|i| i + b));
+    out
+}
+
+/// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner.
 fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8) -> MeshData {
-    let s = 1i32 << l;
+    let s = 1i32 << (l - 1);
     let n = CL * N0 / s;
     let nu = n as usize;
     let mut g = vec![0u8; nu * nu * nu];

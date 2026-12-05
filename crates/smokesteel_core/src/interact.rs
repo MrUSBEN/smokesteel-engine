@@ -62,13 +62,14 @@ pub mod item {
     pub const LIGHTER: u16 = 10;
     pub const GASGUN: u16 = 11;
     pub const PICKAXE: u16 = 12;
-    pub const GOLD_KEY: u16 = 13;
-    pub const MIXED_METAL: u16 = 14;
-    pub const COPPER_ORE: u16 = 15;
+    pub const RPG: u16 = 13;
+    pub const GOLD_KEY: u16 = 14;
+    pub const MIXED_METAL: u16 = 15;
+    pub const COPPER_ORE: u16 = 16;
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 16] = [
+pub static ITEMS: [ItemDef; 17] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -201,6 +202,18 @@ pub static ITEMS: [ItemDef; 16] = [
             bx([-0.2, 0.12, -0.022], [0.2, 0.17, 0.022], 0x5d6168),
             bx([0.2, 0.13, -0.015], [0.25, 0.15, 0.015], 0x9aa0a8),
             bx([-0.25, 0.13, -0.015], [-0.2, 0.15, 0.015], 0x9aa0a8),
+        ],
+    },
+    ItemDef {
+        name: "RPG",
+        desc: "Rocket launcher. Hits anything it reaches, however far.",
+        use_: Use::Tool(13),
+        stack: 1,
+        model: &[
+            bx([-0.5, -0.045, -0.045], [0.42, 0.045, 0.045], 0x4b5a32),
+            bx([0.42, -0.07, -0.07], [0.62, 0.07, 0.07], 0x5f6b3a),
+            bx([-0.08, -0.16, -0.02], [-0.02, -0.045, 0.02], 0x2a2e33),
+            bx([0.1, -0.14, -0.02], [0.16, -0.045, 0.02], 0x2a2e33),
         ],
     },
     ItemDef {
