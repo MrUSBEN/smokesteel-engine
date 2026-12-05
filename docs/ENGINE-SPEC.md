@@ -660,8 +660,10 @@ A new start-menu sandbox next to the current test room, built to exercise all of
   ring. Test with a forced Low preset and a capped resolution in headless benches.
 - **Test `.vox` models:** Claude generates its own (house, car, props) — no outside assets.
 
-## [netplan] Multiplayer options (Draft — decision pending)
-User wants the option for some games, knows multiplayer is hard. Options weighed:
+## [netplan] Multiplayer (Locked 2026-12-05: multiplayer-ready now, host-authoritative co-op later)
+User wants the option for some games, knows multiplayer is hard. Decision: build every system multiplayer-ready from M4b on
+(the "ready now" list below is a rule for new code); real networking is its own milestone after the first single-player game.
+Options weighed:
 - **Lockstep** (every machine runs the full sim, only inputs sent): smallest bandwidth, but the whole sim must be bit-identical
   across machines (threads, float order, timing budgets) and a late joiner needs a full world snapshot. Too brittle for this sim.
 - **Host-authoritative hybrid (recommended if built):** one player hosts and runs the real sim; clients receive what matters —

@@ -50,10 +50,15 @@ Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, buil
 City-scale levels are the target, so this comes before the first level. Sparse chunked storage, procedural terrain + strata
 table, streaming detail rings, `.vox` prefabs, cascaded shadows, GI cascades, atmosphere + time of day, aerial-perspective/height fog,
 region LOD for fire/heat first, basic editor tools (in-world face: fly, place, voxel/terrain brushes, undo) and a
-MagicaVoxel `.vox` import test spot. Level/prefab storage is decided later (per-project stage). Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
+MagicaVoxel `.vox` import test spot. Multiplayer-ready rules from here on (commands into `Game::step`, many players, fixed tick,
+stable ids, one edit log, seeded randomness, gameplay vs cosmetic state — ENGINE-SPEC `[netplan]`). Level/prefab storage is decided later (per-project stage). Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
 
 ## [M5] First level — Planned
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
+
+## [MP] Co-op multiplayer — Idea (after the first single-player game)
+Host-authoritative co-op for 2–8 players: transport, lobby/join, replication of edits and entity state, local cosmetic sims,
+prediction for own player and vehicle, lag/desync testing. ENGINE-SPEC `[netplan]`.
 
 ## [M6] Scale and ship — Idea
 Region LOD for every sim (fluids, people, structure — `[simlod]`), ray-marched far detail, save/load of destroyed worlds, Windows installer.
