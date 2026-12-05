@@ -19,6 +19,7 @@ pub mod fx;
 pub mod gore;
 pub mod game;
 pub mod heat;
+pub mod input;
 pub mod interact;
 pub mod level;
 pub mod live;
@@ -45,6 +46,7 @@ pub mod tools;
 pub mod world;
 
 pub use game::{Game, Key};
+pub use input::Cmd;
 pub use level::{test_room, Exhibit};
 pub use material::{color_of, hex_linear, material, srgb_to_linear, Material, MATERIALS};
 pub use math::{v3, Quat, V3};

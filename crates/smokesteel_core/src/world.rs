@@ -115,6 +115,12 @@ pub struct World {
     pub fmask: Vec<u8>,
     fmask_list: Vec<u32>,
     dirty: Vec<usize>,
+    /// Edit log (multiplayer-ready rule, `[netplan]`): chunks changed since the level loaded (`edited_flag`) and
+    /// chunks changed since a consumer last took them (`edits`). Saves, streaming, region LOD and the network read
+    /// these; the renderer's `dirty` list is separate.
+    edited_flag: Vec<bool>,
+    edits: Vec<usize>,
+    edits_flag: Vec<bool>,
     /// Box (x0, x1, z0, z1) of cells edited since the last stability run.
     /// Column boxes (x0, x1, z0, z1) whose support must be recomputed; edits close together share a box, scattered
     /// ones keep their own (one box around a whole blast spray would recompute the whole level).
@@ -138,6 +144,9 @@ impl World {
             burn: vec![0; N],
             owner: vec![0; N],
             dirty_flag: vec![false; CHUNKS],
+            edited_flag: vec![false; CHUNKS],
+            edits: Vec::new(),
+            edits_flag: vec![false; CHUNKS],
             fmask: vec![0; N],
             fmask_list: Vec::new(),
             dirty: Vec::new(),
@@ -169,6 +178,11 @@ impl World {
                         self.dirty_flag[ci] = true;
                         self.dirty.push(ci);
                     }
+                    self.edited_flag[ci] = true;
+                    if !self.edits_flag[ci] {
+                        self.edits_flag[ci] = true;
+                        self.edits.push(ci);
+                    }
                 }
             }
         }
@@ -193,6 +207,26 @@ impl World {
             self.dirty_flag[c] = false;
         }
         std::mem::take(&mut self.dirty)
+    }
+    /// Take the chunks changed since the last call (edit log consumers).
+    pub fn take_edits(&mut self) -> Vec<usize> {
+        for &c in &self.edits {
+            self.edits_flag[c] = false;
+        }
+        std::mem::take(&mut self.edits)
+    }
+    /// Has this chunk changed since the level loaded?
+    pub fn is_edited(&self, chunk: usize) -> bool {
+        self.edited_flag[chunk]
+    }
+    /// How many chunks have changed since the level loaded.
+    pub fn edited_count(&self) -> usize {
+        self.edited_flag.iter().filter(|&&e| e).count()
+    }
+    /// Forget the edit log (after building a level: what the level is made of is not an edit).
+    pub fn clear_edits(&mut self) {
+        self.take_edits();
+        self.edited_flag.iter_mut().for_each(|e| *e = false);
     }
     pub fn has_dirty(&self) -> bool {
         !self.dirty.is_empty()

@@ -144,7 +144,8 @@ pub struct Pop {
 
 /// Seconds to wait before the next support check per millisecond the last one took (with 0.09 s at least, 0.4 s
 /// at most).
-const STAB_GAP: f32 = 0.04;
+/// Seconds of wait before the next support check per column the last one covered (deterministic: work, not time).
+const STAB_GAP: f32 = 4e-6;
 
 /// Per-system timings of the last `Game::step` in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
@@ -185,8 +186,16 @@ pub struct Game {
     pub(crate) therm_t: f32,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
-    /// What the last support check cost (ms): see `STAB_GAP`.
-    pub(crate) stab_ms: f32,
+    /// How many columns the last support check covered: see `STAB_GAP`.
+    pub(crate) stab_work: f32,
+    /// Sim ticks since the start (one per `step`); commands are stamped with it.
+    pub tick: u64,
+    /// The seed this game was made with (replays start from it).
+    pub seed: u64,
+    /// Commands being recorded (`input.rs`).
+    pub recording: Option<crate::input::Recording>,
+    /// Commands for players this game does not hold yet (dropped).
+    pub foreign_cmds: u32,
     pub wear: HashMap<usize, f32>,
     pub fx: Fx,
     pub smoke: Smoke,
@@ -354,6 +363,7 @@ impl Game {
         let loose = stab.run(&world, Region::whole());
         debug_assert!(loose.is_empty());
         world.take_dirty();
+        world.clear_edits();
         world.stab_boxes.clear();
         let mut g = Game {
             world,
@@ -366,7 +376,11 @@ impl Game {
             ambient: 20.0,
             therm_t: 0.0,
             contact_due: false,
-            stab_ms: 0.0,
+            stab_work: 0.0,
+            tick: 0,
+            seed,
+            recording: None,
+            foreign_cmds: 0,
             wear: HashMap::new(),
             fx: Fx::new(seed),
             smoke: Smoke::new(),
@@ -505,6 +519,7 @@ impl Game {
         g.inv.add(crate::interact::item::CROWBAR);
         g.refresh_hand();
         g.update_camera(0.0);
+        g.world.clear_edits();
         g
     }
 
@@ -815,6 +830,7 @@ impl Game {
     pub fn step(&mut self, raw: f32) {
         let t_step = std::time::Instant::now();
         let raw = raw.min(0.05);
+        self.tick += 1;
         self.now += raw;
         let mut dt = raw;
         if self.stop_t > 0.0 {
@@ -1019,13 +1035,11 @@ impl Game {
         }
         self.stab_t += dt;
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
-        // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per ms it took)
-        let gap = (0.09f32).max(self.stab_ms * STAB_GAP).min(0.4);
+        // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
+        let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
         if !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
-            let ts = std::time::Instant::now();
-            self.run_stability();
-            self.stab_ms = ts.elapsed().as_secs_f32() * 1000.0;
+            self.stab_work = self.run_stability();
         }
         self.prof.stability = lap(&mut t);
         self.fx.update(dt, &self.world);
@@ -1195,10 +1209,14 @@ impl Game {
         self.cam_pos + self.cam_q.rot(local)
     }
 
-    fn run_stability(&mut self) {
+    /// Run the queued support checks; returns how many columns they covered.
+    fn run_stability(&mut self) -> f32 {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
+        let mut work = 0.0;
         for b in boxes {
-            let comps = self.stab.run(&self.world, Region::around(b[0], b[1], b[2], b[3]));
+            let r = Region::around(b[0], b[1], b[2], b[3]);
+            work += ((r.x1 - r.x0 + 1) * (r.z1 - r.z0 + 1)) as f32;
+            let comps = self.stab.run(&self.world, r);
             for c in comps {
                 // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
                 // forming against; the cast rule lifts it out whole once it has set
@@ -1208,6 +1226,7 @@ impl Game {
                 self.detach_component(c);
             }
         }
+        work
     }
 }
 

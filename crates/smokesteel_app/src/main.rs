@@ -20,7 +20,7 @@ mod smoke_vol;
 use std::sync::Arc;
 use std::time::Instant;
 
-use smokesteel_core::{Game, Key};
+use smokesteel_core::{Cmd, Game, Key};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -376,7 +376,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => st.renderer.resize(s.width, s.height),
             WindowEvent::Focused(false) => {
-                st.game.focus_lost();
+                st.game.apply(0, Cmd::FocusLost);
                 st.game.pause();
                 st.set_grab(false);
             }
@@ -395,11 +395,11 @@ impl ApplicationHandler for App {
                 }
                 if st.grabbed {
                     match state {
-                        ElementState::Pressed => st.game.mouse_down(b),
-                        ElementState::Released => st.game.mouse_up(b),
+                        ElementState::Pressed => st.game.apply(0, Cmd::MouseDown(b)),
+                        ElementState::Released => st.game.apply(0, Cmd::MouseUp(b)),
                     }
                 } else if state == ElementState::Released {
-                    st.game.mouse_up(b);
+                    st.game.apply(0, Cmd::MouseUp(b));
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -409,7 +409,7 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::PixelDelta(p) => p.y as f32,
                     };
                     if y != 0.0 {
-                        st.game.wheel(if y < 0.0 { 1 } else { -1 });
+                        st.game.apply(0, Cmd::Wheel(if y < 0.0 { 1 } else { -1 }));
                     }
                 }
             }
@@ -424,8 +424,8 @@ impl ApplicationHandler for App {
                         KeyCode::F4 => {
                             st.dbg.open = !st.dbg.open;
                             st.game.keys.clear();
-                            st.game.mouse_up(0);
-                            st.game.mouse_up(2);
+                            st.game.apply(0, Cmd::MouseUp(0));
+                            st.game.apply(0, Cmd::MouseUp(2));
                             st.sync_grab();
                             return;
                         }
@@ -454,8 +454,8 @@ impl ApplicationHandler for App {
                         KeyCode::Backquote | KeyCode::F1 => {
                             st.debug.toggle_console();
                             st.game.keys.clear();
-                            st.game.mouse_up(0);
-                            st.game.mouse_up(2);
+                            st.game.apply(0, Cmd::MouseUp(0));
+                            st.game.apply(0, Cmd::MouseUp(2));
                             if st.debug.console {
                                 st.set_grab(false);
                             }
@@ -490,11 +490,11 @@ impl ApplicationHandler for App {
                                 st.game.pause();
                             }
                         } else {
-                            st.game.key_down(k);
+                            st.game.apply(0, Cmd::KeyDown(k));
                         }
                         st.sync_grab();
                     }
-                    ElementState::Released => st.game.key_up(k),
+                    ElementState::Released => st.game.apply(0, Cmd::KeyUp(k)),
                 }
             }
             // frames are driven from about_to_wait: on Windows WM_PAINT (RedrawRequested) has the lowest message
@@ -508,7 +508,7 @@ impl ApplicationHandler for App {
         let Some(st) = self.state.as_mut() else { return };
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if st.grabbed {
-                st.game.mouse_move(dx as f32, dy as f32);
+                st.game.apply(0, Cmd::Look(dx as f32, dy as f32));
             }
         }
     }
