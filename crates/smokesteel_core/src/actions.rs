@@ -786,7 +786,11 @@ impl Game {
             self.look_text = self.person_text(&ch);
             return;
         }
-        let m = self.cell_mat(&h);
+        let mut m = self.cell_mat(&h);
+        // big world: the ground under the window is shown as what it is (the window follows you down into it)
+        if h.body.is_none() && h.y < 0 && self.outskirts.is_some() && h.x >= 0 && h.z >= 0 && h.x < crate::world::NX && h.z < crate::world::NZ {
+            m = self.world.floor[(h.x + crate::world::NX * h.z) as usize];
+        }
         let mt = material(m);
         let key = format!("{}:{},{},{}:{}", h.body.map_or("w".to_string(), |b| format!("b{b}:{}", self.body(b).map_or(0.0, |b| b.m))), h.x, h.y, h.z, m);
         if *self.look_key_mut() == key {

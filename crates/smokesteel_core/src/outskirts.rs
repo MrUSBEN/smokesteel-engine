@@ -15,17 +15,41 @@ use crate::game::Game;
 use crate::math::{v3, V3};
 use crate::sheet::Sheets;
 use crate::stability::{Region, Stability};
-use crate::store::Store;
+use crate::store::{Prepared, Store};
 use crate::terrain::{Terrain, TerrainDesc};
 use crate::world::{World, CS, NX, NY, NZ, VS};
 
-/// Horizontal drift (m) from the window centre that moves the window.
-pub const RECENTRE: f32 = 5.0;
+/// Horizontal drift (m) from the window centre that starts preparing a move (the move lands a few frames later).
+pub const RECENTRE: f32 = 3.0;
 /// Ground kept under the player's feet inside the window (cells): the window floor sits this far below the feet,
 /// rounded down to a render chunk.
-pub const FLOOR_CELLS: i32 = 20;
-/// The feet may sit this many metres above the window floor before it moves (low and high).
-pub const FEET_BAND: (f32, f32) = (0.5, 2.2);
+pub const FLOOR_CELLS: i32 = 32;
+/// The feet may sit this many metres above the window floor before it moves (low and high): dig down and the
+/// window follows, so there is always ground under a hole.
+pub const FEET_BAND: (f32, f32) = (0.9, 3.0);
+/// Window layers copied per step while a move is prepared (all 80 in 10 steps, ~1 ms each).
+const COPY_LAYERS: i32 = 8;
+
+/// A window move in progress (ENGINE-SPEC `[bigworld]` streaming): a worker thread generates the new slabs while
+/// the main thread copies the shared cells, shifted, into spare arrays a few layers per step. When both are done the
+/// arrays are swapped in one step; chunks edited meanwhile are copied again first. The frame never waits.
+pub struct Transition {
+    pub to: (i32, i32, i32),
+    from: (i32, i32, i32),
+    d: (i32, i32, i32),
+    whole: bool,
+    next: [Vec<u8>; 5],
+    next_dist: Vec<u8>,
+    layer: i32,
+    rx: std::sync::mpsc::Receiver<Prepared>,
+    prep: Option<Prepared>,
+    /// Support for the new slabs, computed on a worker over the finished copy: (material, support costs, solver).
+    stab_rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, Stability)>>,
+    stab_done: bool,
+    /// Slab layers written into the copy so far (a few per step, like the copy).
+    slab_l: i32,
+    started: std::time::Instant,
+}
 /// Where the Outskirts start puts the player (global metres): the town pad by the main road.
 pub const START: (f32, f32) = (705.0, 912.0);
 
@@ -41,6 +65,13 @@ pub struct Outskirts {
     /// Bodies, items, lamps, people and fluid that left the window (global metres), restored when it returns. They
     /// are frozen while parked (region LOD will let some of them keep going).
     pub parked: Parked,
+    /// The move being prepared, if any, and the arrays the last move freed (reused by the next).
+    pub transition: Option<Box<Transition>>,
+    spare: Option<([Vec<u8>; 5], Vec<u8>)>,
+    /// A second support solver for the worker (its scratch is window-sized, so it is kept).
+    stab2: Option<Stability>,
+    /// Last move: ms from start to swap (worker + copies, spread over frames) and ms of the swap step itself.
+    pub prep_ms: f32,
 }
 
 impl Outskirts {
@@ -89,7 +120,7 @@ impl Game {
         world.clear_edits();
         world.stab_boxes.clear();
         let mut g = Game::blank(seed, world, Sheets::default(), Vec::new(), stab);
-        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default() }));
+        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default(), transition: None, spare: None, stab2: None, prep_ms: 0.0 }));
         let om = g.outskirts.as_ref().unwrap().origin_m();
         g.pl.p = g.top_of_column(feet - om);
         g.pl.yaw = std::f32::consts::PI * 0.75;
@@ -107,9 +138,13 @@ impl Game {
         v3(p.x, top as f32 * VS, p.z)
     }
 
-    /// Move the window if the player drifted too far (called each step). Returns true when it moved.
+    /// Stream the window with the player (called each step): start preparing a move when they drift too far, and
+    /// advance one in progress. Returns true on the step the window moved.
     pub fn stream_window(&mut self) -> bool {
         let Some(os) = self.outskirts.as_ref() else { return false };
+        if os.transition.is_some() {
+            return self.advance_window(false);
+        }
         if os.hold {
             return false;
         }
@@ -134,46 +169,202 @@ impl Game {
         if n == o {
             return false;
         }
-        self.move_window(n);
-        true
+        self.begin_move(n);
+        false
     }
 
-    /// Save the window, move it to global cell origin `n` and shift everything in it. A move within reach of the
-    /// old window shifts the cells in place and generates only the new slabs; a jump far away reloads it whole.
+    /// Move the window to global cell origin `n` now (jumps, tests, debug): the same work as a streamed move, run
+    /// to the end in this call.
     pub fn move_window(&mut self, n: (i32, i32, i32)) {
-        let t0 = std::time::Instant::now();
-        self.release();
-        let mut os = self.outskirts.take().expect("outskirts");
+        if self.outskirts.as_ref().is_some_and(|os| os.transition.is_some()) {
+            while !self.advance_window(true) {}
+        }
+        if self.outskirts.as_ref().is_some_and(|os| os.origin == n) {
+            return;
+        }
+        self.begin_move(n);
+        while !self.advance_window(true) {}
+    }
+
+    /// Start preparing a move to origin `n`: the worker generates the new slabs; the shared cells are copied over
+    /// the next steps.
+    fn begin_move(&mut self, n: (i32, i32, i32)) {
+        let os = self.outskirts.as_mut().expect("outskirts");
         let o = os.origin;
         let d = (n.0 - o.0, n.1 - o.1, n.2 - o.2);
-        os.store.save_window(&mut self.world, o);
-        if os.store.shift_window(&mut self.world, o, n) {
-            self.stab.shift(d);
-            if d.1 != 0 {
-                self.stab.run(&self.world, Region::whole());
-            } else {
-                // the new slabs, grown by the reach of any support path
-                let (x0, x1) = if d.0 > 0 { (NX - d.0, NX - 1) } else { (0, -d.0 - 1) };
-                let (z0, z1) = if d.2 > 0 { (NZ - d.2, NZ - 1) } else { (0, -d.2 - 1) };
-                if d.0 != 0 {
-                    self.stab.run(&self.world, Region::around(x0, x1, 0, NZ - 1));
+        let whole = d.0.abs() >= NX || d.1.abs() >= NY || d.2.abs() >= NZ;
+        let job = os.store.prepare(o, n, whole);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("smokesteel-stream".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+            })
+            .expect("spawn stream worker");
+        let (next, next_dist) = os.spare.take().unwrap_or_else(|| (std::array::from_fn(|_| vec![0u8; crate::world::N]), vec![255u8; crate::world::N]));
+        os.transition = Some(Box::new(Transition { to: n, from: o, d, whole, next, next_dist, layer: if whole { NY } else { 0 }, rx, prep: None, stab_rx: None, stab_done: false, slab_l: 0, started: std::time::Instant::now() }));
+        self.world.start_tracking();
+        self.stab.log = Some(Vec::new());
+    }
+
+    /// One step of the move in progress: copy a few more layers, pick up the worker's slabs, swap when both are
+    /// done. `block` waits for the worker and copies everything at once. Returns true when the window moved.
+    fn advance_window(&mut self, block: bool) -> bool {
+        let mut os = self.outskirts.take().expect("outskirts");
+        let t = os.transition.as_mut().expect("transition");
+        if t.layer < NY {
+            let l1 = if block { NY } else { (t.layer + COPY_LAYERS).min(NY) };
+            let d = t.d;
+            let arrs = self.world.cell_arrays();
+            for (k, a) in arrs.into_iter().enumerate() {
+                crate::world::copy_shifted(a, &mut t.next[k], d, t.layer..l1);
+            }
+            crate::world::copy_shifted(&self.stab.dist, &mut t.next_dist, d, t.layer..l1);
+            t.layer = l1;
+        }
+        if t.prep.is_none() {
+            t.prep = if block { t.rx.recv().ok() } else { t.rx.try_recv().ok() };
+            if block && t.prep.is_none() {
+                panic!("window stream worker died");
+            }
+        }
+        // write the new slabs into the copy a few layers per step (the copy never writes those cells)
+        let slab_h = t.prep.as_ref().map_or(0, |p| p.slabs.iter().map(|s| s.hi.1 - s.lo.1).max().unwrap_or(0));
+        if let Some(prep) = &t.prep {
+            if t.slab_l < slab_h {
+                let l1 = if block { slab_h } else { t.slab_l + COPY_LAYERS };
+                let [m, sh, cr, bu, ow] = &mut t.next;
+                for sl in &prep.slabs {
+                    sl.write_layers(m, sh, &mut [cr, bu, ow], t.slab_l, l1);
                 }
-                if d.2 != 0 {
-                    self.stab.run(&self.world, Region::around(0, NX - 1, z0, z1));
+                t.slab_l = l1.min(slab_h);
+            }
+        }
+        // copy and slabs done: support for the new cells on a worker, over the copy (nothing else touches it now)
+        if t.layer >= NY && t.prep.is_some() && t.slab_l >= slab_h && t.stab_rx.is_none() && !t.stab_done {
+            let d = t.d;
+            let m = crate::material::MAX_SPAN as i32 + 2;
+            let regions: Vec<Region> = if t.whole || d.1 != 0 {
+                vec![Region::whole()]
+            } else {
+                let mut v = Vec::new();
+                if d.0 > 0 {
+                    v.push(Region { x0: NX - d.0 - m, x1: NX - 1, z0: 0, z1: NZ - 1 });
+                } else if d.0 < 0 {
+                    v.push(Region { x0: 0, x1: -d.0 - 1 + m, z0: 0, z1: NZ - 1 });
+                }
+                if d.2 > 0 {
+                    v.push(Region { x0: 0, x1: NX - 1, z0: NZ - d.2 - m, z1: NZ - 1 });
+                } else if d.2 < 0 {
+                    v.push(Region { x0: 0, x1: NX - 1, z0: 0, z1: -d.2 - 1 + m });
+                }
+                v
+            };
+            let mat = std::mem::take(&mut t.next[0]);
+            let mut st = os.stab2.take().unwrap_or_default();
+            st.dist = std::mem::take(&mut t.next_dist);
+            st.log = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("smokesteel-support".into())
+                .spawn(move || {
+                    for r in regions {
+                        st.run_mat(&mat, r, false);
+                    }
+                    let _ = tx.send((mat, st));
+                })
+                .expect("spawn support worker");
+            t.stab_rx = Some(rx);
+        }
+        if let Some(rx) = &t.stab_rx {
+            let got = if block { rx.recv().ok() } else { rx.try_recv().ok() };
+            if let Some((mat, mut st)) = got {
+                t.next[0] = mat;
+                t.next_dist = std::mem::take(&mut st.dist);
+                os.stab2 = Some(st);
+                t.stab_rx = None;
+                t.stab_done = true;
+            } else if block {
+                panic!("support worker died");
+            }
+        }
+        let ready = t.stab_done;
+        if ready {
+            let t = os.transition.take().expect("transition");
+            self.finish_move(&mut os, *t);
+        }
+        self.outskirts = Some(os);
+        ready
+    }
+
+    /// Swap in a prepared move: copy what changed meanwhile, swap the arrays, then shift support, maps and
+    /// everything that lives in the window.
+    fn finish_move(&mut self, os: &mut Outskirts, mut t: Transition) {
+        let t0 = std::time::Instant::now();
+        self.release();
+        os.store.save_window(&mut self.world, t.from);
+        let d = t.d;
+        let prep = t.prep.take().expect("prepared");
+        let touched = self.world.take_touched();
+        let log = self.stab.log.take().unwrap_or_default();
+        if !t.whole {
+            // chunks edited while the copy ran (all of them if something refilled the window)
+            match touched {
+                Some(list) => {
+                    let arrs = self.world.cell_arrays();
+                    for (k, a) in arrs.into_iter().enumerate() {
+                        for &ci in &list {
+                            crate::world::copy_chunk_shifted(a, &mut t.next[k], d, ci);
+                        }
+                    }
+                }
+                None => {
+                    let arrs = self.world.cell_arrays();
+                    for (k, a) in arrs.into_iter().enumerate() {
+                        crate::world::copy_shifted(a, &mut t.next[k], d, 0..NY);
+                    }
                 }
             }
-            self.shift_cell_maps(d);
-        } else {
-            os.store.load_window(&mut self.world, n);
-            self.stab = Stability::new();
-            self.stab.run(&self.world, Region::whole());
+            // support regions recomputed meanwhile
+            for r in &log {
+                for y in 0..NY {
+                    for z in r.z0.max(0)..=r.z1.min(NZ - 1) {
+                        let (nz, ny) = (z - d.2, y - d.1);
+                        if nz < 0 || nz >= NZ || ny < 0 || ny >= NY {
+                            continue;
+                        }
+                        for x in r.x0.max(0)..=r.x1.min(NX - 1) {
+                            let nx = x - d.0;
+                            if nx >= 0 && nx < NX {
+                                t.next_dist[crate::world::idx(nx, ny, nz)] = self.stab.dist[crate::world::idx(x, y, z)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (a, b) in self.world.cell_arrays().into_iter().zip(t.next.iter_mut()) {
+            std::mem::swap(a, b);
+        }
+        std::mem::swap(&mut self.stab.dist, &mut t.next_dist);
+        self.world.shifted(d);
+        if t.whole {
+            self.world.mark_all_dirty();
+        }
+        prep.write_floor(&mut self.world.floor);
+        self.world.shade_origin = t.to;
+        self.world.clear_edits();
+        // support for the new cells was computed on the worker (the regions edited meanwhile were copied above)
+        if t.whole {
             self.heat.clear();
             self.fires.clear();
             self.cast.clear();
             self.wear.clear();
+        } else {
+            self.shift_cell_maps(d);
         }
-        self.world.stab_boxes.clear();
-        os.origin = n;
+        os.spare = Some((t.next, t.next_dist));
+        os.origin = t.to;
         os.moves += 1;
         let dm = v3(-d.0 as f32 * VS, -d.1 as f32 * VS, -d.2 as f32 * VS);
         let mut gone = self.shift(dm);
@@ -181,9 +372,9 @@ impl Game {
         let om = os.origin_m();
         gone.offset(om);
         os.park(gone);
-        self.unpark(&mut os);
+        self.unpark(os);
         os.move_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.outskirts = Some(os);
+        os.prep_ms = t.started.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Bring parked things whose position the window now covers back into it.

@@ -128,7 +128,8 @@ fn outskirts_starts_on_the_ground() {
     let mut g = Game::new_outskirts(1);
     println!("outskirts start {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
     let p = g.pl.p;
-    assert!(p.y > 0.5 && p.y < 2.2, "feet {} m above the window floor", p.y);
+    let band = smokesteel_core::outskirts::FEET_BAND;
+    assert!(p.y > band.0 && p.y < band.1, "feet {} m above the window floor", p.y);
     let (x, y, z) = ((p.x / VS) as i32, (p.y / VS) as i32, (p.z / VS) as i32);
     assert!(g.world.solid(x, y - 1, z) && !g.world.solid(x, y, z), "standing on the surface");
     let mut st = smokesteel_core::Stability::new();
@@ -161,6 +162,10 @@ fn window_follows_the_player_and_keeps_edits() {
     let pit_g = (g.outskirts.as_ref().unwrap().origin.0 + px + 30, g.outskirts.as_ref().unwrap().origin.1 + top - 2, g.outskirts.as_ref().unwrap().origin.2 + pz);
     let crate_p = g.pl.p + v3(-1.5, 0.6, 0.0);
     let id = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[0], crate_p, 0.0, None).expect("crate");
+    // let it land and settle first
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
     let cg0 = g.outskirts.as_ref().unwrap().to_global(g.bodies.iter().find(|b| b.id == id).unwrap().pos);
     // walk the player 6 m east (teleport in steps; the window must follow)
     for k in 1..=12 {
@@ -169,12 +174,21 @@ fn window_follows_the_player_and_keeps_edits() {
         g.step(1.0 / 60.0);
         let _ = k;
     }
+    // a move is prepared over a few steps (worker + spread copies): let it land
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < until {
+        let os = g.outskirts.as_ref().unwrap();
+        if os.moves >= 1 && os.transition.is_none() {
+            break;
+        }
+        g.step(1.0 / 60.0);
+    }
     let os = g.outskirts.as_ref().unwrap();
     assert!(os.moves >= 1, "window moved");
     println!("window moves {}, last move {:.0} ms", os.moves, os.move_ms);
     let gp1 = os.to_global(g.pl.p);
     assert!((gp1.x - gp0.x - 6.0).abs() < 0.3 && (gp1.z - gp0.z).abs() < 0.3, "global position kept across the move: {gp0:?} → {gp1:?}");
-    assert!((g.pl.p.x - NX as f32 * VS * 0.5).abs() < 1.5, "player re-centred in the window (x {})", g.pl.p.x);
+    assert!((g.pl.p.x - NX as f32 * VS * 0.5).abs() < smokesteel_core::outskirts::RECENTRE + 0.5, "player re-centred in the window (x {})", g.pl.p.x);
     // the crate moved with the window: same global place (it may have settled a little)
     let b = g.bodies.iter().find(|b| b.id == id).expect("crate kept");
     let cg1 = os.to_global(b.pos);
@@ -261,4 +275,77 @@ fn things_left_behind_are_parked_and_come_back() {
     let cg = g.outskirts.as_ref().unwrap().to_global(b.pos);
     assert!((cg - crate_g).len() < 0.05, "crate back in place: {crate_g:?} → {cg:?}");
     assert!(g.outskirts.as_ref().unwrap().parked.is_empty());
+}
+
+#[test]
+fn edits_during_a_streamed_move_are_kept() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(3);
+    g.start(true);
+    // drift past the trigger: a move starts preparing
+    let p = g.pl.p;
+    g.pl.p = g.top_of_column(p + v3(3.6, 0.0, 0.0));
+    g.step(1.0 / 60.0);
+    assert!(g.outskirts.as_ref().unwrap().transition.is_some(), "move being prepared");
+    // dig while the copy runs: the first layers are copied already, these edits must still reach the new window
+    let (px, pz) = ((g.pl.p.x / VS) as i32, (g.pl.p.z / VS) as i32);
+    let top = (0..NY).rev().find(|&y| g.world.solid(px - 20, y, pz)).unwrap();
+    for y in top - 6..=top {
+        for dz in -3..3 {
+            for dx in -23..-17 {
+                g.world.clear_cell(idx(px + dx, y, pz + dz));
+            }
+        }
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < until {
+        if g.outskirts.as_ref().unwrap().transition.is_none() {
+            break;
+        }
+        g.step(1.0 / 60.0);
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    assert_eq!(os.moves, 1);
+    let o = os.origin;
+    let mat = g.world.mat.clone();
+    let floor = g.world.floor.clone();
+    // reload the same window from the store: identical cells (the dug pit included) and floor
+    g.move_window((o.0 + 4000, o.1, o.2));
+    g.move_window(o);
+    let diff = mat.iter().zip(&g.world.mat).filter(|(a, b)| a != b).count();
+    assert_eq!(diff, 0, "streamed window equals a fresh load ({diff} cells differ)");
+    assert!(floor == g.world.floor, "floor under the window matches");
+    assert!(floor.iter().all(|&m| m != 0), "solid ground under the whole window");
+}
+
+#[test]
+fn structures_are_placed_and_stand() {
+    use smokesteel_core::outskirts::window_origin;
+    use smokesteel_core::stability::{Region, Stability};
+    let t0 = std::time::Instant::now();
+    let s = store();
+    let list = &s.terrain.structures.list;
+    let kinds = |k: &str| list.iter().filter(|x| x.kind == k).count();
+    eprintln!("{} structures ({} houses, {} masts, {} silos, {} chimneys, {} halls) placed in {:?}", list.len(), kinds("house"), kinds("mast"), kinds("silo"), kinds("chimney"), kinds("hall"), t0.elapsed());
+    assert!(kinds("house") >= 60, "villages too sparse");
+    assert_eq!(kinds("mast") + kinds("silo") + kinds("chimney") + kinds("hall"), s.terrain.d.landmarks.len());
+    // one of each kind loaded into a window holds itself up: nothing comes loose
+    let mut seen = Vec::new();
+    for st in list {
+        if seen.contains(&st.kind) {
+            continue;
+        }
+        seen.push(st.kind);
+        let mid = smokesteel_core::v3((st.lo[0] + st.hi[0]) as f32 * 0.5 * VS, st.lo[1] as f32 * VS + 2.0, (st.lo[2] + st.hi[2]) as f32 * 0.5 * VS);
+        let o = window_origin(mid);
+        let mut w = World::new();
+        s.load_window(&mut w, o);
+        // the structure is in the window
+        let (x, y, z) = (((st.lo[0] + st.hi[0]) / 2 - o.0), st.lo[1] + 12 - o.1, ((st.lo[2] + st.hi[2]) / 2 - o.2));
+        assert!(y >= 0 && y < NY, "{} not in the window", st.kind);
+        let _ = (x, z);
+        let mut stab = Stability::new();
+        let loose = stab.run(&w, Region::whole());
+        assert!(loose.is_empty(), "{} has {} loose cells", st.kind, loose.len());
+    }
 }

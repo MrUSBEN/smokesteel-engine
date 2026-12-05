@@ -43,6 +43,7 @@ pub mod sandbox;
 pub mod sheet;
 pub mod stability;
 pub mod store;
+pub mod structures;
 pub mod terrain;
 pub mod thermal;
 pub mod tools;

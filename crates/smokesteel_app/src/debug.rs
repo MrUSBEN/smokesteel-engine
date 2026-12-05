@@ -414,14 +414,17 @@ pub const HELP: &[&str] = &[
 pub fn window_line(game: &smokesteel_core::Game, r: &crate::render::RenderStats) -> String {
     match game.outskirts.as_ref() {
         Some(os) => format!(
-            "{:.0},{:.0} m · {} moves · last {:.0} ms sim + {:.0}/{:.0}/{:.0} ms draw · store {} chunks",
+            "{:.0},{:.0} m · {} moves{} · swap {:.1} ms (ready in {:.0} ms) · draw {:.1}/{:.1}/{:.1} ms · {} to mesh · store {} chunks",
             os.origin.0 as f32 * smokesteel_core::world::VS,
             os.origin.2 as f32 * smokesteel_core::world::VS,
             os.moves,
+            if os.transition.is_some() { " (moving)" } else { "" },
             os.move_ms,
+            os.prep_ms,
             r.load_ms[0],
             r.load_ms[1],
             r.load_ms[2],
+            r.stream.0,
             os.store.edited.len()
         ),
         None => String::new(),

@@ -246,14 +246,9 @@ impl Game {
         self.elec.t = 0.0;
         if !self.elec.scanned {
             self.elec.scanned = true;
-            let hot: Vec<u8> = (0..crate::material::MATERIALS.len() as u8).filter(|&m| material(m).volts != 0.0).collect();
-            if !hot.is_empty() {
-                for (k, &m) in self.world.mat.iter().enumerate() {
-                    if hot.contains(&m) {
-                        self.elec.sources.push(k);
-                    }
-                }
-            }
+            let n = crate::material::MATERIALS.len();
+            let found = self.world.find_cells(|m| (m as usize) < n && material(m).volts != 0.0);
+            self.elec.sources.extend(found);
             self.elec.dirty = true;
         }
         if self.elec.sources.is_empty() {

@@ -110,6 +110,9 @@ enum MeshRef {
     HingeGlass(usize),
     /// Big-world far terrain (`far.rs`).
     Far,
+    /// A far LOD cluster (`lod.rs`).
+    Lod(crate::lod::CKey),
+
     /// The unit sprite quad (decals).
     Quad,
     Prim(Prim),
@@ -404,6 +407,10 @@ struct PostShared {
 const MAX_LOOKS: usize = 16;
 /// Dynamic lights the shaders see (nearest first).
 const MAX_LIGHTS: usize = 64;
+/// u32 words of the chunk-ready bit mask (one bit per window render chunk).
+const READY_WORDS: usize = ((CX * CY * CZ) as usize).div_ceil(32);
+/// Instance flag of the far terrain (the shader hides it where voxels are drawn).
+const FAR_FLAG: f32 = 0.05;
 
 /// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
 /// c = vein frequency, grain texels per voxel.
@@ -602,6 +609,8 @@ impl GpuTimer {
 pub struct RenderStats {
     /// Re-meshing changed chunks and bodies (ms) and how many.
     pub sync_ms: f32,
+    /// Big-world streaming: chunks still to mesh after a move, retired meshes still shown.
+    pub stream: (usize, usize),
     /// Last whole-world load (ms): mesh, GI + occupancy, far terrain.
     pub load_ms: [f32; 3],
     pub chunks_remeshed: u32,
@@ -661,6 +670,8 @@ fn shadow_tex(device: &wgpu::Device, size: u32) -> wgpu::TextureView {
 /// What the main bind group is made of that never changes (it is rebuilt when the shadow map is resized).
 struct MainBinds {
     bgl: wgpu::BindGroupLayout,
+    /// Big world: one bit per window render chunk that is meshed (the far terrain hides there).
+    ready_buf: wgpu::Buffer,
     shadow_smp: wgpu::Sampler,
     mats_buf: wgpu::Buffer,
     gi_smp: wgpu::Sampler,
@@ -689,6 +700,7 @@ impl MainBinds {
                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.cemi) },
                     wgpu::BindGroupEntry { binding: 10, resource: lsh.info.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&lsh_view) },
+                    wgpu::BindGroupEntry { binding: 12, resource: self.ready_buf.as_entire_binding() },
                 ],
             })
         })
@@ -756,6 +768,21 @@ pub struct Renderer {
     /// moved to sit where it now is (meshes are moved with the window, not rebuilt).
     win_origin: Option<(i32, i32, i32)>,
     chunk_off: Vec<[i32; 3]>,
+    /// Big-world streaming (ENGINE-SPEC `[bigworld]`): chunks still to mesh after a move (nearest first, a time
+    /// budget per frame), which window chunks are meshed (bits, for the shader: the far terrain hides there), the
+    /// far mesh's anchor and offset from the window in cells, and the far mesh a worker is building for an anchor.
+    pending: Vec<usize>,
+    ready: Vec<u32>,
+    ready_dirty: bool,
+    far_anchor: Option<(i32, i32, i32)>,
+    far_off: [i32; 3],
+    far_job: Option<((i32, i32, i32), std::sync::mpsc::Receiver<MeshData>)>,
+    far_done: Option<((i32, i32, i32), MeshData)>,
+    /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
+    /// to upload.
+    lod: Option<crate::lod::Lod>,
+    lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
+    lod_todo: Vec<crate::lod::Built>,
     bodies: HashMap<u32, GpuBody>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
     parts: HashMap<(u32, usize), GpuBody>,
@@ -916,6 +943,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry { binding: 12, visibility: fc, ty: storage, count: None },
             ],
         });
         let bgl_shadow = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo] });
@@ -940,7 +968,8 @@ impl Renderer {
         let fog = crate::fog::Fog::new(&device);
         let (fine_v, cocc_v, cemi_v) = (fog.occ.create_view(&Default::default()), gi.occ.create_view(&Default::default()), gi.emi.create_view(&Default::default()));
         let lshadow = crate::lshadow::LShadow::new(&device, MAX_LIGHTS);
-        let mb = MainBinds { bgl, shadow_smp, mats_buf, gi_smp, fine: fine_v, cocc: cocc_v, cemi: cemi_v };
+        let ready_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("chunk ready bits"), size: READY_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mb = MainBinds { ready_buf, bgl, shadow_smp, mats_buf, gi_smp, fine: fine_v, cocc: cocc_v, cemi: cemi_v };
         let bind = mb.make(&device, &globals, &shadow_view, &lights_buf, &gi, &lshadow);
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
@@ -1285,6 +1314,16 @@ impl Renderer {
             win_moves: None,
             win_origin: None,
             chunk_off: vec![[0; 3]; (CX * CY * CZ) as usize],
+            pending: Vec::new(),
+            ready: vec![0; READY_WORDS],
+            ready_dirty: true,
+            far_anchor: None,
+            far_off: [0; 3],
+            far_job: None,
+            far_done: None,
+            lod: None,
+            lod_mesh: std::collections::HashMap::new(),
+            lod_todo: Vec::new(),
             bodies: HashMap::new(),
             parts: HashMap::new(),
             hinges: HashMap::new(),
@@ -1414,49 +1453,160 @@ impl Renderer {
         for cm in meshes {
             self.chunks[cm.chunk] = GpuChunk { opaque: self.upload(&cm.opaque), bed: self.upload(&cm.bed), glass: self.upload(&cm.glass) };
             self.chunk_off[cm.chunk] = [0; 3];
+            self.ready[cm.chunk >> 5] |= 1 << (cm.chunk & 31);
+            self.ready_dirty = true;
         }
     }
 
-    /// Big world: the window moved by `d` cells (whole chunks). Chunk meshes move to their new index with an offset,
-    /// the GI summary and occupancy follow, and only the chunks the world marked (new slab, seam, edits) remesh.
+    /// Big world: the window moved by `d` cells (whole chunks; a jump moves past the window and everything is new).
+    /// Nothing here waits: chunk meshes move to their new index with an offset, GI and occupancy shift on the GPU,
+    /// the new chunks are meshed over the next frames (`stream_step`), meshes that left stay on screen and the old far
+    /// mesh stays (moved) until the new one, built on a worker, can replace them without a gap.
     fn shift_world(&mut self, game: &mut Game, d: (i32, i32, i32)) {
         let t = std::time::Instant::now();
         let cs = smokesteel_core::world::CS;
         let dc = [d.0 / cs, d.1 / cs, d.2 / cs];
         let dims = [CX, CY, CZ];
+        let n = (CX * CY * CZ) as usize;
+        let coords = |i: usize| {
+            let i = i as i32;
+            [i % CX, i / (CX * CZ), (i / CX) % CZ]
+        };
+        let inside = |c: [i32; 3]| (0..3).all(|a| c[a] >= 0 && c[a] < dims[a]);
+        let old_ready = std::mem::replace(&mut self.ready, vec![0; READY_WORDS]);
+        self.ready_dirty = true;
         let mut old: Vec<GpuChunk> = std::mem::take(&mut self.chunks);
         let old_off = std::mem::take(&mut self.chunk_off);
-        let n = (CX * CY * CZ) as usize;
         self.chunks = (0..n).map(|_| GpuChunk::default()).collect();
         self.chunk_off = vec![[0; 3]; n];
-        for ni in 0..n {
-            let i = ni as i32;
-            let c = [i % CX, i / (CX * CZ), (i / CX) % CZ];
-            let src = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
-            if (0..3).all(|a| src[a] >= 0 && src[a] < dims[a]) {
-                let si = smokesteel_core::world::chunk_index(src[0], src[1], src[2]);
-                self.chunks[ni] = std::mem::take(&mut old[si]);
-                let o = old_off[si];
-                self.chunk_off[ni] = [o[0] - d.0, o[1] - d.1, o[2] - d.2];
+        let csm = cs as f32 * VS;
+        for si in 0..n {
+            let c = coords(si);
+            let to = [c[0] - dc[0], c[1] - dc[1], c[2] - dc[2]];
+            let o = old_off[si];
+            let off = [o[0] - d.0, o[1] - d.1, o[2] - d.2];
+            let gc = std::mem::take(&mut old[si]);
+            // what leaves the window is dropped: the far terrain shows there at once
+            if inside(to) {
+                let ni = smokesteel_core::world::chunk_index(to[0], to[1], to[2]);
+                self.chunks[ni] = gc;
+                self.chunk_off[ni] = off;
+                if old_ready[si >> 5] >> (si & 31) & 1 != 0 {
+                    self.ready[ni >> 5] |= 1 << (ni & 31);
+                }
             }
         }
-        let list = game.world.take_dirty();
-        let meshes = mesh::mesh_chunks(&game.world, &list);
-        self.set_chunks(&meshes);
-        let t_mesh = t.elapsed();
-        self.gi.shift(&self.queue, &game.world, d);
-        self.fog.load(&self.queue, &game.world);
+        // chunks still waiting from an earlier move follow their cells; the world's list adds the new slab, the seam
+        // and anything edited this step
+        let mut pend: Vec<usize> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .filter_map(|ci| {
+                let c = coords(ci);
+                let to = [c[0] - dc[0], c[1] - dc[1], c[2] - dc[2]];
+                inside(to).then(|| smokesteel_core::world::chunk_index(to[0], to[1], to[2]))
+            })
+            .collect();
+        pend.extend(game.world.take_dirty());
+        pend.sort_unstable();
+        pend.dedup();
+        // nearest first
+        let cam = game.pl.p;
+        let dist = |ci: usize| {
+            let c = coords(ci);
+            let m = Vec3::new(c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5) * csm;
+            (m.x - cam.x).powi(2) + (m.y - cam.y).powi(2) * 4.0 + (m.z - cam.z).powi(2)
+        };
+        pend.sort_by(|&a, &b| dist(a).total_cmp(&dist(b)));
+        self.pending = pend;
+        self.gi.shift(d);
+        self.fog.shift(d);
         let all: Vec<usize> = (0..n).collect();
         self.lshadow.chunks_changed(&all);
-        let t_gi = t.elapsed();
-        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os)));
-        self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
-        self.stats.chunks_remeshed = meshes.len() as u32;
+        self.far_off = [self.far_off[0] - d.0, self.far_off[1] - d.1, self.far_off[2] - d.2];
+        self.stats.load_ms = [t.elapsed().as_secs_f32() * 1e3, 0.0, 0.0];
+    }
+
+    /// One frame of streaming after a move: mesh pending chunks nearest first within a time budget (with their GI
+    /// summaries and occupancy), and keep the far terrain anchored near the window.
+    fn stream_step(&mut self, game: &Game) {
+        // far terrain: rebuilt on a worker for a new anchor once the window has moved far enough from the old one
+        if let Some(os) = game.outskirts.as_ref() {
+            let o = os.origin;
+            let away = self.far_anchor.map_or(f32::MAX, |a| ((a.0 - o.0) as f32).hypot((a.2 - o.2) as f32) * VS + ((a.1 - o.1) as f32 * VS).abs());
+            if self.far_job.is_none() && self.far_done.is_none() && away > crate::far::REANCHOR {
+                let terrain = os.store.terrain.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("smokesteel-far".into())
+                    .spawn(move || {
+                        let _ = tx.send(crate::far::build_at(&terrain, o, false));
+                    })
+                    .expect("spawn far worker");
+                self.far_job = Some((o, rx));
+            }
+        }
+        if let Some((o, rx)) = &self.far_job {
+            if let Ok(m) = rx.try_recv() {
+                self.far_done = Some((*o, m));
+                self.far_job = None;
+            }
+        }
+        if !self.pending.is_empty() {
+            const BUDGET_MS: f32 = 3.0;
+            const BATCH: usize = 48;
+            let t = std::time::Instant::now();
+            let mut done = 0;
+            while !self.pending.is_empty() && t.elapsed().as_secs_f32() * 1e3 < BUDGET_MS {
+                let k = BATCH.min(self.pending.len());
+                let batch: Vec<usize> = self.pending.drain(..k).collect();
+                let meshes = mesh::mesh_chunks(&game.world, &batch);
+                self.set_chunks(&meshes);
+                self.gi.chunks_changed(&self.queue, &game.world, &batch);
+                self.fog.chunks_changed(&self.queue, &game.world, &batch);
+                self.lshadow.chunks_changed(&batch);
+                done += batch.len();
+            }
+            self.stats.chunks_remeshed += done as u32;
+            self.stats.load_ms[1] = t.elapsed().as_secs_f32() * 1e3;
+        }
+        if let (Some((a, m)), Some(os)) = (self.far_done.take(), game.outskirts.as_ref()) {
+            let t = std::time::Instant::now();
+            self.far = self.upload(&m);
+            self.far_anchor = Some(a);
+            self.far_off = [a.0 - os.origin.0, a.1 - os.origin.1, a.2 - os.origin.2];
+            self.stats.load_ms[2] = t.elapsed().as_secs_f32() * 1e3;
+        }
+    }
+
+
+    /// Far LOD: feed the worker, upload what it finished within a small budget.
+    fn lod_step(&mut self, game: &mut Game) {
+        let Some(os) = game.outskirts.as_mut() else { return };
+        let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
+        let om = os.origin_m();
+        let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+        let done = lod.step(&mut os.store, cam);
+        self.lod_todo.extend(done);
+        let t = std::time::Instant::now();
+        while let Some(b) = self.lod_todo.pop() {
+            match self.upload(&b.mesh) {
+                Some(m) => {
+                    self.lod_mesh.insert(b.key, m);
+                }
+                None => {
+                    self.lod_mesh.remove(&b.key);
+                }
+            }
+            if t.elapsed().as_secs_f32() * 1e3 > 1.5 {
+                break;
+            }
+        }
     }
 
     /// Mesh everything once (start-up).
     pub fn load_world(&mut self, game: &mut Game) {
         let t = std::time::Instant::now();
+        self.ready.iter_mut().for_each(|w| *w = 0);
         let meshes = mesh::mesh_all(&game.world);
         self.set_chunks(&meshes);
         game.world.take_dirty();
@@ -1470,6 +1620,14 @@ impl Renderer {
         self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
         self.win_origin = game.outskirts.as_ref().map(|os| os.origin);
         self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
+        self.pending.clear();
+        self.far_anchor = game.outskirts.as_ref().map(|os| os.origin);
+        self.far_off = [0; 3];
+        self.far_job = None;
+        self.far_done = None;
+        self.lod = None;
+        self.lod_mesh.clear();
+        self.lod_todo.clear();
         self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
     }
 
@@ -1502,7 +1660,10 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.stats.chunks_remeshed = 0;
         self.stats.bodies_remeshed = 0;
-        // big world: the window moved, so everything in it is new (meshes, GI, occupancy, far terrain)
+        // big world: the window moved (meshes, GI, occupancy, far terrain follow without waiting). Nothing else
+        // touches the GPU textures on that frame: the shift is copied on the GPU first thing in the frame, and an
+        // upload now would land before it.
+        let mut moved_now = false;
         if game.outskirts.as_ref().map(|os| os.moves) != self.win_moves {
             let o = game.outskirts.as_ref().map(|os| os.origin);
             let cs = smokesteel_core::world::CS;
@@ -1510,10 +1671,11 @@ impl Renderer {
                 (Some(n), Some(p)) => Some((n.0 - p.0, n.1 - p.1, n.2 - p.2)),
                 _ => None,
             };
-            // a move within the window by whole chunks shifts what the GPU holds; anything else reloads it all
+            // a move by whole chunks (a jump included) streams; anything else (a new level) reloads it all
             match d {
-                Some(d) if d.0 % cs == 0 && d.1 % cs == 0 && d.2 % cs == 0 && d.0.abs() < NX && d.1.abs() < smokesteel_core::world::NY && d.2.abs() < NZ => {
+                Some(d) if d.0 % cs == 0 && d.1 % cs == 0 && d.2 % cs == 0 => {
                     self.shift_world(game, d);
+                    moved_now = true;
                 }
                 _ => {
                     self.load_world(game);
@@ -1524,8 +1686,13 @@ impl Renderer {
             self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
             self.win_origin = o;
         }
-        if game.world.has_dirty() {
+        if !moved_now {
+            self.stream_step(game);
+            self.lod_step(game);
+        }
+        if !moved_now && game.world.has_dirty() {
             let list = game.world.take_dirty();
+            self.pending.retain(|c| !list.contains(c));
             self.gi.chunks_changed(&self.queue, &game.world, &list);
             self.fog.chunks_changed(&self.queue, &game.world, &list);
             self.lshadow.chunks_changed(&list);
@@ -1533,10 +1700,14 @@ impl Renderer {
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
         }
-        let moved = self.fog.sync_bodies(&self.queue, &game.world, &game.bodies);
-        self.lshadow.boxes_changed(&moved);
+        if !moved_now {
+            let moved = self.fog.sync_bodies(&self.queue, &game.world, &game.bodies);
+            self.lshadow.boxes_changed(&moved);
+        }
         let mut seen = std::collections::HashSet::new();
-        for b in &game.bodies {
+        // parked bodies (outside the window) keep their meshes: they stay drawn at any distance
+        let parked = game.outskirts.as_ref().map(|os| &os.parked);
+        for b in game.bodies.iter().chain(parked.into_iter().flat_map(|p| p.bodies.iter())) {
             seen.insert(b.id);
             let stale = self.bodies.get(&b.id).map_or(true, |g| g.rev != b.rev);
             if stale {
@@ -1548,7 +1719,7 @@ impl Renderer {
         }
         self.bodies.retain(|id, _| seen.contains(id));
         let mut seen_p = std::collections::HashSet::new();
-        for c in &game.chars {
+        for c in game.chars.iter().chain(parked.into_iter().flat_map(|p| p.chars.iter())) {
             for (i, p) in c.parts.iter().enumerate() {
                 if p.n == 0 {
                     continue;
@@ -1570,6 +1741,7 @@ impl Renderer {
                 self.stats.bodies_remeshed += 1;
             }
         }
+        self.stats.stream = (self.pending.len(), 0);
         self.stats.sync_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -1584,6 +1756,8 @@ impl Renderer {
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
+            MeshRef::Lod(k) => self.lod_mesh.get(&k),
+
             MeshRef::Quad => Some(&self.quad),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
         }
@@ -1663,13 +1837,16 @@ impl Renderer {
             smoke_max: smoke_box.map_or([0.0, 0.0, 0.0, game.now], |(_, b)| [b.x, b.y, b.z, game.now]),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        if self.ready_dirty {
+            self.queue.write_buffer(&self.mb.ready_buf, 0, bytemuck::cast_slice(&self.ready));
+            self.ready_dirty = false;
+        }
 
         // ---------- build instances and draws ----------
         let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV)];
         let mut draws: Vec<Draw> = Vec::new();
         let mut shadow_draws: Vec<Draw> = Vec::new();
         let mut sprites: Vec<SpriteInst> = Vec::new();
-        let one = |pipe, mesh| Draw { pipe, mesh, first: 0, count: 1 };
 
         // world chunks, culled against the camera and the sun's shadow box (the room grows into a level: most
         // chunks are off screen at any time)
@@ -1723,7 +1900,24 @@ impl Renderer {
         }
         self.stats.chunks_culled = culled;
         if self.far.is_some() {
-            draws.push(one(Pipe::Lit, MeshRef::Far));
+            let o = self.far_off;
+            let first = insts.len() as u32;
+            insts.push(inst(Mat4::from_translation(Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
+        }
+        // far LOD clusters, moved into the window's frame
+        if let Some(os) = game.outskirts.as_ref() {
+            let cs = crate::lod::CLC;
+            for &k in self.lod_mesh.keys() {
+                let o = [k.0 * cs - os.origin.0, k.1 * cs - os.origin.1, k.2 * cs - os.origin.2];
+                let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
+                if !fr_cam.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
+                    continue;
+                }
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+            }
         }
         // loose bodies
         let mut body_glass = Vec::new();
@@ -1738,6 +1932,36 @@ impl Renderer {
                 if gb.glass.is_some() {
                     body_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::BodyGlass(b.id), first, count: 1 });
                 }
+            }
+        }
+        // parked things outside the window: drawn where they were left (global position minus the window origin)
+        if let Some(os) = game.outskirts.as_ref() {
+            let om = os.origin_m();
+            let off = Vec3::new(om.x, om.y, om.z);
+            for b in &os.parked.bodies {
+                let Some(gb) = self.bodies.get(&b.id) else { continue };
+                if gb.opaque.is_none() {
+                    continue;
+                }
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_rotation_translation(gq(b.q), gv(b.pos) - off), [1.0; 3], 1.0, [0.0; 3], RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::BodyOpaque(b.id), first, count: 1 });
+            }
+            for c in &os.parked.chars {
+                for (i, p) in c.parts.iter().enumerate() {
+                    if p.n == 0 || !self.parts.contains_key(&(c.id, i)) {
+                        continue;
+                    }
+                    let first = insts.len() as u32;
+                    insts.push(inst(Mat4::from_rotation_translation(gq(p.q), gv(p.pos) - off), [1.0; 3], 1.0, [0.0; 3], RECV));
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::CharPart(c.id, i), first, count: 1 });
+                }
+            }
+            for it in &os.parked.items {
+                let base = Mat4::from_rotation_translation(GQuat::from_rotation_y(it.yaw), gv(it.p) - off);
+                let first = insts.len() as u32;
+                let n = push_model(&mut insts, base, it.item, RECV);
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             }
         }
         // hinged parts mid-swing (at rest their voxels are in the world)
@@ -2166,6 +2390,7 @@ impl Renderer {
         let acquire_ms = t_acq.elapsed().as_secs_f32() * 1000.0;
         self.stats.acquire_ms = acquire_ms;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        self.fog.encode_shift(&mut enc);
         let ts = |enc: &mut wgpu::CommandEncoder, k: u32, gt: &Option<GpuTimer>| {
             if let Some(g) = gt {
                 enc.write_timestamp(&g.qs, k);
@@ -2489,6 +2714,6 @@ fn check_shader_dims() {
     for (src, s) in want {
         assert!(src.contains(&s), "shader world size out of date: expected `{s}`");
     }
-    let room = format!("vec3<f32>({:.1}, {:.1}, {:.1})", NX as f32 * 0.05, NY as f32 * 0.05, NZ as f32 * 0.05);
+    let room = format!("vec3<f32>({:.1}, {:.1}, {:.1})", NX as f32 * 0.05, smokesteel_core::fluids::SMOKE_TOP, NZ as f32 * 0.05);
     assert!(include_str!("smoke.wgsl").contains(&room), "smoke.wgsl ROOM out of date: expected `{room}`");
 }

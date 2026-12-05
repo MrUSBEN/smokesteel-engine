@@ -8,6 +8,7 @@ mod dbgview;
 mod debug;
 mod far;
 mod fog;
+mod lod;
 mod lshadow;
 mod gi;
 mod headless;
@@ -40,6 +41,7 @@ fn map_key(c: KeyCode) -> Option<Key> {
         KeyCode::ShiftLeft | KeyCode::ShiftRight => Key::Shift,
         KeyCode::KeyV => Key::V,
         KeyCode::KeyH => Key::H,
+        KeyCode::KeyN => Key::N,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyR => Key::R,

@@ -63,6 +63,10 @@ struct Hot {
 pub struct Gi {
     pub occ: wgpu::Texture,
     pub emi: wgpu::Texture,
+    /// Big-world window moves: the shift (GI cells) the next `encode` applies to the textures on the GPU, through a
+    /// scratch copy of the summaries.
+    scratch: wgpu::Texture,
+    gpu_shift: Option<[i32; 3]>,
     pub tex: [wgpu::Texture; 2],
     pub views: [wgpu::TextureView; 2],
     /// Which of `tex` holds the latest result.
@@ -175,8 +179,9 @@ fn summarise(w: &World, cx: i32, cy: i32, cz: i32) -> ([f32; 4], [f32; 4]) {
 impl Gi {
     pub fn new(device: &wgpu::Device) -> Self {
         use wgpu::TextureUsages as U;
-        let occ = tex3(device, "gi occ", GX, GY, GZ, wgpu::TextureFormat::Rgba32Float, U::TEXTURE_BINDING | U::COPY_DST);
-        let emi = tex3(device, "gi emi", GX, GY, GZ, wgpu::TextureFormat::Rgba32Float, U::TEXTURE_BINDING | U::COPY_DST);
+        let occ = tex3(device, "gi occ", GX, GY, GZ, wgpu::TextureFormat::Rgba32Float, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC);
+        let emi = tex3(device, "gi emi", GX, GY, GZ, wgpu::TextureFormat::Rgba32Float, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC);
+        let scratch = tex3(device, "gi shift scratch", GX, GY, GZ, wgpu::TextureFormat::Rgba32Float, U::COPY_DST | U::COPY_SRC);
         let mk = |l| tex3(device, l, GX, GY * 7, GZ, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING | U::COPY_SRC | U::COPY_DST);
         let tex = [mk("gi a"), mk("gi b")];
         let views = [tex[0].create_view(&Default::default()), tex[1].create_view(&Default::default())];
@@ -218,6 +223,8 @@ impl Gi {
         Gi {
             occ,
             emi,
+            scratch,
+            gpu_shift: None,
             tex,
             views,
             cur: 0,
@@ -258,9 +265,10 @@ impl Gi {
         (self.rays, self.rays_roll) = if q <= 1 { (24.0, 16.0) } else { (RAYS, RAYS_ROLL) };
     }
 
-    /// The big world's window moved by `d` world cells (whole GI cells): shift the coarse summaries, summarise only
-    /// the new slabs, and re-bake the light over the next frames (the probe light itself is not moved).
-    pub fn shift(&mut self, queue: &wgpu::Queue, w: &World, d: (i32, i32, i32)) {
+    /// The big world's window moved by `d` world cells (whole GI cells): the summaries and the probe light move
+    /// with it on the GPU (next `encode`), so the light stays where it was; the new slabs are summarised as their
+    /// chunks come in (`chunks_changed`, from the next frame on: an upload this frame would land before the copy).
+    pub fn shift(&mut self, d: (i32, i32, i32)) {
         let dg = [d.0 / 4, d.1 / 4, d.2 / 4];
         let dims = [GX as i32, GY as i32, GZ as i32];
         for data in [&mut self.occ_cpu, &mut self.emi_cpu] {
@@ -278,23 +286,54 @@ impl Gi {
             }
             *data = new;
         }
-        for a in 0..3 {
-            if dg[a] == 0 {
-                continue;
+        let p = self.gpu_shift.unwrap_or([0; 3]);
+        self.gpu_shift = Some([p[0] + dg[0], p[1] + dg[1], p[2] + dg[2]]);
+        // hot boxes follow (they re-trace around recent edits)
+        for h in &mut self.hot {
+            for a in 0..3 {
+                h.lo[a] = (h.lo[a] as i32 - dg[a]).clamp(0, dims[a] - 1) as u32;
+                h.size[a] = h.size[a].min(dims[a] as u32 - h.lo[a]);
             }
-            let (lo, hi) = if dg[a] > 0 { (dims[a] - dg[a], dims[a]) } else { (0, -dg[a]) };
-            let (lo, hi) = (lo.clamp(0, dims[a]) as u32, hi.clamp(0, dims[a]) as u32);
-            let mut l = [0u32; 3];
-            let mut sz = [GX, GY, GZ];
-            l[a] = lo;
-            sz[a] = hi - lo;
-            self.summarise_box(w, l, sz);
         }
-        self.upload_box(queue, [0; 3], [GX, GY, GZ]);
-        self.bake_left = BAKE;
-        self.bake_done = 0;
-        self.bake_step = 2;
-        self.hot.clear();
+    }
+
+    /// Copy the overlap of a shifted box: `src` cells `x + dg` land at `x` in `dst`. `rows` stacks `n` slices of
+    /// height `gy` along y (the probe light texture).
+    fn copy_shifted(enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture, dg: [i32; 3], n: u32) {
+        let dims = [GX as i32, GY as i32, GZ as i32];
+        let mut lo_d = [0u32; 3];
+        let mut lo_s = [0u32; 3];
+        let mut size = [0u32; 3];
+        for a in 0..3 {
+            let len = dims[a] - dg[a].abs();
+            if len <= 0 {
+                return;
+            }
+            lo_d[a] = (-dg[a]).max(0) as u32;
+            lo_s[a] = dg[a].max(0) as u32;
+            size[a] = len as u32;
+        }
+        for k in 0..n {
+            let oy = k * GY;
+            enc.copy_texture_to_texture(
+                wgpu::ImageCopyTexture { texture: src, mip_level: 0, origin: wgpu::Origin3d { x: lo_s[0], y: lo_s[1] + oy, z: lo_s[2] }, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyTexture { texture: dst, mip_level: 0, origin: wgpu::Origin3d { x: lo_d[0], y: lo_d[1] + oy, z: lo_d[2] }, aspect: wgpu::TextureAspect::All },
+                wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: size[2] },
+            );
+        }
+    }
+
+    /// Apply a pending window shift on the GPU (summaries through the scratch texture, probe light into the other
+    /// ping-pong texture).
+    fn encode_shift(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let Some(dg) = self.gpu_shift.take() else { return };
+        for t in [&self.occ, &self.emi] {
+            Self::copy_shifted(enc, t, &self.scratch, dg, 1);
+            Self::copy_shifted(enc, &self.scratch, t, [0; 3], 1);
+        }
+        let (src, dst) = (self.cur, 1 - self.cur);
+        Self::copy_shifted(enc, &self.tex[src], &self.tex[dst], dg, 7);
+        self.cur = dst;
     }
 
     /// Spread the pending bake over frames, `n` passes each (a big world's window moved: no one-frame stall).
@@ -414,6 +453,7 @@ impl Gi {
     /// that samples `tex[i]`.
     pub fn encode(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, main: &[wgpu::BindGroup; 2]) {
         self.probes = 0;
+        self.encode_shift(enc);
         let Some(pipe) = &self.pipe else { return };
         if !self.on {
             return;

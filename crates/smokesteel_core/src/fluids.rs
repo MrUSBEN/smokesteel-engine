@@ -7,7 +7,7 @@ use crate::material::{Therm, NEVER};
 use crate::math::{v3, Rng, V3};
 use crate::thermal::{liquid_e, temp};
 use crate::pool::par_for;
-use crate::world::{idx, World, VS};
+use crate::world::{idx, World, NX, NY, NZ, VS};
 
 pub const SMAX: usize = 2600;
 /// Live blast plumes at once.
@@ -58,6 +58,8 @@ pub struct Smoke {
     pub motion: Vec<Motion>,
     plume: Vec<u8>,
     pub plumes: [Plume; PMAX],
+    /// The window's sides are open land (a big world), so puffs fade out before them.
+    pub open_sides: bool,
 }
 
 impl Default for Smoke {
@@ -66,8 +68,23 @@ impl Default for Smoke {
     }
 }
 
-/// Room height the plumes treat as a ceiling (open-topped test room: walls are 4 m).
-const CEIL: f32 = 3.7;
+/// Height (m above the window floor) the smoke volume reaches. Smoke rises past the window top into open air;
+/// puffs fade out before this and before the window's sides, so no edge of the volume is ever seen.
+pub const SMOKE_TOP: f32 = 16.0;
+/// Width of that fade (m) at the top, and at the sides.
+const TOP_FADE: f32 = 5.0;
+const SIDE_FADE: f32 = 2.0;
+
+/// How much a puff at `p` of size `s` still shows, from the edges of the smoke volume. The sides only fade in a big
+/// world (`sides`): in a room the window's sides are its walls.
+fn edge_fade(p: V3, s: f32, sides: bool) -> f32 {
+    let (ex, ez) = (NX as f32 * VS, NZ as f32 * VS);
+    let r = s * 0.5;
+    let top = ((SMOKE_TOP - (p.y + r)) / TOP_FADE).clamp(0.0, 1.0);
+    let side = if !sides { 1.0 } else { ((p.x - r).min(ex - p.x - r).min(p.z - r).min(ez - p.z - r) / SIDE_FADE).clamp(0.0, 1.0) };
+    let f = top * side;
+    f * f * (3.0 - 2.0 * f)
+}
 
 impl Smoke {
     pub fn new() -> Self {
@@ -85,6 +102,7 @@ impl Smoke {
             motion: vec![Motion::Drift; SMAX],
             plume: vec![NO_PLUME; SMAX],
             plumes: [Plume { p: V3::ZERO, v: V3::ZERO, heat: 0.0, r: 0.0, age: 0.0, life: 0.0, alive: false }; PMAX],
+            open_sides: false,
         }
     }
     /// A drifting puff.
@@ -168,7 +186,7 @@ impl Smoke {
                 continue;
             }
             pl.age += dt;
-            let capped = pl.p.y + pl.r * 0.55 > CEIL || solid(pl.p + v3(0.0, pl.r * 0.7, 0.0));
+            let capped = solid(pl.p + v3(0.0, pl.r * 0.7, 0.0));
             let buoy = if capped { 0.0 } else { 3.2 * pl.heat };
             pl.v.y += (buoy - 1.3 * pl.v.y) * dt;
             if capped && pl.v.y > 0.0 {
@@ -179,7 +197,12 @@ impl Smoke {
             pl.heat *= 0.6f32.powf(dt);
             pl.p += pl.v * dt;
             // grows as it entrains air; spreads faster once it hits the ceiling
-            pl.r = (pl.r + dt * if capped { 0.55 } else { 0.22 }).min(2.4);
+            // in open air over the window it keeps growing and thins out (faster dispersion up there is cheaper too)
+            let open = pl.p.y > NY as f32 * VS;
+            pl.r = (pl.r + dt * if capped { 0.55 } else if open { 0.5 } else { 0.22 }).min(if open { 5.0 } else { 2.4 });
+            if open {
+                pl.age += dt * 0.5;
+            }
             if pl.age > pl.life {
                 pl.alive = false;
             }
@@ -188,8 +211,14 @@ impl Smoke {
             if self.life[i] <= 0.0 {
                 continue;
             }
-            self.life[i] -= dt;
-            if self.life[i] <= 0.0 {
+            // over the window top the puff is in open air: it disperses faster with height
+            let above = (self.p[i].y - NY as f32 * VS).max(0.0);
+            self.life[i] -= dt * (1.0 + above * 0.25);
+            if above > 0.0 {
+                self.s1[i] += dt * 0.6;
+            }
+            if self.life[i] <= 0.0 || edge_fade(self.p[i], self.s1[i], self.open_sides) <= 0.0 && above > 0.0 {
+                self.life[i] = self.life[i].min(0.0);
                 continue;
             }
             let age = self.life0[i] - self.life[i];
@@ -282,7 +311,7 @@ impl Smoke {
             let s = self.s0[i] + (self.s1[i] - self.s0[i]) * (1.0 - (1.0 - k) * (1.0 - k));
             // fade in fast, hold, then thin out over the last part of its life
             let age = self.life0[i] - self.life[i];
-            let a = self.a[i] * (age * 6.0).min(1.0) * (1.0 - k).powf(0.8);
+            let a = self.a[i] * (age * 6.0).min(1.0) * (1.0 - k).powf(0.8) * edge_fade(self.p[i], s, self.open_sides);
             let c = self.col[i];
             out.push((self.p[i], s, [c[0], c[1], c[2], a]));
         }

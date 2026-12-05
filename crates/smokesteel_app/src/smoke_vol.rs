@@ -7,12 +7,14 @@
 
 use smokesteel_core::math::{v3, V3};
 use smokesteel_core::pool::par_for;
-use smokesteel_core::world::{NX, NY, NZ, VS};
+use smokesteel_core::world::{NX, NZ, VS};
 
 /// Grid cell size (m) and dimensions.
 pub const G: f32 = 0.1;
 pub const GX: usize = (NX as f32 * VS / G) as usize;
-pub const GY: usize = (NY as f32 * VS / G) as usize;
+/// The volume reaches `SMOKE_TOP` m up, well over the 4 m window, so smoke rises into open air instead of meeting
+/// the window top; puffs thin out before any edge of it (`Smoke::sprites`).
+pub const GY: usize = (smokesteel_core::fluids::SMOKE_TOP / G) as usize;
 pub const GZ: usize = (NZ as f32 * VS / G) as usize;
 /// Extinction (1/m) that maps to 1.0 in the texture (stored as sqrt for precision in thin smoke).
 pub const SIGMA_MAX: f32 = 60.0;

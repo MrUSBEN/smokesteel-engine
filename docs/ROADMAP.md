@@ -46,7 +46,7 @@ out sand keeps its mass as grains; lasers visible in clean air; wound stages (li
 
 Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, built on the real-unit heat model (`[thermo]`).
 
-## [M4b] Big world — In progress (phases 1–4 built 2026-12-05: commands/replay, sparse store + terrain, Outskirts start with a streaming window and far terrain, carry-over on moves, mountains, sky/height fog, shifted GPU data)
+## [M4b] Big world — In progress (phases 1–5 built 2026-12-05: commands/replay, sparse store + terrain, Outskirts start with a streaming window and far terrain, carry-over on moves, mountains, sky, shifted GPU data; async moves with no stutter, far LOD for structures and edits, villages and landmarks, flight, aerial perspective, open-air smoke)
 City-scale levels are the target, so this comes before the first level. Sparse chunked storage, procedural terrain + strata
 table, streaming detail rings, `.vox` prefabs, cascaded shadows, GI cascades, atmosphere + time of day, aerial-perspective/height fog,
 region LOD for fire/heat first, basic editor tools (in-world face: fly, place, voxel/terrain brushes, undo) and a

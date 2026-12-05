@@ -44,6 +44,7 @@ pub fn parse_key(s: &str) -> Option<Key> {
         "shift" => Key::Shift,
         "v" => Key::V,
         "h" => Key::H,
+        "n" => Key::N,
         "e" => Key::E,
         "f" => Key::F,
         "r" => Key::R,
@@ -161,7 +162,7 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · renderer load mesh {:.0} / gi {:.0} / far {:.0} ms", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2]);
+                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream);
                     self.log.push(line);
                 }
             }
@@ -471,6 +472,12 @@ impl Ctx {
             "bench" => {
                 // simulate + render N frames (with HUD), report CPU+GPU frame time
                 let n = f(1)? as usize;
+                // optional key held down the whole time (walk/fly while measuring)
+                let held = parts.get(2).and_then(|s| parse_key(s));
+                if let Some(k) = held {
+                    self.game.key_down(k);
+                }
+                let (mut slow, mut parts_worst) = (0usize, (0f64, 0f64, 0f64));
                 let (w, h) = (self.r.width, self.r.height);
                 let t0 = std::time::Instant::now();
                 let lsh0 = self.r.lshadow.traced_total;
@@ -479,9 +486,11 @@ impl Ctx {
                 for _ in 0..n {
                     let ft = std::time::Instant::now();
                     self.game.step(DT);
+                    let t_step = ft.elapsed().as_secs_f64();
                     self.game.fx.sounds.clear();
                     self.t += DT as f64;
                     self.r.sync(&mut self.game);
+                    let t_sync = ft.elapsed().as_secs_f64();
                     let vp = self.r.view_proj(&self.game);
                     let raw = egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
@@ -494,7 +503,13 @@ impl Ctx {
                     self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
                     self.r.device.poll(wgpu::Maintain::Wait);
                     let el = ft.elapsed().as_secs_f64();
+                    if el > worst {
+                        parts_worst = (t_step, t_sync - t_step, el - t_sync);
+                    }
                     worst = worst.max(el);
+                    if el > 1.0 / 60.0 {
+                        slow += 1;
+                    }
                     if let Some(gp) = self.r.stats.gpu {
                         (0..7).for_each(|k| gsum[k] += gp[k]);
                         gn += 1;
@@ -508,7 +523,19 @@ impl Ctx {
                 } else {
                     String::new()
                 };
-                self.log.push(format!("bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms{gpu} · lamp grids traced {}", avg * 1e3, 1.0 / avg, worst * 1e3, self.r.lshadow.traced_total - lsh0));
+                if let Some(k) = held {
+                    self.game.key_up(k);
+                }
+                self.log.push(format!(
+                    "bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms (step {:.1} / sync {:.1} / render {:.1}), {slow} over 16.7 ms{gpu} · lamp grids traced {}",
+                    avg * 1e3,
+                    1.0 / avg,
+                    worst * 1e3,
+                    parts_worst.0 * 1e3,
+                    parts_worst.1 * 1e3,
+                    parts_worst.2 * 1e3,
+                    self.r.lshadow.traced_total - lsh0
+                ));
             }
             "shot" => {
                 let p = parts.get(1).map(PathBuf::from).unwrap_or_else(|| default_shot.to_path_buf());

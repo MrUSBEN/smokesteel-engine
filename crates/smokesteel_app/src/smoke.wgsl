@@ -9,7 +9,7 @@
 @group(2) @binding(2) var t_tint: texture_3d<f32>;
 
 const SIGMA_MAX: f32 = 60.0;
-const ROOM: vec3<f32> = vec3<f32>(24.0, 4.0, 25.6);
+const ROOM: vec3<f32> = vec3<f32>(24.0, 16.0, 25.6);
 
 /// Light level in smoke above which more light adds less.
 const SMOKE_KNEE: f32 = 1.2;

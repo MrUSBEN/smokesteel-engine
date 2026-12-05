@@ -714,6 +714,47 @@ ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this sect
 - **Next:** stream the next slab ahead on a worker so a move only swaps data (hitch → a few ms); smaller, more frequent
   moves; taller window; buildings and `.vox`; time of day.
 
+### Phase 5 (Built 2026-12-05): no stutter, LOD, structures, flight, aerial perspective, open-air smoke
+Approach taken from streaming engines (voxel-tools, Distant Horizons, Roxlap): generate and mesh on workers, apply
+results under a per-frame budget, let coarse LOD cover anything not loaded yet; the main thread never waits.
+- **Async window moves** (`outskirts.rs` `Transition`): a move starts at 3 m off centre. Worker `smokesteel-stream`
+  generates the new slabs and the floor row (`Store::prepare`, own scoped threads: the shared pool belongs to the frame).
+  The main thread copies the shifted cells into spare arrays 8 layers a step and writes the slabs the same way; worker
+  `smokesteel-support` runs the support pass on the finished copy (`Stability::run_mat`, par=false). The swap copies again
+  only chunks edited during the move (`World::start_tracking`/`take_touched`) and support regions recomputed meanwhile
+  (`Stability::log`), swaps the arrays and shifts maps and entities: ~2 ms. Radiation/electric source scans use the
+  parallel `World::find_cells` (was 17–26 ms serial after each move).
+- **Renderer:** chunk meshes move with per-chunk offsets; GI and fog textures shift on the GPU
+  (`copy_texture_to_texture` through scratch textures); chunks waiting for a mesh are done nearest first in 48-chunk
+  batches under a 3 ms budget. The far terrain has no hole: the shader discards it per pixel only in window chunks whose
+  ready bit is set (`ready` storage buffer, binding 12, `far_hidden`), so unmeshed chunks show far ground, never a gap.
+  Far mesh rebuilt on worker `smokesteel-far` when the window is 10 m from its anchor.
+- **Floor:** `World::floor` holds the material just under the window; the mesher meshes y = −1 for the bottom chunks
+  so holes show soil, and the window follows the player down (feet band 0.9–3 m).
+- **Structures** (`structures.rs`): villages and landmarks from `TerrainDesc::villages`/`landmarks` (data tables),
+  built from primitive shapes (box, cylinder, cone, gable; `AIR` carves) in global cells and stamped into
+  `Store::generate`/`Terrain::cell`, so they are part of the terrain function and cost nothing until edited. Houses (1–2
+  storeys, partitions, windows, door, gable roof shell), steel masts, silos with cone caps, chimneys, a factory hall on
+  a 4 m column grid. Builders keep spans inside `MAX_SPAN`; every kind stands when loaded (test). Outskirts: 99
+  houses in 9 villages + 11 landmarks, placed in ~1 ms.
+- **Far LOD** (`lod.rs`): clusters of 4³ store chunks (6.4 m) holding a structure or an edited chunk. Each chunk is
+  reduced once on worker `smokesteel-lod` to an 8³ grid of 20 cm cells (only what stands above the natural ground, so
+  the heightfield is not drawn twice; cached); clusters are meshed at 20/40/80 cm by distance (170/520 m, with
+  hysteresis), uploaded under 1.5 ms a frame, drawn with the far flag so voxels replace them per pixel. Saved chunks
+  (`Store::saved`) are redrawn. Parked bodies, people and items are drawn where they were left.
+- **Flight:** N toggles fly; wheel sets speed (×1.25 a step, 1–600 m/s), Shift ×4, Space/C up/down; no collision.
+  The player hovers while nothing is loaded under them.
+- **Aerial perspective** (`big_fog`): per-channel Rayleigh extinction (blue ~3.5× red) towards a bright blue in-scatter
+  plus a thin Mie glare toward the sun, both thinning with height; ridges stay readable as layered blue silhouettes
+  instead of greying out. Only the far terrain's edge fades fully into the sky.
+- **Open-air smoke:** the smoke volume reaches 16 m (`SMOKE_TOP`), puffs fade out over the top 5 m (and the window's sides
+  in a big world) so no edge is seen; over the window top they grow and thin faster; plumes are no longer capped at 3.7 m.
+- Measured (RTX 4070, 2560×1369): walking across many moves 0 frames over 16.7 ms (worst ~14.8 ms; was ~180 ms);
+  flying ~57 m/s ~80 fps, ~1 % of frames 17–19 ms.
+- **Next:** window walls when digging at the window edge (side cells come from the store), collisions when outrunning
+  the window in flight, flight frame time (CPU render side), taller window, crater holes in far LOD (only additions are
+  drawn), greedy LOD meshes, `.vox` prefabs, time of day.
+
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.

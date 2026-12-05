@@ -44,6 +44,8 @@ pub enum Key {
     Down,
     /// Holster the tool (bare hands) or take it out.
     H,
+    /// Fly (no gravity, no collision; wheel sets the speed).
+    N,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -642,6 +644,12 @@ impl Game {
                 }
             }
             Key::H => self.toggle_holster(),
+            Key::N => {
+                self.pl.fly = !self.pl.fly;
+                self.pl.v = crate::math::V3::ZERO;
+                let t = if self.pl.fly { format!("Flying · {:.0} m/s · wheel: speed · Shift: ×4 · Space/C: up/down · N: land", self.pl.fly_speed) } else { "Walking".to_string() };
+                self.set_hint(&t, HintKind::Plain);
+            }
             Key::E => self.interact(),
             Key::F => {
                 self.flashlight = !self.flashlight;
@@ -784,6 +792,12 @@ impl Game {
             return;
         }
         let d = d.signum();
+        if self.pl.fly {
+            self.pl.fly_speed = (self.pl.fly_speed * 1.25f32.powi(d)).clamp(1.0, 600.0);
+            let t = format!("Fly speed {:.0} m/s", self.pl.fly_speed);
+            self.set_hint(&t, HintKind::Plain);
+            return;
+        }
         if let Some(h) = &mut self.held {
             // fine steps: set a crucible down in a pit or lift it out of one
             h.dist = (h.dist - d as f32 * 0.1).clamp(0.6, 3.0);
@@ -1010,6 +1024,7 @@ impl Game {
             self.debug_fires = fires.into_iter().map(|(p, t)| (p, t - dt)).filter(|f| f.1 > 0.0).collect();
         }
         if !self.is_frozen(sys::SMOKE) {
+            self.smoke.open_sides = self.outskirts.is_some();
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
         }
         let mut tg = std::time::Instant::now();

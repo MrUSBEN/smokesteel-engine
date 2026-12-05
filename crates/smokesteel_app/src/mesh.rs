@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use smokesteel_core::bodies::Body;
 use smokesteel_core::material::{color_of, material};
-use smokesteel_core::world::{chunk_index, idx, World, CS, CX, CY, CZ, VS};
+use smokesteel_core::world::{chunk_index, idx, World, CS, CX, CY, CZ, NX, NZ, VS};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -180,12 +180,20 @@ pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
     let cz = (ci as i32 / CX) % CZ;
     let cy = ci as i32 / (CX * CZ);
     let mut out = ChunkMesh { chunk: chunk_index(cx, cy, cz), opaque: MeshData::default(), bed: MeshData::default(), glass: MeshData::default() };
-    let get = |x: i32, y: i32, z: i32| w.get(x, y, z);
+    // the bottom row also meshes the layer just under the window (`World::floor`): dig down to the window floor and
+    // the hole shows the ground that continues below, never the sky
+    let under = |x: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ;
+    let get = |x: i32, y: i32, z: i32| if y == -1 && under(x, z) { w.floor[(x + NX * z) as usize] } else { w.get(x, y, z) };
     let col = |x: i32, y: i32, z: i32, m: u8| {
+        if y < 0 {
+            let o = w.shade_origin;
+            return color_of(m, smokesteel_core::world::shade_for(m, x + o.0, y + o.1, z + o.2), 0, 0);
+        }
         let i = idx(x, y, z);
         color_of(m, w.shade[i], w.crack[i], w.burn[i])
     };
-    mesh_grid(&get, &col, cx * CS, cy * CS, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    let y0 = if cy == 0 { -1 } else { cy * CS };
+    mesh_grid(&get, &col, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
     out
 }
 

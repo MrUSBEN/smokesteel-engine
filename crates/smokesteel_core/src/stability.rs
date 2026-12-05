@@ -22,6 +22,8 @@ pub struct Stability {
     /// Support cost per cell (255 = unsupported / not reached). Must persist between runs:
     /// cells just outside a recomputed box seed it with their stored cost.
     pub dist: Vec<u8>,
+    /// While a window move is being prepared: every region a run recomputed (the move copies them again).
+    pub log: Option<Vec<Region>>,
     levels: Vec<Vec<u32>>,
     seen: Vec<u8>,
 }
@@ -52,6 +54,26 @@ impl Region {
     }
 }
 
+/// `f(0..n)` on the pool, or on a few threads of our own off the main thread.
+fn par_run(par: bool, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if par {
+        crate::pool::Pool::get().run(n, f);
+        return;
+    }
+    let th = 4usize;
+    std::thread::scope(|s| {
+        for t in 0..th {
+            s.spawn(move || {
+                let mut i = t;
+                while i < n {
+                    f(i);
+                    i += th;
+                }
+            });
+        }
+    });
+}
+
 #[inline]
 fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
@@ -59,7 +81,8 @@ fn is_metal(m: u8) -> bool {
 
 impl Stability {
     pub fn new() -> Self {
-        Stability { dist: vec![255; N], levels: (0..LEVELS).map(|_| Vec::new()).collect(), seen: vec![0; N] }
+        Stability { log: None,
+            dist: vec![255; N], levels: (0..LEVELS).map(|_| Vec::new()).collect(), seen: vec![0; N] }
     }
 
     /// The window moved by `d` cells (big worlds): keep the support costs of the cells both windows share. The
@@ -71,6 +94,15 @@ impl Stability {
     /// Recompute support inside `r` and return every unsupported connected component (cell indices).
     /// The caller removes those cells from the world (they become loose bodies).
     pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<u32>> {
+        self.run_mat(&w.mat, r, true)
+    }
+
+    /// `run` on a bare window-sized material array. `par` uses the shared pool (main thread); off the main thread
+    /// (a window move preparing its next cells) it uses threads of its own.
+    pub fn run_mat(&mut self, mat: &[u8], r: Region, par: bool) -> Vec<Vec<u32>> {
+        if let Some(l) = &mut self.log {
+            l.push(r);
+        }
         let whole = r.x0 <= 0 && r.z0 <= 0 && r.x1 >= NX - 1 && r.z1 >= NZ - 1;
         let (bx0, bx1, bz0, bz1) = (r.x0.max(0), r.x1.min(NX - 1), r.z0.max(0), r.z1.min(NZ - 1));
         for l in &mut self.levels {
@@ -87,7 +119,7 @@ impl Stability {
         let dptr = self.dist.as_mut_ptr() as usize;
         let seeds: Vec<std::sync::Mutex<Vec<u32>>> = (0..bands).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         let rw = (bx1 - bx0 + 1).max(0) as usize;
-        crate::pool::Pool::get().run(bands, &|bi| {
+        par_run(par, bands, &|bi| {
             let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
             let mut grounded = vec![true; rw * (z1 - z0 + 1) as usize];
             let mut out = Vec::new();
@@ -97,7 +129,7 @@ impl Stability {
                     let gr = (z - z0) as usize * rw;
                     for x in bx0..=bx1 {
                         let i = row + x as usize;
-                        let m = w.mat[i];
+                        let m = mat[i];
                         let g = &mut grounded[gr + (x - bx0) as usize];
                         *g = *g && soft(m);
                         // the window floor rests on what lies below the window (`World::get` reads bedrock there):
@@ -114,14 +146,14 @@ impl Stability {
             *seeds[bi].lock().unwrap() = out;
         });
         let dist = &self.dist;
-        crate::pool::Pool::get().run(bands, &|bi| {
+        par_run(par, bands, &|bi| {
             let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
             let open = |x: i32, y: i32, z: i32| {
                 if x < bx0 || x > bx1 || z < bz0 || z > bz1 || y < 0 || y >= NY {
                     return false;
                 }
                 let j = idx(x, y, z);
-                let m = w.mat[j];
+                let m = mat[j];
                 m != 0 && m != 1 && dist[j] != 0
             };
             let mut out = Vec::new();
@@ -130,7 +162,7 @@ impl Stability {
                     let row = idx(0, y, z);
                     for x in bx0..=bx1 {
                         let i = row + x as usize;
-                        let m = w.mat[i];
+                        let m = mat[i];
                         if m == 0 || m == 1 || dist[i] != 0 {
                             continue;
                         }
@@ -155,7 +187,7 @@ impl Stability {
                     return;
                 }
                 let i = idx(x, y, z);
-                let m = w.mat[i];
+                let m = mat[i];
                 if m != 0 && m != 1 && (dist[i] as usize) < LEVELS {
                     levels[dist[i] as usize].push(i as u32);
                 }
@@ -181,14 +213,14 @@ impl Stability {
                     continue;
                 }
                 let (x, y, z) = crate::world::xyz(i);
-                let sm = w.mat[i];
+                let sm = mat[i];
                 let loot_src = material(sm).class & class::LOOT != 0;
                 let relax = |x: i32, y: i32, z: i32, nd: usize, metal_only: bool, s: &mut Self| {
                     if !inside(x, y, z) {
                         return;
                     }
                     let j = idx(x, y, z);
-                    let m = w.mat[j];
+                    let m = mat[j];
                     if m == 0 || m == 1 {
                         return;
                     }
@@ -233,7 +265,7 @@ impl Stability {
             for z in bz0..=bz1 {
                 for x in bx0..=bx1 {
                     let i = idx(x, y, z);
-                    let m = w.mat[i];
+                    let m = mat[i];
                     if m == 0 || m == 1 || self.dist[i] != 255 || self.seen[i] != 0 {
                         continue;
                     }
@@ -245,13 +277,13 @@ impl Stability {
                     while let Some(j) = stack.pop() {
                         comp.push(j);
                         let (jx, jy, jz) = crate::world::xyz(j as usize);
-                        let met = is_metal(w.mat[j as usize]);
+                        let met = is_metal(mat[j as usize]);
                         let mut try_n = |a: i32, b: i32, c: i32, metal_only: bool| {
                             if !in_bounds(a, b, c) {
                                 return;
                             }
                             let q = idx(a, b, c);
-                            let m = w.mat[q];
+                            let m = mat[q];
                             if m == 0 || m == 1 || self.dist[q] != 255 || self.seen[q] != 0 {
                                 return;
                             }

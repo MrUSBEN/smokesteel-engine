@@ -30,6 +30,9 @@ struct Params {
 
 pub struct Fog {
     pub occ: wgpu::Texture,
+    /// Big-world window moves: the occupancy shifts on the GPU through this copy at the start of the next frame.
+    scratch: wgpu::Texture,
+    gpu_shift: Option<[i32; 3]>,
     pub bgl_cs: wgpu::BindGroupLayout,
     pub bgl_fs: wgpu::BindGroupLayout,
     bind_cs: wgpu::BindGroup,
@@ -115,7 +118,17 @@ impl Fog {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let scratch = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fog occupancy shift"),
+            size: wgpu::Extent3d { width: NX as u32, height: NZ as u32, depth_or_array_layers: NY as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let vol = device.create_texture(&wgpu::TextureDescriptor {
@@ -194,7 +207,7 @@ impl Fog {
                 wgpu::BindGroupEntry { binding: 2, resource: ubo.as_entire_binding() },
             ],
         });
-        Fog { occ, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0, stamped: Default::default() }
+        Fog { occ, scratch, gpu_shift: None, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0, stamped: Default::default() }
     }
 
     pub fn set_pipeline(&mut self, p: wgpu::ComputePipeline) {
@@ -357,6 +370,37 @@ impl Fog {
             queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&p));
         }
         any
+    }
+
+    /// The window moved by `d` cells: shift the occupancy on the GPU next frame (the new slabs come in with their
+    /// chunks). Stamped bodies moved with the cells; they are stamped afresh where they now are.
+    pub fn shift(&mut self, d: (i32, i32, i32)) {
+        let p = self.gpu_shift.unwrap_or([0; 3]);
+        self.gpu_shift = Some([p[0] + d.0, p[1] + d.1, p[2] + d.2]);
+        self.stamped.clear();
+    }
+
+    /// Apply a pending shift: call first thing in the frame's encoder (everything that frame reads the occupancy).
+    pub fn encode_shift(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let Some(d) = self.gpu_shift.take() else { return };
+        // texel (x, z, y)
+        let (dt, dims) = ([d[0], d[2], d[1]], [NX, NZ, NY]);
+        let mut lo_d = [0u32; 3];
+        let mut lo_s = [0u32; 3];
+        let mut size = [0u32; 3];
+        for a in 0..3 {
+            let len = dims[a] - dt[a].abs();
+            if len <= 0 {
+                return;
+            }
+            lo_d[a] = (-dt[a]).max(0) as u32;
+            lo_s[a] = dt[a].max(0) as u32;
+            size[a] = len as u32;
+        }
+        let ext = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: size[2] };
+        let at = |t, o: [u32; 3]| wgpu::ImageCopyTexture { texture: t, mip_level: 0, origin: wgpu::Origin3d { x: o[0], y: o[1], z: o[2] }, aspect: wgpu::TextureAspect::All };
+        enc.copy_texture_to_texture(at(&self.occ, lo_s), at(&self.scratch, lo_d), ext);
+        enc.copy_texture_to_texture(at(&self.scratch, lo_d), at(&self.occ, lo_d), ext);
     }
 
     /// Fill the in-scatter volume (after the shadow pass and GI).

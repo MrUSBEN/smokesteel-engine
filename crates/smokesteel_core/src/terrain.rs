@@ -7,6 +7,7 @@
 //! are ever stored (`store.rs`).
 
 use crate::material::id;
+use crate::structures::{Landmark, Mark, Structures, Village};
 use crate::world::{hash, VS};
 
 /// One layer under the surface: `mat` down to `depth` metres below the surface (wobbled by up to `wobble` m of
@@ -90,6 +91,10 @@ pub struct TerrainDesc {
     /// Rough small hills (m amplitude, m feature size) on top of the rolling ones, kept off flats and roads.
     pub rough_amp: f32,
     pub rough_scale: f32,
+    /// Villages and large structures (`structures.rs`), and a spot kept clear of houses (the player's start).
+    pub villages: Vec<crate::structures::Village>,
+    pub landmarks: Vec<crate::structures::Landmark>,
+    pub start: (f32, f32),
 }
 
 impl TerrainDesc {
@@ -129,6 +134,31 @@ impl TerrainDesc {
             ],
             rough_amp: 5.0,
             rough_scale: 70.0,
+            villages: vec![
+                Village { x: 830.0, z: 1060.0, houses: 16 },
+                Village { x: 470.0, z: 1360.0, houses: 10 },
+                Village { x: 330.0, z: 720.0, houses: 14 },
+                Village { x: 1000.0, z: 330.0, houses: 12 },
+                Village { x: 1620.0, z: 820.0, houses: 16 },
+                Village { x: 1780.0, z: 1250.0, houses: 12 },
+                Village { x: 960.0, z: 1520.0, houses: 12 },
+                Village { x: 160.0, z: 1150.0, houses: 9 },
+                Village { x: 600.0, z: 760.0, houses: 8 },
+            ],
+            landmarks: vec![
+                Landmark { kind: Mark::Mast, x: 880.0, z: 520.0, size: 60.0 },
+                Landmark { kind: Mark::Mast, x: 290.0, z: 1260.0, size: 48.0 },
+                Landmark { kind: Mark::Mast, x: 1900.0, z: 700.0, size: 72.0 },
+                Landmark { kind: Mark::Mast, x: 760.0, z: 250.0, size: 85.0 },
+                Landmark { kind: Mark::Silo, x: 452.0, z: 1452.0, size: 16.0 },
+                Landmark { kind: Mark::Silo, x: 460.0, z: 1452.0, size: 19.0 },
+                Landmark { kind: Mark::Silo, x: 468.0, z: 1452.0, size: 16.0 },
+                Landmark { kind: Mark::Hall, x: 1450.0, z: 1360.0, size: 36.0 },
+                Landmark { kind: Mark::Chimney, x: 1478.0, z: 1345.0, size: 40.0 },
+                Landmark { kind: Mark::Chimney, x: 1486.0, z: 1345.0, size: 32.0 },
+                Landmark { kind: Mark::Chimney, x: 770.0, z: 790.0, size: 45.0 },
+            ],
+            start: (705.0, 912.0),
         }
     }
 }
@@ -199,11 +229,15 @@ pub struct Column {
 
 pub struct Terrain {
     pub d: TerrainDesc,
+    /// Buildings and landmarks stamped into the ground.
+    pub structures: Structures,
 }
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        Terrain { d }
+        let mut t = Terrain { d, structures: Structures::default() };
+        t.structures = crate::structures::place(&t, t.d.start);
+        t
     }
 
     /// Natural ground before roads: hills, river valley, flats, quarry.
@@ -319,6 +353,16 @@ impl Terrain {
 
     /// Material of the 5 cm cell (cx, cy, cz) in global cell coordinates.
     pub fn cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
+        let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
+        if let Some(m) = self.structures.cell(cx, cy, cz) {
+            return m;
+        }
+        let c = self.column(x, z);
+        self.mat_below(&c, x, z, c.h - (cy as f32 + 0.5) * VS)
+    }
+
+    /// The material of global cell (x, y, z) from the ground alone, without structures.
+    pub fn ground_cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
         let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
         let c = self.column(x, z);
         self.mat_below(&c, x, z, c.h - (cy as f32 + 0.5) * VS)

@@ -54,6 +54,21 @@ struct LShInfo {
 };
 @group(0) @binding(10) var<storage, read> lsh: array<LShInfo>;
 @group(0) @binding(11) var lsh_tex: texture_3d<f32>;
+// big world: one bit per render chunk of the window, set once the chunk is meshed (the far terrain hides there)
+@group(0) @binding(12) var<storage, read> ready: array<u32>;
+// instance flag (emis.w) of the far terrain mesh
+const FAR_FLAG: f32 = 0.05;
+
+// Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels?
+fn far_hidden(p: vec3<f32>) -> bool {
+    let c = vec3<i32>(floor(p / 0.05));
+    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 80 || c.z >= 512) {
+        return false;
+    }
+    let ch = c / 16;
+    let ci = u32(ch.x + 30 * (ch.z + 32 * ch.y));
+    return ((ready[ci >> 5u] >> (ci & 31u)) & 1u) != 0u;
+}
 // GI irradiance volume: 20 cm probes, six directional bins (+x -x +y -y +z -z) stacked along y, premultiplied by
 // probe validity in alpha; a seventh slab holds each cell's sun visibility (GI tracing only).
 @group(0) @binding(5) var gi_tex: texture_3d<f32>;
@@ -173,7 +188,7 @@ fn shadow(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
 
 // ---------------- big-world sky and aerial perspective (fog_far.w > 100 marks a big world) ----------------
 const SKY_ZENITH: vec3<f32> = vec3<f32>(0.29, 0.45, 0.72);
-const SKY_HORIZON: vec3<f32> = vec3<f32>(0.70, 0.77, 0.83);
+const SKY_HORIZON: vec3<f32> = vec3<f32>(0.66, 0.76, 0.88);
 const SUN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.82, 0.58);
 
 /// Sky colour seen along `d` without the sun disc or clouds: deep blue overhead, pale haze at the horizon, a warm
@@ -215,24 +230,39 @@ fn fbm2(p0: vec2<f32>) -> f32 {
     return s;
 }
 
-/// Aerial perspective: exponential fog thinning with height, coloured by the sky in that direction; the far
-/// terrain's edge fades out completely.
+/// Optical depth along the view ray through air thinning exponentially with height (scale height `1/k`).
+fn air_depth(d: f32, dir_y: f32, k: f32) -> f32 {
+    let a = exp(-k * max(g.cam_pos.y, 0.0));
+    let b = k * dir_y;
+    if (abs(b * d) > 1e-4) {
+        return a * (1.0 - exp(-b * d)) / b;
+    }
+    return a * d;
+}
+
+/// Aerial perspective, not fog: air scatters blue far more than red (Rayleigh), so distance tints the land toward a
+/// bright blue haze channel by channel, and ridges stay readable as layered silhouettes instead of greying out. A
+/// thin Mie term adds a warm glare toward the sun. The far terrain's edge still fades fully into the sky.
 fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     let v = wpos - g.cam_pos.xyz;
     let d = max(length(v), 1e-3);
     let dir = v / d;
-    let dens = 1.0 / 1500.0;
-    let k = 1.0 / 380.0;
-    let a = dens * exp(-k * max(g.cam_pos.y, 0.0));
-    let b = k * dir.y;
-    var od = a * d;
-    if (abs(b * d) > 1e-4) {
-        od = a * (1.0 - exp(-b * d)) / b;
-    }
-    var f = 1.0 - exp(-od);
-    f = max(f, smoothstep(g.fog_far.x * 0.85, g.fog_far.x, d));
+    let od_r = air_depth(d, dir.y, 1.0 / 700.0);
+    let od_m = air_depth(d, dir.y, 1.0 / 260.0);
+    // per-metre scattering at ground level: blue ~3.5x red
+    let beta_r = vec3<f32>(0.17, 0.30, 0.60) * 1e-3;
+    let beta_m = 0.07e-3;
+    let tr = exp(-(beta_r * od_r + vec3<f32>(beta_m * od_m)));
+    let mu = max(dot(dir, g.sun_dir.xyz), 0.0);
+    let ray_col = vec3<f32>(0.60, 0.72, 0.92);
+    let mie_col = mix(vec3<f32>(0.80, 0.82, 0.84), SUN_GLOW * 1.3, pow(mu, 6.0));
+    let wr = beta_r * od_r;
+    let wm = vec3<f32>(beta_m * od_m);
+    let ins = (ray_col * wr + mie_col * wm) / max(wr + wm, vec3<f32>(1e-6));
+    var col = c * tr + ins * (1.0 - tr);
+    let edge = smoothstep(g.fog_far.x * 0.85, g.fog_far.x, d);
     let hz = normalize(vec3<f32>(dir.x, max(dir.y, 0.0) * 0.35, dir.z));
-    return mix(c, sky_haze(hz), f);
+    return mix(col, sky_haze(hz), edge);
 }
 
 fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
@@ -565,6 +595,9 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
+    if (abs(i.emis.w - FAR_FLAG) < 0.02 && far_hidden(i.wpos)) {
+        discard;
+    }
     let n = normalize(i.nrm);
     let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + i.emis.rgb;
     return vec4<f32>(fog_mix(c, i.wpos), 1.0);

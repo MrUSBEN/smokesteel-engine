@@ -21,6 +21,9 @@ pub struct Player {
     pub bob: f32,
     pub eye: f32,
     pub h: f32,
+    /// Flying: no gravity or collision, moving where the camera looks at `fly_speed` m/s.
+    pub fly: bool,
+    pub fly_speed: f32,
 }
 
 impl Default for Player {
@@ -31,11 +34,32 @@ impl Default for Player {
 
 impl Player {
     pub fn new() -> Self {
-        Player { p: v3(4.85, 0.2, 1.4), v: V3::ZERO, yaw: std::f32::consts::PI, pitch: -0.05, ground: false, bob: 0.0, eye: 0.2, h: STAND }
+        Player { p: v3(4.85, 0.2, 1.4), v: V3::ZERO, yaw: std::f32::consts::PI, pitch: -0.05, ground: false, bob: 0.0, eye: 0.2, h: STAND, fly: false, fly_speed: 15.0 }
     }
 }
 
 impl Game {
+    /// Free flight (`Key::N`): W/S along the view, A/D sideways, Space/C up and down, Shift ×4.
+    fn fly(&mut self, dt: f32) {
+        let k = |g: &Game, key: Key| g.keys.contains(&key) as i32 as f32;
+        let (f, s, u) = (k(self, Key::W) - k(self, Key::S), k(self, Key::D) - k(self, Key::A), k(self, Key::Space) - k(self, Key::C));
+        let (sy, cy) = self.pl.yaw.sin_cos();
+        let (sp, cp) = self.pl.pitch.sin_cos();
+        let fwd = v3(-sy * cp, sp, -cy * cp);
+        let right = v3(cy, 0.0, -sy);
+        let mut dir = fwd * f + right * s + v3(0.0, u, 0.0);
+        let l = dir.len();
+        if l > 0.0 {
+            dir = dir * (1.0 / l);
+        }
+        let speed = self.pl.fly_speed * if self.keys.contains(&Key::Shift) { 4.0 } else { 1.0 };
+        let want = dir * speed;
+        self.pl.v += (want - self.pl.v) * (8.0 * dt).min(1.0);
+        self.pl.p += self.pl.v * dt;
+        self.pl.ground = false;
+        self.pl.h = STAND;
+    }
+
     /// A voxel the player bumps into or stands on (materials marked `pass`, small lumps, do neither).
     #[inline]
     fn blocks_player(&self, x: i32, y: i32, z: i32) -> bool {
@@ -149,6 +173,10 @@ impl Game {
                 self.set_hint("No room to stand up here", HintKind::Plain);
             }
         }
+        if self.pl.fly {
+            self.fly(dt);
+            return;
+        }
         let crouched = self.pl.h < STAND - 0.2;
         let heavy = self.cur == LANCE && self.beam_on;
         let sp = (if crouched {
@@ -178,7 +206,19 @@ impl Game {
             self.pl.v.y = 5.6;
             self.pl.ground = false;
         }
-        self.pl.v.y -= 18.0 * dt;
+        // big world: nothing loaded under the player yet (landing from a flight, outrunning the window): hover until
+        // the window has caught up instead of falling through the world
+        let p = self.pl.p;
+        let settling = self.outskirts.as_ref().is_some_and(|os| {
+            let (wx, wz) = (crate::world::NX as f32 * VS, crate::world::NZ as f32 * VS);
+            let outside = p.x < 0.5 || p.z < 0.5 || p.x > wx - 0.5 || p.z > wz - 0.5 || p.y < 0.2;
+            (os.transition.is_some() || outside) && (outside || self.ground_at(p.x, p.y, p.z).is_none())
+        });
+        if settling {
+            self.pl.v.y = self.pl.v.y.max(0.0);
+        } else {
+            self.pl.v.y -= 18.0 * dt;
+        }
         for ax in [0, 2] {
             let old = self.pl.p.get(ax);
             let nv = old + self.pl.v.get(ax) * dt;

@@ -9,9 +9,93 @@
 //! chunks the edit log marked back into the store before the window moves.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::terrain::Terrain;
 use crate::world::{self, shade_for, World};
+
+/// Threads a store job may use besides the caller.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
+}
+
+/// Floor value meaning "keep what the shifted window already has".
+pub const KEEP: u8 = 255;
+
+/// Generated cells of one window box (`lo..hi`, window coordinates), index `x + sx * (z + sz * y)` from `lo`.
+pub struct Slab {
+    pub lo: (i32, i32, i32),
+    pub hi: (i32, i32, i32),
+    pub mat: Vec<u8>,
+    pub shade: Vec<u8>,
+}
+
+impl Slab {
+    /// Write into window-sized arrays (`zero` get 0: crack, burn, owner).
+    pub fn write(&self, mat: &mut [u8], shade: &mut [u8], zero: &mut [&mut Vec<u8>; 3]) {
+        self.write_layers(mat, shade, zero, 0, self.hi.1 - self.lo.1);
+    }
+    /// `write` for the slab's own layers `l0..l1` only (a move spreads a big slab over several steps).
+    pub fn write_layers(&self, mat: &mut [u8], shade: &mut [u8], zero: &mut [&mut Vec<u8>; 3], l0: i32, l1: i32) {
+        let (lo, hi) = (self.lo, self.hi);
+        let (l0, l1) = (l0.max(0), l1.min(hi.1 - lo.1));
+        if l0 >= l1 {
+            return;
+        }
+        let sx = (hi.0 - lo.0) as usize;
+        let sz = (hi.2 - lo.2) as usize;
+        let ptrs = [mat.as_mut_ptr() as usize, shade.as_mut_ptr() as usize, zero[0].as_mut_ptr() as usize, zero[1].as_mut_ptr() as usize, zero[2].as_mut_ptr() as usize];
+        // layers in parallel on the pool (called from the main thread)
+        crate::pool::Pool::get().run((l1 - l0) as usize, &|j| {
+            let l = l0 as usize + j;
+            let y = lo.1 + l as i32;
+            for z in lo.2..hi.2 {
+                let src = sx * ((z - lo.2) as usize + sz * l);
+                let dst = world::idx(lo.0, y, z);
+                // SAFETY: each job writes only its own layer y of the window arrays, which outlive the run
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.mat.as_ptr().add(src), (ptrs[0] as *mut u8).add(dst), sx);
+                    std::ptr::copy_nonoverlapping(self.shade.as_ptr().add(src), (ptrs[1] as *mut u8).add(dst), sx);
+                    for &p in &ptrs[2..] {
+                        std::ptr::write_bytes((p as *mut u8).add(dst), 0, sx);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// A window move's generated data, made off the main thread (`Store::prepare`).
+pub struct Prepared {
+    pub from: (i32, i32, i32),
+    pub to: (i32, i32, i32),
+    /// The slabs are the whole window (a load or a jump).
+    pub whole: bool,
+    pub slabs: Vec<Slab>,
+    /// Material just under the window floor per column (`x + NX * z`), `KEEP` where the shifted value stays.
+    pub floor: Vec<u8>,
+}
+
+impl Prepared {
+    pub fn write_floor(&self, floor: &mut [u8]) {
+        for (f, &v) in floor.iter_mut().zip(&self.floor) {
+            if v != KEEP {
+                *f = v;
+            }
+        }
+    }
+    /// Install a whole-window load.
+    pub fn write_whole(&self, w: &mut World) {
+        for sl in &self.slabs {
+            sl.write(&mut w.mat, &mut w.shade, &mut [&mut w.crack, &mut w.burn, &mut w.owner]);
+        }
+        self.write_floor(&mut w.floor);
+        w.shade_origin = self.to;
+        w.mark_all_dirty();
+        w.clear_edits();
+        w.stab_boxes.clear();
+    }
+}
 
 /// Store chunk edge in cells.
 pub const SC: i32 = 32;
@@ -54,14 +138,17 @@ impl Chunk {
 pub type Key = (i32, i32, i32);
 
 pub struct Store {
-    pub terrain: Terrain,
+    /// Shared so a streaming worker can generate from it while the game runs.
+    pub terrain: Arc<Terrain>,
     /// Chunks that differ from what the terrain generates (edits, stamped prefabs).
     pub edited: HashMap<Key, Chunk>,
+    /// Keys written by `save_window` since the far LOD last took them (it redraws those chunks).
+    pub saved: Vec<Key>,
 }
 
 impl Store {
     pub fn new(terrain: Terrain) -> Self {
-        Store { terrain, edited: HashMap::new() }
+        Store { terrain: Arc::new(terrain), edited: HashMap::new(), saved: Vec::new() }
     }
 
     /// Chunk key holding global cell (x, y, z).
@@ -72,6 +159,34 @@ impl Store {
 
     /// Generate a chunk from the terrain function alone.
     pub fn generate(&self, k: Key) -> Chunk {
+        let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
+        let (lo, hi) = ([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]);
+        let structs = self.terrain.structures.overlapping(lo, hi);
+        if structs.is_empty() {
+            return self.generate_ground(k);
+        }
+        // the ground, then every structure that reaches into the chunk stamped over it
+        let mut v: Box<[u8]> = match self.generate_ground(k) {
+            Chunk::Uniform(m) => vec![m; SC3].into_boxed_slice(),
+            Chunk::Dense(v) => v,
+        };
+        for s in structs {
+            let (a, b) = ([0, 1, 2].map(|q| s.lo[q].max(lo[q]) - lo[q]), [0, 1, 2].map(|q| s.hi[q].min(hi[q]) - lo[q]));
+            for y in a[1]..b[1] {
+                for z in a[2]..b[2] {
+                    for x in a[0]..b[0] {
+                        if let Some(m) = s.cell(x0 + x, y0 + y, z0 + z) {
+                            v[(x + SC * (z + SC * y)) as usize] = m;
+                        }
+                    }
+                }
+            }
+        }
+        Chunk::compact(v)
+    }
+
+    /// Generate a chunk from the ground alone (no structures).
+    pub fn generate_ground(&self, k: Key) -> Chunk {
         let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
         let vs = world::VS;
         // one terrain column per (x, z): quick reject for chunks wholly above or below the surface band
@@ -131,21 +246,114 @@ impl Store {
     /// (crack, burn, sheet owner) and marks every render chunk for remeshing. Shade uses global coordinates, so a
     /// wall looks the same wherever the window sits.
     pub fn load_window(&self, w: &mut World, o: (i32, i32, i32)) {
-        self.load_box(w, o, (0, 0, 0), (world::NX, world::NY, world::NZ));
-        w.shade_origin = o;
-        w.mark_all_dirty();
-        w.clear_edits();
-        w.stab_boxes.clear();
+        let p = self.prepare(o, o, true)();
+        p.write_whole(w);
     }
 
     /// Fill window cells `lo..hi` (window coordinates, exclusive hi) from the store, the window's cell (0, 0, 0) at
-    /// global cell `o`. Store chunks are generated in parallel, then the cells are written in parallel by layer.
-    /// Clears damage state in the box. Does not touch dirty flags or the edit log.
+    /// global cell `o`. Clears damage state in the box. Does not touch dirty flags or the edit log.
     pub fn load_box(&self, w: &mut World, o: (i32, i32, i32), lo: (i32, i32, i32), hi: (i32, i32, i32)) {
-        use world::{idx, NX};
-        if lo.0 >= hi.0 || lo.1 >= hi.1 || lo.2 >= hi.2 {
-            return;
+        let sl = self.view_for(o, &[(lo, hi)]).slab(o, lo, hi, threads());
+        sl.write(&mut w.mat, &mut w.shade, &mut [&mut w.crack, &mut w.burn, &mut w.owner]);
+    }
+
+    /// Move the window from global origin `o` to `n` in place: cells both windows share are copied (with their
+    /// damage state), only the newly exposed slabs are generated. The caller saved the window first. Returns false
+    /// (and does nothing) when the windows do not overlap; use `load_window` then. (The game streams the same work
+    /// over several frames: `Game::stream_window`.)
+    pub fn shift_window(&self, w: &mut World, o: (i32, i32, i32), n: (i32, i32, i32)) -> bool {
+        use world::{NX, NY, NZ};
+        let d = (n.0 - o.0, n.1 - o.1, n.2 - o.2);
+        if d.0.abs() >= NX || d.1.abs() >= NY || d.2.abs() >= NZ {
+            return false;
         }
+        let p = self.prepare(o, n, false)();
+        w.shift_cells(d);
+        w.shade_origin = n;
+        for sl in &p.slabs {
+            sl.write(&mut w.mat, &mut w.shade, &mut [&mut w.crack, &mut w.burn, &mut w.owner]);
+        }
+        p.write_floor(&mut w.floor);
+        w.clear_edits();
+        w.stab_boxes.clear();
+        true
+    }
+
+    /// The store chunks a set of window boxes (and the floor layer under the window) need, as an owned view a worker
+    /// thread can generate from: the shared terrain plus copies of the edited chunks among them.
+    fn view_for(&self, o: (i32, i32, i32), boxes: &[((i32, i32, i32), (i32, i32, i32))]) -> Store {
+        let mut edited = HashMap::new();
+        if !self.edited.is_empty() {
+            for &(lo, hi) in boxes {
+                if lo.0 >= hi.0 || lo.1 >= hi.1 || lo.2 >= hi.2 {
+                    continue;
+                }
+                // one layer lower too: the floor under the window
+                let a = Self::key_of(o.0 + lo.0, o.1 + lo.1 - 1, o.2 + lo.2);
+                let b = Self::key_of(o.0 + hi.0 - 1, o.1 + hi.1 - 1, o.2 + hi.2 - 1);
+                for (k, c) in &self.edited {
+                    if (a.0..=b.0).contains(&k.0) && (a.1..=b.1).contains(&k.1) && (a.2..=b.2).contains(&k.2) {
+                        edited.insert(*k, c.clone());
+                    }
+                }
+            }
+        }
+        Store { terrain: self.terrain.clone(), edited, saved: Vec::new() }
+    }
+
+    /// Plan the window move from origin `o` to `n` (or a whole load at `n` when `whole`, or when they do not
+    /// overlap) and return the generation work as a job that owns everything it needs: run it on a worker thread
+    /// (it never touches the shared pool, which the frame needs) or call it directly.
+    pub fn prepare(&self, o: (i32, i32, i32), n: (i32, i32, i32), whole: bool) -> impl FnOnce() -> Prepared + Send + 'static {
+        use world::{NX, NY, NZ};
+        let d = (n.0 - o.0, n.1 - o.1, n.2 - o.2);
+        let whole = whole || d.0.abs() >= NX || d.1.abs() >= NY || d.2.abs() >= NZ;
+        let boxes: Vec<((i32, i32, i32), (i32, i32, i32))> = if whole {
+            vec![((0, 0, 0), (NX, NY, NZ))]
+        } else {
+            // the slabs the old window did not cover: x slab, then z over the rest of x, then y over the rest
+            let span = |dd: i32, nn: i32| if dd > 0 { (nn - dd, nn) } else { (0, -dd) };
+            let keep = |dd: i32, nn: i32| if dd > 0 { (0, nn - dd) } else { (-dd, nn) };
+            let (sx, kx) = (span(d.0, NX), keep(d.0, NX));
+            let (sz, kz) = (span(d.2, NZ), keep(d.2, NZ));
+            let sy = span(d.1, NY);
+            vec![((sx.0, 0, 0), (sx.1, NY, NZ)), ((kx.0, 0, sz.0), (kx.1, NY, sz.1)), ((kx.0, sy.0, kz.0), (kx.1, sy.1, kz.1))]
+        };
+        // floor columns to (re)compute: all of them after a vertical move or a whole load, else the new x/z slabs
+        let floor_boxes: Vec<((i32, i32, i32), (i32, i32, i32))> = if whole || d.1 != 0 { vec![boxes[0]] } else { boxes[..2].to_vec() };
+        let floor_all = whole || d.1 != 0;
+        let view = self.view_for(n, &boxes);
+        move || {
+            let th = threads().min(4);
+            let slabs: Vec<Slab> = boxes.iter().filter(|(lo, hi)| lo.0 < hi.0 && lo.1 < hi.1 && lo.2 < hi.2).map(|&(lo, hi)| view.slab(n, lo, hi, th)).collect();
+            let mut floor = vec![KEEP; (NX * NZ) as usize];
+            let cols: Vec<(i32, i32)> = if floor_all {
+                (0..NZ).flat_map(|z| (0..NX).map(move |x| (x, z))).collect()
+            } else {
+                let mut v = Vec::new();
+                for &(lo, hi) in &floor_boxes {
+                    for z in lo.2..hi.2 {
+                        for x in lo.0..hi.0 {
+                            v.push((x, z));
+                        }
+                    }
+                }
+                v
+            };
+            let per = cols.len().div_ceil(th).max(1);
+            let vals: Vec<Vec<u8>> = std::thread::scope(|s| {
+                let hs: Vec<_> = cols.chunks(per).map(|part| s.spawn(|| part.iter().map(|&(x, z)| view.cell(n.0 + x, n.1 - 1, n.2 + z)).collect::<Vec<u8>>())).collect();
+                hs.into_iter().map(|h| h.join().expect("floor worker")).collect()
+            });
+            for ((x, z), m) in cols.iter().zip(vals.into_iter().flatten()) {
+                floor[(x + NX * z) as usize] = m;
+            }
+            Prepared { from: o, to: n, whole, slabs, floor }
+        }
+    }
+
+    /// Generate the cells of window box `lo..hi` (window origin `o`) with `th` threads of its own.
+    fn slab(&self, o: (i32, i32, i32), lo: (i32, i32, i32), hi: (i32, i32, i32), th: usize) -> Slab {
         let a = Self::key_of(o.0 + lo.0, o.1 + lo.1, o.2 + lo.2);
         let b = Self::key_of(o.0 + hi.0 - 1, o.1 + hi.1 - 1, o.2 + hi.2 - 1);
         let mut keys = Vec::new();
@@ -156,71 +364,51 @@ impl Store {
                 }
             }
         }
-        let slots: Vec<std::sync::OnceLock<Chunk>> = (0..keys.len()).map(|_| std::sync::OnceLock::new()).collect();
-        crate::pool::Pool::get().run(keys.len(), &|i| {
-            let _ = slots[i].set(self.chunk(keys[i]));
+        let per = keys.len().div_ceil(th.max(1)).max(1);
+        let chunks: Vec<Chunk> = std::thread::scope(|s| {
+            let hs: Vec<_> = keys.chunks(per).map(|part| s.spawn(|| part.iter().map(|&k| self.chunk(k)).collect::<Vec<Chunk>>())).collect();
+            hs.into_iter().flat_map(|h| h.join().expect("chunk worker")).collect()
         });
         let (nkx, nkz) = ((b.0 - a.0 + 1) as usize, (b.2 - a.2 + 1) as usize);
         let chunk_at = |gx: i32, gy: i32, gz: i32| -> &Chunk {
             let k = Self::key_of(gx, gy, gz);
-            let i = (k.0 - a.0) as usize + nkx * ((k.2 - a.2) as usize + nkz * (k.1 - a.1) as usize);
-            slots[i].get().expect("chunk generated")
+            &chunks[(k.0 - a.0) as usize + nkx * ((k.2 - a.2) as usize + nkz * (k.1 - a.1) as usize)]
         };
-        let ptrs = [w.mat.as_mut_ptr() as usize, w.shade.as_mut_ptr() as usize, w.crack.as_mut_ptr() as usize, w.burn.as_mut_ptr() as usize, w.owner.as_mut_ptr() as usize];
-        let layers = (hi.1 - lo.1) as usize;
-        crate::pool::Pool::get().run(layers, &|l| {
-            let y = lo.1 + l as i32;
-            let gy = o.1 + y;
-            for z in lo.2..hi.2 {
-                let gz = o.2 + z;
-                let mut x = lo.0;
-                while x < hi.0 {
-                    let gx = o.0 + x;
-                    let c = chunk_at(gx, gy, gz);
-                    let (lx0, ly, lz) = (gx.rem_euclid(SC), gy.rem_euclid(SC), gz.rem_euclid(SC));
-                    let run = (SC - lx0).min(hi.0 - x);
-                    for k in 0..run {
-                        let m = c.get(lx0 + k, ly, lz);
-                        let i = idx(x + k, y, z);
-                        // SAFETY: each job writes only its own layer y of the world arrays, which outlive the run
-                        unsafe {
-                            *(ptrs[0] as *mut u8).add(i) = m;
-                            *(ptrs[1] as *mut u8).add(i) = if m != 0 { shade_for(m, gx + k, gy, gz) } else { 0 };
-                            *(ptrs[2] as *mut u8).add(i) = 0;
-                            *(ptrs[3] as *mut u8).add(i) = 0;
-                            *(ptrs[4] as *mut u8).add(i) = 0;
+        let (sx, sy, sz) = ((hi.0 - lo.0) as usize, (hi.1 - lo.1) as usize, (hi.2 - lo.2) as usize);
+        let mut mat = vec![0u8; sx * sy * sz];
+        let mut shade = vec![0u8; sx * sy * sz];
+        let layer = sx * sz;
+        let per_l = sy.div_ceil(th.max(1)).max(1);
+        std::thread::scope(|s| {
+            for (ci, (mp, sp)) in mat.chunks_mut(layer * per_l).zip(shade.chunks_mut(layer * per_l)).enumerate() {
+                let chunk_at = &chunk_at;
+                s.spawn(move || {
+                    for (l, (ml, sl)) in mp.chunks_mut(layer).zip(sp.chunks_mut(layer)).enumerate() {
+                        let y = lo.1 + (ci * per_l + l) as i32;
+                        let gy = o.1 + y;
+                        for z in lo.2..hi.2 {
+                            let gz = o.2 + z;
+                            let row = (z - lo.2) as usize * sx;
+                            let mut x = lo.0;
+                            while x < hi.0 {
+                                let gx = o.0 + x;
+                                let c = chunk_at(gx, gy, gz);
+                                let (lx0, ly, lz) = (gx.rem_euclid(SC), gy.rem_euclid(SC), gz.rem_euclid(SC));
+                                let run = (SC - lx0).min(hi.0 - x);
+                                for k in 0..run {
+                                    let m = c.get(lx0 + k, ly, lz);
+                                    let i = row + (x - lo.0 + k) as usize;
+                                    ml[i] = m;
+                                    sl[i] = if m != 0 { shade_for(m, gx + k, gy, gz) } else { 0 };
+                                }
+                                x += run;
+                            }
                         }
                     }
-                    x += run;
-                }
+                });
             }
-            let _ = NX;
         });
-    }
-
-    /// Move the window from global origin `o` to `n` in place: cells both windows share are copied (with their
-    /// damage state), only the newly exposed slabs are generated. The caller saved the window first. Returns false
-    /// (and does nothing) when the windows do not overlap; use `load_window` then.
-    pub fn shift_window(&self, w: &mut World, o: (i32, i32, i32), n: (i32, i32, i32)) -> bool {
-        use world::{NX, NY, NZ};
-        let d = (n.0 - o.0, n.1 - o.1, n.2 - o.2);
-        if d.0.abs() >= NX || d.1.abs() >= NY || d.2.abs() >= NZ {
-            return false;
-        }
-        w.shift_cells(d);
-        w.shade_origin = n;
-        // the slabs the old window did not cover: x slab, then z over the rest of x, then y over the rest
-        let span = |dd: i32, nn: i32| if dd > 0 { (nn - dd, nn) } else { (0, -dd) };
-        let keep = |dd: i32, nn: i32| if dd > 0 { (0, nn - dd) } else { (-dd, nn) };
-        let (sx, kx) = (span(d.0, NX), keep(d.0, NX));
-        let (sz, kz) = (span(d.2, NZ), keep(d.2, NZ));
-        let sy = span(d.1, NY);
-        self.load_box(w, n, (sx.0, 0, 0), (sx.1, NY, NZ));
-        self.load_box(w, n, (kx.0, 0, sz.0), (kx.1, NY, sz.1));
-        self.load_box(w, n, (kx.0, sy.0, kz.0), (kx.1, sy.1, kz.1));
-        w.clear_edits();
-        w.stab_boxes.clear();
-        true
+        Slab { lo, hi, mat, shade }
     }
 
     /// Write the window's edited render chunks back into the store (window cell (0,0,0) = global cell `o`).
@@ -289,6 +477,9 @@ impl Store {
                 self.edited.insert(k, c);
             }
             changed += 1;
+            if !self.saved.contains(&k) {
+                self.saved.push(k);
+            }
         }
         w.clear_edits();
         changed

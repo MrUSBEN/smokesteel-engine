@@ -100,14 +100,9 @@ impl Game {
         self.rad.t = 0.0;
         if !self.rad.scanned {
             self.rad.scanned = true;
-            let hot: Vec<u8> = (0..crate::material::MATERIALS.len() as u8).filter(|&m| material(m).activity > 0.0).collect();
-            if !hot.is_empty() {
-                for (k, &m) in self.world.mat.iter().enumerate() {
-                    if hot.contains(&m) {
-                        self.rad.sources.push(k);
-                    }
-                }
-            }
+            let n = crate::material::MATERIALS.len();
+            let found = self.world.find_cells(|m| (m as usize) < n && material(m).activity > 0.0);
+            self.rad.sources.extend(found);
         }
         // sum the sources per 20 cm cell; decay what decays and warm it
         let mut sums: HashMap<usize, (V3, f32)> = HashMap::new();

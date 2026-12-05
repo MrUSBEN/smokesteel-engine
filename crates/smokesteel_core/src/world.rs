@@ -130,6 +130,14 @@ pub struct World {
     /// Global cell of window cell (0, 0, 0): patterns (`shade_for`) use global coordinates, so a wall looks the same
     /// wherever a big world's window sits. Zero in the test room.
     pub shade_origin: (i32, i32, i32),
+    /// Material just under the window floor per column (`x + NX * z`): what the window's bottom faces show when you
+    /// dig down to it (big worlds). Bedrock in the test room.
+    pub floor: Vec<u8>,
+    /// Chunks changed while a window move is being prepared (`start_tracking`), copied again at the swap.
+    touched_flag: Vec<bool>,
+    touched: Vec<usize>,
+    tracking: bool,
+    touched_all: bool,
 }
 
 impl Default for World {
@@ -156,6 +164,11 @@ impl World {
             stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
             shade_origin: (0, 0, 0),
+            floor: vec![id::BEDROCK; (NX * NZ) as usize],
+            touched_flag: vec![false; CHUNKS],
+            touched: Vec::new(),
+            tracking: false,
+            touched_all: false,
         }
     }
     /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
@@ -183,6 +196,10 @@ impl World {
                         self.dirty.push(ci);
                     }
                     self.edited_flag[ci] = true;
+                    if self.tracking && !self.touched_flag[ci] {
+                        self.touched_flag[ci] = true;
+                        self.touched.push(ci);
+                    }
                     if !self.edits_flag[ci] {
                         self.edits_flag[ci] = true;
                         self.edits.push(ci);
@@ -214,6 +231,9 @@ impl World {
     }
     /// Mark every render chunk for remeshing (after the window was refilled).
     pub fn mark_all_dirty(&mut self) {
+        if self.tracking {
+            self.touched_all = true;
+        }
         for ci in 0..CHUNKS {
             if !self.dirty_flag[ci] {
                 self.dirty_flag[ci] = true;
@@ -228,10 +248,74 @@ impl World {
         for a in [&mut self.mat, &mut self.shade, &mut self.crack, &mut self.burn, &mut self.owner] {
             shift_grid(a, d);
         }
+        self.shifted(d);
+    }
+    /// Indices of every cell whose material passes `want` (in index order). Layers are scanned in parallel on the
+    /// pool: systems that look for their sources (radiation, electricity) rescan after a level load or window move.
+    pub fn find_cells(&self, want: impl Fn(u8) -> bool + Sync) -> Vec<usize> {
+        let lut: [bool; 256] = std::array::from_fn(|m| want(m as u8));
+        if !lut.iter().any(|&b| b) {
+            return Vec::new();
+        }
+        let layer = (NX * NZ) as usize;
+        let parts: Vec<std::sync::Mutex<Vec<usize>>> = (0..NY).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::pool::Pool::get().run(NY as usize, &|y| {
+            let base = y * layer;
+            let v: Vec<usize> = self.mat[base..base + layer].iter().enumerate().filter(|(_, &m)| lut[m as usize]).map(|(i, _)| base + i).collect();
+            *parts[y].lock().unwrap() = v;
+        });
+        parts.into_iter().flat_map(|p| p.into_inner().unwrap()).collect()
+    }
+    /// Start recording which chunks change (a window move is being prepared from a copy of the cells).
+    pub fn start_tracking(&mut self) {
+        for &c in &self.touched {
+            self.touched_flag[c] = false;
+        }
+        self.touched.clear();
+        self.tracking = true;
+        self.touched_all = false;
+    }
+    /// Stop recording; the chunks changed since `start_tracking` (None: all of them).
+    pub fn take_touched(&mut self) -> Option<Vec<usize>> {
+        self.tracking = false;
+        for &c in &self.touched {
+            self.touched_flag[c] = false;
+        }
+        let t = std::mem::take(&mut self.touched);
+        if std::mem::take(&mut self.touched_all) {
+            None
+        } else {
+            Some(t)
+        }
+    }
+    /// The cell arrays, for a window move to swap in prepared copies.
+    pub fn cell_arrays(&mut self) -> [&mut Vec<u8>; 5] {
+        [&mut self.mat, &mut self.shade, &mut self.crack, &mut self.burn, &mut self.owner]
+    }
+    /// Everything but the cell arrays after the window moved by `d` (the arrays were shifted or swapped already).
+    pub fn shifted(&mut self, d: (i32, i32, i32)) {
+        // floor values move with the columns (new columns are filled by the caller)
+        if d.0 != 0 || d.2 != 0 {
+            let old = self.floor.clone();
+            for z in 0..NZ {
+                for x in 0..NX {
+                    let (sx, sz) = (x + d.0, z + d.2);
+                    if sx >= 0 && sz >= 0 && sx < NX && sz < NZ {
+                        self.floor[(x + NX * z) as usize] = old[(sx + NX * sz) as usize];
+                    }
+                }
+            }
+        }
+        // pending support boxes follow the cells
+        let mut boxes = std::mem::take(&mut self.stab_boxes);
+        boxes.retain_mut(|b| {
+            *b = [(b[0] - d.0).max(0), (b[1] - d.0).min(NX - 1), (b[2] - d.2).max(0), (b[3] - d.2).min(NZ - 1)];
+            b[0] <= b[1] && b[2] <= b[3]
+        });
+        self.stab_boxes = boxes;
         self.fmask.iter_mut().for_each(|v| *v = 0);
         self.fmask_list.clear();
         self.grain_wake.clear();
-        self.stab_boxes.clear();
         // remesh list: when the move is whole render chunks, keep the stale chunks (re-indexed) and add the new
         // slab plus the one-chunk seam where the old window edge now meets new ground; the renderer moves the rest
         if d.0 % CS != 0 || d.1 % CS != 0 || d.2 % CS != 0 {
@@ -260,7 +344,8 @@ impl World {
             let c = coords(ni);
             let src = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
             let fresh = (0..3).any(|a| src[a] < 0 || src[a] >= dims[a]);
-            let seam = (0..3).any(|a| (dc[a] > 0 && src[a] == dims[a] - 1) || (dc[a] < 0 && src[a] == 0));
+            // the bottom row shows the floor under the window, which changes on a vertical move
+            let seam = (0..3).any(|a| (dc[a] > 0 && src[a] == dims[a] - 1) || (dc[a] < 0 && src[a] == 0)) || (dc[1] != 0 && c[1] == 0);
             if (fresh || seam) && !self.dirty_flag[ni] {
                 self.dirty_flag[ni] = true;
                 self.dirty.push(ni);
@@ -426,6 +511,59 @@ impl World {
 
 /// Shift a dense window grid in place by `d` cells: cell (x, y, z) takes the value at (x + d) where that lies inside;
 /// cells with no source keep their old values (the caller refills them).
+/// Copy layers `ys` of a window-sized array shifted by `d` into another (`dst[x] = src[x + d]`); cells with no
+/// source are left alone. Layers run in parallel on the pool (call from the main thread only).
+pub fn copy_shifted(src: &[u8], dst: &mut [u8], d: (i32, i32, i32), ys: std::ops::Range<i32>) {
+    let (x0, x1) = (0.max(-d.0), NX.min(NX - d.0));
+    if x0 >= x1 {
+        return;
+    }
+    let len = (x1 - x0) as usize;
+    let ptr = dst.as_mut_ptr() as usize;
+    let y0 = ys.start;
+    crate::pool::Pool::get().run(ys.len(), &|l| {
+        let y = y0 + l as i32;
+        let sy = y + d.1;
+        if sy < 0 || sy >= NY {
+            return;
+        }
+        for z in 0..NZ {
+            let sz = z + d.2;
+            if sz < 0 || sz >= NZ {
+                continue;
+            }
+            let (s0, d0) = (idx(x0 + d.0, sy, sz), idx(x0, y, z));
+            // SAFETY: each job writes only its own layer y of `dst`, which outlives the run
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(s0), (ptr as *mut u8).add(d0), len) };
+        }
+    });
+}
+
+/// Copy one render chunk `ci` of `src` (old window) into `dst` at its place after a move by `d`, where it lands
+/// inside the window.
+pub fn copy_chunk_shifted(src: &[u8], dst: &mut [u8], d: (i32, i32, i32), ci: usize) {
+    let i = ci as i32;
+    let (cx, cz, cy) = (i % CX, (i / CX) % CZ, i / (CX * CZ));
+    for y in cy * CS..(cy + 1) * CS {
+        let ny = y - d.1;
+        if ny < 0 || ny >= NY {
+            continue;
+        }
+        for z in cz * CS..(cz + 1) * CS {
+            let nz = z - d.2;
+            if nz < 0 || nz >= NZ {
+                continue;
+            }
+            for x in cx * CS..(cx + 1) * CS {
+                let nx = x - d.0;
+                if nx >= 0 && nx < NX {
+                    dst[idx(nx, ny, nz)] = src[idx(x, y, z)];
+                }
+            }
+        }
+    }
+}
+
 pub fn shift_grid<T: Copy>(a: &mut [T], d: (i32, i32, i32)) {
     let (dx, dy, dz) = d;
     let (x0, x1) = (0.max(-dx), NX.min(NX - dx));
