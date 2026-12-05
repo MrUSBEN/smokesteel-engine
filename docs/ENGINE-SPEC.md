@@ -642,6 +642,27 @@ A new start-menu sandbox next to the current test room, built to exercise all of
 - Done when: walk/fly the full map at a steady frame rate, no visible pop past the fog, edits persist when you leave and return,
   a fire left burning far away is consistent on return.
 
+## [editor] Engine, editor and projects (Draft)
+Decisions from the 2026-12-05 discussion with the user:
+- **Layers, one exe:** core (sim) → runtime (render, streaming, audio, input, loading) → game modules → editor. Shipped game =
+  exe + packed project, editor off.
+- **Projects own their data** (like other engines): each game is a folder with its own levels, prefabs, tables (materials,
+  fluids, items, roles, tools… moved out of Rust constants into data files with hot reload), logic and assets. A new project
+  starts by copying a template's tables; nothing is shared afterwards.
+- **One editor, two faces, same tools and same undo:**
+  - *In-world (Gmod-style):* walk or noclip-fly in first person, radial tool menu, tool gun for place/weld/carve/paint/props,
+    spawn menu, physics on the whole time. For playing around and quick building.
+  - *Workbench (proper tools):* a key toggles docked panels — outliner, inspector, tables, terrain, logic graph, prefab editor,
+    asset browser — with a free camera, snapping, gizmos, multi-select. For making games.
+  - Play / pause / step and "keep the sim result into the level" from either face.
+- **Custom logic without programming** (the user does not write code), three tiers:
+  1. *Logic blocks* in the editor: When (event) → If (conditions) → Do (actions), plus variables and timers. Covers most
+     mission logic (alarm, objectives, police, doors, spawns, win/lose).
+  2. *Scripts* (Rhai or Lua, embedded) for anything the blocks can't say; the user asks Claude, Claude writes the script into the
+     project; it hot-reloads and shows up in the editor as a new block/component with editable fields.
+  3. *Rust game modules* for heavy or engine-level behaviour (new vehicle physics, a new sim); Claude writes them.
+  Every tier exposes its knobs as table fields, so the user tunes numbers, never code.
+
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.
