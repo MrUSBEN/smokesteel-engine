@@ -637,6 +637,11 @@ A new start-menu sandbox next to the current test room, built to exercise all of
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.
 - Roads linking sparse building clusters of different types and materials: wooden houses, brick terrace, concrete office block,
   steel warehouse/hangar, glass tower, gas station, bank (vault), farm with barn and fields, a few trees/forest patches.
+- A MagicaVoxel import spot: a few `.vox` models (building, vehicle, props) placed on the map to prove the import path
+  (palette → `MATERIALS` mapping, scale to 5 cm, stamping into chunks).
+- Basic editor tools alongside (`[editor]` in-world face first): noclip fly, place/move/delete prefabs and `.vox` models,
+  voxel brush/box/carve with any material, terrain raise/lower/flatten/paint, light placement, undo. Storage format for
+  levels and prefabs is decided later, at the per-project stage (still tech testing).
 - Purpose: streaming and ring LOD, sparse storage memory, region LOD (light a house fire and drive/walk away and back),
   cascaded shadows, GI cascades, time of day, distance fog hiding the edge; F3 rows for streaming, chunk counts, memory.
 - Done when: walk/fly the full map at a steady frame rate, no visible pop past the fog, edits persist when you leave and return,

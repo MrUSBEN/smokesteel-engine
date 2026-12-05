@@ -49,7 +49,8 @@ Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, buil
 ## [M4b] Big world — Planned
 City-scale levels are the target, so this comes before the first level. Sparse chunked storage, procedural terrain + strata
 table, streaming detail rings, `.vox` prefabs, cascaded shadows, GI cascades, atmosphere + time of day, aerial-perspective/height fog,
-region LOD for fire/heat first. Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
+region LOD for fire/heat first, basic editor tools (in-world face: fly, place, voxel/terrain brushes, undo) and a
+MagicaVoxel `.vox` import test spot. Level/prefab storage is decided later (per-project stage). Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
 
 ## [M5] First level — Planned
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
