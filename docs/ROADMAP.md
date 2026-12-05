@@ -46,8 +46,13 @@ out sand keeps its mass as grains; lasers visible in clean air; wound stages (li
 
 Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, built on the real-unit heat model (`[thermo]`).
 
+## [M4b] Big world — Planned
+City-scale levels are the target, so this comes before the first level. Sparse chunked storage, procedural terrain + strata
+table, streaming detail rings, `.vox` prefabs, cascaded shadows, GI cascades, atmosphere + time of day, aerial-perspective/height fog,
+region LOD for fire/heat first. Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
+
 ## [M5] First level — Planned
-Sparse world storage (base for region LOD, ENGINE-SPEC `[simlod]`), `.vox` import, a small city block, van + shop, saves of progress, the first real heist.
+A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
 
 ## [M6] Scale and ship — Idea
-Region LOD: coarse/dormant sim with fast-forward and up/down conversion (ENGINE-SPEC `[simlod]`), ray-marched far detail, save/load of destroyed worlds, Windows installer.
+Region LOD for every sim (fluids, people, structure — `[simlod]`), ray-marched far detail, save/load of destroyed worlds, Windows installer.

@@ -613,6 +613,35 @@ one of three states, with converters between them:
 - **Order:** sparse/chunked world storage first (it is also the base for streaming, distance LOD meshes and occlusion), then a
   down/up converter per sim, starting with fire/heat (already in real units).
 
+## [bigworld] City-scale worlds, terrain, lighting, fog (Draft, Planned M4b)
+Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of
+ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this section is storage, terrain, rendering and light.
+
+- **Terrain is a function, edits are data.** Heightfield (noise or editor-sculpted) + a layer table (`STRATA`: topsoil → clay →
+  rock → ore veins, by depth/noise) generates chunk voxels on demand. Only edited chunks are saved, as diffs.
+- **Sparse chunks.** Uniform chunks (all air, all rock) are one value; only surfaces and edits hold voxel data. Integer chunk
+  coordinates; floating origin past ~10 km (f32 precision).
+- **Detail rings:** near ~60–100 m full 5 cm voxels + full sim (Active); mid 20–40 cm voxel mips, render only; far heightfield
+  clipmap mesh + building impostors. Dithered cross-fades between rings. Streaming loads/generates by ring on worker threads.
+- **Prefabs.** Buildings and props are `.vox` (MagicaVoxel) or editor-made prefabs with a palette → `MATERIALS` mapping, stamped
+  into chunks; each keeps an id for coarse far rendering and region LOD.
+- **Occlusion culling** (hi-Z of last frame's depth) once streets of buildings block the view.
+- **Lighting, fully dynamic:** cascaded sun shadow maps near, far shadows from heightfield/coarse voxels; GI as camera-centred
+  cascades (20 cm → ~80 cm → ~3 m) moving with the player on the existing rolling refresh; far = sky light + coarse AO;
+  reflections chain 5 cm → cascades → sky. Physically based sky/atmosphere with time of day; dynamic lights unchanged.
+- **Distance fog = aerial perspective + height fog**, not linear: distance fades to blue-grey with a warm tint toward the sun,
+  mist pools low; it hides LOD rings, the streaming edge and coarse terrain; view distance is a per-level + settings value.
+
+### Test map: "Outskirts" sandbox (planned)
+A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
+- ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.
+- Roads linking sparse building clusters of different types and materials: wooden houses, brick terrace, concrete office block,
+  steel warehouse/hangar, glass tower, gas station, bank (vault), farm with barn and fields, a few trees/forest patches.
+- Purpose: streaming and ring LOD, sparse storage memory, region LOD (light a house fire and drive/walk away and back),
+  cascaded shadows, GI cascades, time of day, distance fog hiding the edge; F3 rows for streaming, chunk counts, memory.
+- Done when: walk/fly the full map at a steady frame rate, no visible pop past the fog, edits persist when you leave and return,
+  a fire left burning far away is consistent on return.
+
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.
