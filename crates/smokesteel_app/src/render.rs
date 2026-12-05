@@ -38,6 +38,8 @@ struct Globals {
     smoke_max: [f32; 4],
     /// Big world: the far shadow cascade (~1.6 km around the camera: far terrain and LOD cast into it).
     sun_vp2: [[f32; 4]; 4],
+    /// Big world: the window origin in global metres (world-space ground texture), else zero.
+    origin: [f32; 4],
 }
 
 /// Far shadow cascade map size and the half width it covers (m).
@@ -435,7 +437,9 @@ fn surf_rows() -> Vec<[f32; 16]> {
         .map(|m| {
             let f = m.surf;
             let v = hex(f.vein);
-            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, 0.0, f.haze, f.wave, f.wave_f, f.scuff]
+            // c.w = natural ground: shaded by the one world-space ground texture (same near and far)
+            let ground = if m.smooth { 1.0 } else { 0.0 };
+            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, ground, f.haze, f.wave, f.wave_f, f.scuff]
         })
         .collect()
 }
@@ -1947,6 +1951,10 @@ impl Renderer {
             smoke_min: smoke_box.map_or([0.0; 4], |(a, _)| [a.x, a.y, a.z, 1.0]),
             smoke_max: smoke_box.map_or([0.0, 0.0, 0.0, game.now], |(_, b)| [b.x, b.y, b.z, game.now]),
             sun_vp2: sun_vp2.to_cols_array_2d(),
+            origin: game.outskirts.as_ref().map_or([0.0; 4], |os| {
+                let o = os.origin_m();
+                [o.x, o.y, o.z, 1.0]
+            }),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         if big {

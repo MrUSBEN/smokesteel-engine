@@ -174,26 +174,13 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> Mesh
             } else {
                 color_of(k, 128, 0, 0)
             };
-            // steep ground shows rock, and large soft patches vary the colour (fields, dry grass, shade), so the far
-            // land does not read as one flat green
-            let ny = 1.0 / l;
-            let rock = color_of(smokesteel_core::material::id::ROCK, 128, 0, 0);
-            let steep = ((0.82 - ny) / 0.2).clamp(0.0, 1.0) * if k == smokesteel_core::material::id::SNOW { 0.5 } else { 1.0 };
-            let patch = patch_noise(xs[i] / 170.0, zs[j] / 170.0) * 0.6 + patch_noise(xs[i] / 41.0 + 9.1, zs[j] / 41.0) * 0.4;
-            let tint = 0.86 + 0.26 * patch;
-            let warm = (patch - 0.5) * 0.06;
-            let col = [
-                (col[0] + (rock[0] - col[0]) * steep) * tint + warm,
-                (col[1] + (rock[1] - col[1]) * steep) * tint,
-                (col[2] + (rock[2] - col[2]) * steep) * tint - warm,
-            ];
-            // per-pixel grain only close by: at a distance it shimmers (moire)
-            let near = (xs[i] - cx).abs().max((zs[j] - cz).abs()) < 40.0;
+            // plain material colour: patches, cell tone and grain come from the shader's world-space ground texture,
+            // exactly as on the voxel ground (it fades its fine detail by pixel size, so no moire far away)
             *out = Vertex {
                 pos: [xs[i] - om.x, h[i + nx * j] - om.y, zs[j] - om.z],
                 nrm: [-dx / l, 1.0 / l, -dz / l],
                 col: [col[0], col[1], col[2], 1.0],
-                surf: if near { k as f32 } else { 0.0 },
+                surf: k as f32,
             };
         }
     });
@@ -220,13 +207,3 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> Mesh
     m
 }
 
-/// Smooth value noise in 0..1 (far terrain colour patches).
-fn patch_noise(x: f32, z: f32) -> f32 {
-    let h = |a: i32, b: i32| smokesteel_core::world::hash(a, 913, b);
-    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
-    let (fx, fz) = (x - ix as f32, z - iz as f32);
-    let (ux, uz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
-    let a = h(ix, iz) + (h(ix + 1, iz) - h(ix, iz)) * ux;
-    let b = h(ix, iz + 1) + (h(ix + 1, iz + 1) - h(ix, iz + 1)) * ux;
-    a + (b - a) * uz
-}

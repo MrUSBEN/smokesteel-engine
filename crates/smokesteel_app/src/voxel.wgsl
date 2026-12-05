@@ -24,6 +24,7 @@ struct Globals {
     smoke_min: vec4<f32>,   // box holding smoke, w = any smoke
     smoke_max: vec4<f32>,   // w = time
     sun_vp2: mat4x4<f32>,   // big world: far shadow cascade (far terrain + LOD casters)
+    origin: vec4<f32>,      // big world: window origin in global metres (w = 1), else 0
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -124,6 +125,42 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     // probes not traced yet (fresh cells after a window move) carry no weight: open-sky light until they are
     let fresh = 1.0 - clamp(s.a * 6.0, 0.0, 1.0);
     return mix(s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w), hemi, max(k_out, fresh));
+}
+
+/// Integer cell hash in 0..1 (exact at any distance from the origin, unlike the sin hash).
+fn hash3i(c: vec3<i32>) -> f32 {
+    var h = u32(c.x) * 73856093u ^ u32(c.y) * 19349663u ^ u32(c.z) * 83492791u;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0xffffffu) / 16777215.0;
+}
+
+/// Natural ground albedo: one world-space texture for every way the ground is drawn (voxel window, 5 cm ring,
+/// coarse LOD, far heightfield), so a change of detail level changes the shape a little and the look not at all.
+/// Fine 5 cm cell tone and grain fade out as a pixel grows past a cell (no moire), a 50 cm mottling takes over,
+/// and large patches (fields, dry grass, shade) tint everything.
+fn ground_albedo(base: vec3<f32>, wpos: vec3<f32>, n: vec3<f32>, grain: f32, grain_res: f32) -> vec3<f32> {
+    let gp = wpos + g.origin.xyz - n * 0.02;
+    let d = distance(g.cam_pos.xyz, wpos);
+    let px = d * 2.0 / max(g.proj.y * g.proj.w, 1.0);
+    let k_fine = 1.0 - smoothstep(VS_M * 0.35, VS_M * 1.2, px);
+    let cell = vec3<i32>(floor(gp / VS_M));
+    // per-cell tone (the voxel shade's 0.8..1.12 spread) and the material's own sub-cell grain
+    var fine = (hash3i(cell) - 0.5) * 0.32;
+    if (grain > 0.0) {
+        fine += grain * (hash3i(vec3<i32>(floor(gp / VS_M * grain_res)) + vec3<i32>(7, 3, 11)) - 0.5) * 2.0;
+    }
+    let k_mid = 1.0 - smoothstep(0.12, 0.45, px);
+    let mid = (vnoise3(gp * 2.0) - 0.5) * 0.22 + (vnoise3(gp * 0.45 + 5.3) - 0.5) * 0.14;
+    var a = base * (1.0 + fine * k_fine + mid * k_mid);
+    if (g.origin.w > 0.5) {
+        let q = vec3<f32>(gp.x, 0.0, gp.z);
+        let pt = vnoise3(q / 170.0) * 0.6 + vnoise3(q / 41.0 + vec3<f32>(9.1, 0.0, 0.0)) * 0.4;
+        let warm = (pt - 0.5) * 0.06;
+        a = a * (0.86 + 0.26 * pt) + vec3<f32>(warm, 0.0, -warm);
+    }
+    return max(a, vec3<f32>(0.0));
 }
 
 fn vh3(p: vec3<f32>) -> f32 {
@@ -584,7 +621,9 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
         rough = clamp(rough, 0.04, 0.95);
     }
     // sub-voxel grain (texels locked to the voxel grid) and veins wandering through the volume
-    if (s.a.w > 0.0) {
+    if (s.c.w > 0.5) {
+        alb = ground_albedo(alb, wpos, n0, s.a.w, s.c.y);
+    } else if (s.a.w > 0.0) {
         let gp = floor(wpos / VS_M * s.c.y + n * 0.01);
         alb *= 1.0 + s.a.w * (vh3(gp) - 0.5) * 2.0;
     }

@@ -817,6 +817,25 @@ one surface field and shading all levels the same way.
 - **Next:** a faint shading line can still show where a slope leaves the 4 m window top; the far heightfield (0.8 m
   steps) and the voxels can differ by ~10 cm there. Black rectangles while flying fast were not reproduced headless.
 
+### Phase 8 (In progress 2026-12-05): hybrid terrain — the window is a hidden compute area
+User direction (round 8): the active window must not be visible or noticeable in any way; the ground should work like
+Astroneer / Deep Rock Galactic (one smooth surface at every distance), while structures and objects keep 5 cm voxels.
+Plan (agreed):
+1. **One ground look (built):** natural ground (`smooth` materials, `Surf.c.w = 1`) is coloured by one world-space
+   shader texture (`ground_albedo`): integer-hashed 5 cm cell tone and grain in global cells, fading out by pixel size,
+   50 cm mottling, 41/170 m patches. Voxel window, 5 cm ring, coarse LOD and far heightfield all pass the plain
+   material colour (shade 128) and the material id, so every level looks the same. Globals gained `origin` (window origin,
+   global metres). The far terrain's fake steep-rock blend is gone (it disagreed with the real strata).
+2. **One ground surface (next):** natural ground is drawn only by a smooth surface-nets mesher over the store's
+   occupancy, in nested rings (5 cm near, then 10/20/40/80/160 cm from downsampled solid fractions, i.e. the same
+   field), with skirts and distance blending at ring joins. It replaces the window's ground cubes and the far
+   heightfield inside ~500 m. The simulation keeps the 5 cm cells (collision, water, GI, fire, digging); edits re-mesh
+   the rings that contain them. Structures and objects stay cube-meshed voxels.
+3. **Edits anywhere:** digging and blasts carve the store everywhere (already true for rockets); ground rings re-mesh.
+4. **Coarse simulation layer** (`[simlod]`, was planned M5–M6, now pulled forward): fire, heat, smoke and gas leaving
+   the window down-convert to 1 m coarse cells (fuel, temperature, burning fraction) that keep ticking at low rate and
+   up-convert when the window returns, so a fire left behind keeps burning or burns out instead of freezing.
+
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.

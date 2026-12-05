@@ -234,10 +234,12 @@ pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
     let col = |x: i32, y: i32, z: i32, m: u8| {
         if y < 0 {
             let o = w.shade_origin;
-            return color_of(m, smokesteel_core::world::shade_for(m, x + o.0, y + o.1, z + o.2), 0, 0);
+            return color_of(m, if material(m).smooth { 128 } else { smokesteel_core::world::shade_for(m, x + o.0, y + o.1, z + o.2) }, 0, 0);
         }
         let i = idx(x, y, z);
-        color_of(m, w.shade[i], w.crack[i], w.burn[i])
+        // natural ground takes its cell-to-cell tone from the shader's world-space ground texture (the same at every
+        // distance and level of detail), so its vertices carry the plain material colour
+        color_of(m, if material(m).smooth { 128 } else { w.shade[i] }, w.crack[i], w.burn[i])
     };
     let y0 = if cy == 0 { -1 } else { cy * CS };
     mesh_grid_soft(&get, Some(&get), &col, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
