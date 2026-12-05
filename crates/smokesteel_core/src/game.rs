@@ -904,6 +904,7 @@ impl Game {
             self.move_player(dt);
             self.stream_window();
             self.sim_parked(dt);
+            self.park_strays();
             self.cd -= dt;
             self.beam_on = false;
             self.spray_on = false;

@@ -472,3 +472,77 @@ fn a_long_fall_reaches_terminal_speed_and_lands() {
     let h = os.store.terrain.height(gp.x, gp.z);
     assert!((gp.y - h).abs() < 2.5, "landed on the ground: feet {:.2}, ground {h:.2}", gp.y);
 }
+
+#[test]
+fn things_thrown_past_the_window_edge_land_on_the_real_ground() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(3);
+    g.start(true);
+    let def = smokesteel_core::sandbox::OBJECTS.iter().find(|o| o.name == "Rubber ball").expect("ball");
+    // throw balls hard in all four directions; each crosses the window edge long before it stops
+    let dirs = [v3(1.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0)];
+    let mut ids = Vec::new();
+    for d in dirs {
+        let id = g.spawn_object(def, g.pl.p + d * 0.8 + v3(0.0, 1.2, 0.0), 0.0, Some(d * 16.0 + v3(0.0, 4.0, 0.0))).expect("ball");
+        ids.push(id);
+    }
+    for _ in 0..60 * 12 {
+        g.step(1.0 / 60.0);
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    for id in ids {
+        let gp = match g.bodies.iter().find(|b| b.id == id) {
+            Some(b) => os.to_global(b.pos),
+            None => os.parked.bodies.iter().find(|b| b.id == id).expect("ball kept, not deleted").pos,
+        };
+        // the stored ground under the ball (structures included)
+        let (cx, cz) = ((gp.x / VS).floor() as i32, (gp.z / VS).floor() as i32);
+        let cy = (gp.y / VS).floor() as i32 + 40;
+        let top = (0..400).map(|k| cy - k).find(|&y| os.store.cell(cx, y, cz) != 0).map(|y| (y + 1) as f32 * VS).expect("ground below");
+        assert!(gp.y > top - 0.1 && gp.y < top + 0.6, "ball {id} rests on the ground: y {:.2}, ground {top:.2} at ({:.1}, {:.1})", gp.y, gp.x, gp.z);
+    }
+}
+
+#[test]
+fn flying_down_through_the_ground_leaves_things_where_they_lie() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(4);
+    g.start(true);
+    let names = ["Rubber ball", "Wood block", "Crate", "Tomato", "Steel ball", "Wood block"];
+    let mut ids = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        let def = smokesteel_core::sandbox::OBJECTS.iter().find(|o| o.name == *n).unwrap();
+        let a = i as f32 * 1.05;
+        ids.push(g.spawn_object(def, g.pl.p + v3(a.cos() * 2.0, 0.6, a.sin() * 2.0), 0.0, None).unwrap());
+    }
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    let where_is = |g: &Game, id: u32| {
+        let os = g.outskirts.as_ref().unwrap();
+        match g.bodies.iter().find(|b| b.id == id) {
+            Some(b) => Some(os.to_global(b.pos)),
+            None => os.parked.bodies.iter().find(|b| b.id == id).map(|b| b.pos),
+        }
+    };
+    let before: Vec<_> = ids.iter().map(|&id| where_is(&g, id).unwrap()).collect();
+    g.pl.fly = true;
+    for k in 0..400 {
+        // down 10 m, a pause, back up
+        let dy = if k < 100 { -0.1 } else if k < 200 { 0.0 } else if k < 300 { 0.1 } else { 0.0 };
+        g.pl.p.y += dy;
+        g.pl.v = smokesteel_core::V3::ZERO;
+        g.step(1.0 / 60.0);
+        // real time, so the window's background moves land as they would in play
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    g.pl.fly = false;
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        let p = where_is(&g, id).unwrap_or_else(|| panic!("{} was lost", names[i]));
+        assert!(p.dist(before[i]) < 0.35, "{} stayed put: {:?} → {:?}", names[i], before[i], p);
+    }
+}

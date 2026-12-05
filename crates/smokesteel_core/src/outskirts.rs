@@ -382,6 +382,22 @@ impl Game {
         os.prep_ms = t.started.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// Park the bodies that left the window and settled there, or went far from it (each step; cheap).
+    pub fn park_strays(&mut self) {
+        let Some(os) = self.outskirts.as_mut() else { return };
+        let held = self.held.as_ref().map(|h| h.body);
+        if !self.bodies.iter().any(|b| Some(b.id) != held && stray(b)) {
+            return;
+        }
+        let (keep, mut gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bodies).into_iter().partition(|b| Some(b.id) == held || !stray(b));
+        self.bodies = keep;
+        let om = os.origin_m();
+        for b in &mut gone {
+            b.pos += om;
+        }
+        os.parked.bodies.extend(gone);
+    }
+
     /// Bring parked things whose position the window now covers back into it.
     /// Things parked outside the window still fall (ENGINE-SPEC `[simlod]`, plausible not exact): a parked body or
     /// item that is not resting drops under gravity onto the stored world (edits included) below its lowest point,
@@ -487,18 +503,24 @@ impl Game {
     /// Move everything that lives in the window by `d` metres (the window moved by `-d`). What leaves the window
     /// is handed back (to be parked in the store); cosmetic particles that leave are simply dropped.
     pub fn shift(&mut self, d: V3) -> Parked {
+        let held = self.held.as_ref().map(|h| h.body);
+        let strays = |b: &crate::bodies::Body| Some(b.id) != held && stray(b);
         let (wx, wy, wz) = (NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS);
         let inside = move |p: V3| p.x >= 0.0 && p.z >= 0.0 && p.x < wx && p.z < wz && p.y > -1.0 && p.y < wy + 4.0;
         let mut out = Parked::default();
         self.pl.p += d;
+        // bodies collide with the stored world outside the window (`bodies::solid_at`), so one still moving keeps
+        // full physics past the edge; only settled or far ones are parked
         for b in &mut self.bodies {
             b.pos += d;
+        }
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bodies).into_iter().partition(|b| !strays(b));
+        self.bodies = keep;
+        out.bodies = gone;
+        for b in &mut self.bodies {
             b.sleep = false;
             b.rest = 0;
         }
-        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bodies).into_iter().partition(|b| inside(b.pos));
-        self.bodies = keep;
-        out.bodies = gone;
         for it in &mut self.items {
             it.p += d;
         }
@@ -589,3 +611,14 @@ impl Parked {
         self.len() == 0
     }
 }
+
+/// A body to park: outside the window and resting, or more than `STRAY_FAR` m outside it whatever it does.
+fn stray(b: &crate::bodies::Body) -> bool {
+    let (wx, wy, wz) = (NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS);
+    let p = b.pos;
+    let out = (-p.x).max(p.x - wx).max(-p.z).max(p.z - wz).max(-1.0 - p.y).max(p.y - wy - 4.0);
+    out > 0.0 && (b.sleep || out > STRAY_FAR)
+}
+
+/// How far (m) past the window a moving body keeps full physics before it is parked.
+pub const STRAY_FAR: f32 = 24.0;

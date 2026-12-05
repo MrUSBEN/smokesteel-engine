@@ -8,7 +8,7 @@ use crate::fx::{mat_rgb, Filter};
 use crate::game::Game;
 use crate::material::{class, color_of, material};
 use crate::math::{v3, Quat, V3};
-use crate::world::{xyz, VS};
+use crate::world::{xyz, World, VS};
 
 /// One voxel handed to a new body (grid coords in the source frame).
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +134,20 @@ impl Body {
 
 /// Depth and exit normal of a point inside solid cell (cx,cy,cz): the nearest open face, favouring up.
 #[allow(clippy::too_many_arguments)]
+/// Is window cell (x, y, z) solid for loose bodies? Inside the window that is the window; outside it, in a big
+/// world, it is the stored world (terrain, structures and saved edits), so a body that rolls, flies or rests past
+/// the window's edge, above its top or below its floor meets the real ground instead of air or a copied floor.
+#[inline]
+pub fn solid_at(w: &World, os: Option<&crate::outskirts::Outskirts>, x: i32, y: i32, z: i32) -> bool {
+    if crate::world::in_bounds(x, y, z) {
+        return w.mat[crate::world::idx(x, y, z)] != 0;
+    }
+    match os {
+        Some(os) => os.store.cell(x + os.origin.0, y + os.origin.1, z + os.origin.2) != 0,
+        None => w.get(x, y, z) != 0,
+    }
+}
+
 pub fn exit_normal(sol: &dyn Fn(i32, i32, i32) -> bool, cx: i32, cy: i32, cz: i32, fx: f32, fy: f32, fz: f32) -> (f32, V3) {
     let mut dep = 9.0;
     let mut out = V3::Y;
@@ -513,13 +527,13 @@ impl Game {
         let mut impacts = Vec::new();
         let mut strikes: Vec<(V3, V3, f32)> = Vec::new();
         {
-            let w = &self.world;
-            let sol = |x: i32, y: i32, z: i32| w.solid(x, y, z);
+            let (w, os) = (&self.world, self.outskirts.as_deref());
+            let sol = |x: i32, y: i32, z: i32| solid_at(w, os, x, y, z);
             let b = &mut self.bodies[bi];
             for k in 0..b.samp.len() {
                 let p = b.q.rot(b.samp[k]) + b.pos;
                 let (cx, cy, cz) = p.cell();
-                if !w.solid(cx, cy, cz) {
+                if !sol(cx, cy, cz) {
                     continue;
                 }
                 hits += 1;
@@ -801,6 +815,7 @@ impl Game {
             }
         }
         let held = self.held.as_ref().map(|h| h.body);
+        let big = self.outskirts.is_some();
         let mut gone = Vec::new();
         for b in &mut self.bodies {
             if b.sleep {
@@ -811,7 +826,8 @@ impl Game {
                 b.wv *= if slow { 0.88 } else { 0.97 };
                 b.v *= if slow { 0.95 } else { 0.995 };
             }
-            if b.pos.y < -3.0 {
+            // a body that fell out of the room is gone; in a big world the stored ground below always catches it
+            if b.pos.y < if big { -2000.0 } else { -3.0 } {
                 gone.push(b.id);
                 continue;
             }
