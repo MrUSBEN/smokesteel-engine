@@ -15,6 +15,8 @@ mod gi;
 mod headless;
 mod hud;
 mod mesh;
+mod nets;
+mod ground;
 mod post;
 mod render;
 mod settings;

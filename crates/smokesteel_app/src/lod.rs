@@ -271,7 +271,8 @@ fn reduce(view: &Store, k: Key) -> Grid {
                 let ystart = (((h / VS) as i32) - y0 + 1).clamp(0, SC);
                 for y in ystart..SC {
                     let m = ch.get(x, y, z);
-                    if m != 0 {
+                    // natural ground (a heap, a crater rim) is drawn by the ground tiles
+                    if m != 0 && !smokesteel_core::material::material(m).smooth {
                         tally(x, y, z, m, 1);
                         any = true;
                     }
@@ -369,12 +370,9 @@ fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey) -> MeshData {
         let smooth = smokesteel_core::material::material(m).smooth;
         color_of(m, if smooth { 128 } else { smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z) }, 0, 0)
     };
-    // smoothing sees the cluster's edge cells repeated past it (the same ground the neighbours smooth), so corners on
-    // a cluster border land where the neighbour puts them
-    let soft = |x: i32, y: i32, z: i32| g[(x.clamp(0, n - 1) + n * (z.clamp(0, n - 1) + n * y.clamp(0, n - 1))) as usize];
     let mut glass = MeshData::default();
     for (cx, cy, cz) in full {
-        crate::mesh::mesh_grid_soft(&get, Some(&soft), &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
+        crate::mesh::mesh_grid_ex(&get, true, &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
     }
     let b = out.verts.len() as u32;
     out.verts.extend(glass.verts);

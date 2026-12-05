@@ -61,13 +61,12 @@ struct LShInfo {
 @group(0) @binding(13) var shadow_far: texture_depth_2d;
 // instance flag (emis.w) of the far terrain mesh
 const FAR_FLAG: f32 = 0.05;
+const FAR_LAND: f32 = 0.09;
 
 // Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels?
 fn far_hidden(p: vec3<f32>) -> bool {
     let c = vec3<i32>(floor(p / 0.05));
-    // the top 40 cm of the window also shows the far ground: where a slope leaves through the window's top the two
-    // overlap instead of leaving a sliver of sky between the voxels' last row and the far surface
-    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 72 || c.z >= 512) {
+    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 80 || c.z >= 512) {
         return false;
     }
     let ch = c / 16;
@@ -677,6 +676,16 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
+    // far heightfield: once the ground tiles cover the land, only its water (surf 0) is drawn
+    if (abs(i.emis.w - FAR_LAND) < 0.015) {
+        if (g.origin.w > 1.5 && i.surf > 0u) {
+            discard;
+        }
+        if (far_hidden(i.wpos)) {
+            discard;
+        }
+        far_frag = true;
+    }
     if (abs(i.emis.w - FAR_FLAG) < 0.02) {
         if (far_hidden(i.wpos)) {
             discard;

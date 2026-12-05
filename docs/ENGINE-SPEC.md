@@ -826,11 +826,20 @@ Plan (agreed):
    50 cm mottling, 41/170 m patches. Voxel window, 5 cm ring, coarse LOD and far heightfield all pass the plain
    material colour (shade 128) and the material id, so every level looks the same. Globals gained `origin` (window origin,
    global metres). The far terrain's fake steep-rock blend is gone (it disagreed with the real strata).
-2. **One ground surface (next):** natural ground is drawn only by a smooth surface-nets mesher over the store's
-   occupancy, in nested rings (5 cm near, then 10/20/40/80/160 cm from downsampled solid fractions, i.e. the same
-   field), with skirts and distance blending at ring joins. It replaces the window's ground cubes and the far
-   heightfield inside ~500 m. The simulation keeps the 5 cm cells (collision, water, GI, fire, digging); edits re-mesh
-   the rings that contain them. Structures and objects stay cube-meshed voxels.
+2. **One ground surface (built):** `ground.rs` + `nets.rs`. All natural ground, near and far, is one surface-nets mesh
+   through one density field, cut into a quadtree of tiles around the camera: level `l` = 32×32 cells of 5 cm·2^l
+   (0 = 5 cm … 8 = 12.8 m cells, 409.6 m tiles), split while the camera is closer than 3 tile widths, always level 0
+   over the voxel window, out to `far::REACH`. Level 0 density = share of ground cells in the 4³ cells around a corner,
+   read from the live window (a `WinPatch` copy, only where window chunks were edited), edited store chunks, structures,
+   or the terrain function (cell centre below column height); coarser levels use the column height directly over a
+   4-cell band (same surface) and sample cells where edits are. Tiles hang 3-cell skirts from open edges (cracks
+   between levels); an old tile stays drawn until all tiles replacing it are built. Coarse tiles blend vertex colour over
+   the four corner columns (soft road edges) and read the real material where edits are (craters show soil far away).
+   Window edits rebuild their level-0 tiles on the main thread the same frame; `Store::saved` keys rebuild every tile
+   that reads them. The voxel window and far LOD skip `smooth` cells (`mesh_grid_ex(no_ground)`), and faces of other
+   solids against ground stay, so walls meet the smooth ground. Once every wanted tile is built the far heightfield
+   draws only its water (`FAR_LAND` flag, `origin.w = 2`). The test room is unchanged (no store, cube ground).
+   Cost: ~1–1.5 M ground triangles near the start, ~1 ms GPU; walking 0 frames over 16.7 ms.
 3. **Edits anywhere:** digging and blasts carve the store everywhere (already true for rockets); ground rings re-mesh.
 4. **Coarse simulation layer** (`[simlod]`, was planned M5–M6, now pulled forward): fire, heat, smoke and gas leaving
    the window down-convert to 1 m coarse cells (fuel, temperature, burning fraction) that keep ticking at low rate and

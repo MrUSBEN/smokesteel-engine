@@ -120,6 +120,8 @@ enum MeshRef {
     Far,
     /// A far LOD cluster (`lod.rs`).
     Lod(crate::lod::CKey),
+    /// A natural ground tile (`ground.rs`).
+    Ground(crate::ground::TKey),
 
     /// The unit sprite quad (decals).
     Quad,
@@ -428,6 +430,8 @@ const MAX_LIGHTS: usize = 64;
 const READY_WORDS: usize = ((CX * CY * CZ) as usize).div_ceil(32);
 /// Instance flag of the far terrain (the shader hides it where voxels are drawn).
 const FAR_FLAG: f32 = 0.05;
+/// Instance flag of the far heightfield: like `FAR_FLAG`, and its land is left out once the ground tiles cover it.
+const FAR_LAND: f32 = 0.09;
 
 /// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
 /// c = vein frequency, grain texels per voxel.
@@ -810,6 +814,11 @@ pub struct Renderer {
     lod: Option<crate::lod::Lod>,
     lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
     lod_todo: Vec<crate::lod::Built>,
+    /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
+    /// range), finished meshes still to upload.
+    ground: Option<crate::ground::Ground>,
+    ground_mesh: std::collections::HashMap<crate::ground::TKey, (GpuMesh, (f32, f32))>,
+    ground_todo: Vec<crate::ground::Built>,
     /// Edited ground for the far terrain (`far::column_tops`), store columns still to scan, and whether the far
     /// mesh should be rebuilt with new tops.
     far_tops: crate::far::Tops,
@@ -1383,6 +1392,9 @@ impl Renderer {
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
+            ground: None,
+            ground_mesh: std::collections::HashMap::new(),
+            ground_todo: Vec::new(),
             far_tops: Default::default(),
             tops_todo: Vec::new(),
             far_force: false,
@@ -1628,7 +1640,7 @@ impl Renderer {
             while !self.pending.is_empty() && t.elapsed().as_secs_f32() * 1e3 < BUDGET_MS {
                 let k = BATCH.min(self.pending.len());
                 let batch: Vec<usize> = self.pending.drain(..k).collect();
-                let meshes = mesh::mesh_chunks(&game.world, &batch);
+                let meshes = mesh::mesh_chunks(&game.world, &batch, game.outskirts.is_some());
                 self.set_chunks(&meshes);
                 self.gi.chunks_changed(&self.queue, &game.world, &batch);
                 self.fog.chunks_changed(&self.queue, &game.world, &batch);
@@ -1651,6 +1663,41 @@ impl Renderer {
     /// Far LOD clusters drawn, and finished meshes waiting to upload.
     pub fn lod_counts(&self) -> (usize, usize) {
         (self.lod_mesh.len(), self.lod_todo.len())
+    }
+
+    /// Ground tiles: feed the quadtree, upload finished tiles within a small budget, free dropped ones.
+    fn ground_step(&mut self, game: &Game) {
+        let Some(os) = game.outskirts.as_ref() else { return };
+        let g = self.ground.get_or_insert_with(|| crate::ground::Ground::new(os.store.terrain.clone()));
+        if !os.store.saved.is_empty() {
+            g.chunks_saved(&os.store.saved);
+        }
+        let om = os.origin_m();
+        let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+        let done = g.step(&game.world, &os.store.edited, os.origin, cam);
+        for k in std::mem::take(&mut g.dropped) {
+            self.ground_mesh.remove(&k);
+        }
+        self.ground_todo.extend(done);
+        let t = std::time::Instant::now();
+        while let Some(b) = self.ground_todo.pop() {
+            match self.upload(&b.mesh) {
+                Some(m) => {
+                    self.ground_mesh.insert(b.key, (m, b.y));
+                }
+                None => {
+                    self.ground_mesh.remove(&b.key);
+                }
+            }
+            if t.elapsed().as_secs_f32() * 1e3 > 2.0 {
+                break;
+            }
+        }
+    }
+
+    /// Ground tiles drawn and waiting to upload.
+    pub fn ground_counts(&self) -> (usize, usize) {
+        (self.ground_mesh.len(), self.ground_todo.len())
     }
 
     /// Far LOD: feed the worker, upload what it finished within a small budget.
@@ -1700,7 +1747,7 @@ impl Renderer {
     pub fn load_world(&mut self, game: &mut Game) {
         let t = std::time::Instant::now();
         self.ready.iter_mut().for_each(|w| *w = 0);
-        let meshes = mesh::mesh_all(&game.world);
+        let meshes = mesh::mesh_all(&game.world, game.outskirts.is_some());
         self.set_chunks(&meshes);
         game.world.take_dirty();
         let t_mesh = t.elapsed();
@@ -1731,6 +1778,9 @@ impl Renderer {
         self.lod = None;
         self.lod_mesh.clear();
         self.lod_todo.clear();
+        self.ground = None;
+        self.ground_mesh.clear();
+        self.ground_todo.clear();
         self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
     }
 
@@ -1755,7 +1805,7 @@ impl Renderer {
 
     pub fn triangle_count(&self) -> u64 {
         let c = |m: &Option<GpuMesh>| m.as_ref().map_or(0, |m| m.count as u64);
-        self.chunks.iter().map(|ch| c(&ch.opaque) + c(&ch.bed) + c(&ch.glass)).sum::<u64>() / 3
+        (self.chunks.iter().map(|ch| c(&ch.opaque) + c(&ch.bed) + c(&ch.glass)).sum::<u64>() + self.ground_mesh.values().map(|m| m.0.count as u64).sum::<u64>()) / 3
     }
 
     /// Re-mesh changed chunks and bodies.
@@ -1791,15 +1841,19 @@ impl Renderer {
         }
         if !moved_now {
             self.stream_step(game);
+            self.ground_step(game);
             self.lod_step(game);
         }
         if !moved_now && game.world.has_dirty() {
             let list = game.world.take_dirty();
+            if let (Some(g), Some(os)) = (self.ground.as_mut(), game.outskirts.as_ref()) {
+                g.window_changed(&list, os.origin);
+            }
             self.pending.retain(|c| !list.contains(c));
             self.gi.chunks_changed(&self.queue, &game.world, &list);
             self.fog.chunks_changed(&self.queue, &game.world, &list);
             self.lshadow.chunks_changed(&list);
-            let meshes = mesh::mesh_chunks(&game.world, &list);
+            let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.is_some());
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
         }
@@ -1860,6 +1914,7 @@ impl Renderer {
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
             MeshRef::Lod(k) => self.lod_mesh.get(&k),
+            MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
 
             MeshRef::Quad => Some(&self.quad),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
@@ -1936,6 +1991,8 @@ impl Renderer {
         self.stats.lights = rows.len() as u32;
         self.lshadow.update(&self.queue, &rows);
         let has_fog = self.fog.update(&self.queue, game, rows.len());
+        // ground tiles cover everything: the far heightfield only draws its water
+        let ground_ready = self.ground.as_ref().is_some_and(|g| g.complete);
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             sun_vp: sun_vp.to_cols_array_2d(),
@@ -1953,7 +2010,7 @@ impl Renderer {
             sun_vp2: sun_vp2.to_cols_array_2d(),
             origin: game.outskirts.as_ref().map_or([0.0; 4], |os| {
                 let o = os.origin_m();
-                [o.x, o.y, o.z, 1.0]
+                [o.x, o.y, o.z, if ground_ready { 2.0 } else { 1.0 }]
             }),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
@@ -2028,9 +2085,39 @@ impl Renderer {
         if self.far.is_some() {
             let o = self.far_off;
             let first = insts.len() as u32;
-            insts.push(inst(Mat4::from_translation(Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
+            insts.push(inst(Mat4::from_translation(Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_LAND));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
-            shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
+            if !ground_ready {
+                shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
+            }
+        }
+        // natural ground tiles, moved into the window's frame
+        if let (Some(os), Some(gr)) = (game.outskirts.as_ref(), self.ground.as_ref()) {
+            let om = os.origin_m();
+            for &k in &gr.draw {
+                let Some((_, yr)) = self.ground_mesh.get(&k) else { continue };
+                let t = (crate::ground::C << k.0) as f32 * VS;
+                let x0 = (k.1 as f32 * t) - om.x;
+                let z0 = (k.2 as f32 * t) - om.z;
+                let lo = Vec3::new(x0, yr.0 - om.y - 1.0, z0);
+                let hi = Vec3::new(x0 + t, yr.1 - om.y + 0.1, z0 + t);
+                let first = insts.len() as u32;
+                let cam_sees = fr_cam.sees(lo, hi);
+                let sun_sees = k.0 <= 3 && fr_sun.sees(lo, hi);
+                if !cam_sees && !sun_sees && k.0 > 3 {
+                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+                    insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                    continue;
+                }
+                insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                if cam_sees {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+                }
+                if sun_sees {
+                    shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+                }
+                shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+            }
         }
         // far LOD clusters, moved into the window's frame
         if let Some(os) = game.outskirts.as_ref() {
