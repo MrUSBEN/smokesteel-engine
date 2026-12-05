@@ -1,0 +1,253 @@
+//! Procedural terrain for big worlds (ENGINE-SPEC `[bigworld]`): terrain is a function, edits are data.
+//!
+//! A `TerrainDesc` (all numbers, no code per map) gives the height of the ground anywhere: rolling hills from
+//! value-noise octaves, a meandering river valley, flat pads for towns, a stepped quarry that exposes the layers,
+//! and roads that cut and fill to an even grade. The `STRATA` table says what lies under the surface by depth.
+//! Everything is deterministic from the seed, so any chunk can be generated again on demand and only edited chunks
+//! are ever stored (`store.rs`).
+
+use crate::material::id;
+use crate::world::{hash, VS};
+
+/// One layer under the surface: `mat` down to `depth` metres below the surface (wobbled by up to `wobble` m of
+/// noise so layer boundaries are not flat). The last row runs down for ever.
+#[derive(Clone, Copy, Debug)]
+pub struct Stratum {
+    pub mat: u8,
+    pub depth: f32,
+    pub wobble: f32,
+}
+
+pub const STRATA: [Stratum; 4] = [
+    Stratum { mat: id::GRASS, depth: 0.1, wobble: 0.0 },
+    Stratum { mat: id::SOIL, depth: 0.9, wobble: 0.35 },
+    Stratum { mat: id::CLAY, depth: 3.0, wobble: 1.2 },
+    Stratum { mat: id::ROCK, depth: f32::INFINITY, wobble: 0.0 },
+];
+
+/// A flat pad (town edge, farm yard): ground blends to `y` inside radius `r`, fully flat inside `r - blend`.
+#[derive(Clone, Copy, Debug)]
+pub struct Flat {
+    pub x: f32,
+    pub z: f32,
+    pub r: f32,
+    pub blend: f32,
+    pub y: f32,
+}
+
+/// A road: straight segments through `pts` (x, z), `w` m wide, ground cut/filled to a grade, asphalt on top.
+#[derive(Clone, Debug)]
+pub struct Road {
+    pub pts: Vec<(f32, f32)>,
+    pub w: f32,
+}
+
+/// A quarry: a box dug down in `steps` terraces of `step` m below the ground at its centre.
+#[derive(Clone, Copy, Debug)]
+pub struct Quarry {
+    pub x0: f32,
+    pub z0: f32,
+    pub x1: f32,
+    pub z1: f32,
+    pub steps: u32,
+    pub step: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TerrainDesc {
+    pub seed: u32,
+    /// Map edge in metres (square, from 0).
+    pub size: f32,
+    /// Mean ground height (m) and hill amplitude (m) / feature size (m).
+    pub base: f32,
+    pub hill_amp: f32,
+    pub hill_scale: f32,
+    /// River: runs along z with its centre at `river_x + river_wiggle * sin(z / river_wave)`.
+    pub river_x: f32,
+    pub river_wiggle: f32,
+    pub river_wave: f32,
+    pub river_w: f32,
+    pub river_depth: f32,
+    /// Water surface height (m), below which the river bed is gravel.
+    pub water_y: f32,
+    pub flats: Vec<Flat>,
+    pub roads: Vec<Road>,
+    pub quarries: Vec<Quarry>,
+}
+
+impl TerrainDesc {
+    /// The "Outskirts" test map: ~2 x 2 km of hills, a river valley, a quarry, a town edge and a farm.
+    pub fn outskirts() -> Self {
+        TerrainDesc {
+            seed: 7,
+            size: 2000.0,
+            base: 30.0,
+            hill_amp: 22.0,
+            hill_scale: 420.0,
+            river_x: 1250.0,
+            river_wiggle: 140.0,
+            river_wave: 260.0,
+            river_w: 26.0,
+            river_depth: 7.0,
+            water_y: 25.5,
+            flats: vec![
+                // town edge, farm, gas station by the main road, bank square
+                Flat { x: 700.0, z: 900.0, r: 230.0, blend: 90.0, y: 31.0 },
+                Flat { x: 420.0, z: 1500.0, r: 150.0, blend: 70.0, y: 33.0 },
+                Flat { x: 980.0, z: 600.0, r: 60.0, blend: 40.0, y: 31.0 },
+                Flat { x: 600.0, z: 760.0, r: 70.0, blend: 30.0, y: 31.0 },
+            ],
+            roads: vec![
+                Road { pts: vec![(80.0, 900.0), (500.0, 880.0), (700.0, 900.0), (980.0, 620.0), (1250.0, 560.0), (1900.0, 420.0)], w: 8.0 },
+                Road { pts: vec![(700.0, 900.0), (640.0, 1200.0), (420.0, 1500.0)], w: 6.0 },
+                Road { pts: vec![(980.0, 620.0), (1500.0, 1100.0), (1640.0, 1580.0)], w: 6.0 },
+            ],
+            quarries: vec![Quarry { x0: 1560.0, z0: 1480.0, x1: 1720.0, z1: 1620.0, steps: 5, step: 4.0 }],
+        }
+    }
+}
+
+/// Smooth value noise in 0..1 on a lattice of spacing 1.
+fn vnoise(seed: u32, x: f32, z: f32) -> f32 {
+    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
+    let (fx, fz) = (x - ix as f32, z - iz as f32);
+    let s = |v: f32| v * v * (3.0 - 2.0 * v);
+    let (ux, uz) = (s(fx), s(fz));
+    let h = |a: i32, b: i32| hash(a, seed as i32, b);
+    let a = h(ix, iz) + (h(ix + 1, iz) - h(ix, iz)) * ux;
+    let b = h(ix, iz + 1) + (h(ix + 1, iz + 1) - h(ix, iz + 1)) * ux;
+    a + (b - a) * uz
+}
+
+/// Fractal noise in roughly -1..1.
+fn fbm(seed: u32, x: f32, z: f32, oct: u32) -> f32 {
+    let (mut a, mut f, mut sum, mut norm) = (1.0, 1.0, 0.0, 0.0);
+    for o in 0..oct {
+        sum += a * (vnoise(seed.wrapping_add(o * 101), x * f, z * f) * 2.0 - 1.0);
+        norm += a;
+        a *= 0.5;
+        f *= 2.03;
+    }
+    sum / norm
+}
+
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Distance from (x, z) to segment a-b, and the position along it (0..1).
+fn seg_dist(x: f32, z: f32, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+    let l2 = (dx * dx + dz * dz).max(1e-6);
+    let t = (((x - a.0) * dx + (z - a.1) * dz) / l2).clamp(0.0, 1.0);
+    let (px, pz) = (a.0 + dx * t, a.1 + dz * t);
+    (((x - px).powi(2) + (z - pz).powi(2)).sqrt(), t)
+}
+
+/// What the ground is at a column: height and the surface material override (road, river bed).
+#[derive(Clone, Copy, Debug)]
+pub struct Column {
+    pub h: f32,
+    pub top: u8,
+    /// Thickness (m) of the `top` override layer.
+    pub top_d: f32,
+    /// Metres dug away above this surface (quarry): the layers start that far down, so cuts expose clay and rock.
+    pub strip: f32,
+}
+
+pub struct Terrain {
+    pub d: TerrainDesc,
+}
+
+impl Terrain {
+    pub fn new(d: TerrainDesc) -> Self {
+        Terrain { d }
+    }
+
+    /// Natural ground before roads: hills, river valley, flats, quarry.
+    fn natural(&self, x: f32, z: f32) -> (f32, bool, f32) {
+        let d = &self.d;
+        let mut h = d.base + d.hill_amp * fbm(d.seed, x / d.hill_scale, z / d.hill_scale, 5);
+        // valley: a wide gentle dip around the river, then the channel itself
+        let rc = d.river_x + d.river_wiggle * (z / d.river_wave).sin() + 40.0 * (z / 97.0).sin();
+        let rd = (x - rc).abs();
+        let valley = 1.0 - smooth(d.river_w, d.river_w * 9.0, rd);
+        h += (d.water_y + 1.5 - h) * valley * 0.85;
+        let chan = 1.0 - smooth(d.river_w * 0.5, d.river_w * 0.5 + 6.0, rd);
+        h -= d.river_depth * chan;
+        for f in &d.flats {
+            let r = ((x - f.x).powi(2) + (z - f.z).powi(2)).sqrt();
+            let k = 1.0 - smooth(f.r - f.blend, f.r, r);
+            h += (f.y - h) * k;
+        }
+        let mut strip = 0.0f32;
+        for q in &d.quarries {
+            if x > q.x0 && x < q.x1 && z > q.z0 && z < q.z1 {
+                // terraces: each step one band further in from the rim
+                let inset = (x - q.x0).min(q.x1 - x).min(z - q.z0).min(q.z1 - z);
+                let band = (inset / 12.0).floor().min(q.steps as f32);
+                let rim = self.d.base;
+                let cut = h.min(rim - band * q.step);
+                strip = strip.max(h - cut);
+                h = cut;
+            }
+        }
+        (h, chan > 0.5, strip)
+    }
+
+    /// Ground column at (x, z) metres.
+    pub fn column(&self, x: f32, z: f32) -> Column {
+        let (mut h, river, strip) = self.natural(x, z);
+        let mut top = if river && h < self.d.water_y { id::GRAVEL } else { 0 };
+        let mut top_d = 0.6;
+        for r in &self.d.roads {
+            for w in r.pts.windows(2) {
+                let (dist, t) = seg_dist(x, z, w[0], w[1]);
+                if dist < r.w * 0.5 + 6.0 {
+                    // grade: the road follows the natural ground at its ends, linearly between
+                    let ha = self.natural(w[0].0, w[0].1).0;
+                    let hb = self.natural(w[1].0, w[1].1).0;
+                    let grade = ha + (hb - ha) * t;
+                    let k = 1.0 - smooth(r.w * 0.5, r.w * 0.5 + 6.0, dist);
+                    h += (grade - h) * k;
+                    if dist < r.w * 0.5 {
+                        top = id::ASPHALT;
+                        top_d = 0.25;
+                    }
+                }
+            }
+        }
+        Column { h, top, top_d, strip }
+    }
+
+    /// Ground height (m) at (x, z).
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        self.column(x, z).h
+    }
+
+    /// Material at depth `depth` (m) below the surface of column `c` at (x, z); air above it.
+    pub fn mat_below(&self, c: &Column, x: f32, z: f32, depth: f32) -> u8 {
+        if depth < 0.0 {
+            return 0;
+        }
+        if c.top != 0 && depth < c.top_d {
+            return c.top;
+        }
+        let depth = depth + c.strip;
+        for (k, s) in STRATA.iter().enumerate() {
+            let wob = if s.wobble > 0.0 { s.wobble * (vnoise(self.d.seed + 31 + k as u32, x / 37.0, z / 37.0) * 2.0 - 1.0) } else { 0.0 };
+            if depth < s.depth + wob {
+                return s.mat;
+            }
+        }
+        STRATA[STRATA.len() - 1].mat
+    }
+
+    /// Material of the 5 cm cell (cx, cy, cz) in global cell coordinates.
+    pub fn cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
+        let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
+        let c = self.column(x, z);
+        self.mat_below(&c, x, z, c.h - (cy as f32 + 0.5) * VS)
+    }
+}

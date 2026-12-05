@@ -632,6 +632,22 @@ ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this sect
 - **Distance fog = aerial perspective + height fog**, not linear: distance fades to blue-grey with a warm tint toward the sun,
   mist pools low; it hides LOD rings, the streaming edge and coarse terrain; view distance is a per-level + settings value.
 
+### Built so far (2026-12-05, M4b phases 1–2 core)
+- **Active window over a sparse store (decision).** The full sim keeps running on the dense `World` grid unchanged; it
+  becomes a window over `store.rs` (32³-cell chunks in global cell coordinates, `Uniform(mat)` or `Dense`, only chunks that
+  differ from the terrain are stored). `load_window(world, origin)` fills it (shade from global coords),
+  `save_window` writes chunks the edit log marked back, dropping copies equal to the generated terrain. No sim code changed.
+- `terrain.rs`: `TerrainDesc` (numbers only: hills, river valley, flats, roads with grade, stepped quarry with `strip` so cuts
+  expose deeper layers), `STRATA` table (grass 0.1 m → soil → clay → rock), `TerrainDesc::outskirts()` 2 × 2 km. New
+  materials 56–60: soil, grass, clay, gravel (grain), asphalt.
+- Measured: a 64 × 64 × 64 m block is 64 000 chunks, 4 135 dense (6.5 %) — surface band only. Dense surface for the whole map
+  would still be terabytes, so only the near ring is ever voxels; mid/far rings must render from the heightfield.
+- Tests: `tests/bigworld.rs` (continuity, strata order, roads/river/quarry, sparsity, window round trip with an unaligned
+  origin, restored terrain not stored).
+- **Open:** the window is only 4 m tall (NY 80) — buildings need a taller window (window shape becomes a setting, memory
+  per preset); window moves must also shift bodies/people/fluids/heat (one `Game::shift`); `World::set` is a raw setter
+  that skips the edit log (callers mark dirty themselves); edits after load shade with window-local coords.
+
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.
@@ -675,6 +691,11 @@ Options weighed:
   change through one edit log (same diffs serve undo, saves, streaming and the network); seeded randomness, no wall-clock
   inside rules (today `Instant` drives some cost-based staggering — move to tick counts); gameplay state kept apart from
   cosmetic state. Estimated +5–10 % on the rounds it touches.
+- **Built (2026-12-05):** `input.rs` — `Cmd`, `Game::apply(player, cmd)` (the app sends all input this way), tick-stamped
+  recording + `replay_tick`, `state_hash` (gameplay state only); `Game::tick`/`seed`; world edit log (`take_edits`,
+  `is_edited`, `clear_edits`); support-check pacing by columns covered, not wall-clock. `tests/determinism.rs`: a recorded
+  session with a blast replays to the same hashes. **Still open:** fixed-rate tick with render interpolation (the
+  step still takes the frame's dt, so replays only match at equal dt); more than one player in `Game`.
 - **Real networking later** as its own milestone after the first single-player game: transport, lobby/join, replication,
   prediction, desync/lag testing. Roughly the size of M4b (several long rounds); PvP (anti-cheat, competitive prediction)
   is far more and not planned.

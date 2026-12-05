@@ -61,6 +61,12 @@ pub mod id {
     pub const BLACK_GOO: u8 = 53;
     pub const ROCK: u8 = 54;
     pub const FILAMENT: u8 = 55;
+    // terrain (big world, `[bigworld]` strata)
+    pub const SOIL: u8 = 56;
+    pub const GRASS: u8 = 57;
+    pub const CLAY: u8 = 58;
+    pub const GRAVEL: u8 = 59;
+    pub const ASPHALT: u8 = 60;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -468,7 +474,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 56> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
@@ -658,6 +664,12 @@ pub static MATERIALS: crate::live::LiveTable<Material, 56> = crate::live::LiveTa
     // a lamp filament (tungsten-like): resists current enough to turn it into heat, melts only past 3400 °C and
     // sheds little by radiation, so it runs white-hot where steel would drip
     cond_e(th(pat(sf(m("Filament", 3, METAL, 8, 0x8d8f96, 3400.0, "Lamp filament: current through it makes it glow · cut its wire and it goes dark"), 0.35, 0.9, 0.05), METAL_MOTTLE), 0.4, 0.3, 0.0, 0.04), 2.9),
+    // ---- terrain (big world strata, `[bigworld]`) ----
+    th(pat(sf(m("Soil", 1, SOFT, 3, 0x6b4f35, 1200.0, "Dig it with any tool"), 0.97, 0.0, 0.35), Pattern::Noise { base: 80, var: 120 }), 1.4, 0.6, 0.0, 0.95),
+    th(pat(sf(m("Grass", 1, SOFT, 3, 0x5d7f3c, 1200.0, "Turf over soil · dig it with any tool"), 0.98, 0.0, 0.4), Pattern::Noise { base: 70, var: 150 }), 1.4, 0.5, 0.0, 0.95),
+    th(pat(sf(m("Clay", 2, SOFT, 6, 0x9a6e4f, 1250.0, "Dense wet clay · slow to dig, fires hard in great heat"), 0.9, 0.0, 0.25), Pattern::Noise { base: 90, var: 90 }), 1.6, 1.0, 0.0, 0.92),
+    th(pat(sf(m("Gravel", 1, SOFT | GRAIN, 2, 0x8a857c, 1300.0, "Loose stones · shovel it with any tool"), 0.95, 0.0, 0.5), Pattern::Noise { base: 50, var: 190 }), 1.5, 0.7, 0.0, 0.92),
+    th(pat(sf(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.

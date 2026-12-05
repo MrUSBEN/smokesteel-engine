@@ -208,6 +208,15 @@ impl World {
         }
         std::mem::take(&mut self.dirty)
     }
+    /// Mark every render chunk for remeshing (after the window was refilled).
+    pub fn mark_all_dirty(&mut self) {
+        for ci in 0..CHUNKS {
+            if !self.dirty_flag[ci] {
+                self.dirty_flag[ci] = true;
+                self.dirty.push(ci);
+            }
+        }
+    }
     /// Take the chunks changed since the last call (edit log consumers).
     pub fn take_edits(&mut self) -> Vec<usize> {
         for &c in &self.edits {
