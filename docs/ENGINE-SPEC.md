@@ -795,6 +795,28 @@ far away hits a building outside the window and really damages it.
   structural collapse (a blasted house keeps floating parts); far people hurt by far blasts; far blasts carve on the
   main thread (~7 ms for 6 chunks: move to a worker).
 
+### Phase 7 (Built 2026-12-05): no visible detail seams
+User direction (round 7): "LOD and detail systems should be not noticeable"; the window box, 5 cm terraces and the
+grey-vs-orange shading jump between voxel ground and far terrain were obvious on mountains. Research: smooth voxel games
+(Astroneer-style marching cubes with Transvoxel seams, surface nets with skirts) hide LOD by deriving every level from
+one surface field and shading all levels the same way.
+- **Smoothed natural ground** (`mesh::mesh_grid_soft`): in world chunks and the 5 cm LOD ring, every lattice corner of
+  a `smooth` material moves along its 4³ slope normal to where the 4³ solid fraction puts the surface (plane cut of a
+  box: s = (f − 0.5)·4·max|n|, clamped ±0.7 cell). Corners touching any non-smooth solid stay put, so walls, props and
+  glass are exact and the mesh stays watertight. Rock is now `smooth` (mountains showed hard terraces and AO dots).
+  Visual only: collision and simulation stay on the 5 cm cells.
+- **No window box:** world-chunk meshing repeats the edge cell past the window's sides and top (`mesh_chunk`), so no cut
+  faces; LOD ring clusters do the same for smoothing only (cluster faces unchanged).
+- **Overlap band:** the far terrain also draws in the window's top 40 cm (`far_hidden` y < 72), and window GI fades to
+  the same open-sky ambient as the far terrain over that band (and the last metre of the sides).
+- **Far shadow cascade:** a 2048² sun map over 1.6 km (`SHADOW2_*`, `sun_vp2`, binding 13) holds the far terrain and
+  LOD clusters; `shadow()` = min(near map, far map). Inside the window the far lookup starts 3.5 m up the sun ray, so
+  the hidden far mesh under the voxels does not shade them.
+- **Also:** mouse wheel up = faster flight; a long fall keeps its speed (terminal ~55 m/s) while the window catches up,
+  landing on the stored ground instead of hovering (`store_floor`). Test: `a_long_fall_reaches_terminal_speed_and_lands`.
+- **Next:** a faint shading line can still show where a slope leaves the 4 m window top; the far heightfield (0.8 m
+  steps) and the voxels can differ by ~10 cm there. Black rectangles while flying fast were not reproduced headless.
+
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.

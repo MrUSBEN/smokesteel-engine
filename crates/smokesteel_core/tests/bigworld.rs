@@ -443,3 +443,32 @@ fn a_rocket_far_outside_the_window_blows_a_hole_in_a_house() {
     assert!(before - after > 2000, "a real hole: {} cells gone", before - after);
     assert!(!g.puffs.is_empty(), "smoke where it went off");
 }
+
+#[test]
+fn a_long_fall_reaches_terminal_speed_and_lands() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(5);
+    g.start(true);
+    g.pl.p += v3(0.0, 150.0, 0.0);
+    g.pl.v = v3(0.0, 0.0, 0.0);
+    // falling never stalls while the window catches up: speed only grows until it nears terminal speed
+    let mut prev = 0.0f32;
+    let mut top = 0.0f32;
+    for k in 0..240 {
+        g.step(1.0 / 60.0);
+        let s = -g.pl.v.y;
+        if k > 5 && s > 1.0 {
+            assert!(s >= prev - 0.5 || g.pl.ground, "fall stalled at step {k}: {prev:.1} -> {s:.1} m/s");
+        }
+        prev = s;
+        top = top.max(s);
+    }
+    assert!(top > 40.0, "a 150 m fall gets fast: top speed {top:.1} m/s");
+    for _ in 0..600 {
+        g.step(1.0 / 60.0);
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    let gp = os.to_global(g.pl.p);
+    let h = os.store.terrain.height(gp.x, gp.z);
+    assert!((gp.y - h).abs() < 2.5, "landed on the ground: feet {:.2}, ground {h:.2}", gp.y);
+}

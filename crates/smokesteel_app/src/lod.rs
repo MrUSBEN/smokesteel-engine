@@ -366,9 +366,12 @@ fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey) -> MeshData {
     let get = |x: i32, y: i32, z: i32| if x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n { 0 } else { g[(x + n * (z + n * y)) as usize] };
     let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
     let col = |x: i32, y: i32, z: i32, m: u8| color_of(m, smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z), 0, 0);
+    // smoothing sees the cluster's edge cells repeated past it (the same ground the neighbours smooth), so corners on
+    // a cluster border land where the neighbour puts them
+    let soft = |x: i32, y: i32, z: i32| g[(x.clamp(0, n - 1) + n * (z.clamp(0, n - 1) + n * y.clamp(0, n - 1))) as usize];
     let mut glass = MeshData::default();
     for (cx, cy, cz) in full {
-        mesh_grid(&get, &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
+        crate::mesh::mesh_grid_soft(&get, Some(&soft), &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
     }
     let b = out.verts.len() as u32;
     out.verts.extend(glass.verts);

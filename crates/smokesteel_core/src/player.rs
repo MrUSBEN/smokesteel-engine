@@ -60,6 +60,18 @@ impl Game {
         self.pl.h = STAND;
     }
 
+    /// Big world: the top of the stored ground at or below the player's feet (window metres) within `down` m, read
+    /// from the store, for while the window is still moving there.
+    fn store_floor(&self, p: V3, down: f32) -> Option<f32> {
+        let os = self.outskirts.as_ref()?;
+        let g = os.to_global(p);
+        let (cx, cz) = ((g.x / VS).floor() as i32, (g.z / VS).floor() as i32);
+        let y0 = (g.y / VS).floor() as i32;
+        let n = (down / VS).ceil() as i32 + 1;
+        let om = os.origin_m();
+        (0..n).map(|k| y0 - k).find(|&cy| os.store.cell(cx, cy, cz) != 0).map(|cy| (cy + 1) as f32 * VS - om.y)
+    }
+
     /// A voxel the player bumps into or stands on (materials marked `pass`, small lumps, do neither).
     #[inline]
     fn blocks_player(&self, x: i32, y: i32, z: i32) -> bool {
@@ -214,11 +226,10 @@ impl Game {
             let outside = p.x < 0.5 || p.z < 0.5 || p.x > wx - 0.5 || p.z > wz - 0.5 || p.y < 0.2;
             (os.transition.is_some() || outside) && (outside || self.ground_at(p.x, p.y, p.z).is_none())
         });
-        if settling {
-            self.pl.v.y = self.pl.v.y.max(0.0);
-        } else {
-            self.pl.v.y -= 18.0 * dt;
-        }
+        // falling keeps its speed (air drag caps it at ~55 m/s, a skydiver's terminal speed)
+        self.pl.v.y = (self.pl.v.y - 18.0 * dt).max(-55.0);
+        // while the window catches up, the stored world is the ground: fall onto it, never hover
+        let store_floor = if settling { self.store_floor(p, (-self.pl.v.y * dt).max(0.0) + 0.3) } else { None };
         for ax in [0, 2] {
             let old = self.pl.p.get(ax);
             let nv = old + self.pl.v.get(ax) * dt;
@@ -230,7 +241,7 @@ impl Game {
             }
         }
         let p = self.pl.p;
-        let g = self.ground_at(p.x, p.y, p.z);
+        let g = if settling { store_floor } else { self.ground_at(p.x, p.y, p.z) };
         if self.pl.ground && self.pl.v.y <= 0.0 && g.is_some_and(|g| g < p.y && p.y - g < 0.14) {
             // ease down small steps instead of dropping
             self.pl.v.y = 0.0;

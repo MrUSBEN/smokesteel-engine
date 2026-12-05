@@ -61,8 +61,30 @@ pub fn mesh_grid(
     plain: bool,
     opaque_out: &mut MeshData,
     glass_out: &mut MeshData,
+    bed_out: Option<&mut MeshData>,
+) {
+    mesh_grid_soft(get, None, col, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out)
+}
+
+/// `mesh_grid`, and with `soft` (the ground as it continues past the grid) natural ground is smoothed too.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_grid_soft(
+    get: &dyn Fn(i32, i32, i32) -> u8,
+    soft: Option<&dyn Fn(i32, i32, i32) -> u8>,
+    col: &dyn Fn(i32, i32, i32, u8) -> [f32; 3],
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    offset: [f32; 3],
+    plain: bool,
+    opaque_out: &mut MeshData,
+    glass_out: &mut MeshData,
     mut bed_out: Option<&mut MeshData>,
 ) {
+    let sget = soft.unwrap_or(get);
     let occ = |x: i32, y: i32, z: i32| {
         let m = get(x, y, z);
         m != 0 && !material(m).glass
@@ -75,27 +97,42 @@ pub fn mesh_grid(
     };
     // smooth slope normal at lattice corner (x, y, z): minus the solid cells' centroid offset over the 4³ cells
     // around it, memoised per corner
-    let mut normals: std::collections::HashMap<(i32, i32, i32), [f32; 3]> = std::collections::HashMap::new();
-    let mut corner_normal = |x: i32, y: i32, z: i32| -> [f32; 3] {
+    // Natural ground in world chunks is also smoothed (surface-nets style, so it blends into the far terrain and
+    // shows no 5 cm terraces): each corner moves along that normal to where the 4³ solid fraction says the surface
+    // is, unless it touches a non-ground solid (walls, roads, props stay exact and watertight with the ground).
+    let soften = soft.is_some() && !plain;
+    let mut normals: std::collections::HashMap<(i32, i32, i32), ([f32; 3], [f32; 3])> = std::collections::HashMap::new();
+    let mut corner_normal = |x: i32, y: i32, z: i32| -> ([f32; 3], [f32; 3]) {
         *normals.entry((x, y, z)).or_insert_with(|| {
             let mut g = [0.0f32; 3];
+            let mut solid = 0u32;
+            let mut rigid = false;
             for dy in -2..2 {
                 for dz in -2..2 {
                     for dx in -2..2 {
-                        if get(x + dx, y + dy, z + dz) != 0 {
+                        let m = sget(x + dx, y + dy, z + dz);
+                        if m != 0 {
+                            solid += 1;
                             g[0] -= dx as f32 + 0.5;
                             g[1] -= dy as f32 + 0.5;
                             g[2] -= dz as f32 + 0.5;
+                            if (-1..1).contains(&dx) && (-1..1).contains(&dy) && (-1..1).contains(&dz) && !material(m).smooth {
+                                rigid = true;
+                            }
                         }
                     }
                 }
             }
             let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            if l < 1e-3 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [g[0] / l, g[1] / l, g[2] / l]
+            let n = if l < 1e-3 { [0.0, 1.0, 0.0] } else { [g[0] / l, g[1] / l, g[2] / l] };
+            let mut d = [0.0f32; 3];
+            if soften && !rigid && l >= 1e-3 {
+                // a plane at distance s from the box centre cuts off (0.5 - s / (4 max|n|)) of it
+                let mx = n[0].abs().max(n[1].abs()).max(n[2].abs());
+                let s = ((solid as f32 / 64.0 - 0.5) * 4.0 * mx).clamp(-0.7, 0.7) * VS;
+                d = [n[0] * s, n[1] * s, n[2] * s];
             }
+            (n, d)
         })
     };
     for y in y0..y1 {
@@ -141,9 +178,11 @@ pub fn mesh_grid(
                             }
                             p[a] += u[a] * cu + v[a] * cv;
                         }
+                        let mut disp = [0.0f32; 3];
                         let nrm = if smooth {
                             // the slope normal, kept on the face's side so a riser never lights from behind
-                            let c = corner_normal(p[0], p[1], p[2]);
+                            let (c, d) = corner_normal(p[0], p[1], p[2]);
+                            disp = d;
                             let f = [n[0] as f32, n[1] as f32, n[2] as f32];
                             let k = c[0] * f[0] + c[1] * f[1] + c[2] * f[2];
                             if k > 0.05 {
@@ -157,7 +196,7 @@ pub fn mesh_grid(
                             [n[0] as f32, n[1] as f32, n[2] as f32]
                         };
                         dst.verts.push(Vertex {
-                            pos: [p[0] as f32 * VS + offset[0], p[1] as f32 * VS + offset[1], p[2] as f32 * VS + offset[2]],
+                            pos: [p[0] as f32 * VS + offset[0] + disp[0], p[1] as f32 * VS + offset[1] + disp[1], p[2] as f32 * VS + offset[2] + disp[2]],
                             nrm,
                             col: [lin[0], lin[1], lin[2], AOF[ao[k] as usize]],
                             surf: if plain { 0.0 } else { m as f32 },
@@ -182,8 +221,16 @@ pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
     let mut out = ChunkMesh { chunk: chunk_index(cx, cy, cz), opaque: MeshData::default(), bed: MeshData::default(), glass: MeshData::default() };
     // the bottom row also meshes the layer just under the window (`World::floor`): dig down to the window floor and
     // the hole shows the ground that continues below, never the sky
-    let under = |x: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ;
-    let get = |x: i32, y: i32, z: i32| if y == -1 && under(x, z) { w.floor[(x + NX * z) as usize] } else { w.get(x, y, z) };
+    // past the window's sides and top the ground goes on (the far terrain draws it): lookups there repeat the edge
+    // cell, so the window box never shows cut faces and smoothing near the edge sees continuous ground
+    let get = |x: i32, y: i32, z: i32| -> u8 {
+        let (x, z) = (x.clamp(0, NX - 1), z.clamp(0, NZ - 1));
+        if y == -1 {
+            w.floor[(x + NX * z) as usize]
+        } else {
+            w.get(x, y.min(smokesteel_core::world::NY - 1), z)
+        }
+    };
     let col = |x: i32, y: i32, z: i32, m: u8| {
         if y < 0 {
             let o = w.shade_origin;
@@ -193,7 +240,7 @@ pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
         color_of(m, w.shade[i], w.crack[i], w.burn[i])
     };
     let y0 = if cy == 0 { -1 } else { cy * CS };
-    mesh_grid(&get, &col, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    mesh_grid_soft(&get, Some(&get), &col, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
     out
 }
 

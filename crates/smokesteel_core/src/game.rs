@@ -826,7 +826,8 @@ impl Game {
         }
         let d = d.signum();
         if self.pl.fly {
-            self.pl.fly_speed = (self.pl.fly_speed * 1.25f32.powi(d)).clamp(1.0, 600.0);
+            // wheel up (towards the screen) = faster
+            self.pl.fly_speed = (self.pl.fly_speed * 1.25f32.powi(-d)).clamp(1.0, 600.0);
             let t = format!("Fly speed {:.0} m/s", self.pl.fly_speed);
             self.set_hint(&t, HintKind::Plain);
             return;

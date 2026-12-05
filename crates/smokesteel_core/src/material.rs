@@ -668,7 +668,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
         g
     },
     // natural rock for the mine: the same stuff as stone, without the cut-block look
-    chem(th(frag(phase(pat(sf(m("Rock", 3, MASONRY, 24, 0x6e6962, 1250.0, "Pickaxe breaks it · the lance melts it to lava"), 0.92, 0.0, 0.3), Pattern::Noise { base: 70, var: 110 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
+    smooth(chem(th(frag(phase(pat(sf(m("Rock", 3, MASONRY, 24, 0x6e6962, 1250.0, "Pickaxe breaks it · the lance melts it to lava"), 0.92, 0.0, 0.3), Pattern::Noise { base: 70, var: 110 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA)),
     // a lamp filament (tungsten-like): resists current enough to turn it into heat, melts only past 3400 °C and
     // sheds little by radiation, so it runs white-hot where steel would drip
     cond_e(th(pat(sf(m("Filament", 3, METAL, 8, 0x8d8f96, 3400.0, "Lamp filament: current through it makes it glow · cut its wire and it goes dark"), 0.35, 0.9, 0.05), METAL_MOTTLE), 0.4, 0.3, 0.0, 0.04), 2.9),

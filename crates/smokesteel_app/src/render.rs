@@ -36,7 +36,13 @@ struct Globals {
     /// Box holding smoke (w = 1 when there is any) and its far corner (w = time).
     smoke_min: [f32; 4],
     smoke_max: [f32; 4],
+    /// Big world: the far shadow cascade (~1.6 km around the camera: far terrain and LOD cast into it).
+    sun_vp2: [[f32; 4]; 4],
 }
+
+/// Far shadow cascade map size and the half width it covers (m).
+const SHADOW2_SIZE: u32 = 2048;
+const SHADOW2_HALF: f32 = 800.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -690,7 +696,7 @@ struct MainBinds {
 }
 
 impl MainBinds {
-    fn make(&self, device: &wgpu::Device, globals: &wgpu::Buffer, shadow_view: &wgpu::TextureView, lights_buf: &wgpu::Buffer, gi: &crate::gi::Gi, lsh: &crate::lshadow::LShadow) -> [wgpu::BindGroup; 2] {
+    fn make(&self, device: &wgpu::Device, globals: &wgpu::Buffer, shadow_view: &wgpu::TextureView, shadow2_view: &wgpu::TextureView, lights_buf: &wgpu::Buffer, gi: &crate::gi::Gi, lsh: &crate::lshadow::LShadow) -> [wgpu::BindGroup; 2] {
         let lsh_view = lsh.tex.create_view(&Default::default());
         std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -710,6 +716,7 @@ impl MainBinds {
                     wgpu::BindGroupEntry { binding: 10, resource: lsh.info.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&lsh_view) },
                     wgpu::BindGroupEntry { binding: 12, resource: self.ready_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(shadow2_view) },
                 ],
             })
         })
@@ -748,6 +755,9 @@ pub struct Renderer {
     lights_buf: wgpu::Buffer,
     pub gi: crate::gi::Gi,
     shadow_bind: wgpu::BindGroup,
+    shadow2_view: wgpu::TextureView,
+    shadow2_bind: wgpu::BindGroup,
+    globals2: wgpu::Buffer,
     lit: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     /// Draw the sky pass this frame (big worlds).
@@ -969,6 +979,12 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 12, visibility: fc, ty: storage, count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: fc,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let bgl_shadow = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("shadow"), entries: &[ubo] });
@@ -995,11 +1011,24 @@ impl Renderer {
         let lshadow = crate::lshadow::LShadow::new(&device, MAX_LIGHTS);
         let ready_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("chunk ready bits"), size: READY_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mb = MainBinds { ready_buf, bgl, shadow_smp, mats_buf, gi_smp, fine: fine_v, cocc: cocc_v, cemi: cemi_v };
-        let bind = mb.make(&device, &globals, &shadow_view, &lights_buf, &gi, &lshadow);
+        let shadow2_view = shadow_tex(&device, SHADOW2_SIZE);
+        let bind = mb.make(&device, &globals, &shadow_view, &shadow2_view, &lights_buf, &gi, &lshadow);
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
             layout: &bgl_shadow,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
+        // the far cascade pass reads its own copy of the globals with `sun_vp` swapped for `sun_vp2`
+        let globals2 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals far shadow"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow2_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow far"),
+            layout: &bgl_shadow,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals2.as_entire_binding() }],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel"),
@@ -1384,6 +1413,9 @@ impl Renderer {
             lights_buf,
             gi,
             shadow_bind,
+            shadow2_view,
+            shadow2_bind,
+            globals2,
             lit,
             sky,
             big_sky: false,
@@ -1453,7 +1485,7 @@ impl Renderer {
         }
         self.shadow_res = n;
         self.shadow_view = shadow_tex(&self.device, n);
-        self.bind = self.mb.make(&self.device, &self.globals, &self.shadow_view, &self.lights_buf, &self.gi, &self.lshadow);
+        self.bind = self.mb.make(&self.device, &self.globals, &self.shadow_view, &self.shadow2_view, &self.lights_buf, &self.gi, &self.lshadow);
     }
 
     /// Switch vsync (window only).
@@ -1865,6 +1897,18 @@ impl Renderer {
         let (zn, zf) = if big { ((-hi.z - 2.0).max(0.1), -lo.z + 2.0) } else { (1.0, 44.0) };
         let sun_vp = Mat4::orthographic_rh(lo.x - 0.2, hi.x + 0.2, lo.y - 0.2, hi.y + 0.2, zn, zf) * sun_view;
         let sd = (sun_pos - sun_tgt).normalize();
+        // far cascade: a square around the camera in sun space, snapped to its texels so it does not shimmer
+        let sun_vp2 = if big {
+            let cam = gv(game.cam_pos);
+            let view2 = Mat4::look_at_rh(cam + sd * 3000.0, cam, Vec3::Y);
+            let texel = SHADOW2_HALF * 2.0 / SHADOW2_SIZE as f32;
+            // snap in sun space: move the box by whole texels only
+            let c0 = Mat4::look_at_rh(sd * 3000.0, Vec3::ZERO, Vec3::Y).transform_point3(cam);
+            let (sx, sy) = ((c0.x / texel).round() * texel - c0.x, (c0.y / texel).round() * texel - c0.y);
+            Mat4::orthographic_rh(-SHADOW2_HALF + sx, SHADOW2_HALF + sx, -SHADOW2_HALF + sy, SHADOW2_HALF + sy, 100.0, 6000.0) * view2
+        } else {
+            Mat4::ZERO
+        };
         self.big_sky = big;
         let t_sv = std::time::Instant::now();
         let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z));
@@ -1902,8 +1946,13 @@ impl Renderer {
             proj: [proj_x, proj_y, self.width as f32, self.height as f32],
             smoke_min: smoke_box.map_or([0.0; 4], |(a, _)| [a.x, a.y, a.z, 1.0]),
             smoke_max: smoke_box.map_or([0.0, 0.0, 0.0, game.now], |(_, b)| [b.x, b.y, b.z, game.now]),
+            sun_vp2: sun_vp2.to_cols_array_2d(),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        if big {
+            let g2 = Globals { sun_vp: sun_vp2.to_cols_array_2d(), ..g };
+            self.queue.write_buffer(&self.globals2, 0, bytemuck::bytes_of(&g2));
+        }
         if self.ready_dirty {
             self.queue.write_buffer(&self.mb.ready_buf, 0, bytemuck::cast_slice(&self.ready));
             self.ready_dirty = false;
@@ -1913,6 +1962,8 @@ impl Renderer {
         let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV)];
         let mut draws: Vec<Draw> = Vec::new();
         let mut shadow_draws: Vec<Draw> = Vec::new();
+        // far cascade casters (far terrain, LOD clusters)
+        let mut shadow2_draws: Vec<Draw> = Vec::new();
         let mut sprites: Vec<SpriteInst> = Vec::new();
 
         // world chunks, culled against the camera and the sun's shadow box (the room grows into a level: most
@@ -1971,6 +2022,7 @@ impl Renderer {
             let first = insts.len() as u32;
             insts.push(inst(Mat4::from_translation(Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
+            shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
         }
         // far LOD clusters, moved into the window's frame
         if let Some(os) = game.outskirts.as_ref() {
@@ -1984,6 +2036,7 @@ impl Renderer {
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
                 draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
             }
         }
         // loose bodies
@@ -2535,6 +2588,29 @@ impl Renderer {
             pass.set_bind_group(0, &self.shadow_bind, &[]);
             pass.set_vertex_buffer(1, self.inst_buf.slice(..));
             for d in &shadow_draws {
+                if let Some(m) = self.mesh(d.mesh) {
+                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
+                }
+            }
+        }
+        if self.shadows && !shadow2_draws.is_empty() {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow far"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow2_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.shadow);
+            pass.set_bind_group(0, &self.shadow2_bind, &[]);
+            pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+            for d in &shadow2_draws {
                 if let Some(m) = self.mesh(d.mesh) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);

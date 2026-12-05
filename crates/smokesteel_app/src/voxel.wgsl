@@ -23,6 +23,7 @@ struct Globals {
     proj: vec4<f32>,        // P00, P11, width, height
     smoke_min: vec4<f32>,   // box holding smoke, w = any smoke
     smoke_max: vec4<f32>,   // w = time
+    sun_vp2: mat4x4<f32>,   // big world: far shadow cascade (far terrain + LOD casters)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -56,13 +57,16 @@ struct LShInfo {
 @group(0) @binding(11) var lsh_tex: texture_3d<f32>;
 // big world: one bit per render chunk of the window, set once the chunk is meshed (the far terrain hides there)
 @group(0) @binding(12) var<storage, read> ready: array<u32>;
+@group(0) @binding(13) var shadow_far: texture_depth_2d;
 // instance flag (emis.w) of the far terrain mesh
 const FAR_FLAG: f32 = 0.05;
 
 // Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels?
 fn far_hidden(p: vec3<f32>) -> bool {
     let c = vec3<i32>(floor(p / 0.05));
-    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 80 || c.z >= 512) {
+    // the top 40 cm of the window also shows the far ground: where a slope leaves through the window's top the two
+    // overlap instead of leaving a sliver of sky between the voxels' last row and the far surface
+    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 72 || c.z >= 512) {
         return false;
     }
     let ch = c / 16;
@@ -107,7 +111,8 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     // toward and past the side of the window's GI volume (big-world far terrain): open-sky ambient, blended over
     // the last metre inside (edge probes see past the window and read dark)
     let e3 = max(-p, p - GI_DIM * GI_CELL);
-    let k_out = select(0.0, clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), g.fog_far.w > 100.0);
+    // and over the top 40 cm, where the far ground overlaps the voxels (one light for both: no band)
+    let k_out = select(0.0, max(clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), clamp(e3.y / 0.4 + 1.0, 0.0, 1.0)), g.fog_far.w > 100.0);
     if (k_out >= 1.0 || far_frag) {
         return hemi;
     }
@@ -175,7 +180,39 @@ fn vs_main(v: VIn) -> VOut {
     return o;
 }
 
+// Far cascade (big world only): the land and distant buildings shadow each other and the window. The lookup is moved
+// toward the sun so the coarse far surface (up to ~0.5 m off the voxel ground) never shadows what lies just under it.
+fn shadow_far_at(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (g.fog_far.w <= 100.0) {
+        return 1.0;
+    }
+    // inside the window the far ground lies hidden just under the voxels (and is in this map), so the lookup starts
+    // well up the sun ray there: only real hills and buildings outside shade the window
+    let inside = all(wpos > vec3<f32>(0.0)) && all(wpos < vec3<f32>(24.0, 4.0, 25.6));
+    let lift = select(vec2<f32>(0.3, 1.2), vec2<f32>(0.6, 3.5), inside);
+    let sp = g.sun_vp2 * vec4<f32>(wpos + n * lift.x + g.sun_dir.xyz * lift.y, 1.0);
+    let p = sp.xyz / sp.w;
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || p.z > 1.0 || p.z < 0.0) {
+        return 1.0;
+    }
+    let texel = 1.0 / f32(textureDimensions(shadow_far).x);
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(shadow_far, shadow_smp, uv + vec2<f32>(f32(x), f32(y)) * texel * 1.5, p.z - 0.00008);
+        }
+    }
+    // fade out toward the cascade's edge
+    let e = max(abs(p.x), abs(p.y));
+    return mix(s / 9.0, 1.0, smoothstep(0.85, 1.0, e));
+}
+
 fn shadow(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
+    return min(shadow_near(wpos, n), shadow_far_at(wpos, n));
+}
+
+fn shadow_near(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
     let sp = g.sun_vp * vec4<f32>(wpos + n * 0.012, 1.0);
     let p = sp.xyz / sp.w;
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
