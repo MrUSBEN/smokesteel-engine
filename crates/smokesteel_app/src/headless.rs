@@ -162,9 +162,38 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {}", self.r.ground_counts(), self.r.triangle_count());
+                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {}", self.r.ground_counts(), self.r.triangle_count()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed);
                     self.log.push(line);
                 }
+            }
+            "ignite" => {
+                // big world: set everything flammable within R m of global point X Y Z alight
+                let os = g.outskirts.as_ref().ok_or("ignite needs the outskirts")?;
+                let c = v3(f(1)?, f(2)?, f(3)?) - os.origin_m();
+                let r = f(4)?;
+                let vs = smokesteel_core::world::VS;
+                let n = (r / vs).ceil() as i32;
+                let (cx, cy, cz) = ((c.x / vs) as i32, (c.y / vs) as i32, (c.z / vs) as i32);
+                let mut lit = 0;
+                let mut seen = std::collections::BTreeMap::new();
+                for y in cy - n..=cy + n {
+                    for z in cz - n..=cz + n {
+                        for x in cx - n..=cx + n {
+                            if !smokesteel_core::world::in_bounds(x, y, z) || ((x - cx).pow(2) + (y - cy).pow(2) + (z - cz).pow(2)) > n * n {
+                                continue;
+                            }
+                            let k = smokesteel_core::world::idx(x, y, z);
+                            let mt = smokesteel_core::material::material(g.world.mat[k]);
+                            *seen.entry(mt.name).or_insert(0) += 1;
+                            if mt.ignite > 0.0 && mt.fuel > 0.0 {
+                                g.fires.insert(k, mt.fuel);
+                                g.heat.insert(k, mt.ignite);
+                                lit += 1;
+                            }
+                        }
+                    }
+                }
+                self.log.push(format!("ignite: {lit} voxels alight · around: {seen:?}"));
             }
             "winmove" => {
                 // big world: move the window by DX DY DZ cells (the player shifts with it)
@@ -242,7 +271,7 @@ impl Ctx {
                 }
             }
             "rockets" => {
-                let line = format!("rockets {} {:?} · last boom {:?} origin {:?} · puffs {} · store chunks {}", g.rockets.len(), g.rockets.iter().map(|r| (r.p, r.age)).collect::<Vec<_>>(), g.last_boom, g.world_origin(), g.puffs.len(), g.outskirts.as_ref().map_or(0, |o| o.store.edited.len()));
+                let line = format!("rockets {} {:?} · last boom {:?} origin {:?} · puffs {} · store chunks {}", g.rockets.len(), g.rockets.iter().map(|r| (r.p, r.age)).collect::<Vec<_>>(), g.last_boom, g.world_origin(), g.puffs.len(), g.outskirts.as_ref().map_or(0, |o| o.store.edited.len())) + &format!(" · newest puffs {:?}", g.puffs.iter().rev().take(4).map(|p| (p.kind, p.p, p.age, p.r, p.alpha())).collect::<Vec<_>>());
                 self.log.push(line);
             }
             "gaim" => {

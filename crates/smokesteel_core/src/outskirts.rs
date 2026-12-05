@@ -62,14 +62,18 @@ pub struct Outskirts {
     pub move_ms: f32,
     /// Debug: the window stays where it is (free camera views from above).
     pub hold: bool,
-    /// Bodies, items, lamps, people and fluid that left the window (global metres), restored when it returns. They
-    /// are frozen while parked (region LOD will let some of them keep going).
+    /// Bodies, items, lamps, people and fluid that left the window (global metres), restored when it returns. Parked
+    /// bodies and items still fall onto the stored world, and burning bodies burn on (`sim_parked`).
     pub parked: Parked,
     /// The move being prepared, if any, and the arrays the last move freed (reused by the next).
     pub transition: Option<Box<Transition>>,
     spare: Option<([Vec<u8>; 5], Vec<u8>)>,
     /// A second support solver for the worker (its scratch is window-sized, so it is kept).
     stab2: Option<Stability>,
+    /// Parked bodies that burnt while away (refreshed when they come back).
+    burnt: std::collections::HashSet<u32>,
+    /// The coarse fire outside the window (`coarse.rs`, ENGINE-SPEC `[simlod]`).
+    pub coarse: crate::coarse::Coarse,
     /// Last move: ms from start to swap (worker + copies, spread over frames) and ms of the swap step itself.
     pub prep_ms: f32,
 }
@@ -120,7 +124,7 @@ impl Game {
         world.clear_edits();
         world.stab_boxes.clear();
         let mut g = Game::blank(seed, world, Sheets::default(), Vec::new(), stab);
-        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default(), transition: None, spare: None, stab2: None, prep_ms: 0.0 }));
+        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default(), transition: None, spare: None, stab2: None, prep_ms: 0.0, coarse: Default::default(), burnt: Default::default() }));
         let om = g.outskirts.as_ref().unwrap().origin_m();
         g.pl.p = g.top_of_column(feet - om);
         g.pl.yaw = std::f32::consts::PI * 0.75;
@@ -359,6 +363,8 @@ impl Game {
         prep.write_floor(&mut self.world.floor);
         self.world.shade_origin = t.to;
         self.world.clear_edits();
+        // fires leaving the window go on in the coarse layer
+        crate::coarse::down_convert(&self.fires, d, t.from, os);
         // support for the new cells was computed on the worker (the regions edited meanwhile were copied above)
         if t.whole {
             self.heat.clear();
@@ -378,6 +384,7 @@ impl Game {
         gone.offset(om);
         os.park(gone);
         self.unpark(os);
+        self.up_convert(os);
         os.move_ms = t0.elapsed().as_secs_f32() * 1000.0;
         os.prep_ms = t.started.elapsed().as_secs_f32() * 1000.0;
     }
@@ -404,7 +411,7 @@ impl Game {
     /// then rests until it comes back into the window, where full physics takes over.
     pub fn sim_parked(&mut self, dt: f32) {
         let Some(os) = self.outskirts.as_mut() else { return };
-        let (store, pk) = (&os.store, &mut os.parked);
+        let (store, pk, burnt) = (&os.store, &mut os.parked, &mut os.burnt);
         // top of the first solid cell at or below `y` (global m) within `down` m, in the column at (x, z)
         let ground = |x: f32, y: f32, z: f32, down: f32| -> Option<f32> {
             let (cx, cz) = ((x / VS).floor() as i32, (z / VS).floor() as i32);
@@ -433,6 +440,57 @@ impl Game {
                 _ => b.pos += step,
             }
         }
+        // burning parked bodies burn on (coarse: each burning voxel spends its fuel, and a half-spent one lights its
+        // neighbours); they are re-checked for mass and pieces when they come back
+        let mut smoke: Vec<V3> = Vec::new();
+        for b in &mut pk.bodies {
+            if b.fire.is_empty() {
+                continue;
+            }
+            let mut light: Vec<usize> = Vec::new();
+            let mut spent: Vec<usize> = Vec::new();
+            let mut half: Vec<usize> = Vec::new();
+            let gm = &b.gm;
+            for (&k, left) in b.fire.iter_mut() {
+                *left -= dt;
+                let fuel = crate::material::material(gm[k]).fuel.max(0.1);
+                if *left <= 0.0 {
+                    spent.push(k);
+                } else if *left < fuel * 0.5 {
+                    half.push(k);
+                }
+            }
+            for k in half {
+                let (x, y, z) = b.cell_of(k);
+                for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                    let m = b.get(x + dx, y + dy, z + dz);
+                    if m > 1 && crate::material::material(m).ignite > 0.0 {
+                        light.push(b.idx(x + dx, y + dy, z + dz));
+                    }
+                }
+            }
+            let changed = !spent.is_empty() || !light.is_empty();
+            for k in spent {
+                b.fire.remove(&k);
+                b.gm[k] = 0;
+                b.heat.remove(&k);
+            }
+            for k in light {
+                if b.gm[k] != 0 && !b.fire.contains_key(&k) && b.gb[k] < 12 {
+                    b.fire.insert(k, crate::material::material(b.gm[k]).fuel);
+                }
+            }
+            if changed {
+                for &k in b.fire.keys() {
+                    b.gb[k] = b.gb[k].max(9);
+                }
+                b.rev = b.rev.wrapping_add(1);
+                burnt.insert(b.id);
+            }
+            if !b.fire.is_empty() {
+                smoke.push(b.pos);
+            }
+        }
         for it in &mut pk.items {
             // items have no velocity: they settle at a steady drop speed
             if let Some(top) = ground(it.p.x, it.p.y - 0.1, it.p.z, 0.05) {
@@ -444,6 +502,12 @@ impl Game {
             match ground(it.p.x, it.p.y - 0.1, it.p.z, fall + VS) {
                 Some(top) if it.p.y - 0.1 - fall <= top => it.p.y = top + 0.1,
                 _ => it.p.y -= fall,
+            }
+        }
+        for p in smoke {
+            if self.fx.rng.f() < dt * 1.5 {
+                let v = v3(self.fx.rng.r(0.2), 0.7, self.fx.rng.r(0.2));
+                self.add_puff(crate::rocket::puff::FIRE_SMOKE, p + v3(0.0, 0.3, 0.0), v);
             }
         }
     }
@@ -472,10 +536,23 @@ impl Game {
         back.drops = a;
         pk.drops = b;
         back.offset(-om);
+        let mut refresh = Vec::new();
         for mut bd in back.bodies {
             bd.sleep = false;
             bd.rest = 0;
+            if os.burnt.remove(&bd.id) {
+                refresh.push(bd.id);
+            }
             self.bodies.push(bd);
+        }
+        // bodies that burnt while parked: new mass and samples, and split where the fire cut them through
+        for id in refresh {
+            if let Some(i) = self.body_index(id) {
+                self.refresh_body(i);
+            }
+            if self.body_index(id).is_some() {
+                self.split_body(id);
+            }
         }
         self.items.extend(back.items);
         self.lamps.extend(back.lamps);

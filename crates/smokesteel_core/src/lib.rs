@@ -9,6 +9,7 @@ pub mod actions;
 pub mod bodies;
 pub mod carry;
 pub mod cast;
+pub mod coarse;
 pub mod contact;
 pub mod character;
 pub mod damage;

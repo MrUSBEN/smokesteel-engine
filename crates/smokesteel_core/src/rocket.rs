@@ -42,13 +42,15 @@ pub mod puff {
     pub const BLAST: u8 = 1;
     pub const DUST: u8 = 2;
     pub const BACKBLAST: u8 = 3;
+    pub const FIRE_SMOKE: u8 = 4;
 }
 
-pub static PUFFS: [PuffKind; 4] = [
+pub static PUFFS: [PuffKind; 5] = [
     PuffKind { name: "rocket trail", hold: 2.6, life: 6.0, r0: 0.32, grow_hold: 0.12, grow_after: 1.4, lift: 0.0, drag: 2.5, alpha: 0.55, col: [0.86, 0.86, 0.84] },
     PuffKind { name: "blast cloud", hold: 1.4, life: 11.0, r0: 1.1, grow_hold: 1.3, grow_after: 0.5, lift: 1.4, drag: 1.2, alpha: 0.8, col: [0.3, 0.29, 0.28] },
     PuffKind { name: "blast dust", hold: 0.6, life: 7.0, r0: 0.8, grow_hold: 1.6, grow_after: 0.7, lift: 0.15, drag: 2.0, alpha: 0.6, col: [0.47, 0.41, 0.33] },
     PuffKind { name: "back-blast", hold: 0.3, life: 2.5, r0: 0.35, grow_hold: 1.2, grow_after: 1.0, lift: 0.1, drag: 3.0, alpha: 0.5, col: [0.8, 0.78, 0.74] },
+    PuffKind { name: "fire smoke", hold: 1.5, life: 20.0, r0: 0.7, grow_hold: 0.6, grow_after: 0.75, lift: 1.4, drag: 0.9, alpha: 0.5, col: [0.3, 0.29, 0.28] },
 ];
 
 /// Gentle air drift every puff rides on (m/s).

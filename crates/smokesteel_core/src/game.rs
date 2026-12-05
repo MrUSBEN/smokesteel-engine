@@ -877,6 +877,7 @@ impl Game {
             v.push(Light { pos: p + v3(0.0, 0.25, 0.0), color: [1.0, 0.55, 0.2], intensity: 1.2 * f * t.min(1.0), range: 4.5, ..Default::default() });
         }
         self.fire_light_list(&mut v);
+        self.coarse_light_list(&mut v);
         self.sandbox_lights(&mut v);
         v
     }
@@ -905,6 +906,7 @@ impl Game {
             self.stream_window();
             self.sim_parked(dt);
             self.park_strays();
+            self.coarse_step(dt);
             self.cd -= dt;
             self.beam_on = false;
             self.spray_on = false;

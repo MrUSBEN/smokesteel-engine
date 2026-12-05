@@ -485,6 +485,38 @@ impl Store {
         changed
     }
 
+    /// Read stored cells over the global cell box `lo..hi`: `f(x, y, z, m)` for each (chunk by chunk, no copies of
+    /// edited chunks; untouched ones are generated).
+    pub fn read_box(&self, lo: [i32; 3], hi: [i32; 3], mut f: impl FnMut(i32, i32, i32, u8)) {
+        if (0..3).any(|a| hi[a] <= lo[a]) {
+            return;
+        }
+        let (a, b) = (Self::key_of(lo[0], lo[1], lo[2]), Self::key_of(hi[0] - 1, hi[1] - 1, hi[2] - 1));
+        for ky in a.1..=b.1 {
+            for kz in a.2..=b.2 {
+                for kx in a.0..=b.0 {
+                    let k = (kx, ky, kz);
+                    let o = [kx * SC, ky * SC, kz * SC];
+                    let gen;
+                    let c = match self.edited.get(&k) {
+                        Some(c) => c,
+                        None => {
+                            gen = self.generate(k);
+                            &gen
+                        }
+                    };
+                    for y in lo[1].max(o[1])..hi[1].min(o[1] + SC) {
+                        for z in lo[2].max(o[2])..hi[2].min(o[2] + SC) {
+                            for x in lo[0].max(o[0])..hi[0].min(o[0] + SC) {
+                                f(x, y, z, c.get(x - o[0], y - o[1], z - o[2]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Edit stored cells directly, without the window (a far blast): `f(x, y, z, m)` returns each cell's new
     /// material over the global cell box `lo..hi`. Changed chunks are kept and
     /// queued in `saved`, so the far LOD and far terrain redraw them. Returns how many cells changed.

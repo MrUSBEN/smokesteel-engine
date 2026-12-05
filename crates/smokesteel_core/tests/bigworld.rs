@@ -546,3 +546,151 @@ fn flying_down_through_the_ground_leaves_things_where_they_lie() {
         assert!(p.dist(before[i]) < 0.35, "{} stayed put: {:?} → {:?}", names[i], before[i], p);
     }
 }
+
+/// Wood voxels left in the store over the global cell box `lo..hi`.
+fn wood_in(g: &smokesteel_core::Game, lo: [i32; 3], hi: [i32; 3]) -> usize {
+    let os = g.outskirts.as_ref().unwrap();
+    let mut n = 0;
+    os.store.read_box(lo, hi, |_, _, _, m| n += (m == WOOD) as usize);
+    n
+}
+
+#[test]
+fn a_fire_left_behind_keeps_burning_in_the_coarse_layer() {
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(6);
+    g.start(true);
+    // a 2 x 1.5 x 2 m wood pile on the ground 4 m from the player
+    let (px, py, pz) = ((g.pl.p.x / VS) as i32, (g.pl.p.y / VS) as i32, (g.pl.p.z / VS) as i32);
+    let (x0, z0) = (px + 80, pz - 20);
+    let y0 = (0..NY).rev().find(|&y| g.world.solid(x0, y, z0)).unwrap() + 1;
+    assert!(y0 > 0 && y0 + 30 < NY, "pile fits the window ({y0}, feet {py})");
+    for y in y0..y0 + 30 {
+        for z in z0..z0 + 40 {
+            for x in x0..x0 + 40 {
+                g.world.set(x, y, z, WOOD);
+            }
+        }
+    }
+    // set its whole underside alight
+    for z in z0..z0 + 40 {
+        for x in x0..x0 + 40 {
+            for (x, z) in [(x, z)] {
+                let k = idx(x, y0, z);
+                g.fires.insert(k, 7.0);
+                g.heat.insert(k, 400.0);
+            }
+        }
+    }
+    for _ in 0..60 * 4 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(!g.fires.is_empty(), "pile burning");
+    let o = g.outskirts.as_ref().unwrap().origin;
+    let (lo, hi) = ([x0 + o.0, y0 + o.1, z0 + o.2], [x0 + o.0 + 40, y0 + o.1 + 30, z0 + o.2 + 40]);
+    // walk away: the window moves 150 m off, the fire goes coarse
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    let os = g.outskirts.as_ref().unwrap();
+    assert!(os.coarse.burning() > 0, "the fire went coarse");
+    let w0 = wood_in(&g, lo, hi);
+    println!("stored wood when it left: {w0} of 48000, coarse cells {}", os.coarse.burning());
+    let mut peak = 0;
+    for s in 0..60 * 90 {
+        g.step(1.0 / 60.0);
+        peak = peak.max(g.outskirts.as_ref().unwrap().coarse.burning());
+        if s % 600 == 0 {
+            let os = g.outskirts.as_ref().unwrap();
+            println!("t {:>3}s  coarse cells {:>3}  wood {:>5}  removed {}", s / 60, os.coarse.burning(), wood_in(&g, lo, hi), os.coarse.removed);
+        }
+    }
+    let w1 = wood_in(&g, lo, hi);
+    assert!(w1 < w0 / 5, "the pile burnt down while away: {w0} → {w1}");
+    assert!(peak >= 6, "fire spread through the pile's cells (peak {peak})");
+    // come back: the store's charred pile is what the window shows
+    g.move_window(o);
+    let mut left = 0;
+    for y in y0..y0 + 30 {
+        for z in z0..z0 + 40 {
+            for x in x0..x0 + 40 {
+                left += (g.world.mat[idx(x, y, z)] == WOOD) as usize;
+            }
+        }
+    }
+    assert!(left <= w1, "window shows the burnt pile: {left} wood (store {w1})");
+}
+
+#[test]
+fn coming_back_to_a_coarse_fire_lights_it_again() {
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    let (px, pz) = ((g.pl.p.x / VS) as i32, (g.pl.p.z / VS) as i32);
+    let (x0, z0) = (px + 80, pz - 20);
+    let y0 = (0..NY).rev().find(|&y| g.world.solid(x0, y, z0)).unwrap() + 1;
+    for y in y0..y0 + 30 {
+        for z in z0..z0 + 40 {
+            for x in x0..x0 + 40 {
+                g.world.set(x, y, z, WOOD);
+            }
+        }
+    }
+    for z in z0..z0 + 40 {
+        for x in x0..x0 + 40 {
+            let k = idx(x, y0, z);
+            g.fires.insert(k, 7.0);
+            g.heat.insert(k, 400.0);
+        }
+    }
+    for _ in 0..60 * 3 {
+        g.step(1.0 / 60.0);
+    }
+    let o = g.outskirts.as_ref().unwrap().origin;
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    for _ in 0..60 * 12 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.outskirts.as_ref().unwrap().coarse.burning() > 0, "still burning while away");
+    g.move_window(o);
+    let lit = g.fires.keys().filter(|&&k| {
+        let (x, y, z) = smokesteel_core::world::xyz(k);
+        x >= x0 && x < x0 + 40 && z >= z0 && z < z0 + 40 && y >= y0 && y < y0 + 30
+    }).count();
+    assert!(lit > 50, "the pile is alight again in the window ({lit} burning voxels)");
+    assert_eq!(g.outskirts.as_ref().unwrap().coarse.burning(), 0, "cells the window covers went back to the full fire");
+    for _ in 0..60 * 3 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(!g.fires.is_empty(), "and keeps burning with the full fire");
+}
+
+#[test]
+fn a_burning_crate_left_behind_burns_down() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(8);
+    g.start(true);
+    let def = smokesteel_core::sandbox::OBJECTS.iter().find(|o| o.name == "Crate").unwrap();
+    let id = g.spawn_object(def, g.pl.p + v3(2.0, 0.5, 0.0), 0.0, None).unwrap();
+    for _ in 0..120 {
+        g.step(1.0 / 60.0);
+    }
+    let b = g.bodies.iter_mut().find(|b| b.id == id).unwrap();
+    let n0 = b.gm.iter().filter(|&&m| m != 0).count();
+    let some: Vec<usize> = (0..b.gm.len()).filter(|&k| b.gm[k] != 0).take(20).collect();
+    for k in some {
+        b.fire.insert(k, 7.0);
+    }
+    let o = g.outskirts.as_ref().unwrap().origin;
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    assert!(g.outskirts.as_ref().unwrap().parked.bodies.iter().any(|b| b.id == id), "parked");
+    for _ in 0..60 * 60 {
+        g.step(1.0 / 60.0);
+    }
+    g.move_window(o);
+    let n1 = g.bodies.iter().filter(|b| b.id == id || b.age > 0.0).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum::<usize>();
+    let burning = g.bodies.iter().any(|b| !b.fire.is_empty());
+    println!("crate voxels {n0} → {n1}, still burning {burning}");
+    assert!(n1 < n0 / 2, "the crate burnt while away: {n0} → {n1} voxels");
+}

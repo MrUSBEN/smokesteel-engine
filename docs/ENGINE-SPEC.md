@@ -841,9 +841,19 @@ Plan (agreed):
    draws only its water (`FAR_LAND` flag, `origin.w = 2`). The test room is unchanged (no store, cube ground).
    Cost: ~1–1.5 M ground triangles near the start, ~1 ms GPU; walking 0 frames over 16.7 ms.
 3. **Edits anywhere:** digging and blasts carve the store everywhere (already true for rockets); ground rings re-mesh.
-4. **Coarse simulation layer** (`[simlod]`, was planned M5–M6, now pulled forward): fire, heat, smoke and gas leaving
-   the window down-convert to 1 m coarse cells (fuel, temperature, burning fraction) that keep ticking at low rate and
-   up-convert when the window returns, so a fire left behind keeps burning or burns out instead of freezing.
+4. **Coarse simulation layer** (`[simlod]`, was planned M5–M6, now pulled forward; fire built 2026-12-05,
+   `coarse.rs`): burning voxels leaving the window down-convert to 1 m coarse cells holding the burnt and burning
+   shares of the cell's flammable voxels (and their mean `fuel`). Every 0.5 s a cell spends burning voxels after their
+   fuel's seconds and takes unburnt ones at `SPREAD`; burning cells push ignition progress into neighbours (up 0.35/s,
+   side 0.2/s, down 0.08/s at full burn; a cell lights at 1 if it holds fuel). The burnt share is applied to the store
+   in a fixed per-voxel hash order (`order`), so far ground/LOD redraw the gaps and revisits agree. Fires on the window
+   edge feed the cells past it; when the window covers a cell its voxels in the burning band are lit (spent ones
+   cleared) and the full fire takes over. Shown from far: fire-smoke puffs (world space), flames within 90 m, the 6
+   nearest as lights. Parked burning bodies keep burning (fuel spent, half-spent voxels light neighbours; mass and
+   pieces re-checked on return). Cost ~0.35 ms per frame with a house burning. Still to do: heat (hot cells cool),
+   gas/smoke grids, fluids, offline collapse.
+   Bodies outside the window collide with the store (`bodies::solid_at`) and stay live until they rest or go 24 m out
+   (`STRAY_FAR`); the old copied floor under/around the window (invisible walls, deletion below −3 m) is gone for them.
 
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
