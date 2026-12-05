@@ -726,6 +726,9 @@ pub struct Renderer {
     pub gi: crate::gi::Gi,
     shadow_bind: wgpu::BindGroup,
     lit: wgpu::RenderPipeline,
+    sky: wgpu::RenderPipeline,
+    /// Draw the sky pass this frame (big worlds).
+    big_sky: bool,
     glass: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     flat: wgpu::RenderPipeline,
@@ -749,6 +752,10 @@ pub struct Renderer {
     /// Big world: the far terrain mesh and the window move it was built for (`Outskirts::moves`).
     far: Option<GpuMesh>,
     win_moves: Option<u32>,
+    /// Big world: the window origin the GPU data was built for, and per chunk how far (cells) its mesh must be
+    /// moved to sit where it now is (meshes are moved with the window, not rebuilt).
+    win_origin: Option<(i32, i32, i32)>,
+    chunk_off: Vec<[i32; 3]>,
     bodies: HashMap<u32, GpuBody>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
     parts: HashMap<(u32, usize), GpuBody>,
@@ -986,6 +993,23 @@ impl Renderer {
         use wgpu::CompareFunction::{Always, Less};
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
         let lit = make("vs_main", "fs_main", false, None, true, Less, None);
+        // big-world sky: a full-screen triangle at the far plane, drawn after the opaque scene where nothing was
+        let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_sky", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_sky",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
         let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
@@ -1259,6 +1283,8 @@ impl Renderer {
             chunks: (0..(CX * CY * CZ) as usize).map(|_| GpuChunk::default()).collect(),
             far: None,
             win_moves: None,
+            win_origin: None,
+            chunk_off: vec![[0; 3]; (CX * CY * CZ) as usize],
             bodies: HashMap::new(),
             parts: HashMap::new(),
             hinges: HashMap::new(),
@@ -1290,6 +1316,8 @@ impl Renderer {
             gi,
             shadow_bind,
             lit,
+            sky,
+            big_sky: false,
             glass,
             add,
             flat,
@@ -1385,7 +1413,45 @@ impl Renderer {
     fn set_chunks(&mut self, meshes: &[ChunkMesh]) {
         for cm in meshes {
             self.chunks[cm.chunk] = GpuChunk { opaque: self.upload(&cm.opaque), bed: self.upload(&cm.bed), glass: self.upload(&cm.glass) };
+            self.chunk_off[cm.chunk] = [0; 3];
         }
+    }
+
+    /// Big world: the window moved by `d` cells (whole chunks). Chunk meshes move to their new index with an offset,
+    /// the GI summary and occupancy follow, and only the chunks the world marked (new slab, seam, edits) remesh.
+    fn shift_world(&mut self, game: &mut Game, d: (i32, i32, i32)) {
+        let t = std::time::Instant::now();
+        let cs = smokesteel_core::world::CS;
+        let dc = [d.0 / cs, d.1 / cs, d.2 / cs];
+        let dims = [CX, CY, CZ];
+        let mut old: Vec<GpuChunk> = std::mem::take(&mut self.chunks);
+        let old_off = std::mem::take(&mut self.chunk_off);
+        let n = (CX * CY * CZ) as usize;
+        self.chunks = (0..n).map(|_| GpuChunk::default()).collect();
+        self.chunk_off = vec![[0; 3]; n];
+        for ni in 0..n {
+            let i = ni as i32;
+            let c = [i % CX, i / (CX * CZ), (i / CX) % CZ];
+            let src = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
+            if (0..3).all(|a| src[a] >= 0 && src[a] < dims[a]) {
+                let si = smokesteel_core::world::chunk_index(src[0], src[1], src[2]);
+                self.chunks[ni] = std::mem::take(&mut old[si]);
+                let o = old_off[si];
+                self.chunk_off[ni] = [o[0] - d.0, o[1] - d.1, o[2] - d.2];
+            }
+        }
+        let list = game.world.take_dirty();
+        let meshes = mesh::mesh_chunks(&game.world, &list);
+        self.set_chunks(&meshes);
+        let t_mesh = t.elapsed();
+        self.gi.shift(&self.queue, &game.world, d);
+        self.fog.load(&self.queue, &game.world);
+        let all: Vec<usize> = (0..n).collect();
+        self.lshadow.chunks_changed(&all);
+        let t_gi = t.elapsed();
+        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os)));
+        self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
+        self.stats.chunks_remeshed = meshes.len() as u32;
     }
 
     /// Mesh everything once (start-up).
@@ -1402,6 +1468,8 @@ impl Renderer {
         let t_gi = t.elapsed();
         self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os)));
         self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
+        self.win_origin = game.outskirts.as_ref().map(|os| os.origin);
+        self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
         self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
     }
 
@@ -1436,9 +1504,25 @@ impl Renderer {
         self.stats.bodies_remeshed = 0;
         // big world: the window moved, so everything in it is new (meshes, GI, occupancy, far terrain)
         if game.outskirts.as_ref().map(|os| os.moves) != self.win_moves {
-            self.load_world(game);
-            self.gi.spread_bake(2);
-            self.stats.chunks_remeshed = (CX * CY * CZ) as u32;
+            let o = game.outskirts.as_ref().map(|os| os.origin);
+            let cs = smokesteel_core::world::CS;
+            let d = match (o, self.win_origin) {
+                (Some(n), Some(p)) => Some((n.0 - p.0, n.1 - p.1, n.2 - p.2)),
+                _ => None,
+            };
+            // a move within the window by whole chunks shifts what the GPU holds; anything else reloads it all
+            match d {
+                Some(d) if d.0 % cs == 0 && d.1 % cs == 0 && d.2 % cs == 0 && d.0.abs() < NX && d.1.abs() < smokesteel_core::world::NY && d.2.abs() < NZ => {
+                    self.shift_world(game, d);
+                }
+                _ => {
+                    self.load_world(game);
+                    self.gi.spread_bake(2);
+                    self.stats.chunks_remeshed = (CX * CY * CZ) as u32;
+                }
+            }
+            self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
+            self.win_origin = o;
         }
         if game.world.has_dirty() {
             let list = game.world.take_dirty();
@@ -1523,8 +1607,11 @@ impl Renderer {
         let proj_x = proj_y / self.aspect();
         let (right, up) = (cq * Vec3::X, cq * Vec3::Y);
         let (cxm, czm) = (NX as f32 * VS / 2.0, NZ as f32 * VS / 2.0);
-        let sun_pos = Vec3::new(cxm + 4.0, 14.0, czm - 5.0);
         let sun_tgt = Vec3::new(cxm, 0.0, czm);
+        // big world: a lower afternoon sun (long shadows, a sun disc you can see near the horizon); the test room
+        // keeps the prototype's sun
+        let big = game.outskirts.is_some();
+        let sun_pos = if big { sun_tgt + Vec3::new(0.62, 0.5, -0.6).normalize() * 40.0 } else { Vec3::new(cxm + 4.0, 14.0, czm - 5.0) };
         // the shadow box is fitted around the whole level (anything outside it would count as sunlit: light leaks)
         let sun_view = Mat4::look_at_rh(sun_pos, sun_tgt, Vec3::Y);
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -1534,8 +1621,10 @@ impl Renderer {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        let sun_vp = Mat4::orthographic_rh(lo.x - 0.2, hi.x + 0.2, lo.y - 0.2, hi.y + 0.2, 1.0, 44.0) * sun_view;
+        let (zn, zf) = if big { ((-hi.z - 2.0).max(0.1), -lo.z + 2.0) } else { (1.0, 44.0) };
+        let sun_vp = Mat4::orthographic_rh(lo.x - 0.2, hi.x + 0.2, lo.y - 0.2, hi.y + 0.2, zn, zf) * sun_view;
         let sd = (sun_pos - sun_tgt).normalize();
+        self.big_sky = big;
         let t_sv = std::time::Instant::now();
         let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z));
         self.stats.smoke_vol_ms = t_sv.elapsed().as_secs_f32() * 1000.0;
@@ -1593,25 +1682,43 @@ impl Renderer {
         };
         let mut seen = vec![false; self.chunks.len()];
         let mut culled = 0u32;
+        // chunks carried over a window move keep their mesh and draw through an instance that moves it into place
+        // (one instance per distinct offset; usually one or two)
+        let mut chunk_inst = vec![0u32; self.chunks.len()];
+        let mut off_inst: Vec<([i32; 3], u32)> = Vec::new();
         for i in 0..self.chunks.len() {
             let c = &self.chunks[i];
             if c.opaque.is_none() && c.bed.is_none() && c.glass.is_none() {
                 continue;
             }
             let (lo, hi) = chunk_box(i);
+            let o = self.chunk_off[i];
+            if o != [0; 3] {
+                chunk_inst[i] = match off_inst.iter().find(|(k, _)| *k == o) {
+                    Some(&(_, f)) => f,
+                    None => {
+                        let f = insts.len() as u32;
+                        let t = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
+                        insts.push(inst(Mat4::from_translation(t), [1.0; 3], 1.0, [0.0; 3], RECV));
+                        off_inst.push((o, f));
+                        f
+                    }
+                };
+            }
+            let ci = |pipe, mesh| Draw { pipe, mesh, first: chunk_inst[i], count: 1 };
             seen[i] = fr_cam.sees(lo, hi);
             if c.opaque.is_some() && fr_sun.sees(lo, hi) {
-                shadow_draws.push(one(Pipe::Lit, MeshRef::ChunkOpaque(i)));
+                shadow_draws.push(ci(Pipe::Lit, MeshRef::ChunkOpaque(i)));
             }
             if !seen[i] {
                 culled += 1;
                 continue;
             }
             if c.opaque.is_some() {
-                draws.push(one(Pipe::Lit, MeshRef::ChunkOpaque(i)));
+                draws.push(ci(Pipe::Lit, MeshRef::ChunkOpaque(i)));
             }
             if c.bed.is_some() {
-                draws.push(one(Pipe::Lit, MeshRef::ChunkBed(i)));
+                draws.push(ci(Pipe::Lit, MeshRef::ChunkBed(i)));
             }
         }
         self.stats.chunks_culled = culled;
@@ -1844,7 +1951,7 @@ impl Renderer {
         // glass: world then bodies
         for i in 0..self.chunks.len() {
             if self.chunks[i].glass.is_some() && seen[i] {
-                draws.push(one(Pipe::Glass, MeshRef::ChunkGlass(i)));
+                draws.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::ChunkGlass(i), first: chunk_inst[i], count: 1 });
             }
         }
         draws.extend(body_glass);
@@ -2144,6 +2251,11 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
             draw_list(&mut pass, &draws[..n_lit]);
+            if self.big_sky {
+                pass.set_pipeline(&self.sky);
+                pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         ts(&mut enc, 3, &self.gpu_timer);
         // 2. screen-space water

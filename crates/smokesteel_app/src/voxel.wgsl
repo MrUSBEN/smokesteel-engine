@@ -171,10 +171,118 @@ fn shadow(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
     return s / 9.0;
 }
 
+// ---------------- big-world sky and aerial perspective (fog_far.w > 100 marks a big world) ----------------
+const SKY_ZENITH: vec3<f32> = vec3<f32>(0.29, 0.45, 0.72);
+const SKY_HORIZON: vec3<f32> = vec3<f32>(0.70, 0.77, 0.83);
+const SUN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.82, 0.58);
+
+/// Sky colour seen along `d` without the sun disc or clouds: deep blue overhead, pale haze at the horizon, a warm
+/// glow around the sun. Distant ground fades to this, so the land meets the sky without a seam.
+fn sky_haze(d: vec3<f32>) -> vec3<f32> {
+    let up = clamp(d.y, 0.0, 1.0);
+    var c = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
+    let mu = max(dot(d, g.sun_dir.xyz), 0.0);
+    c += SUN_GLOW * (pow(mu, 5.0) * 0.16 + pow(mu, 48.0) * 0.32);
+    return c;
+}
+
+fn h2(q: vec2<f32>) -> f32 {
+    // integer hash of the lattice point (a sine hash loses precision far from the origin: blocky clouds)
+    let i = vec2<i32>(q);
+    var h = u32(i.x) * 374761393u + u32(i.y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return f32(h ^ (h >> 16u)) / 4294967296.0;
+}
+fn n2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = h2(i);
+    let b = h2(i + vec2<f32>(1.0, 0.0));
+    let c = h2(i + vec2<f32>(0.0, 1.0));
+    let d = h2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+fn fbm2(p0: vec2<f32>) -> f32 {
+    var p = p0;
+    var a = 0.5;
+    var s = 0.0;
+    for (var k = 0; k < 5; k++) {
+        s += a * n2(p);
+        p = p * 2.03 + vec2<f32>(17.3, 9.1);
+        a *= 0.5;
+    }
+    return s;
+}
+
+/// Aerial perspective: exponential fog thinning with height, coloured by the sky in that direction; the far
+/// terrain's edge fades out completely.
+fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
+    let v = wpos - g.cam_pos.xyz;
+    let d = max(length(v), 1e-3);
+    let dir = v / d;
+    let dens = 1.0 / 1500.0;
+    let k = 1.0 / 380.0;
+    let a = dens * exp(-k * max(g.cam_pos.y, 0.0));
+    let b = k * dir.y;
+    var od = a * d;
+    if (abs(b * d) > 1e-4) {
+        od = a * (1.0 - exp(-b * d)) / b;
+    }
+    var f = 1.0 - exp(-od);
+    f = max(f, smoothstep(g.fog_far.x * 0.85, g.fog_far.x, d));
+    let hz = normalize(vec3<f32>(dir.x, max(dir.y, 0.0) * 0.35, dir.z));
+    return mix(c, sky_haze(hz), f);
+}
+
 fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
+    if (g.fog_far.w > 100.0) {
+        return big_fog(c, wpos);
+    }
     let d = distance(wpos, g.cam_pos.xyz);
     let f = clamp((d - g.fog.w) / (g.fog_far.x - g.fog.w), 0.0, 1.0);
     return mix(c, g.fog.rgb, f);
+}
+
+struct SkyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: SkyOut;
+    let p = vec2<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0);
+    o.clip = vec4<f32>(p, 1.0, 1.0);
+    o.ndc = p;
+    return o;
+}
+
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+    let d = normalize(g.cam_fwd.xyz + g.cam_right.xyz * (i.ndc.x / g.proj.x) + g.cam_up.xyz * (i.ndc.y / g.proj.y));
+    var c = sky_haze(d);
+    let mu = dot(d, g.sun_dir.xyz);
+    // sun disc (HDR: bloom gives it a glow)
+    c += vec3<f32>(14.0, 12.0, 9.0) * smoothstep(0.99955, 0.99975, mu);
+    // cloud layer 1.8 km up, drifting
+    if (d.y > 0.0) {
+        let t = (1800.0 - g.cam_pos.y) / max(d.y, 0.02);
+        let p = (g.cam_pos.xz + d.xz * t) / 2600.0 + vec2<f32>(g.smoke_max.w * 0.0025, g.smoke_max.w * 0.0011);
+        let n = fbm2(p * 3.0);
+        let cov = smoothstep(0.48, 0.72, n);
+        // light from the sun side: denser cloud toward the sun reads as shade
+        let n_sun = fbm2(p * 3.0 + g.sun_dir.xz * 0.06);
+        let lit = clamp(1.0 - (n_sun - n) * 4.0, 0.55, 1.15);
+        let base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
+        let ccol = base + SUN_GLOW * pow(max(mu, 0.0), 12.0) * 0.25;
+        // far clouds sink into the horizon haze
+        let fade = smoothstep(0.02, 0.2, d.y) * exp(-t / 60000.0);
+        c = mix(c, ccol, cov * fade * 0.92);
+    }
+    return vec4<f32>(c, 1.0);
 }
 
 /// Light leaving a surface hit by a reflected ray: what lights a diffuse surface there (GI, the real shadow-mapped

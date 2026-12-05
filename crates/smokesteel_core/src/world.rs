@@ -232,6 +232,40 @@ impl World {
         self.fmask_list.clear();
         self.grain_wake.clear();
         self.stab_boxes.clear();
+        // remesh list: when the move is whole render chunks, keep the stale chunks (re-indexed) and add the new
+        // slab plus the one-chunk seam where the old window edge now meets new ground; the renderer moves the rest
+        if d.0 % CS != 0 || d.1 % CS != 0 || d.2 % CS != 0 {
+            self.mark_all_dirty();
+            return;
+        }
+        let dc = [d.0 / CS, d.1 / CS, d.2 / CS];
+        let dims = [CX, CY, CZ];
+        let coords = |ci: usize| {
+            let i = ci as i32;
+            [i % CX, i / (CX * CZ), (i / CX) % CZ]
+        };
+        let old = self.take_dirty();
+        for ci in old {
+            let c = coords(ci);
+            let n = [c[0] - dc[0], c[1] - dc[1], c[2] - dc[2]];
+            if (0..3).all(|a| n[a] >= 0 && n[a] < dims[a]) {
+                let ni = chunk_index(n[0], n[1], n[2]);
+                if !self.dirty_flag[ni] {
+                    self.dirty_flag[ni] = true;
+                    self.dirty.push(ni);
+                }
+            }
+        }
+        for ni in 0..CHUNKS {
+            let c = coords(ni);
+            let src = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
+            let fresh = (0..3).any(|a| src[a] < 0 || src[a] >= dims[a]);
+            let seam = (0..3).any(|a| (dc[a] > 0 && src[a] == dims[a] - 1) || (dc[a] < 0 && src[a] == 0));
+            if (fresh || seam) && !self.dirty_flag[ni] {
+                self.dirty_flag[ni] = true;
+                self.dirty.push(ni);
+            }
+        }
     }
     /// Take the chunks changed since the last call (edit log consumers).
     pub fn take_edits(&mut self) -> Vec<usize> {

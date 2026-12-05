@@ -76,25 +76,78 @@ impl Stability {
         for l in &mut self.levels {
             l.clear();
         }
-        for y in 0..NY {
-            for z in bz0..=bz1 {
-                for x in bx0..=bx1 {
-                    let i = idx(x, y, z);
-                    if w.mat[i] == 1 {
-                        self.dist[i] = 0;
-                        if y == FLOOR - 1 || x < 2 || z < 2 || x >= NX - 2 || z >= NZ - 2 {
-                            self.levels[0].push(i as u32);
+        // grounded runs: a solid column standing on the window floor is held at cost 0 all the way up (load sits on
+        // what is below), so it is filled directly, layer by layer; only its cells that touch something not yet held
+        // go in the queue. Big-world terrain is millions of such cells, and queueing them all made window moves slow.
+        let soft = |m: u8| m != 0 && m != 1 && material(m).class & class::LOOT == 0;
+        // both passes run in parallel over bands of z rows: each band writes only its own rows of `dist` and keeps
+        // its own seed list (merged in band order, so the result does not depend on scheduling)
+        const BAND: i32 = 8;
+        let bands = ((bz1 - bz0 + 1 + BAND - 1) / BAND).max(0) as usize;
+        let dptr = self.dist.as_mut_ptr() as usize;
+        let seeds: Vec<std::sync::Mutex<Vec<u32>>> = (0..bands).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let rw = (bx1 - bx0 + 1).max(0) as usize;
+        crate::pool::Pool::get().run(bands, &|bi| {
+            let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
+            let mut grounded = vec![true; rw * (z1 - z0 + 1) as usize];
+            let mut out = Vec::new();
+            for y in 0..NY {
+                for z in z0..=z1 {
+                    let row = idx(0, y, z);
+                    let gr = (z - z0) as usize * rw;
+                    for x in bx0..=bx1 {
+                        let i = row + x as usize;
+                        let m = w.mat[i];
+                        let g = &mut grounded[gr + (x - bx0) as usize];
+                        *g = *g && soft(m);
+                        // the window floor rests on what lies below the window (`World::get` reads bedrock there):
+                        // big-world terrain windows hold no bedrock voxels of their own
+                        let v = if m == 1 || *g { 0 } else { 255 };
+                        if m == 1 && (y == FLOOR - 1 || x < 2 || z < 2 || x >= NX - 2 || z >= NZ - 2) {
+                            out.push(i as u32);
                         }
-                    } else if y == 0 && w.mat[i] != 0 && material(w.mat[i]).class & class::LOOT == 0 {
-                        // the window floor rests on what lies below the window (`World::get` reads bedrock
-                        // there): big-world terrain windows hold no bedrock voxels of their own
-                        self.dist[i] = 0;
-                        self.levels[0].push(i as u32);
-                    } else {
-                        self.dist[i] = 255;
+                        // SAFETY: each band writes only its own z rows of `dist`, which outlives the run
+                        unsafe { *(dptr as *mut u8).add(i) = v };
                     }
                 }
             }
+            *seeds[bi].lock().unwrap() = out;
+        });
+        let dist = &self.dist;
+        crate::pool::Pool::get().run(bands, &|bi| {
+            let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
+            let open = |x: i32, y: i32, z: i32| {
+                if x < bx0 || x > bx1 || z < bz0 || z > bz1 || y < 0 || y >= NY {
+                    return false;
+                }
+                let j = idx(x, y, z);
+                let m = w.mat[j];
+                m != 0 && m != 1 && dist[j] != 0
+            };
+            let mut out = Vec::new();
+            for y in 0..NY {
+                for z in z0..=z1 {
+                    let row = idx(0, y, z);
+                    for x in bx0..=bx1 {
+                        let i = row + x as usize;
+                        let m = w.mat[i];
+                        if m == 0 || m == 1 || dist[i] != 0 {
+                            continue;
+                        }
+                        let mut f = open(x, y + 1, z) || open(x - 1, y, z) || open(x + 1, y, z) || open(x, y, z - 1) || open(x, y, z + 1);
+                        if !f && is_metal(m) {
+                            f = EDGE.iter().any(|&(a, b, c)| open(x + a, y + b, z + c));
+                        }
+                        if f {
+                            out.push(i as u32);
+                        }
+                    }
+                }
+            }
+            seeds[bi].lock().unwrap().extend(out);
+        });
+        for sd in seeds {
+            self.levels[0].extend(sd.into_inner().unwrap());
         }
         if !whole {
             let seed = |x: i32, y: i32, z: i32, levels: &mut Vec<Vec<u32>>, dist: &Vec<u8>| {

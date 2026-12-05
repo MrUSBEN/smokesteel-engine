@@ -913,6 +913,19 @@ pub struct Drain {
 /// Fluids as position-based fluid particles (Macklin & Müller 2013): an incompressibility constraint per particle solved
 /// with a few Jacobi iterations, artificial pressure for clean splashes, light XSPH viscosity, swept voxel collision so
 /// a jet never tunnels through a 5 cm wall. Lone droplets (spray, splatter) evaporate after a while.
+/// A fluid particle taken out of the window (parked in a big world's store until the window comes back).
+#[derive(Clone, Copy, Debug)]
+pub struct Drop {
+    pub p: V3,
+    pub kind: u8,
+    pub tex: V3,
+    pub temp: f32,
+    pub mass: f32,
+    pub conc: f32,
+    pub set: bool,
+    pub age: f32,
+}
+
 pub struct Water {
     pub n: usize,
     pub p: Vec<V3>,
@@ -963,6 +976,22 @@ fn hk(a: i32, b: i32, c: i32) -> usize {
 #[inline]
 fn cell_of(p: V3) -> (i32, i32, i32) {
     ((p.x / H).floor() as i32, (p.y / H).floor() as i32, (p.z / H).floor() as i32)
+}
+
+impl Smoke {
+    /// The window moved (big worlds): move every puff and plume by `d`.
+    pub fn shift(&mut self, d: V3) {
+        self.p.iter_mut().for_each(|p| *p += d);
+        self.plumes.iter_mut().for_each(|pl| pl.p += d);
+    }
+}
+
+impl Blood {
+    /// The window moved (big worlds): move drops and decals by `d`.
+    pub fn shift(&mut self, d: V3) {
+        self.p.iter_mut().for_each(|p| *p += d);
+        self.decals.iter_mut().for_each(|dc| dc.p += d);
+    }
 }
 
 impl Water {
@@ -1049,6 +1078,44 @@ impl Water {
         self.conc[i] = self.conc[n];
         self.set[i] = self.set[n];
         self.sink_t[i] = self.sink_t[n];
+    }
+    /// The window moved (big worlds): move every particle by `d`; particles for which `keep` fails are taken out
+    /// and returned (to be parked), with their state.
+    pub fn shift(&mut self, d: V3, keep: impl Fn(V3) -> bool) -> Vec<Drop> {
+        for i in 0..self.n {
+            self.p[i] += d;
+            self.pp[i] += d;
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.n {
+            if keep(self.p[i]) {
+                i += 1;
+                continue;
+            }
+            out.push(Drop { p: self.p[i], kind: self.kind[i], tex: self.tex[i], temp: self.temp[i], mass: self.mass[i], conc: self.conc[i], set: self.set[i], age: self.age[i] });
+            self.del(i);
+            self.pp[i] = self.pp[self.n];
+        }
+        for dr in &mut self.drains {
+            dr.lo += d;
+            dr.hi += d;
+        }
+        out
+    }
+    /// Put a parked particle back (position in this window).
+    pub fn put(&mut self, dr: &Drop) {
+        if self.n >= WMAX {
+            return;
+        }
+        let n = self.n;
+        self.add_kind(dr.p, V3::ZERO, dr.kind, dr.tex);
+        self.pp[n] = dr.p;
+        self.temp[n] = dr.temp;
+        self.mass[n] = dr.mass;
+        self.conc[n] = dr.conc;
+        self.set[n] = dr.set;
+        self.age[n] = dr.age;
     }
     /// Particles of each kind.
     pub fn count(&self, kind: u8) -> usize {

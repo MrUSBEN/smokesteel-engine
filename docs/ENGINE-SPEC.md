@@ -682,6 +682,38 @@ ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this sect
   stream ahead on a worker thread; taller window; voxel terrace steps read as dark contour lines on gentle slopes
   (5 cm risers) — consider lighting risers like tops; aerial-perspective fog; buildings and `.vox`.
 
+### Built (2026-12-05, M4b phase 4: carry-over, shifted GPU data, terrain shape, sky)
+- **Nothing vanishes on a move:** `Game::shift` returns a `Parked` set (bodies, items, lamps, people, water drops as
+  `fluids::Drop`) for what leaves the window; it is kept in global metres in `Outskirts::parked` and `unpark` brings back
+  whatever the window covers again (0.3 m inset). Water shifts with the window (`Water::shift`, drains too); smoke,
+  blood, particles, debug fires and fire lights shift; people shift with route, threat and part positions. Still reset
+  on a move: gas, moisture, reactions, radiation, electricity, soft things. Tested (crate + person + water left
+  behind and found again).
+- **Smooth-lit natural ground:** `Material::smooth` (soil, grass, clay, gravel, asphalt, sand, snow). For these the
+  mesher takes the vertex normal from the occupancy gradient of a 4³ neighbourhood (clamped to the face's side) and AO
+  ignores smooth neighbours, so 5 cm terrace steps light like a slope instead of dark contour lines; geometry stays
+  voxels. Mesh time ~70 → ~92 ms for a full window.
+- **Mountains:** `TerrainDesc::ranges` (ridged-noise ranges along a polyline: amp, width, rock line, snow line) plus rough
+  hills faded out on flats (`rough_amp` 5 m at 70 m scale). Above the rock line the surface turns to rock, above the
+  snow line snow. Outskirts: north range (380 m, 520 m wide), east spur (260 m), a craggy hill (70 m) west. Far mesh
+  blends steep ground (normal y < 0.82) to rock and tints large soft patches (170 m and 41 m noise).
+- **Sky and aerial perspective (big world):** `vs_sky`/`fs_sky` draw after opaque geometry (depth LessEqual, no write):
+  zenith-to-horizon gradient, sun disc (HDR) with a glow, fbm cloud layer at 1800 m drifting with time. Fog is
+  exponential height fog (`big_fog`, density 1/1500, height falloff 1/380) coloured by the sky in that direction, fully
+  faded at the far edge, so distant ranges sit blue-grey in haze. Lower afternoon sun; the shadow ortho box is fitted
+  around the window.
+- **GPU data shifted, not reloaded:** `World::shift_cells` re-indexes the dirty list and marks only fresh chunks and the
+  seam row dirty (moves by whole chunks). The renderer moves `GpuChunk`s to their new index with a per-chunk offset
+  drawn through one instance per distinct offset (`chunk_off`), remeshes only dirty chunks, shifts the GI summaries
+  (`Gi::shift`: summarise only the new slabs, upload, re-bake over frames), reloads occupancy (parallel), rebuilds the
+  far mesh (terrain sampled on the pool, ~4 ms). Shifted = fresh-load render (pixel diff mean 0.08).
+- **Support seeding:** grounded runs (solid non-loot columns from the window floor up) get cost 0 directly in two
+  parallel layer passes; only their frontier is queued. Regional support run ~37 → ~5 ms.
+- Measured (RTX 4070): one 96-cell move ~100 ms worst frame (core ~30, mesh ~25, GI ~10, fog ~5, far ~4); was
+  ~230–265 ms before this round and ~1.1 s in phase 3's first cut. Steady 190–210 fps at 2560×1369 in the Outskirts.
+- **Next:** stream the next slab ahead on a worker so a move only swaps data (hitch → a few ms); smaller, more frequent
+  moves; taller window; buildings and `.vox`; time of day.
+
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:
 - ~2 × 2 km procedural terrain: hills, a valley with a river/lake, a quarry face (exposed strata), flat land for a town edge.

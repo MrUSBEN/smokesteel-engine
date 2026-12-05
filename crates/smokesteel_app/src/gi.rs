@@ -258,6 +258,45 @@ impl Gi {
         (self.rays, self.rays_roll) = if q <= 1 { (24.0, 16.0) } else { (RAYS, RAYS_ROLL) };
     }
 
+    /// The big world's window moved by `d` world cells (whole GI cells): shift the coarse summaries, summarise only
+    /// the new slabs, and re-bake the light over the next frames (the probe light itself is not moved).
+    pub fn shift(&mut self, queue: &wgpu::Queue, w: &World, d: (i32, i32, i32)) {
+        let dg = [d.0 / 4, d.1 / 4, d.2 / 4];
+        let dims = [GX as i32, GY as i32, GZ as i32];
+        for data in [&mut self.occ_cpu, &mut self.emi_cpu] {
+            let old = std::mem::take(data);
+            let mut new = vec![[0.0f32; 4]; old.len()];
+            for z in 0..dims[2] {
+                for y in 0..dims[1] {
+                    for x in 0..dims[0] {
+                        let (sx, sy, sz) = (x + dg[0], y + dg[1], z + dg[2]);
+                        if sx >= 0 && sy >= 0 && sz >= 0 && sx < dims[0] && sy < dims[1] && sz < dims[2] {
+                            new[Self::ci(x as u32, y as u32, z as u32)] = old[Self::ci(sx as u32, sy as u32, sz as u32)];
+                        }
+                    }
+                }
+            }
+            *data = new;
+        }
+        for a in 0..3 {
+            if dg[a] == 0 {
+                continue;
+            }
+            let (lo, hi) = if dg[a] > 0 { (dims[a] - dg[a], dims[a]) } else { (0, -dg[a]) };
+            let (lo, hi) = (lo.clamp(0, dims[a]) as u32, hi.clamp(0, dims[a]) as u32);
+            let mut l = [0u32; 3];
+            let mut sz = [GX, GY, GZ];
+            l[a] = lo;
+            sz[a] = hi - lo;
+            self.summarise_box(w, l, sz);
+        }
+        self.upload_box(queue, [0; 3], [GX, GY, GZ]);
+        self.bake_left = BAKE;
+        self.bake_done = 0;
+        self.bake_step = 2;
+        self.hot.clear();
+    }
+
     /// Spread the pending bake over frames, `n` passes each (a big world's window moved: no one-frame stall).
     pub fn spread_bake(&mut self, n: u32) {
         self.bake_step = n.max(1);
@@ -297,16 +336,28 @@ impl Gi {
     }
 
     fn summarise_box(&mut self, w: &World, lo: [u32; 3], size: [u32; 3]) {
-        for z in lo[2]..lo[2] + size[2] {
+        let one = |z: u32, occ: *mut [f32; 4], emi: *mut [f32; 4]| {
             for y in lo[1]..lo[1] + size[1] {
                 for x in lo[0]..lo[0] + size[0] {
                     let (o, e) = summarise(w, x as i32, y as i32, z as i32);
                     let k = Self::ci(x, y, z);
-                    self.occ_cpu[k] = o;
-                    self.emi_cpu[k] = e;
+                    // SAFETY: each z slice is written by one job only; the arrays outlive the run
+                    unsafe {
+                        *occ.add(k) = o;
+                        *emi.add(k) = e;
+                    }
                 }
             }
+        };
+        let (po, pe) = (self.occ_cpu.as_mut_ptr() as usize, self.emi_cpu.as_mut_ptr() as usize);
+        if size[0] * size[1] * size[2] < 4096 {
+            for z in lo[2]..lo[2] + size[2] {
+                one(z, po as *mut _, pe as *mut _);
+            }
+            return;
         }
+        // big boxes (a load, a window move) go on the pool, one z slice per job
+        smokesteel_core::pool::Pool::get().run(size[2] as usize, &|j| one(lo[2] + j as u32, po as *mut _, pe as *mut _));
     }
 
     /// Summarise the whole world and schedule the full bake.

@@ -218,7 +218,6 @@ impl Store {
         self.load_box(w, n, (sx.0, 0, 0), (sx.1, NY, NZ));
         self.load_box(w, n, (kx.0, 0, sz.0), (kx.1, NY, sz.1));
         self.load_box(w, n, (kx.0, sy.0, kz.0), (kx.1, sy.1, kz.1));
-        w.mark_all_dirty();
         w.clear_edits();
         w.stab_boxes.clear();
         true

@@ -67,6 +67,37 @@ pub fn mesh_grid(
         let m = get(x, y, z);
         m != 0 && !material(m).glass
     };
+    // natural ground: corner darkening only from things that are not ground themselves (a wall on the grass still
+    // shades it; the grass's own 5 cm steps do not)
+    let occ_hard = |x: i32, y: i32, z: i32| {
+        let m = get(x, y, z);
+        m != 0 && !material(m).glass && !material(m).smooth
+    };
+    // smooth slope normal at lattice corner (x, y, z): minus the solid cells' centroid offset over the 4³ cells
+    // around it, memoised per corner
+    let mut normals: std::collections::HashMap<(i32, i32, i32), [f32; 3]> = std::collections::HashMap::new();
+    let mut corner_normal = |x: i32, y: i32, z: i32| -> [f32; 3] {
+        *normals.entry((x, y, z)).or_insert_with(|| {
+            let mut g = [0.0f32; 3];
+            for dy in -2..2 {
+                for dz in -2..2 {
+                    for dx in -2..2 {
+                        if get(x + dx, y + dy, z + dz) != 0 {
+                            g[0] -= dx as f32 + 0.5;
+                            g[1] -= dy as f32 + 0.5;
+                            g[2] -= dz as f32 + 0.5;
+                        }
+                    }
+                }
+            }
+            let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            if l < 1e-3 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [g[0] / l, g[1] / l, g[2] / l]
+            }
+        })
+    };
     for y in y0..y1 {
         for z in z0..z1 {
             for x in x0..x1 {
@@ -75,6 +106,7 @@ pub fn mesh_grid(
                     continue;
                 }
                 let glass = material(m).glass;
+                let smooth = !plain && material(m).smooth;
                 let lin = lin3(col(x, y, z, m));
                 for (n, u, v) in FACES {
                     let (nx, ny, nz) = (x + n[0], y + n[1], z + n[2]);
@@ -96,9 +128,10 @@ pub fn mesh_grid(
                         if !glass {
                             let su = if cu == 1 { 1 } else { -1 };
                             let sv = if cv == 1 { 1 } else { -1 };
-                            let s1 = occ(nx + u[0] * su, ny + u[1] * su, nz + u[2] * su);
-                            let s2 = occ(nx + v[0] * sv, ny + v[1] * sv, nz + v[2] * sv);
-                            let cc = occ(nx + u[0] * su + v[0] * sv, ny + u[1] * su + v[1] * sv, nz + u[2] * su + v[2] * sv);
+                            let o = |a: i32, b: i32, c: i32| if smooth { occ_hard(a, b, c) } else { occ(a, b, c) };
+                            let s1 = o(nx + u[0] * su, ny + u[1] * su, nz + u[2] * su);
+                            let s2 = o(nx + v[0] * sv, ny + v[1] * sv, nz + v[2] * sv);
+                            let cc = o(nx + u[0] * su + v[0] * sv, ny + u[1] * su + v[1] * sv, nz + u[2] * su + v[2] * sv);
                             ao[k] = if s1 && s2 { 0 } else { 3 - (s1 as u8 + s2 as u8 + cc as u8) };
                         }
                         let mut p = [x, y, z];
@@ -108,9 +141,24 @@ pub fn mesh_grid(
                             }
                             p[a] += u[a] * cu + v[a] * cv;
                         }
+                        let nrm = if smooth {
+                            // the slope normal, kept on the face's side so a riser never lights from behind
+                            let c = corner_normal(p[0], p[1], p[2]);
+                            let f = [n[0] as f32, n[1] as f32, n[2] as f32];
+                            let k = c[0] * f[0] + c[1] * f[1] + c[2] * f[2];
+                            if k > 0.05 {
+                                c
+                            } else {
+                                let t = [c[0] + f[0] * (0.05 - k), c[1] + f[1] * (0.05 - k), c[2] + f[2] * (0.05 - k)];
+                                let l = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-4);
+                                [t[0] / l, t[1] / l, t[2] / l]
+                            }
+                        } else {
+                            [n[0] as f32, n[1] as f32, n[2] as f32]
+                        };
                         dst.verts.push(Vertex {
                             pos: [p[0] as f32 * VS + offset[0], p[1] as f32 * VS + offset[1], p[2] as f32 * VS + offset[2]],
-                            nrm: [n[0] as f32, n[1] as f32, n[2] as f32],
+                            nrm,
                             col: [lin[0], lin[1], lin[2], AOF[ao[k] as usize]],
                             surf: if plain { 0.0 } else { m as f32 },
                         });

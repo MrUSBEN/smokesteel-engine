@@ -194,6 +194,13 @@ pub struct Fx {
     pub rng: Rng,
 }
 
+impl Particles {
+    /// The window moved (big worlds): move every particle by `d`.
+    pub fn shift(&mut self, d: V3) {
+        self.pos.iter_mut().for_each(|p| *p += d);
+    }
+}
+
 impl Fx {
     pub fn new(seed: u64) -> Self {
         Fx { chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed) }

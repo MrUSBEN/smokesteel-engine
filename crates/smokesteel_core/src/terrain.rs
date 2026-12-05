@@ -53,6 +53,19 @@ pub struct Quarry {
     pub step: f32,
 }
 
+/// A mountain range: ridged peaks along the polyline `pts`, rising over `w` m to either side of it, up to `amp` m
+/// above the ground with ridges `scale` m apart. Rock shows where the range lifts the ground more than `rock_at` m;
+/// snow above `snow_y` (m, absolute).
+#[derive(Clone, Debug)]
+pub struct Range {
+    pub pts: Vec<(f32, f32)>,
+    pub w: f32,
+    pub amp: f32,
+    pub scale: f32,
+    pub rock_at: f32,
+    pub snow_y: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TerrainDesc {
     pub seed: u32,
@@ -73,6 +86,10 @@ pub struct TerrainDesc {
     pub flats: Vec<Flat>,
     pub roads: Vec<Road>,
     pub quarries: Vec<Quarry>,
+    pub ranges: Vec<Range>,
+    /// Rough small hills (m amplitude, m feature size) on top of the rolling ones, kept off flats and roads.
+    pub rough_amp: f32,
+    pub rough_scale: f32,
 }
 
 impl TerrainDesc {
@@ -103,6 +120,15 @@ impl TerrainDesc {
                 Road { pts: vec![(980.0, 620.0), (1500.0, 1100.0), (1640.0, 1580.0)], w: 6.0 },
             ],
             quarries: vec![Quarry { x0: 1560.0, z0: 1480.0, x1: 1720.0, z1: 1620.0, steps: 5, step: 4.0 }],
+            ranges: vec![
+                // the northern range framing the map, and a spur running down the east side
+                Range { pts: vec![(-600.0, -250.0), (300.0, -120.0), (1100.0, -320.0), (2600.0, -150.0)], w: 520.0, amp: 380.0, scale: 260.0, rock_at: 40.0, snow_y: 300.0 },
+                Range { pts: vec![(2350.0, 100.0), (2250.0, 900.0), (2450.0, 1800.0), (2300.0, 2600.0)], w: 420.0, amp: 260.0, scale: 220.0, rock_at: 40.0, snow_y: 300.0 },
+                // a lone craggy hill west of the farm
+                Range { pts: vec![(120.0, 1650.0), (160.0, 1900.0)], w: 170.0, amp: 70.0, scale: 90.0, rock_at: 25.0, snow_y: 9999.0 },
+            ],
+            rough_amp: 5.0,
+            rough_scale: 70.0,
         }
     }
 }
@@ -127,6 +153,21 @@ fn fbm(seed: u32, x: f32, z: f32, oct: u32) -> f32 {
         norm += a;
         a *= 0.5;
         f *= 2.03;
+    }
+    sum / norm
+}
+
+/// Ridged fractal noise in 0..1: sharp crests where plain noise crosses its middle.
+fn ridged(seed: u32, x: f32, z: f32, oct: u32) -> f32 {
+    let (mut a, mut f, mut sum, mut norm, mut w) = (1.0, 1.0, 0.0, 0.0, 1.0f32);
+    for o in 0..oct {
+        let n = 1.0 - (vnoise(seed.wrapping_add(o * 57), x * f, z * f) * 2.0 - 1.0).abs();
+        let n = n * n * w;
+        w = (n * 1.6).clamp(0.0, 1.0);
+        sum += a * n;
+        norm += a;
+        a *= 0.5;
+        f *= 2.1;
     }
     sum / norm
 }
@@ -167,8 +208,36 @@ impl Terrain {
 
     /// Natural ground before roads: hills, river valley, flats, quarry.
     fn natural(&self, x: f32, z: f32) -> (f32, bool, f32) {
+        let (h, river, strip, _) = self.natural_full(x, z);
+        (h, river, strip)
+    }
+
+    /// Natural ground plus how much a mountain range lifted it (m) and that range's snow line.
+    fn natural_full(&self, x: f32, z: f32) -> (f32, bool, f32, (f32, f32, f32)) {
         let d = &self.d;
         let mut h = d.base + d.hill_amp * fbm(d.seed, x / d.hill_scale, z / d.hill_scale, 5);
+        // rough small hills, faded out on flats below
+        let mut flat_k = 0.0f32;
+        for f in &d.flats {
+            let r = ((x - f.x).powi(2) + (z - f.z).powi(2)).sqrt();
+            flat_k = flat_k.max(1.0 - smooth(f.r - f.blend, f.r + 60.0, r));
+        }
+        h += d.rough_amp * fbm(d.seed + 77, x / d.rough_scale, z / d.rough_scale, 3) * (1.0 - flat_k);
+        let mut lift = (0.0f32, 0.0f32, f32::MAX);
+        for r in &d.ranges {
+            let mut dist = f32::MAX;
+            for w in r.pts.windows(2) {
+                dist = dist.min(seg_dist(x, z, w[0], w[1]).0);
+            }
+            if dist < r.w {
+                let k = 1.0 - smooth(0.0, r.w, dist);
+                let m = r.amp * k * k * (0.35 + 0.65 * ridged(d.seed + 211, x / r.scale, z / r.scale, 5));
+                h += m;
+                if m > lift.0 {
+                    lift = (m, r.rock_at, r.snow_y);
+                }
+            }
+        }
         // valley: a wide gentle dip around the river, then the channel itself
         let rc = d.river_x + d.river_wiggle * (z / d.river_wave).sin() + 40.0 * (z / 97.0).sin();
         let rd = (x - rc).abs();
@@ -193,13 +262,17 @@ impl Terrain {
                 h = cut;
             }
         }
-        (h, chan > 0.5, strip)
+        // where a range lifted the ground past its rock line, the soil is gone (rock shows)
+        if lift.0 > lift.1 {
+            strip = strip.max(((lift.0 - lift.1) * 0.3).min(6.0));
+        }
+        (h, chan > 0.5, strip, lift)
     }
 
     /// Ground column at (x, z) metres.
     pub fn column(&self, x: f32, z: f32) -> Column {
-        let (mut h, river, strip) = self.natural(x, z);
-        let mut top = if river && h < self.d.water_y { id::GRAVEL } else { 0 };
+        let (mut h, river, strip, lift) = self.natural_full(x, z);
+        let mut top = if river && h < self.d.water_y { id::GRAVEL } else if h > lift.2 { id::SNOW } else { 0 };
         let mut top_d = 0.6;
         for r in &self.d.roads {
             for w in r.pts.windows(2) {

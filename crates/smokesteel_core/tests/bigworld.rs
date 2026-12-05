@@ -225,3 +225,40 @@ fn shifting_the_window_matches_a_fresh_load() {
     let (rx, ry, rz) = (300 + o.0 - cur.0, 50 + o.1 - cur.1, 200 + o.2 - cur.2);
     assert_eq!(w.mat[idx(rx + 5, ry + 5, rz + 5)], ROCK, "the edit moved with the window");
 }
+
+#[test]
+fn things_left_behind_are_parked_and_come_back() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    let p = g.pl.p;
+    let id = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[0], p + v3(-3.0, 0.6, 0.0), 0.0, None).expect("crate");
+    for k in 0..200 {
+        g.water.add(p + v3(2.0 + (k % 10) as f32 * 0.05, 0.3 + (k / 10) as f32 * 0.05, 0.0), v3(0.0, 0.0, 0.0));
+    }
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    let crate_g = os.to_global(g.bodies.iter().find(|b| b.id == id).unwrap().pos);
+    let n0 = g.water.n;
+    assert!(n0 > 150, "water poured ({n0})");
+    // a small move keeps both in the window
+    let o = os.origin;
+    g.move_window((o.0 + 32, o.1, o.2));
+    assert_eq!(g.water.n, n0, "water rides along a small move");
+    assert!(g.bodies.iter().any(|b| b.id == id));
+    // far away: both parked
+    g.move_window((o.0 + 2000, o.1, o.2));
+    assert_eq!(g.water.n, 0);
+    assert!(g.bodies.iter().all(|b| b.id != id));
+    let pk = &g.outskirts.as_ref().unwrap().parked;
+    assert!(pk.bodies.len() == 1 && pk.drops.len() == n0, "parked: {} bodies, {} drops", pk.bodies.len(), pk.drops.len());
+    // back: restored where they were
+    g.move_window(o);
+    assert_eq!(g.water.n, n0, "water back");
+    let b = g.bodies.iter().find(|b| b.id == id).expect("crate back");
+    let cg = g.outskirts.as_ref().unwrap().to_global(b.pos);
+    assert!((cg - crate_g).len() < 0.05, "crate back in place: {crate_g:?} → {cg:?}");
+    assert!(g.outskirts.as_ref().unwrap().parked.is_empty());
+}

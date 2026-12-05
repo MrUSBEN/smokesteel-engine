@@ -161,9 +161,15 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · renderer load mesh {:.0} / gi {:.0} / far {:.0} ms", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2]);
+                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · renderer load mesh {:.0} / gi {:.0} / far {:.0} ms", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2]);
                     self.log.push(line);
                 }
+            }
+            "winmove" => {
+                // big world: move the window by DX DY DZ cells (the player shifts with it)
+                let o = g.outskirts.as_ref().ok_or("winmove needs the outskirts")?.origin;
+                g.move_window((o.0 + f(1)? as i32, o.1 + f(2)? as i32, o.2 + f(3)? as i32));
+                self.step(DT);
             }
             "winhold" => {
                 // big world: stop (or with `off`, resume) moving the window with the player

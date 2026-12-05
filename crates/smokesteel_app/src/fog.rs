@@ -204,7 +204,15 @@ impl Fog {
     /// Upload the whole occupancy grid (start-up).
     pub fn load(&mut self, queue: &wgpu::Queue, w: &World) {
         self.stamped.clear();
-        let data: Vec<u8> = w.mat.iter().map(|&m| occ_of(m)).collect();
+        let mut data = vec![0u8; w.mat.len()];
+        let layer = (NX * NZ) as usize;
+        let ptr = data.as_mut_ptr() as usize;
+        smokesteel_core::pool::Pool::get().run(NY as usize, &|y| {
+            for i in y * layer..(y + 1) * layer {
+                // SAFETY: each job writes only its own layer of `data`, which outlives the run
+                unsafe { *(ptr as *mut u8).add(i) = occ_of(w.mat[i]) };
+            }
+        });
         queue.write_texture(
             wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &data,

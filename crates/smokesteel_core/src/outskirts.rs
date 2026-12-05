@@ -38,6 +38,9 @@ pub struct Outskirts {
     pub move_ms: f32,
     /// Debug: the window stays where it is (free camera views from above).
     pub hold: bool,
+    /// Bodies, items, lamps, people and fluid that left the window (global metres), restored when it returns. They
+    /// are frozen while parked (region LOD will let some of them keep going).
+    pub parked: Parked,
 }
 
 impl Outskirts {
@@ -47,6 +50,16 @@ impl Outskirts {
     }
     pub fn origin_m(&self) -> V3 {
         v3(self.origin.0 as f32 * VS, self.origin.1 as f32 * VS, self.origin.2 as f32 * VS)
+    }
+}
+
+impl Outskirts {
+    fn park(&mut self, p: Parked) {
+        self.parked.bodies.extend(p.bodies);
+        self.parked.items.extend(p.items);
+        self.parked.lamps.extend(p.lamps);
+        self.parked.chars.extend(p.chars);
+        self.parked.drops.extend(p.drops);
     }
 }
 
@@ -76,7 +89,7 @@ impl Game {
         world.clear_edits();
         world.stab_boxes.clear();
         let mut g = Game::blank(seed, world, Sheets::default(), Vec::new(), stab);
-        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false }));
+        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default() }));
         let om = g.outskirts.as_ref().unwrap().origin_m();
         g.pl.p = g.top_of_column(feet - om);
         g.pl.yaw = std::f32::consts::PI * 0.75;
@@ -163,9 +176,52 @@ impl Game {
         os.origin = n;
         os.moves += 1;
         let dm = v3(-d.0 as f32 * VS, -d.1 as f32 * VS, -d.2 as f32 * VS);
-        self.shift(dm);
+        let mut gone = self.shift(dm);
+        // park what left (global metres), bring back what the window covers again
+        let om = os.origin_m();
+        gone.offset(om);
+        os.park(gone);
+        self.unpark(&mut os);
         os.move_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.outskirts = Some(os);
+    }
+
+    /// Bring parked things whose position the window now covers back into it.
+    fn unpark(&mut self, os: &mut Outskirts) {
+        let om = os.origin_m();
+        let (wx, wz) = (NX as f32 * VS, NZ as f32 * VS);
+        let lo = v3(om.x + 0.3, om.y - 1.0, om.z + 0.3);
+        let hi = v3(om.x + wx - 0.3, om.y + NY as f32 * VS + 4.0, om.z + wz - 0.3);
+        let inside = |p: V3| p.x > lo.x && p.y > lo.y && p.z > lo.z && p.x < hi.x && p.y < hi.y && p.z < hi.z;
+        let pk = &mut os.parked;
+        let mut back = Parked::default();
+        let (a, b): (Vec<_>, Vec<_>) = std::mem::take(&mut pk.bodies).into_iter().partition(|x| inside(x.pos));
+        back.bodies = a;
+        pk.bodies = b;
+        let (a, b): (Vec<_>, Vec<_>) = std::mem::take(&mut pk.items).into_iter().partition(|x| inside(x.p));
+        back.items = a;
+        pk.items = b;
+        let (a, b): (Vec<_>, Vec<_>) = std::mem::take(&mut pk.lamps).into_iter().partition(|x| inside(x.pos));
+        back.lamps = a;
+        pk.lamps = b;
+        let (a, b): (Vec<_>, Vec<_>) = std::mem::take(&mut pk.chars).into_iter().partition(|x| inside(x.pos));
+        back.chars = a;
+        pk.chars = b;
+        let (a, b): (Vec<_>, Vec<_>) = std::mem::take(&mut pk.drops).into_iter().partition(|x| inside(x.p));
+        back.drops = a;
+        pk.drops = b;
+        back.offset(-om);
+        for mut bd in back.bodies {
+            bd.sleep = false;
+            bd.rest = 0;
+            self.bodies.push(bd);
+        }
+        self.items.extend(back.items);
+        self.lamps.extend(back.lamps);
+        self.chars.extend(back.chars);
+        for dr in &back.drops {
+            self.water.put(dr);
+        }
     }
 
     /// Re-key the per-cell maps (heat, fire, cast cells, wear) after the window moved by `d` cells; entries that
@@ -183,27 +239,41 @@ impl Game {
         self.wear = std::mem::take(&mut self.wear).into_iter().filter_map(|(i, v)| re(i).map(|j| (j, v))).collect();
     }
 
-    /// Move everything that lives in the window by `d` metres (the window moved by `-d`). Positions that leave the
-    /// window are dropped; transient cell state is cleared (first version, see the module notes).
-    pub fn shift(&mut self, d: V3) {
+    /// Move everything that lives in the window by `d` metres (the window moved by `-d`). What leaves the window
+    /// is handed back (to be parked in the store); cosmetic particles that leave are simply dropped.
+    pub fn shift(&mut self, d: V3) -> Parked {
         let (wx, wy, wz) = (NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS);
-        let inside = |p: V3| p.x >= 0.0 && p.z >= 0.0 && p.x < wx && p.z < wz && p.y > -1.0 && p.y < wy + 4.0;
+        let inside = move |p: V3| p.x >= 0.0 && p.z >= 0.0 && p.x < wx && p.z < wz && p.y > -1.0 && p.y < wy + 4.0;
+        let mut out = Parked::default();
         self.pl.p += d;
         for b in &mut self.bodies {
             b.pos += d;
             b.sleep = false;
             b.rest = 0;
         }
-        self.bodies.retain(|b| inside(b.pos));
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bodies).into_iter().partition(|b| inside(b.pos));
+        self.bodies = keep;
+        out.bodies = gone;
         for it in &mut self.items {
             it.p += d;
         }
-        self.items.retain(|it| inside(it.p));
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(|it| inside(it.p));
+        self.items = keep;
+        out.items = gone;
         for l in &mut self.lamps {
             l.pos += d;
             l.end += d;
         }
-        self.lamps.retain(|l| inside(l.pos));
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lamps).into_iter().partition(|l| inside(l.pos));
+        self.lamps = keep;
+        out.lamps = gone;
+        for c in &mut self.chars {
+            c.shift(d);
+        }
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.chars).into_iter().partition(|c| inside(c.pos));
+        self.chars = keep;
+        out.chars = gone;
+        out.drops = self.water.shift(d, inside);
         for f in &mut self.fogs {
             f.lo += d;
             f.hi += d;
@@ -212,33 +282,65 @@ impl Game {
             b.p += d;
         }
         self.bombs.retain(|b| inside(b.p));
-        // other transient cell state and particles: dropped (region LOD carries them later); heat, fire, cast cells
-        // and wear were re-keyed by `move_window`
+        for c in &mut self.charges {
+            c.wp += d;
+        }
+        for t in &mut self.taps {
+            t.p += d;
+        }
+        // cosmetic: moved, and dropped once they leave (they fade anyway)
+        self.smoke.shift(d);
+        self.fx.chunks.shift(d);
+        self.fx.glow.shift(d);
+        self.blood.shift(d);
+        for f in &mut self.debug_fires {
+            f.0 += d;
+        }
+        for f in &mut self.fire_lights {
+            f.0 += d;
+        }
+        self.tracers.clear();
+        self.carry_prev.clear();
+        self.last_boom = None;
+        self.lay_spot = None;
+        // grids that are not re-keyed yet: gas, moisture, reactions, radiation, electricity, soft things
         self.gas = Default::default();
         self.moist = Default::default();
         self.reacting = Default::default();
         self.rad = Default::default();
         self.elec = Default::default();
         self.softs = Default::default();
-        self.smoke = crate::fluids::Smoke::new();
-        if self.water.n > 0 {
-            self.water = crate::fluids::Water::new();
-            self.water.ambient = self.ambient;
-        }
-        if !self.blood.p.is_empty() || !self.blood.decals.is_empty() {
-            self.blood = crate::fluids::Blood::new();
-        }
-        self.taps.clear();
-        self.fx.chunks = crate::fx::Particles::new(self.fx.chunks.max);
-        self.fx.glow = crate::fx::Particles::new(self.fx.glow.max);
-        self.chars.clear();
-        self.charges.clear();
-        self.tracers.clear();
-        self.debug_fires.clear();
-        self.fire_lights.clear();
-        self.carry_prev.clear();
-        self.last_boom = None;
-        self.lay_spot = None;
         self.update_camera(0.0);
+        out
+    }
+}
+
+/// Things that left the window, kept (global metres) until the window covers them again.
+#[derive(Default)]
+pub struct Parked {
+    pub bodies: Vec<crate::bodies::Body>,
+    pub items: Vec<crate::interact::WorldItem>,
+    pub lamps: Vec<crate::sandbox::Lamp>,
+    pub chars: Vec<crate::character::Character>,
+    pub drops: Vec<crate::fluids::Drop>,
+}
+
+impl Parked {
+    /// Move everything by `d` metres (window-local ↔ global).
+    pub fn offset(&mut self, d: V3) {
+        self.bodies.iter_mut().for_each(|b| b.pos += d);
+        self.items.iter_mut().for_each(|i| i.p += d);
+        for l in &mut self.lamps {
+            l.pos += d;
+            l.end += d;
+        }
+        self.chars.iter_mut().for_each(|c| c.shift(d));
+        self.drops.iter_mut().for_each(|p| p.p += d);
+    }
+    pub fn len(&self) -> usize {
+        self.bodies.len() + self.items.len() + self.lamps.len() + self.chars.len() + self.drops.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }

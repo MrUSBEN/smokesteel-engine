@@ -46,21 +46,22 @@ pub fn build(os: &Outskirts) -> MeshData {
     let xs: Vec<f32> = ax.iter().map(|o| cx + o).collect();
     let zs: Vec<f32> = ax.iter().map(|o| cz + o).collect();
     let (nx, nz) = (xs.len(), zs.len());
-    let mut h = vec![0.0f32; nx * nz];
-    let mut mat = vec![0u8; nx * nz];
-    for j in 0..nz {
-        for i in 0..nx {
-            let c = t.column(xs[i], zs[j]);
-            h[i + nx * j] = c.h;
-            mat[i + nx * j] = t.mat_below(&c, xs[i], zs[j], 0.02);
-        }
-    }
+    // the terrain function is evaluated on the pool (this is most of the build, and it runs on every window move)
+    let mut hm = vec![(0.0f32, 0u8); nx * nz];
+    smokesteel_core::pool::par_for(&mut hm, |k, o| {
+        let (i, j) = (k % nx, k / nx);
+        let c = t.column(xs[i], zs[j]);
+        *o = (c.h, t.mat_below(&c, xs[i], zs[j], 0.02));
+    });
+    let h: Vec<f32> = hm.iter().map(|v| v.0).collect();
+    let mat: Vec<u8> = hm.iter().map(|v| v.1).collect();
     let (ylo, yhi) = (om.y, om.y + NY as f32 * VS - 0.1);
     let water_y = t.d.water_y;
     let mut m = MeshData::default();
-    m.verts.reserve(nx * nz);
-    for j in 0..nz {
-        for i in 0..nx {
+    m.verts = vec![bytemuck::Zeroable::zeroed(); nx * nz];
+    smokesteel_core::pool::par_for(&mut m.verts, |kk, out: &mut Vertex| {
+        let (i, j) = (kk % nx, kk / nx);
+        {
             let (i0, i1) = (i.saturating_sub(1), (i + 1).min(nx - 1));
             let (j0, j1) = (j.saturating_sub(1), (j + 1).min(nz - 1));
             let dx = (h[i1 + nx * j] - h[i0 + nx * j]) / (xs[i1] - xs[i0]).max(1e-3);
@@ -82,16 +83,29 @@ pub fn build(os: &Outskirts) -> MeshData {
             } else {
                 color_of(k, 128, 0, 0)
             };
+            // steep ground shows rock, and large soft patches vary the colour (fields, dry grass, shade), so the far
+            // land does not read as one flat green
+            let ny = 1.0 / l;
+            let rock = color_of(smokesteel_core::material::id::ROCK, 128, 0, 0);
+            let steep = ((0.82 - ny) / 0.2).clamp(0.0, 1.0) * if k == smokesteel_core::material::id::SNOW { 0.5 } else { 1.0 };
+            let patch = patch_noise(xs[i] / 170.0, zs[j] / 170.0) * 0.6 + patch_noise(xs[i] / 41.0 + 9.1, zs[j] / 41.0) * 0.4;
+            let tint = 0.86 + 0.26 * patch;
+            let warm = (patch - 0.5) * 0.06;
+            let col = [
+                (col[0] + (rock[0] - col[0]) * steep) * tint + warm,
+                (col[1] + (rock[1] - col[1]) * steep) * tint,
+                (col[2] + (rock[2] - col[2]) * steep) * tint - warm,
+            ];
             // per-pixel grain only close by: at a distance it shimmers (moire)
             let near = (xs[i] - cx).abs().max((zs[j] - cz).abs()) < 40.0;
-            m.verts.push(Vertex {
+            *out = Vertex {
                 pos: [xs[i] - om.x, h[i + nx * j] - om.y, zs[j] - om.z],
                 nrm: [-dx / l, 1.0 / l, -dz / l],
                 col: [col[0], col[1], col[2], 1.0],
                 surf: if near { k as f32 } else { 0.0 },
-            });
+            };
         }
-    }
+    });
     let inside = |i: usize, j: usize| {
         let (x0, x1, z0, z1) = (xs[i] - om.x, xs[i + 1] - om.x, zs[j] - om.z, zs[j + 1] - om.z);
         x0 >= -1e-3 && x1 <= ww + 1e-3 && z0 >= -1e-3 && z1 <= wd + 1e-3
@@ -139,8 +153,11 @@ pub fn build(os: &Outskirts) -> MeshData {
             let (ha, hb) = (h[ai + nx * aj], h[bi + nx * bj]);
             let (pa, pb) = ([xs[ai] - om.x, ha - om.y, zs[aj] - om.z], [xs[bi] - om.x, hb - om.y, zs[bj] - om.z]);
             let b = m.verts.len() as u32;
-            for p in [pa, pb, [pb[0], pb[1] - 1.0, pb[2]], [pa[0], pa[1] - 1.0, pa[2]]] {
-                m.verts.push(Vertex { pos: p, nrm: [0.0, 1.0, 0.0], col: [soil[0], soil[1], soil[2], 0.7], surf: 0.0 });
+            // top edge in the ground's own colour (a hairline of skirt shows where the voxels sit a step lower),
+            // fading to soil below
+            let (ca, cb) = (m.verts[ai + nx * aj].col, m.verts[bi + nx * bj].col);
+            for (p, c) in [(pa, ca), (pb, cb), ([pb[0], pb[1] - 1.0, pb[2]], [soil[0], soil[1], soil[2], 0.7]), ([pa[0], pa[1] - 1.0, pa[2]], [soil[0], soil[1], soil[2], 0.7])] {
+                m.verts.push(Vertex { pos: p, nrm: [0.0, 1.0, 0.0], col: c, surf: 0.0 });
             }
             m.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3, b, b + 2, b + 1, b, b + 3, b + 2]);
         }
@@ -154,4 +171,15 @@ pub fn build(os: &Outskirts) -> MeshData {
         m.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
     m
+}
+
+/// Smooth value noise in 0..1 (far terrain colour patches).
+fn patch_noise(x: f32, z: f32) -> f32 {
+    let h = |a: i32, b: i32| smokesteel_core::world::hash(a, 913, b);
+    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
+    let (fx, fz) = (x - ix as f32, z - iz as f32);
+    let (ux, uz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+    let a = h(ix, iz) + (h(ix + 1, iz) - h(ix, iz)) * ux;
+    let b = h(ix, iz + 1) + (h(ix + 1, iz + 1) - h(ix, iz + 1)) * ux;
+    a + (b - a) * uz
 }

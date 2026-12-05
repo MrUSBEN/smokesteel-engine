@@ -165,6 +165,9 @@ const fn surf(rough: f32, metal: f32) -> Surface {
 #[derive(Clone, Copy, Debug)]
 pub struct Material {
     pub name: &'static str,
+    /// Natural ground (soil, grass, sand…): meshed with smooth slope normals and no corner darkening between its own
+    /// cells, so 5 cm steps on a gentle slope light like a smooth hill instead of dark contour lines.
+    pub smooth: bool,
     /// Hardness tier (99 = unbreakable by tools: bedrock, loot).
     pub tier: u8,
     pub class: u8,
@@ -284,6 +287,7 @@ pub enum Phase {
 const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: f32, how: &'static str) -> Material {
     Material {
         name,
+        smooth: false,
         tier,
         class,
         span,
@@ -402,6 +406,10 @@ const fn sf(mut mt: Material, rough: f32, metal: f32, grain: f32) -> Material {
     mt.surf.rough = rough;
     mt.surf.metal = metal;
     mt.surf.grain = grain;
+    mt
+}
+const fn smooth(mut mt: Material) -> Material {
+    mt.smooth = true;
     mt
 }
 const fn pat(mut mt: Material, p: Pattern) -> Material {
@@ -533,7 +541,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     {
         // loose grains: piles at 45 degrees, flows when undermined (class GRAIN)
         // fuses into glass where it gets hot enough (torch, lava, molten metal); knocked loose it flies as grains
-        let mut s = phase(sf(m("Sand", 1, SOFT | GRAIN, 2, 0xd6bd86, 1250.0, "Shovel it with any tool · heat fuses it into glass"), 0.95, 0.0, 0.3), Phase::Solid(id::GLASS));
+        let mut s = smooth(phase(sf(m("Sand", 1, SOFT | GRAIN, 2, 0xd6bd86, 1250.0, "Shovel it with any tool · heat fuses it into glass"), 0.95, 0.0, 0.3), Phase::Solid(id::GLASS)));
         s.therm = Therm { cap: 1.3, cond: 0.3, latent: 0.0, emis: 0.9 };
         s.loose = crate::fluids::fluid::SAND + 1;
         s.chem = chem::SILICA;
@@ -590,7 +598,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     },
     {
         // settled snow: loose white grains, melts to water at the faintest heat
-        let mut s = phase(sf(m("Snow", 1, SOFT | GRAIN, 2, 0xf4f7fb, 0.0, "Shovel it with any tool · heat melts it"), 0.9, 0.0, 0.25), Phase::Fluid(crate::fluids::fluid::WATER));
+        let mut s = smooth(phase(sf(m("Snow", 1, SOFT | GRAIN, 2, 0xf4f7fb, 0.0, "Shovel it with any tool · heat melts it"), 0.9, 0.0, 0.25), Phase::Fluid(crate::fluids::fluid::WATER)));
         s.loose = crate::fluids::fluid::SNOW + 1;
         s.absorb = 0.0;
         s.therm = Therm { cap: 0.6, cond: 0.15, latent: 100.0, emis: 0.97 };
@@ -665,11 +673,11 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     // sheds little by radiation, so it runs white-hot where steel would drip
     cond_e(th(pat(sf(m("Filament", 3, METAL, 8, 0x8d8f96, 3400.0, "Lamp filament: current through it makes it glow · cut its wire and it goes dark"), 0.35, 0.9, 0.05), METAL_MOTTLE), 0.4, 0.3, 0.0, 0.04), 2.9),
     // ---- terrain (big world strata, `[bigworld]`) ----
-    th(pat(sf(m("Soil", 1, SOFT, 3, 0x6b4f35, 1200.0, "Dig it with any tool"), 0.97, 0.0, 0.35), Pattern::Noise { base: 80, var: 120 }), 1.4, 0.6, 0.0, 0.95),
-    th(pat(sf(m("Grass", 1, SOFT, 3, 0x5d7f3c, 1200.0, "Turf over soil · dig it with any tool"), 0.98, 0.0, 0.4), Pattern::Noise { base: 70, var: 150 }), 1.4, 0.5, 0.0, 0.95),
-    th(pat(sf(m("Clay", 2, SOFT, 6, 0x9a6e4f, 1250.0, "Dense wet clay · slow to dig, fires hard in great heat"), 0.9, 0.0, 0.25), Pattern::Noise { base: 90, var: 90 }), 1.6, 1.0, 0.0, 0.92),
-    th(pat(sf(m("Gravel", 1, SOFT | GRAIN, 2, 0x8a857c, 1300.0, "Loose stones · shovel it with any tool"), 0.95, 0.0, 0.5), Pattern::Noise { base: 50, var: 190 }), 1.5, 0.7, 0.0, 0.92),
-    th(pat(sf(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95),
+    smooth(th(pat(sf(m("Soil", 1, SOFT, 3, 0x6b4f35, 1200.0, "Dig it with any tool"), 0.97, 0.0, 0.35), Pattern::Noise { base: 80, var: 120 }), 1.4, 0.6, 0.0, 0.95)),
+    smooth(th(pat(sf(m("Grass", 1, SOFT, 3, 0x5d7f3c, 1200.0, "Turf over soil · dig it with any tool"), 0.98, 0.0, 0.4), Pattern::Noise { base: 70, var: 150 }), 1.4, 0.5, 0.0, 0.95)),
+    smooth(th(pat(sf(m("Clay", 2, SOFT, 6, 0x9a6e4f, 1250.0, "Dense wet clay · slow to dig, fires hard in great heat"), 0.9, 0.0, 0.25), Pattern::Noise { base: 90, var: 90 }), 1.6, 1.0, 0.0, 0.92)),
+    smooth(th(pat(sf(m("Gravel", 1, SOFT | GRAIN, 2, 0x8a857c, 1300.0, "Loose stones · shovel it with any tool"), 0.95, 0.0, 0.5), Pattern::Noise { base: 50, var: 190 }), 1.5, 0.7, 0.0, 0.92)),
+    smooth(th(pat(sf(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95)),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach.

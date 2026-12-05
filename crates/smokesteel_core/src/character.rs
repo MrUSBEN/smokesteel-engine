@@ -1095,6 +1095,19 @@ pub struct Character {
 
 
 impl Character {
+    /// The window moved (big worlds): move everything this person holds in world space by `d`.
+    pub fn shift(&mut self, d: V3) {
+        self.pos += d;
+        self.threat_at += d;
+        self.fire_at.1 += d;
+        for w in &mut self.route {
+            w.p += d;
+        }
+        for p in &mut self.parts {
+            p.pos += d;
+        }
+    }
+
     pub fn new(id: u32, role: usize, pos: V3, yaw: f32, route: Vec<Waypoint>) -> Self {
         let r = &ROLES[role];
         let mut parts = build_parts(&r.look);
