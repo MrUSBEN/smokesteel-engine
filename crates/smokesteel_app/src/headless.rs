@@ -86,6 +86,7 @@ impl Ctx {
             fps_cap: None,
             timescale: 1.0,
             gpu: self.r.adapter_name.clone(),
+            window: crate::debug::window_line(&self.game, &self.r.stats),
         }
     }
 
@@ -102,7 +103,7 @@ impl Ctx {
         let (w, h) = (self.r.width, self.r.height);
         self.game.events.on = self.dbg.open || self.dbg.on || self.game.events.on;
         let demo_z = (smokesteel_core::level::WING_Z[0] - smokesteel_core::level::WZ) as f32 * smokesteel_core::world::VS;
-        self.dbg.zone(self.game.playing && self.game.cam_pos.z > demo_z);
+        self.dbg.zone(self.game.playing && self.game.outskirts.is_none() && self.game.cam_pos.z > demo_z);
         self.dbg.build(&self.game);
         self.r.debug = self.dbg.insts.clone();
         self.r.sync(&mut self.game);
@@ -149,6 +150,47 @@ impl Ctx {
         match parts[0] {
             "start" => g.start(false),
             "sandbox" => g.start(true),
+            "outskirts" => {
+                // the big-world sandbox (all tools)
+                self.game = Game::new_outskirts(1);
+                self.r.load_world(&mut self.game);
+                self.game.start(true);
+                self.step(DT);
+            }
+            "winfo" => {
+                // big world: where the window is and what moving it cost
+                if let Some(os) = g.outskirts.as_ref() {
+                    let gp = os.to_global(g.pl.p);
+                    let line = format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · renderer load mesh {:.0} / gi {:.0} / far {:.0} ms", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2]);
+                    self.log.push(line);
+                }
+            }
+            "winhold" => {
+                // big world: stop (or with `off`, resume) moving the window with the player
+                if let Some(os) = g.outskirts.as_mut() {
+                    os.hold = parts.get(1) != Some(&"off");
+                }
+            }
+            "gpos" => {
+                // global metres in the big world: move the window there and stand on the ground
+                let (x, z) = (f(1)?, f(2)?);
+                let os = g.outskirts.as_ref().ok_or("gpos needs the outskirts")?;
+                let n = smokesteel_core::outskirts::window_origin(v3(x, os.store.terrain.height(x, z), z));
+                g.move_window(n);
+                let om = g.outskirts.as_ref().unwrap().origin_m();
+                g.pl.p = g.top_of_column(v3(x, 0.0, z) - om);
+                g.pl.v = v3(0.0, 0.0, 0.0);
+                g.pl.eye = g.pl.p.y;
+                g.pl.ground = true;
+                self.step(DT);
+            }
+            "pos" if g.outskirts.is_some() => {
+                g.pl.p = g.top_of_column(v3(f(1)?, 0.0, f(2)?));
+                g.pl.v = v3(0.0, 0.0, 0.0);
+                g.pl.eye = g.pl.p.y;
+                g.pl.ground = true;
+                self.step(DT);
+            }
             "pos" => {
                 g.pl.p = v3(f(1)?, 0.2, f(2)?);
                 g.pl.v = v3(0.0, 0.0, 0.0);

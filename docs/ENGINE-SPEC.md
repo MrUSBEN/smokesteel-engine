@@ -613,7 +613,7 @@ one of three states, with converters between them:
 - **Order:** sparse/chunked world storage first (it is also the base for streaming, distance LOD meshes and occlusion), then a
   down/up converter per sim, starting with fire/heat (already in real units).
 
-## [bigworld] City-scale worlds, terrain, lighting, fog (Draft, Planned M4b)
+## [bigworld] City-scale worlds, terrain, lighting, fog (In progress, M4b)
 Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of
 ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this section is storage, terrain, rendering and light.
 
@@ -645,8 +645,42 @@ ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this sect
 - Tests: `tests/bigworld.rs` (continuity, strata order, roads/river/quarry, sparsity, window round trip with an unaligned
   origin, restored terrain not stored).
 - **Open:** the window is only 4 m tall (NY 80) — buildings need a taller window (window shape becomes a setting, memory
-  per preset); window moves must also shift bodies/people/fluids/heat (one `Game::shift`); `World::set` is a raw setter
-  that skips the edit log (callers mark dirty themselves); edits after load shade with window-local coords.
+  per preset); `World::set` is a raw setter that skips the edit log (callers mark dirty themselves).
+
+### Built (2026-12-05, M4b phase 3: Outskirts start, streaming window, far terrain)
+- **Outskirts start** (`outskirts.rs`, start menu "Outskirts (big world)", headless `outskirts`): `Game::new_outskirts`
+  loads the window over the town pad at global (705, 912) m, player on the ground, all tools. `Game::blank` is the shared
+  empty-game constructor (the test room builds on it).
+- **Window follows the player:** `stream_window` (each step) moves it when the player is > `RECENTRE` 5 m from the
+  window centre horizontally, or the feet leave the 0.5–2.2 m band above the window floor. Origins are aligned to render
+  chunks (16 cells). `move_window`: save edits → `Store::shift_window` (dense arrays copied in place with their damage
+  state, only the new slabs generated, chunks generated and cells written in parallel on the pool) → support costs
+  shifted and rechecked only around the new slabs (whole window on vertical moves) → heat/fire/cast/wear maps re-keyed →
+  `Game::shift` moves player, bodies, items, lamps, fog boxes, bombs (what leaves the window is dropped). Still dropped on
+  a move: gas, moisture, smoke, fluids, particles, people, charges. Measured: ~64 ms sim per move (shift ~20, support
+  ~45); a far jump (`gpos`) reloads the whole window (~400 ms).
+- **Support from the window floor:** cells at window y = 0 count as resting on what is below (`World::get` already reads
+  bedrock under the window); without it the first edit turned the whole terrain loose. No change in the test room.
+- **Shade origin:** `World::shade_origin` = window origin, so patterns use global coordinates for edits too (an edited
+  cell looks the same after the window moves; shift = fresh load exactly, tested).
+- **Far terrain** (`far.rs`): one heightfield mesh to 2.2 km, a tensor grid of one axis list (0.8 m steps near, doubling
+  with distance: no T-junction cracks), aligned to render chunks so the window footprint falls on grid lines; quads over
+  the window whose ground is in its height band are holes, with 1 m soil skirts on the hole edges (the window has no side
+  faces); colours averaged over each near cell (soft road edges), per-pixel grain only within 40 m (moire), flat
+  water quads under the river/lake line. Rebuilt on every move (~10 ms). Lit by sun + open-sky ambient: GI blends to
+  the hemisphere ambient over the last metre inside the window and outside it.
+- **View range per level:** far plane 2.5 km and fog 90 m → 2.2 km in the Outskirts (60 m / 18–42 m in the test room);
+  the far plane is passed to the fluid shader in `fog_far.w`.
+- **Renderer on a move:** remesh all + GI summary + occupancy (~160 ms), GI bake spread over 7 frames (2 passes each)
+  instead of 14 passes in one frame. Total hitch per move ~350 ms (was ~1.1 s). F3 shows a "window" row (origin, moves,
+  last move sim + mesh/GI/far ms, stored chunks); headless `winfo`, `winhold` (stop following, for views from above),
+  `gpos X Z` (global metres).
+- Tests (`tests/bigworld.rs`): start on the ground and supported, window follows a walk keeping the player's global
+  position, a crate and a dug pit (also after leaving and coming back), in-place shifts equal fresh loads (5 moves incl.
+  vertical and negative).
+- **Next:** shift chunk meshes and GI/occupancy textures with the window instead of reloading them (hitch → tens of ms);
+  stream ahead on a worker thread; taller window; voxel terrace steps read as dark contour lines on gentle slopes
+  (5 cm risers) — consider lighting risers like tops; aerial-perspective fog; buildings and `.vox`.
 
 ### Test map: "Outskirts" sandbox (planned)
 A new start-menu sandbox next to the current test room, built to exercise all of the above at real scale:

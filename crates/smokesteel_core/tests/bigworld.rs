@@ -120,3 +120,108 @@ fn restoring_terrain_drops_the_stored_copy() {
     s.save_window(&mut w, o);
     assert!(s.edited.is_empty(), "a chunk equal to the generated one is not stored");
 }
+
+#[test]
+fn outskirts_starts_on_the_ground() {
+    use smokesteel_core::Game;
+    let t = std::time::Instant::now();
+    let mut g = Game::new_outskirts(1);
+    println!("outskirts start {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+    let p = g.pl.p;
+    assert!(p.y > 0.5 && p.y < 2.2, "feet {} m above the window floor", p.y);
+    let (x, y, z) = ((p.x / VS) as i32, (p.y / VS) as i32, (p.z / VS) as i32);
+    assert!(g.world.solid(x, y - 1, z) && !g.world.solid(x, y, z), "standing on the surface");
+    let mut st = smokesteel_core::Stability::new();
+    assert!(st.run(&g.world, smokesteel_core::Region::whole()).is_empty(), "terrain is supported by the window floor");
+    g.start(true);
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.pl.ground, "player rests on the terrain");
+    assert!((g.pl.p.y - p.y).abs() < 0.15, "did not fall through ({} → {})", p.y, g.pl.p.y);
+    assert_eq!(g.outskirts.as_ref().unwrap().moves, 0, "standing still never moves the window");
+}
+
+#[test]
+fn window_follows_the_player_and_keeps_edits() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    let gp0 = g.outskirts.as_ref().unwrap().to_global(g.pl.p);
+    // dig a pit in front of the player and drop a crate next to it
+    let (px, pz) = ((g.pl.p.x / VS) as i32, (g.pl.p.z / VS) as i32);
+    let top = (0..NY).rev().find(|&y| g.world.solid(px + 30, y, pz)).unwrap();
+    for y in top - 8..=top {
+        for dz in -4..4 {
+            for dx in 26..34 {
+                g.world.clear_cell(idx(px + dx, y, pz + dz));
+            }
+        }
+    }
+    let pit_g = (g.outskirts.as_ref().unwrap().origin.0 + px + 30, g.outskirts.as_ref().unwrap().origin.1 + top - 2, g.outskirts.as_ref().unwrap().origin.2 + pz);
+    let crate_p = g.pl.p + v3(-1.5, 0.6, 0.0);
+    let id = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[0], crate_p, 0.0, None).expect("crate");
+    let cg0 = g.outskirts.as_ref().unwrap().to_global(g.bodies.iter().find(|b| b.id == id).unwrap().pos);
+    // walk the player 6 m east (teleport in steps; the window must follow)
+    for k in 1..=12 {
+        let p = g.pl.p;
+        g.pl.p = g.top_of_column(p + v3(0.5, 0.0, 0.0));
+        g.step(1.0 / 60.0);
+        let _ = k;
+    }
+    let os = g.outskirts.as_ref().unwrap();
+    assert!(os.moves >= 1, "window moved");
+    println!("window moves {}, last move {:.0} ms", os.moves, os.move_ms);
+    let gp1 = os.to_global(g.pl.p);
+    assert!((gp1.x - gp0.x - 6.0).abs() < 0.3 && (gp1.z - gp0.z).abs() < 0.3, "global position kept across the move: {gp0:?} → {gp1:?}");
+    assert!((g.pl.p.x - NX as f32 * VS * 0.5).abs() < 1.5, "player re-centred in the window (x {})", g.pl.p.x);
+    // the crate moved with the window: same global place (it may have settled a little)
+    let b = g.bodies.iter().find(|b| b.id == id).expect("crate kept");
+    let cg1 = os.to_global(b.pos);
+    assert!((cg1.x - cg0.x).abs() < 0.3 && (cg1.z - cg0.z).abs() < 0.3, "crate stays put in the world: {cg0:?} → {cg1:?}");
+    // the pit is still there, read through the new window and through the store
+    let o = os.origin;
+    let (lx, ly, lz) = (pit_g.0 - o.0, pit_g.1 - o.1, pit_g.2 - o.2);
+    assert!(!g.world.solid(lx, ly, lz), "pit kept in the window after the move");
+    // far away and back
+    let o_now = o;
+    g.move_window((o_now.0 + 3000, o_now.1, o_now.2));
+    g.move_window(o_now);
+    assert!(!g.world.solid(lx, ly, lz), "pit kept after leaving and coming back");
+    let col = |x: i32| (0..NY).rev().find(|&y| g.world.solid(x, y, lz));
+    println!("pit cell ({lx},{ly},{lz}); column tops: pit {:?}, beside {:?}, origin {:?}", col(lx), col(lx + 40), o_now);
+    assert!(g.world.solid(lx + 40, ly, lz) || g.world.solid(lx + 40, ly - 6, lz), "ground beside the pit");
+}
+
+#[test]
+fn shifting_the_window_matches_a_fresh_load() {
+    let mut s = store();
+    let mut w = World::new();
+    let o = ((700.0 / VS) as i32, (s.terrain.height(712.0, 912.0) / VS) as i32 - 30, (900.0 / VS) as i32);
+    s.load_window(&mut w, o);
+    // an edit that must ride along: a block of rock in the air, and a crack mark on a ground cell
+    for y in 50..60 {
+        for z in 200..210 {
+            for x in 300..310 {
+                w.set(x, y, z, ROCK);
+                w.mark_dirty(x, y, z);
+            }
+        }
+    }
+    let mut cur = o;
+    let mut fresh = World::new();
+    for d in [(96, 0, 0), (-32, 0, 48), (0, 16, -64), (-112, -16, 0), (16, 0, 16)] {
+        s.save_window(&mut w, cur);
+        let n = (cur.0 + d.0, cur.1 + d.1, cur.2 + d.2);
+        let t = std::time::Instant::now();
+        assert!(s.shift_window(&mut w, cur, n));
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        s.load_window(&mut fresh, n);
+        let bad = (0..w.mat.len()).filter(|&i| w.mat[i] != fresh.mat[i] || w.shade[i] != fresh.shade[i]).count();
+        println!("shift {d:?}: {ms:.0} ms, {bad} cells differ");
+        assert_eq!(bad, 0, "shift {d:?} leaves the window as a fresh load would");
+        cur = n;
+    }
+    let (rx, ry, rz) = (300 + o.0 - cur.0, 50 + o.1 - cur.1, 200 + o.2 - cur.2);
+    assert_eq!(w.mat[idx(rx + 5, ry + 5, rz + 5)], ROCK, "the edit moved with the window");
+}

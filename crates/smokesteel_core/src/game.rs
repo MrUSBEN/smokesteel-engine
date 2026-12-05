@@ -344,6 +344,8 @@ pub struct Game {
     pub started: bool,
     pub shop_open: bool,
     pub paused_title: Option<String>,
+    /// Big-world sandbox: the sparse store the active window streams from (`outskirts.rs`); None in the test room.
+    pub outskirts: Option<Box<crate::outskirts::Outskirts>>,
 }
 
 pub const FOV: f32 = 72.0;
@@ -365,7 +367,39 @@ impl Game {
         world.take_dirty();
         world.clear_edits();
         world.stab_boxes.clear();
-        let mut g = Game {
+        let mut g = Game::blank(seed, world, sheets, exhibits, stab);
+        g.seed_heat_sources();
+        g.water.fill(&g.world, 21, 4, 31, 31, 16, 41, &mut g.fx.rng);
+        g.water.fill(&g.world, 41, 4, 31, 51, 20, 41, &mut g.fx.rng);
+        let (taps, drains) = crate::level::fluid_lab();
+        g.taps = taps;
+        g.water.drains = drains;
+        g.spawn_people();
+        let (hinges, items) = crate::level::museum_parts(&g.world);
+        g.hinges = hinges;
+        g.items = items;
+        let (objs, lamps, fogs) = crate::level::sandbox_props();
+        for (k, p, yaw) in objs {
+            let o = crate::sandbox::OBJECTS[k];
+            g.spawn_object(&o, p, yaw, None);
+        }
+        for (k, p, d, c) in lamps {
+            g.place_lamp(k, p, d, crate::fx::hex(c));
+        }
+        g.fogs = fogs;
+        if demos {
+            g.setup_demos();
+        }
+        g.inv.add(crate::interact::item::CROWBAR);
+        g.refresh_hand();
+        g.update_camera(0.0);
+        g.world.clear_edits();
+        g
+    }
+
+    /// Every field at its start value around a built world (no props, people or fluids).
+    pub(crate) fn blank(seed: u64, world: World, sheets: Sheets, exhibits: Vec<Exhibit>, stab: Stability) -> Game {
+        Game {
             world,
             sheets,
             stab,
@@ -493,34 +527,8 @@ impl Game {
             started: false,
             shop_open: false,
             paused_title: None,
-        };
-        g.seed_heat_sources();
-        g.water.fill(&g.world, 21, 4, 31, 31, 16, 41, &mut g.fx.rng);
-        g.water.fill(&g.world, 41, 4, 31, 51, 20, 41, &mut g.fx.rng);
-        let (taps, drains) = crate::level::fluid_lab();
-        g.taps = taps;
-        g.water.drains = drains;
-        g.spawn_people();
-        let (hinges, items) = crate::level::museum_parts(&g.world);
-        g.hinges = hinges;
-        g.items = items;
-        let (objs, lamps, fogs) = crate::level::sandbox_props();
-        for (k, p, yaw) in objs {
-            let o = crate::sandbox::OBJECTS[k];
-            g.spawn_object(&o, p, yaw, None);
+            outskirts: None,
         }
-        for (k, p, d, c) in lamps {
-            g.place_lamp(k, p, d, crate::fx::hex(c));
-        }
-        g.fogs = fogs;
-        if demos {
-            g.setup_demos();
-        }
-        g.inv.add(crate::interact::item::CROWBAR);
-        g.refresh_hand();
-        g.update_camera(0.0);
-        g.world.clear_edits();
-        g
     }
 
     /// Start (or resume) play. `sandbox` unlocks every tool.
@@ -846,6 +854,7 @@ impl Game {
         self.carry_begin();
         if self.playing {
             self.move_player(dt);
+            self.stream_window();
             self.cd -= dt;
             self.beam_on = false;
             self.spray_on = false;
@@ -1177,7 +1186,7 @@ impl Game {
         }
     }
 
-    fn update_camera(&mut self, raw: f32) {
+    pub(crate) fn update_camera(&mut self, raw: f32) {
         let bob_a = if self.pl.ground { (self.pl.v.x.hypot(self.pl.v.z) / 4.0).min(1.0) } else { 0.0 };
         self.pl.eye = if self.pl.ground { self.pl.eye + (self.pl.p.y - self.pl.eye) * (raw * 16.0).min(1.0) } else { self.pl.p.y };
         let sh = self.trauma * self.trauma * 0.06;

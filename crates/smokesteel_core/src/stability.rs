@@ -62,6 +62,12 @@ impl Stability {
         Stability { dist: vec![255; N], levels: (0..LEVELS).map(|_| Vec::new()).collect(), seen: vec![0; N] }
     }
 
+    /// The window moved by `d` cells (big worlds): keep the support costs of the cells both windows share. The
+    /// caller then reruns the new slabs (`Region` around them), which resets their cells.
+    pub fn shift(&mut self, d: (i32, i32, i32)) {
+        crate::world::shift_grid(&mut self.dist, d);
+    }
+
     /// Recompute support inside `r` and return every unsupported connected component (cell indices).
     /// The caller removes those cells from the world (they become loose bodies).
     pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<u32>> {
@@ -79,6 +85,11 @@ impl Stability {
                         if y == FLOOR - 1 || x < 2 || z < 2 || x >= NX - 2 || z >= NZ - 2 {
                             self.levels[0].push(i as u32);
                         }
+                    } else if y == 0 && w.mat[i] != 0 && material(w.mat[i]).class & class::LOOT == 0 {
+                        // the window floor rests on what lies below the window (`World::get` reads bedrock
+                        // there): big-world terrain windows hold no bedrock voxels of their own
+                        self.dist[i] = 0;
+                        self.levels[0].push(i as u32);
                     } else {
                         self.dist[i] = 255;
                     }
@@ -96,7 +107,7 @@ impl Stability {
                     levels[dist[i] as usize].push(i as u32);
                 }
             };
-            for y in FLOOR..NY {
+            for y in 0..NY {
                 for x in bx0 - 1..=bx1 + 1 {
                     seed(x, y, bz0 - 1, &mut self.levels, &self.dist);
                     seed(x, y, bz1 + 1, &mut self.levels, &self.dist);
@@ -165,7 +176,7 @@ impl Stability {
         let mut comps = Vec::new();
         let mut touched: Vec<u32> = Vec::new();
         let mut stack: Vec<u32> = Vec::new();
-        for y in FLOOR..NY {
+        for y in 0..NY {
             for z in bz0..=bz1 {
                 for x in bx0..=bx1 {
                     let i = idx(x, y, z);

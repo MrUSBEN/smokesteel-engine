@@ -35,12 +35,14 @@ fn code_mix(c: f32) -> f32 {
 }
 
 const NEAR: f32 = 0.02;
-const FAR: f32 = 60.0;
+// far plane from the globals (60 m in the test room, kilometres in a big world)
 fn lin_depth(z: f32) -> f32 {
-    return NEAR * FAR / (FAR - z * (FAR - NEAR));
+    let far = g.fog_far.w;
+    return NEAR * far / (far - z * (far - NEAR));
 }
 fn ndc_depth(l: f32) -> f32 {
-    return FAR * (l - NEAR) / (l * (FAR - NEAR));
+    let far = g.fog_far.w;
+    return far * (l - NEAR) / (l * (far - NEAR));
 }
 
 struct FOut {

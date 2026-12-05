@@ -6,6 +6,7 @@
 mod audio;
 mod dbgview;
 mod debug;
+mod far;
 mod fog;
 mod lshadow;
 mod gi;
@@ -165,6 +166,7 @@ impl State {
             fps_cap: self.fps_cap,
             timescale: self.timescale,
             gpu: self.renderer.adapter_name.clone(),
+            window: crate::debug::window_line(&self.game, &self.renderer.stats),
         };
         let dbg = &mut self.debug;
         let dv = &mut self.dbg;
@@ -179,6 +181,13 @@ impl State {
         for a in actions {
             match a {
                 hud::Action::Start { sandbox } => self.game.start(sandbox),
+                hud::Action::Outskirts => {
+                    let seed = self.game.seed;
+                    self.game = Game::new_outskirts(seed);
+                    self.renderer.load_world(&mut self.game);
+                    self.hud.settings.apply(&mut self.renderer, Some(&self.audio), &mut self.game);
+                    self.game.start(true);
+                }
                 hud::Action::CloseShop => self.game.close_shop(),
                 hud::Action::Settings => {
                     self.hud.settings.apply(&mut self.renderer, Some(&self.audio), &mut self.game);
@@ -191,7 +200,7 @@ impl State {
         let ctx = self.hud.ctx.clone();
         // the demo wing and the walkway in front of it show the heat view by themselves
         let demo_z = (smokesteel_core::level::WING_Z[0] - smokesteel_core::level::WZ) as f32 * smokesteel_core::world::VS;
-        self.dbg.zone(self.game.playing && self.game.cam_pos.z > demo_z);
+        self.dbg.zone(self.game.playing && self.game.outskirts.is_none() && self.game.cam_pos.z > demo_z);
         self.dbg.build(&self.game);
         std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
         let egui = &mut self.egui;

@@ -166,7 +166,7 @@ impl Game {
                         continue;
                     }
                     w.mat[i] = s.mat;
-                    w.shade[i] = shade_for(s.mat, p[0], p[1], p[2]);
+                    w.shade[i] = shade_for(s.mat, p[0] + w.shade_origin.0, p[1] + w.shade_origin.1, p[2] + w.shade_origin.2);
                     w.crack[i] = s.crack[c];
                     w.owner[i] = s.id;
                     w.mark_dirty(p[0], p[1], p[2]);

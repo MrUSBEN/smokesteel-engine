@@ -76,6 +76,9 @@ pub struct Gi {
     emi_cpu: Vec<[f32; 4]>,
     frame: u32,
     bake_left: u32,
+    /// Bake passes done so far (running average weight) and how many to record per frame.
+    bake_done: u32,
+    bake_step: u32,
     hot: Vec<Hot>,
     slab: u32,
     pub on: bool,
@@ -226,6 +229,8 @@ impl Gi {
             emi_cpu: vec![[0.0; 4]; n],
             frame: 0,
             bake_left: BAKE,
+            bake_done: 0,
+            bake_step: BAKE,
             hot: Vec::new(),
             slab: 0,
             on: true,
@@ -251,6 +256,11 @@ impl Gi {
     /// 1 = low (fewer rays, a slower background refresh), 2 = high.
     pub fn set_quality(&mut self, q: u32) {
         (self.rays, self.rays_roll) = if q <= 1 { (24.0, 16.0) } else { (RAYS, RAYS_ROLL) };
+    }
+
+    /// Spread the pending bake over frames, `n` passes each (a big world's window moved: no one-frame stall).
+    pub fn spread_bake(&mut self, n: u32) {
+        self.bake_step = n.max(1);
     }
 
     /// The load-time bake has been recorded.
@@ -304,6 +314,8 @@ impl Gi {
         self.summarise_box(w, [0; 3], [GX, GY, GZ]);
         self.upload_box(queue, [0; 3], [GX, GY, GZ]);
         self.bake_left = BAKE;
+        self.bake_done = 0;
+        self.bake_step = BAKE;
         self.hot.clear();
     }
 
@@ -358,11 +370,13 @@ impl Gi {
         let full = [GX, GY, GZ];
         let mut jobs: Vec<Job> = Vec::new();
         if self.bake_left > 0 {
-            for k in 0..self.bake_left.min(MAX_JOBS as u32 - 2) {
+            let n = self.bake_left.min(self.bake_step).min(MAX_JOBS as u32 - 2);
+            for k in 0..n {
                 // running average over the bake passes
-                jobs.push(Job { lo: [0; 3], size: full, blend: 1.0 / (k as f32 + 1.0), rays: self.rays, accel: 0.0 });
+                jobs.push(Job { lo: [0; 3], size: full, blend: 1.0 / ((self.bake_done + k) as f32 + 1.0), rays: self.rays, accel: 0.0 });
             }
-            self.bake_left = 0;
+            self.bake_done += n;
+            self.bake_left = if n >= self.bake_step && self.bake_step >= BAKE { 0 } else { self.bake_left - n };
         } else {
             // a probe budget per frame: boxes past it wait their turn (a blast that scatters sand across the yard
             // would otherwise re-trace the whole grid several times a frame)

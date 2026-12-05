@@ -127,6 +127,9 @@ pub struct World {
     pub stab_boxes: Vec<[i32; 4]>,
     /// Grain cells (sand) that may move: next to a cell that was just emptied, or just placed.
     pub grain_wake: Vec<u32>,
+    /// Global cell of window cell (0, 0, 0): patterns (`shade_for`) use global coordinates, so a wall looks the same
+    /// wherever a big world's window sits. Zero in the test room.
+    pub shade_origin: (i32, i32, i32),
 }
 
 impl Default for World {
@@ -152,6 +155,7 @@ impl World {
             dirty: Vec::new(),
             stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
+            shade_origin: (0, 0, 0),
         }
     }
     /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
@@ -216,6 +220,18 @@ impl World {
                 self.dirty.push(ci);
             }
         }
+    }
+    /// The window moved by `d` cells (big worlds): cell (x, y, z) now holds what was at (x + d). Cells the old
+    /// window did not cover are left as they were, for the caller to fill. Per-frame scratch (body mask, grain wake,
+    /// support boxes) is cleared.
+    pub fn shift_cells(&mut self, d: (i32, i32, i32)) {
+        for a in [&mut self.mat, &mut self.shade, &mut self.crack, &mut self.burn, &mut self.owner] {
+            shift_grid(a, d);
+        }
+        self.fmask.iter_mut().for_each(|v| *v = 0);
+        self.fmask_list.clear();
+        self.grain_wake.clear();
+        self.stab_boxes.clear();
     }
     /// Take the chunks changed since the last call (edit log consumers).
     pub fn take_edits(&mut self) -> Vec<usize> {
@@ -306,7 +322,8 @@ impl World {
     pub fn set(&mut self, x: i32, y: i32, z: i32, m: u8) {
         let i = idx(x, y, z);
         self.mat[i] = m;
-        self.shade[i] = if m != 0 { shade_for(m, x, y, z) } else { 0 };
+        let o = self.shade_origin;
+        self.shade[i] = if m != 0 { shade_for(m, x + o.0, y + o.1, z + o.2) } else { 0 };
         self.owner[i] = 0;
         self.crack[i] = 0;
         self.burn[i] = 0;
@@ -370,5 +387,34 @@ impl World {
             }
         }
         v
+    }
+}
+
+/// Shift a dense window grid in place by `d` cells: cell (x, y, z) takes the value at (x + d) where that lies inside;
+/// cells with no source keep their old values (the caller refills them).
+pub fn shift_grid<T: Copy>(a: &mut [T], d: (i32, i32, i32)) {
+    let (dx, dy, dz) = d;
+    let (x0, x1) = (0.max(-dx), NX.min(NX - dx));
+    if x0 >= x1 {
+        return;
+    }
+    let len = (x1 - x0) as usize;
+    // walk rows so that a row is read before anything overwrites it
+    let ys: Vec<i32> = if dy > 0 { (0..NY).collect() } else { (0..NY).rev().collect() };
+    let zs: Vec<i32> = if dz > 0 { (0..NZ).collect() } else { (0..NZ).rev().collect() };
+    for &y in &ys {
+        let sy = y + dy;
+        if sy < 0 || sy >= NY {
+            continue;
+        }
+        for &z in &zs {
+            let sz = z + dz;
+            if sz < 0 || sz >= NZ {
+                continue;
+            }
+            let src = idx(x0 + dx, sy, sz);
+            let dst = idx(x0, y, z);
+            a.copy_within(src..src + len, dst);
+        }
     }
 }

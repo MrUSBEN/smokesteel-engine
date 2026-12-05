@@ -131,44 +131,97 @@ impl Store {
     /// (crack, burn, sheet owner) and marks every render chunk for remeshing. Shade uses global coordinates, so a
     /// wall looks the same wherever the window sits.
     pub fn load_window(&self, w: &mut World, o: (i32, i32, i32)) {
-        use world::{idx, NX, NY, NZ};
-        let (kx0, ky0, kz0) = Self::key_of(o.0, o.1, o.2);
-        let (kx1, ky1, kz1) = Self::key_of(o.0 + NX - 1, o.1 + NY - 1, o.2 + NZ - 1);
-        for ky in ky0..=ky1 {
-            for kz in kz0..=kz1 {
-                for kx in kx0..=kx1 {
-                    let c = self.chunk((kx, ky, kz));
-                    for ly in 0..SC {
-                        let y = ky * SC + ly - o.1;
-                        if y < 0 || y >= NY {
-                            continue;
-                        }
-                        for lz in 0..SC {
-                            let z = kz * SC + lz - o.2;
-                            if z < 0 || z >= NZ {
-                                continue;
-                            }
-                            for lx in 0..SC {
-                                let x = kx * SC + lx - o.0;
-                                if x < 0 || x >= NX {
-                                    continue;
-                                }
-                                let m = c.get(lx, ly, lz);
-                                let i = idx(x, y, z);
-                                w.mat[i] = m;
-                                w.shade[i] = if m != 0 { shade_for(m, x + o.0, y + o.1, z + o.2) } else { 0 };
-                                w.crack[i] = 0;
-                                w.burn[i] = 0;
-                                w.owner[i] = 0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.load_box(w, o, (0, 0, 0), (world::NX, world::NY, world::NZ));
+        w.shade_origin = o;
         w.mark_all_dirty();
         w.clear_edits();
         w.stab_boxes.clear();
+    }
+
+    /// Fill window cells `lo..hi` (window coordinates, exclusive hi) from the store, the window's cell (0, 0, 0) at
+    /// global cell `o`. Store chunks are generated in parallel, then the cells are written in parallel by layer.
+    /// Clears damage state in the box. Does not touch dirty flags or the edit log.
+    pub fn load_box(&self, w: &mut World, o: (i32, i32, i32), lo: (i32, i32, i32), hi: (i32, i32, i32)) {
+        use world::{idx, NX};
+        if lo.0 >= hi.0 || lo.1 >= hi.1 || lo.2 >= hi.2 {
+            return;
+        }
+        let a = Self::key_of(o.0 + lo.0, o.1 + lo.1, o.2 + lo.2);
+        let b = Self::key_of(o.0 + hi.0 - 1, o.1 + hi.1 - 1, o.2 + hi.2 - 1);
+        let mut keys = Vec::new();
+        for ky in a.1..=b.1 {
+            for kz in a.2..=b.2 {
+                for kx in a.0..=b.0 {
+                    keys.push((kx, ky, kz));
+                }
+            }
+        }
+        let slots: Vec<std::sync::OnceLock<Chunk>> = (0..keys.len()).map(|_| std::sync::OnceLock::new()).collect();
+        crate::pool::Pool::get().run(keys.len(), &|i| {
+            let _ = slots[i].set(self.chunk(keys[i]));
+        });
+        let (nkx, nkz) = ((b.0 - a.0 + 1) as usize, (b.2 - a.2 + 1) as usize);
+        let chunk_at = |gx: i32, gy: i32, gz: i32| -> &Chunk {
+            let k = Self::key_of(gx, gy, gz);
+            let i = (k.0 - a.0) as usize + nkx * ((k.2 - a.2) as usize + nkz * (k.1 - a.1) as usize);
+            slots[i].get().expect("chunk generated")
+        };
+        let ptrs = [w.mat.as_mut_ptr() as usize, w.shade.as_mut_ptr() as usize, w.crack.as_mut_ptr() as usize, w.burn.as_mut_ptr() as usize, w.owner.as_mut_ptr() as usize];
+        let layers = (hi.1 - lo.1) as usize;
+        crate::pool::Pool::get().run(layers, &|l| {
+            let y = lo.1 + l as i32;
+            let gy = o.1 + y;
+            for z in lo.2..hi.2 {
+                let gz = o.2 + z;
+                let mut x = lo.0;
+                while x < hi.0 {
+                    let gx = o.0 + x;
+                    let c = chunk_at(gx, gy, gz);
+                    let (lx0, ly, lz) = (gx.rem_euclid(SC), gy.rem_euclid(SC), gz.rem_euclid(SC));
+                    let run = (SC - lx0).min(hi.0 - x);
+                    for k in 0..run {
+                        let m = c.get(lx0 + k, ly, lz);
+                        let i = idx(x + k, y, z);
+                        // SAFETY: each job writes only its own layer y of the world arrays, which outlive the run
+                        unsafe {
+                            *(ptrs[0] as *mut u8).add(i) = m;
+                            *(ptrs[1] as *mut u8).add(i) = if m != 0 { shade_for(m, gx + k, gy, gz) } else { 0 };
+                            *(ptrs[2] as *mut u8).add(i) = 0;
+                            *(ptrs[3] as *mut u8).add(i) = 0;
+                            *(ptrs[4] as *mut u8).add(i) = 0;
+                        }
+                    }
+                    x += run;
+                }
+            }
+            let _ = NX;
+        });
+    }
+
+    /// Move the window from global origin `o` to `n` in place: cells both windows share are copied (with their
+    /// damage state), only the newly exposed slabs are generated. The caller saved the window first. Returns false
+    /// (and does nothing) when the windows do not overlap; use `load_window` then.
+    pub fn shift_window(&self, w: &mut World, o: (i32, i32, i32), n: (i32, i32, i32)) -> bool {
+        use world::{NX, NY, NZ};
+        let d = (n.0 - o.0, n.1 - o.1, n.2 - o.2);
+        if d.0.abs() >= NX || d.1.abs() >= NY || d.2.abs() >= NZ {
+            return false;
+        }
+        w.shift_cells(d);
+        w.shade_origin = n;
+        // the slabs the old window did not cover: x slab, then z over the rest of x, then y over the rest
+        let span = |dd: i32, nn: i32| if dd > 0 { (nn - dd, nn) } else { (0, -dd) };
+        let keep = |dd: i32, nn: i32| if dd > 0 { (0, nn - dd) } else { (-dd, nn) };
+        let (sx, kx) = (span(d.0, NX), keep(d.0, NX));
+        let (sz, kz) = (span(d.2, NZ), keep(d.2, NZ));
+        let sy = span(d.1, NY);
+        self.load_box(w, n, (sx.0, 0, 0), (sx.1, NY, NZ));
+        self.load_box(w, n, (kx.0, 0, sz.0), (kx.1, NY, sz.1));
+        self.load_box(w, n, (kx.0, sy.0, kz.0), (kx.1, sy.1, kz.1));
+        w.mark_all_dirty();
+        w.clear_edits();
+        w.stab_boxes.clear();
+        true
     }
 
     /// Write the window's edited render chunks back into the store (window cell (0,0,0) = global cell `o`).

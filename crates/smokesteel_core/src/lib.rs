@@ -31,6 +31,7 @@ pub mod probe;
 pub mod react;
 pub mod gas;
 pub mod moisture;
+pub mod outskirts;
 pub mod radiation;
 pub mod electric;
 pub mod hands;

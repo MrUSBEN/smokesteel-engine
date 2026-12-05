@@ -10,6 +10,7 @@ Requires Rust (stable, 1.80+).
 cargo run -p smokesteel_app --release     # the game (Vault Toy test room)
 cargo test -p smokesteel_core             # simulation tests
 target/release/smokesteel --shot out.png --script "sandbox; tool 2; fire 1"   # headless screenshot, no window
+target/release/smokesteel --shot out.png --script "outskirts; winfo"            # big-world sandbox (2 km terrain)
 target/release/smokesteel --selftest      # 300 frames in a hidden window, writes selftest.log
 ```
 

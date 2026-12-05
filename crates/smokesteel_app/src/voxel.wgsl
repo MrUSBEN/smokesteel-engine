@@ -17,7 +17,7 @@ struct Globals {
     cam_up: vec4<f32>,
     sun_dir: vec4<f32>,     // xyz towards the sun, w = shadows on
     fog: vec4<f32>,         // rgb fog colour, w = fog start
-    fog_far: vec4<f32>,     // x = fog end, y = reflection quality (0 probes only, 1 short trace, 2 full)
+    fog_far: vec4<f32>,     // x = fog end, y = reflection quality (0 probes only, 1 short trace, 2 full), w = view far plane
     misc: vec4<f32>,        // x = dynamic light count, y = GI on, z = GI strength, w = exposure (eye adaptation)
     cam_fwd: vec4<f32>,
     proj: vec4<f32>,        // P00, P11, width, height
@@ -84,12 +84,20 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (g.misc.y < 0.5) {
         return mix(GROUND_AMB, SKY_AMB, n.y * 0.5 + 0.5) * g.misc.w;
     }
+    let hemi = mix(GROUND_AMB, SKY_AMB, n.y * 0.5 + 0.5) * g.misc.w;
+    // toward and past the side of the window's GI volume (big-world far terrain): open-sky ambient, blended over
+    // the last metre inside (edge probes see past the window and read dark)
+    let e3 = max(-p, p - GI_DIM * GI_CELL);
+    let k_out = select(0.0, clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), g.fog_far.w > 100.0);
+    if (k_out >= 1.0) {
+        return hemi;
+    }
     let q = p + n * 0.1;
     let n2 = n * n;
     var s = n2.x * gi_slab(q, select(1.0, 0.0, n.x > 0.0));
     s += n2.y * gi_slab(q, select(3.0, 2.0, n.y > 0.0));
     s += n2.z * gi_slab(q, select(5.0, 4.0, n.z > 0.0));
-    return s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w);
+    return mix(s.rgb / max(s.a, 0.02) * (g.misc.z * g.misc.w), hemi, k_out);
 }
 
 fn vh3(p: vec3<f32>) -> f32 {

@@ -108,6 +108,8 @@ enum MeshRef {
     /// A hinged part (door, lid) while it swings, by hinge index.
     HingeOpaque(usize),
     HingeGlass(usize),
+    /// Big-world far terrain (`far.rs`).
+    Far,
     /// The unit sprite quad (decals).
     Quad,
     Prim(Prim),
@@ -600,6 +602,8 @@ impl GpuTimer {
 pub struct RenderStats {
     /// Re-meshing changed chunks and bodies (ms) and how many.
     pub sync_ms: f32,
+    /// Last whole-world load (ms): mesh, GI + occupancy, far terrain.
+    pub load_ms: [f32; 3],
     pub chunks_remeshed: u32,
     pub bodies_remeshed: u32,
     /// Building the smoke volume (ms).
@@ -742,6 +746,9 @@ pub struct Renderer {
     smoke_bind: wgpu::BindGroup,
     shadow: wgpu::RenderPipeline,
     chunks: Vec<GpuChunk>,
+    /// Big world: the far terrain mesh and the window move it was built for (`Outskirts::moves`).
+    far: Option<GpuMesh>,
+    win_moves: Option<u32>,
     bodies: HashMap<u32, GpuBody>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
     parts: HashMap<(u32, usize), GpuBody>,
@@ -1250,6 +1257,8 @@ impl Renderer {
         let gpu_timer = ts.then(|| GpuTimer::new(&device, &queue));
         let mut r = Renderer {
             chunks: (0..(CX * CY * CZ) as usize).map(|_| GpuChunk::default()).collect(),
+            far: None,
+            win_moves: None,
             bodies: HashMap::new(),
             parts: HashMap::new(),
             hinges: HashMap::new(),
@@ -1381,11 +1390,28 @@ impl Renderer {
 
     /// Mesh everything once (start-up).
     pub fn load_world(&mut self, game: &mut Game) {
+        let t = std::time::Instant::now();
         let meshes = mesh::mesh_all(&game.world);
         self.set_chunks(&meshes);
         game.world.take_dirty();
+        let t_mesh = t.elapsed();
         self.gi.load(&self.queue, &game.world);
         self.fog.load(&self.queue, &game.world);
+        let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
+        self.lshadow.chunks_changed(&all);
+        let t_gi = t.elapsed();
+        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os)));
+        self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
+        self.stats.load_ms = [t_mesh.as_secs_f32() * 1e3, (t_gi - t_mesh).as_secs_f32() * 1e3, (t.elapsed() - t_gi).as_secs_f32() * 1e3];
+    }
+
+    /// View distance (far plane, m) and linear fog start/end for the level being shown.
+    fn view_range(game: &Game) -> (f32, f32, f32) {
+        if game.outskirts.is_some() {
+            (crate::far::REACH + 300.0, 90.0, crate::far::REACH)
+        } else {
+            (60.0, FOG_NEAR, FOG_FAR)
+        }
     }
 
     /// Headless: make sure GI is baked (one throwaway frame) and the exposure fully adapted to where the camera is.
@@ -1408,6 +1434,12 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.stats.chunks_remeshed = 0;
         self.stats.bodies_remeshed = 0;
+        // big world: the window moved, so everything in it is new (meshes, GI, occupancy, far terrain)
+        if game.outskirts.as_ref().map(|os| os.moves) != self.win_moves {
+            self.load_world(game);
+            self.gi.spread_bake(2);
+            self.stats.chunks_remeshed = (CX * CY * CZ) as u32;
+        }
         if game.world.has_dirty() {
             let list = game.world.take_dirty();
             self.gi.chunks_changed(&self.queue, &game.world, &list);
@@ -1467,13 +1499,14 @@ impl Renderer {
             MeshRef::CharPart(c, i) => self.parts.get(&(c, i)).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
+            MeshRef::Far => self.far.as_ref(),
             MeshRef::Quad => Some(&self.quad),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
         }
     }
 
     pub fn view_proj(&self, game: &Game) -> Mat4 {
-        let proj = Mat4::perspective_rh(game.fov.to_radians(), self.aspect(), 0.02, 60.0);
+        let proj = Mat4::perspective_rh(game.fov.to_radians(), self.aspect(), 0.02, Self::view_range(game).0);
         let view = Mat4::from_rotation_translation(gq(game.cam_q), gv(game.cam_pos)).inverse();
         proj * view
     }
@@ -1532,8 +1565,8 @@ impl Renderer {
             cam_right: [right.x, right.y, right.z, 0.0],
             cam_up: [up.x, up.y, up.z, 0.0],
             sun_dir: [sd.x, sd.y, sd.z, if self.shadows { 1.0 } else { 0.0 }],
-            fog: [sky[0], sky[1], sky[2], FOG_NEAR],
-            fog_far: [FOG_FAR, self.reflections as f32, if self.fog_quality == 0 { 0.11 } else { 0.06 }, 0.0],
+            fog: [sky[0], sky[1], sky[2], Self::view_range(game).1],
+            fog_far: [Self::view_range(game).2, self.reflections as f32, if self.fog_quality == 0 { 0.11 } else { 0.06 }, Self::view_range(game).0],
             misc: [rows.len() as f32, if self.gi.on { 1.0 } else { 0.0 }, self.gi.strength, self.gi.eye_update()],
             cam_fwd: { let f = cq * Vec3::NEG_Z; [f.x, f.y, f.z, 0.0] },
             proj: [proj_x, proj_y, self.width as f32, self.height as f32],
@@ -1582,6 +1615,9 @@ impl Renderer {
             }
         }
         self.stats.chunks_culled = culled;
+        if self.far.is_some() {
+            draws.push(one(Pipe::Lit, MeshRef::Far));
+        }
         // loose bodies
         let mut body_glass = Vec::new();
         for b in &game.bodies {

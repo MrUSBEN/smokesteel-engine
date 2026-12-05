@@ -25,6 +25,8 @@ const KBD_LINE: Color32 = Color32::from_rgb(0x3c, 0x4c, 0x58);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Start { sandbox: bool },
+    /// Start the big-world "Outskirts" sandbox.
+    Outskirts,
     CloseShop,
     /// The settings were edited (apply and save them).
     Settings,
@@ -665,6 +667,9 @@ fn start_card(ctx: &egui::Context, game: &Game, actions: &mut Vec<Action>) -> bo
             }
             if !paused && big_button(ui, "Sandbox: all tools", false, true) {
                 actions.push(Action::Start { sandbox: true });
+            }
+            if !paused && big_button(ui, "Outskirts (big world)", false, true) {
+                actions.push(Action::Outskirts);
             }
             if big_button(ui, "Settings", false, true) {
                 open_settings = true;

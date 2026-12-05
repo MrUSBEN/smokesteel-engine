@@ -106,7 +106,7 @@ impl Sheets {
                     p[ax] = s.b0 + k;
                     let i = idx(p[0], p[1], p[2]);
                     w.mat[i] = m;
-                    w.shade[i] = shade_for(m, p[0], p[1], p[2]);
+                    w.shade[i] = shade_for(m, p[0] + w.shade_origin.0, p[1] + w.shade_origin.1, p[2] + w.shade_origin.2);
                     w.owner[i] = id;
                 }
             }

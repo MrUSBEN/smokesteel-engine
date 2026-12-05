@@ -38,6 +38,8 @@ pub struct Counts {
     pub fps_cap: Option<f32>,
     pub timescale: f32,
     pub gpu: String,
+    /// Big world: one line on the streaming window (origin, moves, what the last move cost), or empty.
+    pub window: String,
 }
 
 const HIST: usize = 600;
@@ -272,6 +274,9 @@ impl Debug {
                     ui.add_space(4.0);
                     row(ui, "water / smoke", format!("{} / {} puffs, {} plumes", c.water, c.smoke, c.plumes), DIM);
                     row(ui, "bodies / tris", format!("{} / {} k", c.bodies, c.tris / 1000), DIM);
+                    if !c.window.is_empty() {
+                        row(ui, "window", c.window.clone(), DIM);
+                    }
                     row(ui, "people / blood", format!("{} up, {} down · {} drops, {} decals", c.people.0, c.people.1, c.drops, c.decals), DIM);
                     row(
                         ui,
@@ -403,3 +408,22 @@ pub const HELP: &[&str] = &[
     "clear                    clear the console",
     "quit                     exit the game",
 ];
+
+/// The F3 line for a big world's streaming window: global origin, moves, last move cost (sim side, then the
+/// renderer's mesh / GI + occupancy / far terrain reload).
+pub fn window_line(game: &smokesteel_core::Game, r: &crate::render::RenderStats) -> String {
+    match game.outskirts.as_ref() {
+        Some(os) => format!(
+            "{:.0},{:.0} m · {} moves · last {:.0} ms sim + {:.0}/{:.0}/{:.0} ms draw · store {} chunks",
+            os.origin.0 as f32 * smokesteel_core::world::VS,
+            os.origin.2 as f32 * smokesteel_core::world::VS,
+            os.moves,
+            os.move_ms,
+            r.load_ms[0],
+            r.load_ms[1],
+            r.load_ms[2],
+            os.store.edited.len()
+        ),
+        None => String::new(),
+    }
+}
