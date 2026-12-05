@@ -647,6 +647,36 @@ A new start-menu sandbox next to the current test room, built to exercise all of
 - Done when: walk/fly the full map at a steady frame rate, no visible pop past the fog, edits persist when you leave and return,
   a fire left burning far away is consistent on return.
 
+### Game needs that shape M4b (user, 2026-12-05)
+- **Vehicles: yes.** Streaming must stay ahead of a car (60+ km/h ≈ 17 m/s): load rings by speed and heading, bigger mid ring,
+  far detail has to look right because it is seen moving. Vehicles are voxel bodies on wheels with suspension.
+- **NPCs: yes, crowds and traffic.** Far people/cars are bodiless agents on routes (`[simlod]`); full voxel characters only in
+  the Active ring; a crowd budget per ring.
+- **Weather: yes.** Rain/snow/wind/storms as a world system feeding existing sims: moisture (wet materials, douses fire),
+  puddles, wind into gas/smoke/fire/cloth, lightning as an ignition source; drives atmosphere and fog density.
+- **Low-end first: support the widest range of PCs.** Every big-world feature gets a cheap path and a preset: smaller full-
+  detail ring (~32 m on Low), earlier coarse rings, closer fog, GI cascades off or one coarse level, shadow cascades 1–2,
+  half-res volumetrics. Proposed minimum: GTX 1060 / Steam Deck class at 1080p (720p on Deck), 30–60 fps; F3 must show cost per
+  ring. Test with a forced Low preset and a capped resolution in headless benches.
+- **Test `.vox` models:** Claude generates its own (house, car, props) — no outside assets.
+
+## [netplan] Multiplayer options (Draft — decision pending)
+User wants the option for some games, knows multiplayer is hard. Options weighed:
+- **Lockstep** (every machine runs the full sim, only inputs sent): smallest bandwidth, but the whole sim must be bit-identical
+  across machines (threads, float order, timing budgets) and a late joiner needs a full world snapshot. Too brittle for this sim.
+- **Host-authoritative hybrid (recommended if built):** one player hosts and runs the real sim; clients receive what matters —
+  voxel edit diffs, body/vehicle/character state, fire/heat cells, coarse fluid volumes — and run cosmetic sims (smoke,
+  particles, splashes) locally from seeded sources. Clients predict their own movement and vehicle; everything else is
+  interpolated. Co-op 2–8 players, no dedicated servers needed.
+- **Multiplayer-ready now (cheap, useful anyway):** player input → commands into `Game::step` (replays, bots, tests); many
+  players in `Game`; fixed-rate sim tick (PERFORMANCE plan item 1); stable ids for every entity (bodies already); every world
+  change through one edit log (same diffs serve undo, saves, streaming and the network); seeded randomness, no wall-clock
+  inside rules (today `Instant` drives some cost-based staggering — move to tick counts); gameplay state kept apart from
+  cosmetic state. Estimated +5–10 % on the rounds it touches.
+- **Real networking later** as its own milestone after the first single-player game: transport, lobby/join, replication,
+  prediction, desync/lag testing. Roughly the size of M4b (several long rounds); PvP (anti-cheat, competitive prediction)
+  is far more and not planned.
+
 ## [editor] Engine, editor and projects (Draft)
 Decisions from the 2026-12-05 discussion with the user:
 - **Layers, one exe:** core (sim) → runtime (render, streaming, audio, input, loading) → game modules → editor. Shipped game =
