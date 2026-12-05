@@ -582,6 +582,37 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
 - **Charges on people** (round 13): the planting ray checks people before the wall behind; the charge keeps
   (character id, part, local point, local normal), rides that part and goes off 2 cm out from it.
 
+## [simlod] Region LOD for big worlds (Draft, Planned M5–M6)
+Today the whole world is one dense 480×80×512 grid, fully simulated wherever something is active; only frustum culling and
+chunked meshing exist. Big maps need the simulation itself to have levels of detail. Every region (a chunk group) is always in
+one of three states, with converters between them:
+
+| State | Where | What runs |
+|---|---|---|
+| Active | bubble around the player (~30–60 m) + anything flagged important | full 5 cm sim, as today |
+| Coarse | visible or near but far | summary sim on ~1 m cells |
+| Dormant | unloaded | nothing ticks; stores coarse state + timestamp |
+
+- **Coarse cells** hold aggregates instead of 8000 voxels: fuel left, temperature, burning fraction, integrity, water volume,
+  gas/smoke output. Rates come from the same `MATERIALS`/`Therm` rows per m³ (heat content, ignition, burn rate) — the
+  `[modular]` rule is what makes a coarse twin of every sim possible without special cases.
+- **Down-convert** (leaving the bubble): sum voxels into coarse cells. **Up-convert** (entering): carve/char/ignite voxels
+  from the coarse fields with a per-region seed — burnt-out cells become char or air, still-burning cells get ignited voxels,
+  temperatures seed the fine heat field, partly burnt cells lose fuel at random.
+- **Fast-forward** (waking a dormant region): run the coarse sim over the elapsed time in large steps (ms on 1 m cells), then
+  up-convert. Far coarse regions also tick at low rate with large steps, so catch-up and far ticking are one code path.
+- **Plausible, not exact.** The player can never compare against the full sim; up-conversion only has to agree with what they
+  last saw. The region seed keeps revisits stable. Precomputing a final result is just the degenerate case (no interaction
+  expected); the coarse sim stays live so far fires can still spread, be doused, or be shot at from range.
+- **Coarse forms per thing:** fire/heat/gas/smoke → coarse fields; fluids → volume per cell (back to particles as a settled
+  puddle); loose debris → baked into static voxels or an object list; people → bodiless agents (route position, state,
+  health — offline A-Life style); structure → per-cell integrity + collapse events (rubble baked as static voxels on up-convert).
+- **Far visuals** driven by coarse state: impostor smoke columns, window glow, coarse LOD mesh losing chunks as integrity drops.
+- **Budget scheduler:** one per-frame sim budget across regions, ranked by distance, visibility, importance (a marked vault,
+  a fire by the van).
+- **Order:** sparse/chunked world storage first (it is also the base for streaming, distance LOD meshes and occlusion), then a
+  down/up converter per sim, starting with fire/heat (already in real units).
+
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
 crack textures, dust puffs, sound per material (M4). Reference: Brad Woods "Juice" notes.

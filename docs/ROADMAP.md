@@ -47,7 +47,7 @@ out sand keeps its mass as grains; lasers visible in clean air; wound stages (li
 Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, built on the real-unit heat model (`[thermo]`).
 
 ## [M5] First level — Planned
-Sparse world storage, `.vox` import, a small city block, van + shop, saves of progress, the first real heist.
+Sparse world storage (base for region LOD, ENGINE-SPEC `[simlod]`), `.vox` import, a small city block, van + shop, saves of progress, the first real heist.
 
 ## [M6] Scale and ship — Idea
-Ray-marched far detail, save/load of destroyed worlds, Windows installer.
+Region LOD: coarse/dormant sim with fast-forward and up/down conversion (ENGINE-SPEC `[simlod]`), ray-marched far detail, save/load of destroyed worlds, Windows installer.
