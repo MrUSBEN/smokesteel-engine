@@ -43,17 +43,20 @@ pub mod puff {
     pub const DUST: u8 = 2;
     pub const BACKBLAST: u8 = 3;
     pub const FIRE_SMOKE: u8 = 4;
+    pub const FAR_SMOKE: u8 = 5;
 }
 
-pub static PUFFS: [PuffKind; 5] = [
+pub static PUFFS: [PuffKind; 6] = [
     PuffKind { name: "rocket trail", hold: 2.6, life: 6.0, r0: 0.32, grow_hold: 0.12, grow_after: 1.4, lift: 0.0, drag: 2.5, alpha: 0.55, col: [0.86, 0.86, 0.84] },
     PuffKind { name: "blast cloud", hold: 1.4, life: 11.0, r0: 1.1, grow_hold: 1.3, grow_after: 0.5, lift: 1.4, drag: 1.2, alpha: 0.8, col: [0.3, 0.29, 0.28] },
     PuffKind { name: "blast dust", hold: 0.6, life: 7.0, r0: 0.8, grow_hold: 1.6, grow_after: 0.7, lift: 0.15, drag: 2.0, alpha: 0.6, col: [0.47, 0.41, 0.33] },
     PuffKind { name: "back-blast", hold: 0.3, life: 2.5, r0: 0.35, grow_hold: 1.2, grow_after: 1.0, lift: 0.1, drag: 3.0, alpha: 0.5, col: [0.8, 0.78, 0.74] },
     PuffKind { name: "fire smoke", hold: 1.5, life: 20.0, r0: 0.7, grow_hold: 0.6, grow_after: 0.75, lift: 1.4, drag: 0.9, alpha: 0.5, col: [0.3, 0.29, 0.28] },
+    // drawn over a far smoke cell (`farsim.rs`): the cell already rises and drifts, so the puff only rides the wind
+    PuffKind { name: "far smoke", hold: 1.0, life: 7.0, r0: 0.9, grow_hold: 0.4, grow_after: 0.35, lift: 0.0, drag: 1.5, alpha: 0.42, col: [0.3, 0.29, 0.28] },
 ];
 
-/// Gentle air drift every puff rides on (m/s).
+/// Gentle air drift every puff rides on (m/s) in a room; a big world's puffs ride its wind (`Game::wind`).
 pub const WIND: V3 = V3 { x: 0.35, y: 0.0, z: 0.2 };
 /// Most puffs alive at once (new ones are skipped past this).
 pub const MAX_PUFFS: usize = 8000;
@@ -251,6 +254,7 @@ impl Game {
 
     /// Drift, grow and retire puffs.
     pub(crate) fn update_puffs(&mut self, dt: f32) {
+        let air = if self.outskirts.is_some() { self.wind * 0.8 } else { WIND };
         self.puffs.retain_mut(|p| {
             let k = &PUFFS[p.kind as usize];
             p.age += dt;
@@ -259,7 +263,7 @@ impl Game {
             }
             p.v.y += k.lift * dt;
             p.v = p.v * (1.0 - k.drag * dt).max(0.0);
-            p.p += (p.v + WIND) * dt;
+            p.p += (p.v + air) * dt;
             p.r += if p.age < k.hold { k.grow_hold } else { k.grow_after } * dt;
             true
         });

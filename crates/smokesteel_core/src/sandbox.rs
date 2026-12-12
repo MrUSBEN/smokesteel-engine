@@ -1296,7 +1296,7 @@ impl Game {
         if m == 0 || it == 0 {
             return false;
         }
-        let i0 = idx(h.x, h.y, h.z);
+        let Some(i0) = h.win_cell() else { return false };
         let cells = self.flood(i0, |j| self.world.mat[j] == m, 64);
         let mut n = 0;
         for &k in &cells {

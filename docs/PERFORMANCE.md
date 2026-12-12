@@ -125,3 +125,11 @@ Status 2026-12-12: built — #4 (as 32³ chunks, `store.rs`), #6 (far heightfiel
 | 9 | Shadow caching: re-render the static shadow map only when the world changes; cascades for big levels | shadow pass scales with level | M5 |
 | 10 | Background meshing threads and async GPU uploads (staging belt) | no hitch when a blast remeshes 100+ chunks | M5 |
 | 11 | Profiler integration (Tracy or puffin) behind a feature flag | per-thread timelines beyond F3 | M4 |
+
+## Burning house in a big world (2026-12-12)
+`bench` now prints a `sync split` (streaming: window / ground / LOD, chunk meshing, GI+fog+shadow updates, body boxes,
+body meshing). A burning house cost 19 ms of `sync` per frame: every dirty chunk (char on a roof) rebuilt the ground
+tiles under it on the main thread. `Ground::window_changed` now hashes each chunk's ground cells and skips chunks whose
+ground did not change: ground 9.1 → 0.9 ms, frame 34.7 → 18.8 ms (same view, RTX 4070, 720p). Left: window streaming
+~2.9 ms and LOD ~2.9 ms that are there without the fire too.
+

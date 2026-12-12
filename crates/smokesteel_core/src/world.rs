@@ -127,6 +127,9 @@ pub struct World {
     pub stab_boxes: Vec<[i32; 4]>,
     /// Grain cells (sand) that may move: next to a cell that was just emptied, or just placed.
     pub grain_wake: Vec<u32>,
+    /// A cell index outside the window was passed to `clear_cell` (a bug upstream): the first caller and index,
+    /// logged by `Game::step` instead of crashing.
+    pub bad_cell: Option<(&'static std::panic::Location<'static>, usize)>,
     /// Global cell of window cell (0, 0, 0): patterns (`shade_for`) use global coordinates, so a wall looks the same
     /// wherever a big world's window sits. Zero in the test room.
     pub shade_origin: (i32, i32, i32),
@@ -163,6 +166,7 @@ impl World {
             dirty: Vec::new(),
             stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
+            bad_cell: None,
             shade_origin: (0, 0, 0),
             floor: vec![id::BEDROCK; (NX * NZ) as usize],
             touched_flag: vec![false; CHUNKS],
@@ -369,7 +373,12 @@ impl World {
     }
     /// Remove a voxel completely (material, crack, burn, owner) and mark it for remesh and stability.
     #[inline]
+    #[track_caller]
     pub fn clear_cell(&mut self, i: usize) {
+        if i >= self.mat.len() {
+            self.bad_cell.get_or_insert((std::panic::Location::caller(), i));
+            return;
+        }
         // a grain leaving only matters for support if something that is not a grain rested on it
         let was_grain = self.mat[i] > 1 && crate::material::material(self.mat[i]).class & crate::material::class::GRAIN != 0;
         self.mat[i] = 0;

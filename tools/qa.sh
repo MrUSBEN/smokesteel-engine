@@ -13,7 +13,7 @@ if [ "$mode" != "accept" ]; then
 fi
 echo "== release build"
 cargo build -p smokesteel_app --release 2>&1 | grep -E "^(warning|error)" && fail=1
-mkdir -p dist && cp target/release/smokesteel.exe dist/ 2>/dev/null
+mkdir -p dist && cp target/release/smokesteel.exe target/release/smokesteel.pdb dist/ 2>/dev/null
 echo "== qa $mode"
 QA_DATE="$(date +%Y-%m-%d)" ./target/release/smokesteel --qa "$mode" || fail=1
 [ "$fail" = 0 ] && echo "QA PASSED" || echo "QA FAILED"

@@ -395,7 +395,7 @@ impl Game {
         let m = self.cell_mat(h);
         let mt = material(m);
         let mut res;
-        let sheet_id = if h.body.is_none() { self.world.owner[idx(h.x, h.y, h.z)] } else { 0 };
+        let sheet_id = h.win_cell().map_or(0, |k| self.world.owner[k]);
         if sheet_id != 0 {
             let ax = self.sheets.list[sheet_id as usize - 1].ax;
             let mut sg = -h.n.get(ax).signum();
@@ -735,7 +735,7 @@ impl Game {
         let rs = tl.cap * 0.06 + 0.3;
         let mut done = HashSet::new();
         if let Some(pr) = primary {
-            let sid = self.world.owner[idx(pr.x, pr.y, pr.z)];
+            let sid = pr.win_cell().map_or(0, |k| self.world.owner[k]);
             if sid != 0 {
                 done.insert(sid);
             }

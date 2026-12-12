@@ -331,7 +331,7 @@ impl Game {
         let h = hit?;
         match h.body {
             None => {
-                let k = crate::world::idx(h.x, h.y, h.z);
+                let k = h.win_cell()?;
                 Some((Target::World(k), cell_pos(k)))
             }
             Some(id) => {

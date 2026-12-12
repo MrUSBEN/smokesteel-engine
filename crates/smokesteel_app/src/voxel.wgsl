@@ -278,6 +278,13 @@ fn shadow_near(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
 const SKY_ZENITH: vec3<f32> = vec3<f32>(0.29, 0.45, 0.72);
 const SKY_HORIZON: vec3<f32> = vec3<f32>(0.66, 0.76, 0.88);
 const SUN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.82, 0.58);
+const SUNSET: vec3<f32> = vec3<f32>(1.0, 0.52, 0.26);
+
+/// 0 by day and at night, 1 while the sun sits low (golden and blue hour): sunset colours in sky, haze and clouds.
+fn sun_low() -> f32 {
+    let sy = g.sun_dir.y;
+    return (1.0 - smoothstep(0.02, 0.32, sy)) * smoothstep(-0.18, 0.0, sy);
+}
 
 /// Sky colour seen along `d` without the sun disc or clouds: deep blue overhead, pale haze at the horizon, a warm
 /// glow around the sun. Distant ground fades to this, so the land meets the sky without a seam.
@@ -285,6 +292,17 @@ fn sky_haze(d: vec3<f32>) -> vec3<f32> {
     let up = clamp(d.y, 0.0, 1.0);
     var c = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
     let mu = max(dot(d, g.sun_dir.xyz), 0.0);
+    // low sun: the horizon band warms (most toward the sun, a pink-violet tint opposite), the zenith deepens
+    let low = sun_low();
+    if (low > 0.0) {
+        let hd = vec2<f32>(d.x, d.z) / max(length(vec2<f32>(d.x, d.z)), 1e-4);
+        let hs = vec2<f32>(g.sun_dir.x, g.sun_dir.z) / max(length(vec2<f32>(g.sun_dir.x, g.sun_dir.z)), 1e-4);
+        let toward = dot(hd, hs) * 0.5 + 0.5;
+        let band = pow(1.0 - up, 2.5);
+        let tint = mix(vec3<f32>(0.62, 0.5, 0.66), SUNSET, toward * toward);
+        c = mix(c, tint * mix(0.75, 1.15, toward), low * band * 0.85);
+        c *= mix(1.0, 0.62, low * pow(up, 0.6));
+    }
     c += SUN_GLOW * g.wsun.rgb * (pow(mu, 5.0) * 0.16 + pow(mu, 48.0) * 0.32);
     // overcast greys the sky; night darkens it (a little blue stays)
     let oc = clamp((g.wx.z - 0.25) / 0.75, 0.0, 1.0);
@@ -349,7 +367,13 @@ fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     let mie_col = mix(vec3<f32>(0.80, 0.82, 0.84), SUN_GLOW * 1.3, pow(mu, 6.0));
     let wr = beta_r * od_r;
     let wm = vec3<f32>(beta_m * od_m);
-    let ins = (ray_col * wr + mie_col * wm) / max(wr + wm, vec3<f32>(1e-6));
+    var ins = (ray_col * wr + mie_col * wm) / max(wr + wm, vec3<f32>(1e-6));
+    // the air only glows with the light it gets: dim at dusk and night (else distant hills shine over a dark sky),
+    // warm toward a low sun
+    ins = mix(ins, ins * mix(vec3<f32>(0.85, 0.8, 0.95), SUNSET * 1.2, pow(mu, 3.0)), sun_low());
+    // overcast greys the air as it greys the sky
+    ins = mix(ins, vec3<f32>(0.6, 0.63, 0.66), clamp((g.wx.z - 0.25) / 0.75, 0.0, 1.0) * 0.75);
+    ins *= mix(vec3<f32>(0.05, 0.07, 0.12), vec3<f32>(1.0), g.wsun.w);
     var col = c * tr + ins * (1.0 - tr);
     let edge = smoothstep(g.fog_far.x * 0.85, g.fog_far.x, d);
     let hz = normalize(vec3<f32>(dir.x, max(dir.y, 0.0) * 0.35, dir.z));
@@ -467,7 +491,11 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
         // light from the sun side: denser cloud toward the sun reads as shade
         let n_sun = fbm2(p * 3.0 + g.sun_dir.xz * 0.06);
         let lit = clamp(1.0 - (n_sun - n) * 4.0, 0.55, 1.15);
-        let base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
+        var base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
+        // a low sun lights the clouds from below: warm toward it, pink-grey away
+        let hs = vec2<f32>(g.sun_dir.x, g.sun_dir.z) / max(length(vec2<f32>(g.sun_dir.x, g.sun_dir.z)), 1e-4);
+        let toward = dot(d.xz / max(length(d.xz), 1e-4), hs) * 0.5 + 0.5;
+        base = mix(base, base * mix(vec3<f32>(0.85, 0.72, 0.8), SUNSET * 1.35, toward), sun_low() * 0.85);
         let storm = clamp((g.wx.z - 0.6) / 0.4, 0.0, 1.0);
         let ccol = (base * (1.0 - 0.45 * storm) + SUN_GLOW * g.wsun.rgb * pow(max(mu, 0.0), 12.0) * 0.25) * mix(0.06, 1.0, g.wsun.w);
         // far clouds sink into the horizon haze
@@ -724,6 +752,10 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     }
     // weather on open ground (terrain voxels, far terrain and far buildings): wet darkens and glosses it, snow
     // settles on what faces up
+    // (the traced mirror image goes by the material's own roughness: wet ground glosses with the blurred sky and
+    // probes only; tracing every wet field fragment, far terrain included, flickered and showed the voxel grid's
+    // edges as dark blocks)
+    let rough_trace = rough;
     if (g.fog_far.w > 100.0 && (s.c.w > 0.5 || far_frag) && (g.wx.x > 0.0 || g.wx.y > 0.0)) {
         let k_up = smoothstep(0.5, 0.85, n0.y);
         let wn = vnoise3((wpos + g.origin.xyz) * 0.6);
@@ -749,8 +781,14 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     // mirror image; the split goes by roughness, the strength by Fresnel (metals reflect in their own colour)
     let env_rough = gi_irr(wpos, normalize(mix(r, n, rough * rough)));
     var env = env_rough;
+    // wet open ground mirrors the sky (blurred), not the GI probes: their cell edges showed as dark blocks at
+    // grazing angles, worst on fresh probes after a window move
+    let wet_k = clamp((rough_trace - rough) / 0.5, 0.0, 1.0);
+    if (wet_k > 0.0) {
+        env = mix(env, sky_haze(normalize(vec3<f32>(r.x, max(r.y, 0.03), r.z))) * mix(ao, 1.0, 0.5), wet_k);
+    }
     let q = g.fog_far.y;
-    let sharp = 1.0 - smoothstep(0.12, 0.62, rough);
+    let sharp = 1.0 - smoothstep(0.12, 0.62, max(rough, rough_trace));
     // (rough surfaces lose most of the grazing boost: their micro-facets shadow it)
     let fres_r = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0) * (1.0 - rough);
     let wgt = max(fres_r.r, max(fres_r.g, fres_r.b));

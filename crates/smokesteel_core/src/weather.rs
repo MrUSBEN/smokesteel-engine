@@ -56,7 +56,7 @@ pub static PRESETS: [Preset; 6] = [
     Preset { name: "storm", set: WeatherSet { cloud: 1.0, rain: 1.0, wind: 14.0, gust: 0.6, wind_dir: 2.2, haze: 2.5, height_fog: 1.2, banks: 0.4, hour: 16.0, ..CLEAR } },
     Preset { name: "foggy morning", set: WeatherSet { cloud: 0.4, wind: 0.8, ground_fog: 25.0, ground_top: 38.0, height_fog: 2.0, height_base: 30.0, banks: 0.7, haze: 1.8, hour: 7.0, ..CLEAR } },
     Preset { name: "blizzard", set: WeatherSet { cloud: 1.0, snow: 1.0, wind: 16.0, gust: 0.7, wind_dir: 4.0, height_fog: 6.0, height_base: 30.0, banks: 0.5, haze: 4.0, hour: 12.0, ..CLEAR } },
-    Preset { name: "dusk", set: WeatherSet { cloud: 0.35, wind: 1.5, height_fog: 0.6, haze: 1.4, hour: 19.2, ..CLEAR } },
+    Preset { name: "dusk", set: WeatherSet { cloud: 0.45, wind: 1.5, height_fog: 0.6, haze: 1.4, hour: 17.6, ..CLEAR } },
 ];
 
 /// One weather setting: name, range, read and write (a table: the debug panel's sliders and the `weather KEY V`

@@ -10,7 +10,7 @@ use crate::material::{class, id, material};
 use crate::math::{v3, V3};
 use crate::raycast::Hit;
 use crate::tools::{timing, Kind, AP, FMJ, LANCE, TOOLS};
-use crate::world::{idx, xyz, VS};
+use crate::world::{xyz, VS};
 
 /// How hard a hand turns what it holds back to the way it holds it (1/s).
 const HOLD_K: f32 = 14.0;
@@ -399,7 +399,7 @@ impl Game {
             if self.charges[i].fuse <= 0.0 {
                 let c = self.charges.remove(i);
                 match c.metal {
-                    Some(m) if self.world.owner[idx(m.x, m.y, m.z)] != 0 => self.explode(c.wp + c.wn * 0.06, 4, Some(m)),
+                    Some(m) if m.win_cell().is_some_and(|k| self.world.owner[k] != 0) => self.explode(c.wp + c.wn * 0.06, 4, Some(m)),
                     // on a person it goes off against them, not buried in a wall behind
                     _ if c.on_char.is_some() => self.explode(c.wp + c.wn * 0.02, 4, None),
                     _ => self.explode(c.wp - c.wn * 0.12, 4, None),
@@ -729,7 +729,10 @@ impl Game {
             self.split_body(bid);
         } else {
             let w = &self.world;
-            let cells = self.flood(idx(h.x, h.y, h.z), |j| w.mat[j] == m, 3200);
+            let cells = match h.win_cell() {
+                Some(k) => self.flood(k, |j| w.mat[j] == m, 3200),
+                None => Vec::new(),
+            };
             for &j in &cells {
                 let (x, y, z) = xyz(j);
                 pts.push(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
@@ -799,7 +802,7 @@ impl Game {
         let t = if mt.class & class::LOOT != 0 {
             if h.body.is_none() {
                 let w = &self.world;
-                let n = self.flood(idx(h.x, h.y, h.z), |j| w.mat[j] == m, 3200).len();
+                let n = h.win_cell().map_or(0, |k| self.flood(k, |j| w.mat[j] == m, 3200).len());
                 format!("{} · ${} — press E", mt.name, fmt_money((n as f32 * mt.value).round() as i64))
             } else {
                 format!("{} — press E", mt.name)
@@ -811,7 +814,7 @@ impl Game {
             format!("Loose {} · {}", low(mt.name), if heavy { "too heavy to lift" } else { "right mouse to grab" })
         } else {
             let mut t = format!("{} · {}", mt.name, mt.how);
-            let k = idx(h.x, h.y, h.z);
+            let k = h.win_cell().unwrap_or(usize::MAX);
             if self.heat.contains_key(&k) {
                 let tc = self.cell_temp(k);
                 t += &format!(" · {:.0} °C", tc);

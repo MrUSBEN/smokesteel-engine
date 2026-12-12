@@ -700,6 +700,7 @@ impl Ctx {
                 }
                 let (mut slow, mut parts_worst) = (0usize, (0f64, 0f64, 0f64));
                 let mut parts_sum = (0f64, 0f64, 0f64);
+                let (mut sync_sum, mut stream_sum, mut remeshed, mut bodies_re) = ([0f32; 5], [0f32; 3], 0usize, 0usize);
                 let (w, h) = (self.r.width, self.r.height);
                 let t0 = std::time::Instant::now();
                 let lsh0 = self.r.lshadow.traced_total;
@@ -728,6 +729,10 @@ impl Ctx {
                     parts_sum.0 += t_step;
                     parts_sum.1 += t_sync - t_step;
                     parts_sum.2 += el - t_sync;
+                    (0..5).for_each(|k| sync_sum[k] += self.r.stats.sync_parts[k]);
+                    (0..3).for_each(|k| stream_sum[k] += self.r.stats.stream_parts[k]);
+                    remeshed += self.r.stats.chunks_remeshed as usize;
+                    bodies_re += self.r.stats.bodies_remeshed as usize;
                     if el > worst {
                         parts_worst = (t_step, t_sync - t_step, el - t_sync);
                     }
@@ -756,6 +761,11 @@ impl Ctx {
                 self.log.push(format!("METRIC bench_slow {slow}"));
                 let k = 1e3 / n.max(1) as f64;
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
+                let ks = 1.0 / n.max(1) as f32;
+                self.log.push(format!(
+                    "sync split avg: stream {:.2} (window {:.2}, ground {:.2}, lod {:.2}) / chunk mesh {:.2} ({:.1} chunks) / gi+fog+shadow {:.2} / body boxes {:.2} / body mesh {:.2} ({:.1} bodies) ms",
+                    sync_sum[0] * ks, stream_sum[0] * ks, stream_sum[1] * ks, stream_sum[2] * ks, sync_sum[1] * ks, remeshed as f32 * ks, sync_sum[2] * ks, sync_sum[3] * ks, sync_sum[4] * ks, bodies_re as f32 * ks
+                ));
                 self.log.push(format!(
                     "bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms (step {:.1} / sync {:.1} / render {:.1}), {slow} over 16.7 ms{gpu} · lamp grids traced {}",
                     avg * 1e3,

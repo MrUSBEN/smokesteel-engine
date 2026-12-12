@@ -739,7 +739,11 @@ impl Game {
         let k = e / mt.impact_j;
         if mt.glass {
             match h.body {
-                None => self.shatter(&[crate::world::idx(h.x, h.y, h.z)]),
+                None => {
+                    if let Some(k) = h.win_cell() {
+                        self.shatter(&[k]);
+                    }
+                }
                 Some(bid) => {
                     self.carve_body(bid, hp, (0.08 * k.sqrt()).clamp(0.08, 0.3), 0, 9, &crate::damage::CarveOpts { shell: 0.05, chunks: 4.0, ..Default::default() });
                     self.fx.mat_sound(m, 0.9);

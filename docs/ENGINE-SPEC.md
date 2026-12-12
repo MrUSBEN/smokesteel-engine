@@ -558,7 +558,11 @@ premultiplied in the main pass after smoke. Fluids collide with loose bodies: ea
 - **Soft rest** (round 12): a soft thing whose fastest point is under `CALM_V` 0.12 m/s keeps `CALM_KEEP` 0.85 of
   its motion per substep; sheet pin tethers stop only the outward speed (keeping it all made flags swing for ever).
 - **Crash log**: any panic writes `crash.log` (message, place, backtrace) next to the exe; release builds carry line
-  tables for it.
+  tables for it, which live in `smokesteel.pdb`: copy it to `dist/` with the exe (`tools/qa.sh` does) or every frame
+  reads `<unknown>`. `World::clear_cell` with an index outside the window no longer panics: it is skipped and logged
+  once per step as event `Bug/bad cell` with the caller (`#[track_caller]`). Ray hits on the stored world under or
+  around the window gave such indices (`Hit::win_cell` now returns None for them); the 2026-12-12 burning-house crash
+  (cell y = −1) is the likely source (not reproduced headlessly).
 - **Soft grips**: a hold target is clamped to the pins' reach (`reach_clamp`); sheets are tethered to every pin and
   held point by grid distance × seg × 1.06; the grip slips past 0.45 m.
 - **Resting fluid** (round 13): a particle counts as resting on a surface up to `REST_GAP` 12 mm past its radius
@@ -628,6 +632,14 @@ one of three states, with converters between them:
   fire tick up to ~12 ms (its `survey` generates untouched chunks — next to budget). Tests: bigworld.rs
   `*_left_behind_*`, `a_slab_whose_legs_burn_away_falls_outside_the_window`; QA `outskirts-far-layers`.
   Not yet: far reactions/electricity/radiation/soft things (still dropped on a move), people and traffic agents.
+- **Far smoke fixes (2026-12-12, play-test):** a detached cloud hung over the plain: window moves parked every plume puff
+  at full 25 L (a dense lump that took ~4 min to settle) and far smoke barely rose, while its puffs (`fire smoke`,
+  lift 1.4) climbed another 30 m. Now: the hand-off scales by the puff's remaining life², rising species climb at
+  `rise × PLUME_LIFT` (4) slowing over `PLUME_H` (18 m) and thin with height (`AIR_THIN` 40 s), far cells draw the
+  lift-free `far smoke` puff, nearest cells first, and every puff in a big world rides `Game::wind` × 0.8 (rooms keep
+  the fixed light drift). Far gas cells below 4 L are dropped, at most 8 000 kept; species shares are gathered per
+  destination before the map writes. Cost: a house plume ~8 000 cells, ~4 ms per 0.5 s tick (next: worker or 2 m
+  cells).
 
 ## [bigworld] City-scale worlds, terrain, lighting, fog (In progress, M4b)
 Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of
@@ -977,11 +989,16 @@ needed layers, then edit, instead of building from scratch.
   worlds window smoke puffs and plumes lean with it (more over the window top).
 - Rain and snow: ground wetness (~20 s to soak, minutes to dry) and snow cover (~2 min, melts above 0 °C ambient); rain
   puts out window fires with open sky above and damps coarse fire. Drawn as streaks/flakes in a 36 m box around the
-  camera, hidden under anything solid (render only). Wet ground darkens and glosses, snow whitens up-facing terrain,
-  far terrain and far buildings.
+  camera, hidden under anything solid (render only); each drop sits at seed + fall × t + ∫wind dt (integrated in f64
+  by the renderer — `wind × game time` made every gust jump the whole field). Wet ground darkens and glosses with the
+  blurred sky; the traced mirror goes by the material's own roughness (tracing wet fields, far terrain included,
+  flickered and showed dark GI-cell blocks). Snow whitens up-facing terrain, far terrain and far buildings.
 - Time of day: hour → sun direction (mid-latitude, ~32° at noon; default 13.64 h = the engine's old fixed sun) and sun
   colour (warm and weak near the horizon, off at night); sky light and the sky itself darken at night and grey under
-  cloud; cloud cover sets the cloud layer.
+  cloud; cloud cover sets the cloud layer. Low sun (`sun_low`, sun below ~18° to ~10° under): warm horizon band toward
+  the sun, pink-violet opposite, deeper zenith, clouds lit warm from below. The aerial haze dims with sky light and
+  greys with cloud like the sky (it used to glow day-blue at night). Dusk preset is 17.6 h (sun ~3° up; 19.2 h was
+  after sunset).
 - Fog (big worlds, `voxel.wgsl` `weather_fog`): ground fog below a global height, broken into drifting banks (noise
   moving with the wind), exponential height fog from a base height, and a haze multiplier on the aerial perspective;
   applied to every surface and the sky. Cost at 1080p: ~+0.5 ms GPU for foggy morning, ~+1.2 ms for storm (rain).

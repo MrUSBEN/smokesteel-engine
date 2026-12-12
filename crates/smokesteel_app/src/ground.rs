@@ -166,6 +166,10 @@ pub struct Ground {
     pub dropped: Vec<TKey>,
     /// Every wanted tile has been built once (the far heightfield's land can stop drawing).
     pub complete: bool,
+    /// Per window render chunk: a hash of where its ground cells are (window origin it was taken at). A chunk
+    /// edited without its ground changing (a house burning, a wall blown out) rebuilds no tiles.
+    ground_hash: HashMap<usize, u64>,
+    hash_origin: (i32, i32, i32),
 }
 
 impl Ground {
@@ -189,6 +193,8 @@ impl Ground {
             last: None,
             dropped: Vec::new(),
             complete: false,
+            ground_hash: HashMap::new(),
+            hash_origin: (0, 0, 0),
         }
     }
 
@@ -202,11 +208,38 @@ impl Ground {
     }
 
     /// Window render chunks changed (digging, blasts in the window): their level-0 tiles are rebuilt right away.
-    pub fn window_changed(&mut self, list: &[usize], o: (i32, i32, i32)) {
+    pub fn window_changed(&mut self, w: &World, list: &[usize], o: (i32, i32, i32)) {
         use smokesteel_core::world::{CS, CX, CZ};
+        if o != self.hash_origin {
+            self.ground_hash.clear();
+            self.hash_origin = o;
+        }
+        let lut = ground_lut();
         for &ci in list {
             let i = ci as i32;
-            let (cx, cz) = (i % CX, (i / CX) % CZ);
+            let (cx, cz, cy) = (i % CX, (i / CX) % CZ, i / (CX * CZ));
+            // where the chunk's ground cells are (FNV over their indices); unchanged ground: nothing to rebuild
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut any = false;
+            for y in cy * CS..(cy + 1) * CS {
+                for z in cz * CS..(cz + 1) * CS {
+                    let row = smokesteel_core::world::idx(cx * CS, y, z);
+                    for (k, &m) in w.mat[row..row + CS as usize].iter().enumerate() {
+                        if lut[m as usize] {
+                            any = true;
+                            h = (h ^ (row + k) as u64 ^ ((m as u64) << 40)).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+            }
+            if !any {
+                h = 0;
+            }
+            // first sight of a chunk with no ground: assume it had none (a full rescan on every move is not worth it)
+            let prev = self.ground_hash.insert(ci, h).unwrap_or(if any { !h } else { 0 });
+            if prev == h {
+                continue;
+            }
             let lo = [o.0 + cx * CS - 4, o.2 + cz * CS - 4];
             let hi = [o.0 + (cx + 1) * CS + 4, o.2 + (cz + 1) * CS + 4];
             self.mark(lo, hi, true);

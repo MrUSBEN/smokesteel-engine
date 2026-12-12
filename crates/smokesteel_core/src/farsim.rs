@@ -33,11 +33,16 @@ pub const TICK: f32 = 0.5;
 pub const HEAT_TAU: f32 = 45.0;
 /// Litres of smoke one smoke particle leaving the window stands for.
 const SMOKE_L: f32 = 25.0;
+/// Far plume: rising species climb at `rise × PLUME_LIFT` near the ground, slowing with height over `PLUME_H` m, and
+/// thin out the higher they are (a cell `PLUME_H` up loses its contents over `AIR_THIN` s).
+const PLUME_LIFT: f32 = 4.0;
+const PLUME_H: f32 = 18.0;
+const AIR_THIN: f32 = 40.0;
 /// Outdoor mixing between 1 m gas cells (share per face per second), on top of each species' own diffusion.
 const GAS_MIX: f32 = 0.04;
 /// Far gas cells with less than this many litres in all are dropped; at most this many cells are kept.
-const GAS_MIN_L: f32 = 0.5;
-const GAS_MAX_CELLS: usize = 30_000;
+const GAS_MIN_L: f32 = 4.0;
+const GAS_MAX_CELLS: usize = 8_000;
 /// Litres per drop when far fluid comes back as drops, and the most drops one return brings.
 const DROP_L: f32 = 0.125;
 const MAX_BACK: usize = 4000;
@@ -151,8 +156,11 @@ impl Game {
             let p = self.smoke.p[i] + dm;
             if p.x < 0.0 || p.z < 0.0 || p.x >= wx || p.z >= wz || p.y >= wy + 4.0 {
                 let g = self.smoke.p[i] + om;
+                // an old, spread-out puff carries little smoke (full litres would park a dense cloud where the
+                // plume had already thinned out)
+                let left = (self.smoke.life[i] / self.smoke.life0[i].max(1e-3)).clamp(0.0, 1.0);
                 let mut l = [0.0; NGAS];
-                l[crate::gas::gas::SMOKE as usize] = SMOKE_L;
+                l[crate::gas::gas::SMOKE as usize] = SMOKE_L * left * left;
                 os.far.add_gas(((g.x / VS) as i32, (g.y / VS) as i32, (g.z / VS) as i32), l);
             }
         }
@@ -258,11 +266,6 @@ impl Game {
         let terrain = &os.store.terrain;
         let cells = std::mem::take(&mut os.far.gas.cells);
         let mut next: HashMap<CKey, [f32; NGAS]> = HashMap::with_capacity(cells.len() * 2);
-        let mut add = |k: CKey, s: usize, v: f32| {
-            if v > 0.0 {
-                next.entry(k).or_insert([0.0; NGAS])[s] += v;
-            }
-        };
         let cm = CM as f32 * VS;
         // terrain height per 1 m column, once per tick (the terrain function is not cheap)
         let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
@@ -280,6 +283,10 @@ impl Game {
             let kz = (k.0, k.1, k.2 + if wind.z >= 0.0 { 1 } else { -1 });
             let wx = (wind.x.abs() * h / cm).min(0.5);
             let wz = (wind.z.abs() * h / cm).min(0.5);
+            // every species' share per destination, gathered here and written once per destination (slots: the
+            // cell, up, down, downwind x, downwind z, then the six faces)
+            let mut dst = [[0.0f32; NGAS]; 11];
+            let above = k.1 as f32 * cm - top(k.0, k.2);
             for s in 0..NGAS {
                 let mut v = l[s];
                 if v <= 0.0 {
@@ -290,10 +297,17 @@ impl Game {
                 if gd.settle > 0.0 && v / 1000.0 < gd.settle_below {
                     v *= (1.0 - gd.settle * h).max(0.0);
                 }
-                // rise or sink by species, carried by the mix
-                let vy = gd.rise * frac.max(0.05);
+                // rise or sink by species, carried by the mix; a hot plume (rising species) climbs fast near the
+                // ground and slows as it cools higher up, so it levels off some tens of metres up, as the window's
+                // plume does
+                let mut vy = gd.rise * frac.max(0.05);
+                if gd.rise > 0.0 {
+                    vy = vy.max(gd.rise * PLUME_LIFT * (-above.max(0.0) / PLUME_H).exp());
+                    // open air up there thins it out
+                    v *= (1.0 - h * (above.max(0.0) / PLUME_H) / AIR_THIN).max(0.0);
+                }
                 let up = (vy.abs() * h / cm).min(0.5);
-                let (ky, blocked) = if vy >= 0.0 { ((k.0, k.1 + 1, k.2), false) } else { ((k.0, k.1 - 1, k.2), solid[3]) };
+                let (ky, blocked) = if vy >= 0.0 { (1, false) } else { (2, solid[3]) };
                 let m_up = if blocked { 0.0 } else { v * up };
                 // wind along x and z
                 let m_x = v * wx;
@@ -302,13 +316,23 @@ impl Game {
                 let mix = ((GAS_MIX + gd.diffuse) * h).min(0.1);
                 let m_mix = v * mix;
                 let keep = v - m_up - m_x - m_z - m_mix * 6.0;
-                add(k, s, keep.max(0.0));
-                add(ky, s, m_up);
-                add(kx, s, m_x);
-                add(kz, s, m_z);
-                for (i, d) in NB.iter().enumerate() {
-                    let n = (k.0 + d.0, k.1 + d.1, k.2 + d.2);
-                    add(if solid[i] { k } else { n }, s, m_mix);
+                dst[0][s] += keep.max(0.0);
+                dst[ky][s] += m_up;
+                dst[3][s] += m_x;
+                dst[4][s] += m_z;
+                for i in 0..6 {
+                    dst[if solid[i] { 0 } else { 5 + i }][s] += m_mix;
+                }
+            }
+            let keys = [k, (k.0, k.1 + 1, k.2), (k.0, k.1 - 1, k.2), kx, kz];
+            for (j, l) in dst.iter().enumerate() {
+                if l.iter().all(|&v| v <= 0.0) {
+                    continue;
+                }
+                let key = if j < 5 { keys[j] } else { let d = NB[j - 5]; (k.0 + d.0, k.1 + d.1, k.2 + d.2) };
+                let e = next.entry(key).or_insert([0.0; NGAS]);
+                for s in 0..NGAS {
+                    e[s] += l[s];
                 }
             }
         }
@@ -325,23 +349,26 @@ impl Game {
         let om = os.origin_m();
         let me = self.pl.p + om;
         let (wlo, whi) = window_box(os.origin);
-        let mut shown = 0;
         let smoke = crate::gas::gas::SMOKE as usize;
-        for (&k, l) in &os.far.gas.cells {
-            let litres = l[smoke];
-            if litres < 20.0 || shown > 300 || cell_overlaps(k, wlo, whi) {
-                continue;
-            }
-            let c = v3((k.0 as f32 + 0.5) * cm, (k.1 as f32 + 0.5) * cm, (k.2 as f32 + 0.5) * cm);
-            if c.dist(me) > 500.0 {
-                continue;
-            }
-            shown += 1;
+        let mut show: Vec<(f32, V3, f32)> = os
+            .far
+            .gas
+            .cells
+            .iter()
+            .filter(|(&k, l)| l[smoke] >= 20.0 && !cell_overlaps(k, wlo, whi))
+            .map(|(&k, l)| {
+                let c = v3((k.0 as f32 + 0.5) * cm, (k.1 as f32 + 0.5) * cm, (k.2 as f32 + 0.5) * cm);
+                (c.dist(me), c, l[smoke])
+            })
+            .filter(|s| s.0 <= 500.0)
+            .collect();
+        show.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, c, litres) in show.iter().take(300) {
             if self.fx.rng.f() < (litres / 300.0).min(2.0) * h {
                 let r = &mut self.fx.rng;
                 let p = c + v3(r.r(0.5), r.r(0.5), r.r(0.5));
-                let v = v3(wind.x * 0.5 + r.r(0.2), 0.2 + r.f() * 0.3, wind.z * 0.5 + r.r(0.2));
-                self.add_puff(crate::rocket::puff::FIRE_SMOKE, p, v);
+                let v = v3(r.r(0.2), r.r(0.1), r.r(0.2));
+                self.add_puff(crate::rocket::puff::FAR_SMOKE, p, v);
             }
         }
     }

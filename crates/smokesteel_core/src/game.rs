@@ -923,6 +923,10 @@ impl Game {
         self.snap();
         self.tick += 1;
         self.now += raw;
+        if let Some((at, i)) = self.world.bad_cell.take() {
+            let (x, y, z) = crate::world::xyz(i);
+            self.events.log(self.now, "Bug", "bad cell", crate::math::V3::ZERO, || format!("clear_cell got index {i} (cell {x}, {y}, {z}) from {at}: skipped"));
+        }
         let mut dt = raw;
         if self.stop_t > 0.0 {
             self.stop_t -= raw;

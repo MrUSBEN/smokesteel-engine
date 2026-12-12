@@ -67,6 +67,13 @@ pub fn dda(o: V3, d: V3, max: f32, mut sol: impl FnMut(i32, i32, i32) -> bool) -
     None
 }
 
+impl Hit {
+    /// Window cell index of a world hit (None: a body, or outside the window: the stored world below or around it).
+    pub fn win_cell(&self) -> Option<usize> {
+        (self.body.is_none() && crate::world::in_bounds(self.x, self.y, self.z)).then(|| crate::world::idx(self.x, self.y, self.z))
+    }
+}
+
 impl Game {
     /// Nearest hit against the world and every loose body (except `skip`).
     pub fn raycast(&self, o: V3, d: V3, max: f32, skip: Option<u32>) -> Option<Hit> {

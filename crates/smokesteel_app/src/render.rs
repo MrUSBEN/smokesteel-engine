@@ -648,6 +648,10 @@ impl GpuTimer {
 pub struct RenderStats {
     /// Re-meshing changed chunks and bodies (ms) and how many.
     pub sync_ms: f32,
+    /// `sync` split (ms): streaming/ground/LOD, chunk meshing, GI/fog/shadow chunk updates, body boxes, body meshing.
+    pub sync_parts: [f32; 5],
+    /// The streaming part of `sync` (ms): window streaming, ground tiles, LOD.
+    pub stream_parts: [f32; 3],
     /// Big-world streaming: chunks still to mesh after a move, retired meshes still shown.
     pub stream: (usize, usize),
     /// Last whole-world load (ms): mesh, GI + occupancy, far terrain.
@@ -748,6 +752,9 @@ impl MainBinds {
 }
 
 pub struct Renderer {
+    /// Rain and snow drift: seconds of fall and the wind integrated over them (m), and the game time last seen.
+    /// Drops sit at `seed + fall × t + ∫wind`, so a gust bends the field instead of jumping it.
+    precip: (f64, [f64; 3], f32),
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub format: wgpu::TextureFormat,
@@ -1470,6 +1477,7 @@ impl Renderer {
             shadow,
             inst_buf,
             inst_cap,
+            precip: (0.0, [0.0; 3], 0.0),
             sprite_buf,
             sprite_cap,
             vms: view_models(),
@@ -1855,28 +1863,42 @@ impl Renderer {
             self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
             self.win_origin = o;
         }
+        let mut sp = [0.0f32; 5];
+        let mut lap = std::time::Instant::now();
+        let mut tick = |i: usize, sp: &mut [f32; 5]| {
+            sp[i] += lap.elapsed().as_secs_f32() * 1000.0;
+            lap = std::time::Instant::now();
+        };
         if !moved_now {
+            let a = std::time::Instant::now();
             self.stream_step(game);
+            let b = std::time::Instant::now();
             self.ground_step(game);
+            let c = std::time::Instant::now();
             self.lod_step(game);
+            self.stats.stream_parts = [(b - a).as_secs_f32() * 1e3, (c - b).as_secs_f32() * 1e3, c.elapsed().as_secs_f32() * 1e3];
         }
+        tick(0, &mut sp);
         if !moved_now && game.world.has_dirty() {
             let list = game.world.take_dirty();
             if let (Some(g), Some(os)) = (self.ground.as_mut(), game.outskirts.as_ref()) {
-                g.window_changed(&list, os.origin);
+                g.window_changed(&game.world, &list, os.origin);
             }
             self.pending.retain(|c| !list.contains(c));
             self.gi.chunks_changed(&self.queue, &game.world, &list);
             self.fog.chunks_changed(&self.queue, &game.world, &list);
             self.lshadow.chunks_changed(&list);
+            tick(2, &mut sp);
             let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.is_some());
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
+            tick(1, &mut sp);
         }
         if !moved_now {
             let moved = self.fog.sync_bodies(&self.queue, &game.world, &game.bodies);
             self.lshadow.boxes_changed(&moved);
         }
+        tick(3, &mut sp);
         let mut seen = std::collections::HashSet::new();
         // parked bodies (outside the window) keep their meshes: they stay drawn at any distance
         let parked = game.outskirts.as_ref().map(|os| &os.parked);
@@ -1914,6 +1936,8 @@ impl Renderer {
                 self.stats.bodies_remeshed += 1;
             }
         }
+        tick(4, &mut sp);
+        self.stats.sync_parts = sp;
         self.stats.stream = (self.pending.len(), 0);
         self.stats.sync_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
@@ -2299,6 +2323,13 @@ impl Renderer {
             use smokesteel_core::world::{idx, NX, NY, NZ, VS};
             let cam = gv(game.cam_pos);
             let wind = Vec3::new(game.wind.x, 0.0, game.wind.z);
+            let dt = (game.now - self.precip.2).clamp(0.0, 0.1) as f64;
+            self.precip.2 = game.now;
+            self.precip.0 += dt;
+            for a in 0..3 {
+                self.precip.1[a] += wind[a] as f64 * dt;
+            }
+            let (ft, wi) = (self.precip.0, self.precip.1);
             let open = |p: Vec3| {
                 let (x, y, z) = ((p.x / VS) as i32, (p.y / VS).max(0.0) as i32, (p.z / VS) as i32);
                 if x < 0 || z < 0 || x >= NX || z >= NZ || y >= NY {
@@ -2322,8 +2353,13 @@ impl Renderer {
                 for i in 0..n {
                     let seed = Vec3::new(hash(i, 1), hash(i, 2), hash(i, 3)) * b;
                     let sway = if add { Vec3::ZERO } else { Vec3::new((game.now * 0.9 + i as f32).sin(), 0.0, (game.now * 0.7 + i as f32 * 1.3).cos()) * 0.4 };
-                    let vel = Vec3::new(0.0, -fall * (0.85 + 0.3 * hash(i, 4)), 0.0) + wind * if add { 0.6 } else { 1.0 };
-                    let q = seed + vel * game.now + sway - lo;
+                    let fs = fall * (0.85 + 0.3 * hash(i, 4));
+                    let wk = if add { 0.6 } else { 1.0 };
+                    let vel = Vec3::new(0.0, -fs, 0.0) + wind * wk;
+                    // drift in f64, wrapped into the box before it meets f32 (long sessions keep their precision)
+                    let wrap = |v: f64, m: f32| v.rem_euclid(m as f64) as f32;
+                    let drift = Vec3::new(wrap(wi[0] * wk as f64, b.x), wrap(-(fs as f64) * ft, b.y), wrap(wi[2] * wk as f64, b.z));
+                    let q = seed + drift + sway - lo;
                     let p = lo + Vec3::new(q.x.rem_euclid(b.x), q.y.rem_euclid(b.y), q.z.rem_euclid(b.z));
                     if !open(p) {
                         continue;
