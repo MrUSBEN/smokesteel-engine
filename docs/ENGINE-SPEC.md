@@ -954,6 +954,19 @@ Every ported system gets a headless test first. App changes are checked headless
 renders offscreen at a fixed 60 Hz (commands listed in `headless.rs`; `bench N` times N frames). `smokesteel --selftest` runs
 300 frames in a hidden, never-focused window to check the real surface/egui/audio path.
 
+Headless script commands (full list in `headless.rs`): start/sandbox, pos, eye, look, aim, tool, fire, freeze, down/up, key,
+tap (incl. tab, f, q, 0-9), opt N (option of the selected tool), radial DX DY (open the Q menu), blood CI F, alarm CI, wait,
+money, boom X Y Z, drop X Y Z, burn X Y Z S, ignite X Y Z R, clearsmoke, shop, ui, shadows, gi off|on|k, exposure off|on,
+smokeres, lshadow on|off, obj ROW X Y Z, pour NAME [X Y Z N] (fluid by name prefix), meter on|off, bloom K, reflections 0-2,
+settings [off], preset 0-3, lamp KIND X Y Z DX DY DZ, perf, console, say, dump, bench, shot. Big world: outskirts, gpos X Z,
+gaim X Y Z (global m), structs N, rockets, winfo, winhold [off], winmove DX DY DZ, `wield 14` (RPG), `key n 0.02` (flight),
+`wheel K`. `bench` renders frames (LOD/uploads advance), `wait` only steps the game; `bench N [key]` holds a key and reports
+the worst frame split into step/sync/render. Without `shot` commands the `--shot` path is written at the end; always pass
+`--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
+Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
+`pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke
+`pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30`.
+
 ## [perf] Performance targets
 Details, budget, Teardown notes and the plan: `docs/PERFORMANCE.md`.
 60 fps at 1080p on a mid GPU in the test room; 144 fps on the RTX 4070 at 1440p (now ~170 fps with fire, blast smoke and 2 600 water
