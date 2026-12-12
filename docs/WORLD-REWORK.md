@@ -23,6 +23,15 @@ activity, never by a box.**
 3. Cost scales with what is happening and what is on screen, not with world size; GTX 1060 / Steam Deck budget holds.
 4. Multiplayer-ready: no single "player box"; several players or cameras are just several interest points.
 
+## Decisions (user, 2026-12-12)
+- **Infinite procedural worlds** must be supported (not only the 2 × 2 km Outskirts): 64-bit global cell coordinates,
+  generators as the base of every chunk, edits stored on disk and streamed.
+- **Hard budgets, dynamic allocation**: every system gets a per-frame ms budget and memory cap, shared out by priority;
+  far or overloaded activity slows down, the frame does not. Steam Deck stays smooth.
+- **Order**: look first (R1, R2), then storage and sims (S1–S3).
+- Open, being discussed before any work starts: voxels as the sim substrate only, with lazily voxelised content and
+  smooth/sharp meshes as the look (see the chat of 2026-12-12; to be written up once decided).
+
 ## Design
 
 ### 1. Storage: the sparse store is the world
