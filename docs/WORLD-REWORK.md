@@ -1,0 +1,80 @@
+# World rework: no active box (design, 2026-12-12)
+
+## Why
+The big world is a dense 24 × 4 × 25.6 m voxel **window** (480 × 80 × 512 cells, 5 cm) that follows the player.
+Everything else is different: stored chunks drawn as far LOD (`lod.rs`, 20/40/80 cm), lit by open-sky ambient instead
+of the window's GI, and simulated by coarse layers (`coarse.rs`, `farsim.rs`, `collapse.rs`). The user's play-test
+(2026-12-12) shows what that costs:
+
+- **The box shows.** Walls change lighting at the window's top (4 m: half a house), roofs above it are 20 cm LOD with
+  hard steps, and moving fast streams the window and pops detail and light.
+- **Sims stop at the box.** A rocket hole, fire or collapse is only full detail inside it; half a house simulates.
+- **Every system pays twice.** Each sim has a window version and a coarse version with down/up converters; each
+  renderer feature has a window and a far path. Bugs live in the hand-offs (smoke cloud, out-of-window indices).
+
+The fix is the one the ground already got: **one representation for the whole world, detail chosen by distance and
+activity, never by a box.**
+
+## Goals
+1. Nothing about the look depends on where a box is: same meshing, materials and lighting near and far; detail fades
+   by screen size with no hard switch, and no light band anywhere.
+2. Any voxel anywhere can be edited and simulated at full 5 cm detail. What simulates is decided by **activity**
+   (fire, heat, fluid, loose structure, bodies, people), not by distance to the player.
+3. Cost scales with what is happening and what is on screen, not with world size; GTX 1060 / Steam Deck budget holds.
+4. Multiplayer-ready: no single "player box"; several players or cameras are just several interest points.
+
+## Design
+
+### 1. Storage: the sparse store is the world
+- The world is the sparse chunk store (`store.rs`, 32³ cells = 1.6 m chunks), generated on demand from terrain and
+  structures, edited chunks kept. Every cell layer the window has (material, shade, crack, burn, owner) moves into
+  chunks; untouched chunks stay implicit (generator + "uniform" flag: all air, all solid).
+- `World` becomes an API over chunks: `get/set(global x, y, z)`, chunk iteration, dirty and edit tracking per chunk.
+  Global integer cell coordinates (i64-safe at 2 km) replace window indices; per-cell maps (heat, fire, cast, wear,
+  moisture) key on global cells or live in chunk side-tables.
+- A small hot cache of decoded chunks (LRU, bounded MB) serves the sims and the mesher; compressed or implicit beyond.
+
+### 2. Rendering: one mesh path, continuous LOD
+- **Chunk meshes at every distance** from the store with the window's mesher and material shading. LOD = voxel mips
+  per chunk (5, 10, 20, 40, 80 cm) built on workers; level picked by projected size (screen-space error), not rings.
+- **No pops:** a chunk changing level cross-fades over ~0.3 s (dithered, both levels drawn), and coarse levels keep
+  silhouettes (a mip cell is solid if any child is, sloped roofs meshed with surface nets at ≥ 20 cm so they read as
+  slopes, not stairs).
+- Meshing is budgeted per frame, nearest-and-most-visible first; edits re-mesh their chunk and its mips only.
+- Far terrain and ground tiles stay as they are (they already follow this model) and share the LOD selection.
+
+### 3. Lighting: world-space, camera-centred, no box
+- **Per-vertex sky visibility + AO baked at meshing** from the store's occupancy (works at every distance, costs nothing
+  per frame, updates with edits). This replaces the window-only GI as the base ambient everywhere.
+- **Bounce/indirect light from a clipmap**: 3–4 nested probe volumes around the camera (e.g. 0.4 / 1.6 / 6.4 m cells),
+  each fed from voxel mips, blended across its outer 20 % so no edge shows; updated a few slices per frame. Replaces
+  `gi.rs`'s fixed window volume. Reflections trace the same clipmap.
+- Sun: cascaded shadow maps over all chunk meshes (the far cascade already does this). Lamps keep their shadow grids.
+
+### 4. Simulation: activity islands, not a window
+- **Active set** = chunks with something happening (fire, heat off ambient, fluid, gas, unstable or loose structure,
+  bodies, people) plus a margin. Systems iterate active chunks only; quiet chunks cost nothing at any distance.
+- **Budget scheduler**: each system has a per-frame ms budget; islands are ticked by priority (near or visible to a
+  player first, the rest at a lower rate with larger dt) — the same rules near and far, so a far fire is the real fire
+  at a slower tick, not a different model. Coarse layers (`coarse.rs`, `farsim.rs`) become only an overload fallback
+  for when the budget is exceeded, then are removed if unneeded.
+- **Structure** runs on whole buildings: support is computed per connected component across chunks (a burnt house
+  falls as a whole, wherever it is).
+- Gas/smoke: sparse 25 cm cells in active chunks, wind-driven outside; fluids: particles anywhere, store-backed when
+  at rest. Bodies already work against the store.
+
+## Plan (each phase ships, QA green, play-tested)
+1. **R1 — One mesh path + continuous LOD.** Mesh store chunks at all distances with the voxel mesher; screen-error LOD
+   with cross-fade; window meshing becomes "store chunk, level 0". Kills roof steps and detail pops. (Largest visual win.)
+2. **R2 — Box-free lighting.** Baked vertex sky visibility/AO everywhere, camera clipmap GI and reflections; retire the
+   window GI volume. Kills the light band at 4 m and light pops while moving.
+3. **S1 — Chunked `World`.** Store as the only cell storage; `World` API by global coords; port the 144 `idx` call
+   sites system by system behind the API (tests stay green after each system). The window remains as a cache only.
+4. **S2 — Active set + scheduler.** Systems iterate active chunks; remove the window's role in deciding what
+   simulates; per-system budgets in F3. Coarse layers become fallback.
+5. **S3 — Whole-building structure, gas/fluids everywhere**, then delete window streaming (`shift_*`, `Parked`,
+   down/up converters) and whatever coarse layer is unused.
+
+Risk and cost: R1–R2 are renderer-only and can land without touching sims. S1 is the big one (touches every core
+system); done behind the `World` API it stays incremental. Perf targets per phase go into PERFORMANCE.md before each
+phase starts.

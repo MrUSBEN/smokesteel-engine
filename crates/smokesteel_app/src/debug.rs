@@ -209,11 +209,12 @@ impl Debug {
             .show(ctx, |ui| {
                 egui::Frame::none().fill(BG).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
                     ui.set_width(330.0);
+                    ui.set_max_width(330.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let row = |ui: &mut egui::Ui, k: &str, v: String, col: Color32| {
                         ui.horizontal(|ui| {
                             ui.add_sized([150.0, 14.0], egui::Label::new(RichText::new(k).font(mono(12.0)).color(DIM)).halign(egui::Align::LEFT));
-                            ui.label(RichText::new(v).font(mono(12.0)).color(col));
+                            ui.add(egui::Label::new(RichText::new(v).font(mono(12.0)).color(col)).wrap());
                         });
                     };
                     ui.label(RichText::new(format!("{fps:.0} fps  {avg:.2} ms")).font(mono(20.0)).color(ms_col(avg)));
@@ -269,13 +270,14 @@ impl Debug {
                     if let Some(w) = self.worst(5.0) {
                         ui.add_space(4.0);
                         ui.label(RichText::new(format!("worst frame (5 s): {:.1} ms", w.dt)).font(mono(12.0)).color(ms_col(w.dt)));
-                        ui.label(RichText::new(breakdown(&w)).font(mono(11.0)).color(DIM));
+                        ui.add(egui::Label::new(RichText::new(breakdown(&w)).font(mono(11.0)).color(DIM)).wrap());
                     }
                     ui.add_space(4.0);
                     row(ui, "water / smoke", format!("{} / {} puffs, {} plumes", c.water, c.smoke, c.plumes), DIM);
                     row(ui, "bodies / tris", format!("{} / {} k", c.bodies, c.tris / 1000), DIM);
-                    if !c.window.is_empty() {
-                        row(ui, "window", c.window.clone(), DIM);
+                    // the big-world line is long: one row per part, so the panel stays a narrow column
+                    for (i, part) in c.window.split(" · ").filter(|p| !p.is_empty()).enumerate() {
+                        row(ui, if i == 0 { "window" } else { "" }, part.to_string(), DIM);
                     }
                     row(ui, "people / blood", format!("{} up, {} down · {} drops, {} decals", c.people.0, c.people.1, c.drops, c.decals), DIM);
                     row(
