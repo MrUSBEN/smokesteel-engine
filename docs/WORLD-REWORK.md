@@ -29,6 +29,10 @@ activity, never by a box.**
 - **Hard budgets, dynamic allocation**: every system gets a per-frame ms budget and memory cap, shared out by priority;
   far or overloaded activity slows down, the frame does not. Steam Deck stays smooth.
 - **Order**: look first (R1, R2), then storage and sims (S1–S3).
+- **Freeze and catch up at very large distances**: activity beyond a large radius from every player pauses (its state
+  kept) and is fast-forwarded with coarse steps when someone comes near; within the radius it runs under the budgets.
+- **Saves hold edits, never meshes**: recipe + edits (big deterministic events as brush operations, chaotic sim results
+  as compressed cell diffs, compacted over time); meshes and far-view mips are rebuilt or kept as a disposable cache.
 - Open, being discussed before any work starts: voxels as the sim substrate only, with lazily voxelised content and
   smooth/sharp meshes as the look (see the chat of 2026-12-12; to be written up once decided).
 
