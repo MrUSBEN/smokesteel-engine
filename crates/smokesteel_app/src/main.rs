@@ -294,6 +294,17 @@ impl State {
                 };
                 d.print(format!("smoke raymarch: {} res", if self.renderer.smoke_half { "half" } else { "full" }));
             }
+            "gpos" => match (num(1), num(2), g.outskirts.as_ref()) {
+                // big world: go to global metres X Z, standing on the ground there
+                (Some(x), Some(z), Some(os)) => {
+                    let n = smokesteel_core::outskirts::window_origin(smokesteel_core::math::v3(x, os.store.terrain.height(x, z), z));
+                    g.move_window(n);
+                    let om = g.outskirts.as_ref().unwrap().origin_m();
+                    g.pl.p = g.top_of_column(smokesteel_core::math::v3(x, 0.0, z) - om);
+                    g.pl.v = smokesteel_core::math::V3::ZERO;
+                }
+                _ => d.error("gpos X Z (in the Outskirts)"),
+            },
             "god" => {
                 g.god = on(1).unwrap_or(!g.god);
                 d.print(format!("god mode {}", if g.god { "on: nobody can hurt you" } else { "off" }));

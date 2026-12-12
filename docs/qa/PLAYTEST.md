@@ -1,0 +1,21 @@
+# Play-test list — Phase A (2026-12-12)
+
+Each item was checked headlessly (tests, QA scenarios, shots); these need eyes and hands. Console: ` or F1.
+
+1. **Fixed 60 Hz tick**: walk, fly, mouse look, carry and throw things at high and low frame rates (`fpscap 30`).
+   Movement and objects should look smooth, mouse look instant.
+2. **Far layers** (Outskirts): set a house on fire (`gpos 826 1004`, lance or `fire`), walk 300 m away and back:
+   smoke drifts downwind, the ground stays hot, a burnt-out house may fall in while you are away. F3 window line:
+   far fire/heat/gas/water cells and collapses.
+3. **Weather**: F4 → Weather tab, or `weather storm`, `weather foggy morning`, `weather blizzard`, `weather dusk`,
+   `hour 21`, `weather clear now`. Rain streaks, snow flakes, wet and snowy ground, valley fog banks drifting with
+   the wind, dusk light, night. Window smoke leans with the wind.
+4. **River**: `gpos 1128 1000`. You float with the head out, jump swims up; fly (N) below the surface for the green underwater view. Throw a
+   crate (floats) and a steel ball (sinks). Pour water in a box and drop a wood block in.
+5. **Getting up**: knock someone over with a thrown block or the gas gun: they lie still ~2.5 s, then stand up.
+6. **Guards shoot back**: alert a guard (shoot near them): they fire when they can see you; hide behind a wall and
+   they hold fire. Health bar, red flash, "You are down" at zero; `god` turns damage off.
+7. **Navigation**: block a guard's or visitor's route with a wall (build or drop a slab): they walk round it.
+8. **Acid fumes**: an acid pool behind a wall no longer shimmers through it.
+
+Known gaps: glass seen through glass, ragdolls in water, NPC cover/melee (ENGINE-SPEC `[gaps]`).

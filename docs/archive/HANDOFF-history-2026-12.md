@@ -161,7 +161,7 @@ Moved out of HANDOFF.md on 2026-12-12 to keep it under 100 lines. Search, don't 
 5. M4: juice tuning, first editor tools.
 
 ## [log] Log entries before the last three (newest first)
-- 2026-12-12 — Phase A steps 1–2: fixed 60 Hz tick with blended drawing; far heat, gas/smoke, fluids and collapse layers; gas grid and moisture survive window moves. QA green.
+- 2026-12-05 — M4b phase 8 step 4 (round 9): bodies collide with the store outside the window (`bodies::solid_at`), stay live until settled or 24 m out (`park_strays`); `coarse.rs` coarse fire layer (1 m cells, 0.5 s tick, spreads, burns store voxels, up-converts when the window returns); smoke/flames/lights over coarse fires. Headless `ignite`. 19 bigworld tests.
 - 2026-12-12 — Phase A step 0: QA system (`tools/qa.sh`, `--qa`, `expect`/`soak`, 5 scenarios, 9 views, 5 perf scenes, 3 soaks); full run green.
 - 2026-12-12 — Brainstorm noted (no code): content creation `[editor]`, `[procgen]`, `[weather]`, `[gaps]`, every-sim coarse layer `[simlod]`, perf plan status.
 - 2026-12-12 — Project structure tidied (project-setup): handoff cut to ≤100 lines with a code map, old state/checks/log moved to docs/archive, headless command list moved to ENGINE-SPEC `[testing]`, CLAUDE.md pointer added.

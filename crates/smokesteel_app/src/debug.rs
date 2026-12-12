@@ -398,6 +398,7 @@ pub const HELP: &[&str] = &[
     "smokeres half|full       smoke raymarch resolution (half = default)",
     "weather [PRESET|KEY V] [now]  weather: presets clear/overcast/storm/foggy morning/blizzard/dusk; keys as in the panel",
     "hour H [now]             time of day",
+    "gpos X Z                 Outskirts: go to global metres X Z (river: 1128 1000, village: 826 1000)",
     "god [on|off]             nobody can hurt the player (guards still shoot)",
     "sandbox                  all tools",
     "money N                  set money",

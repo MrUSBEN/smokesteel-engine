@@ -16,3 +16,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-12 — qa quick: 23 passed, 0 failed, 0 notes (96 s)
 - 2026-12-12 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
 - 2026-12-12 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
+- 2026-12-12 — qa full: 28 passed, 0 failed, 0 notes (238 s)
