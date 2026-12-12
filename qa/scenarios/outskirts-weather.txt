@@ -1,0 +1,12 @@
+# Weather: a storm rolls in, wets the ground and blows, the clock jumps, fog presets run without errors.
+outskirts
+weather storm
+wait 30
+expect wet > 0.5
+expect wind > 3
+weather foggy morning now
+hour 21
+expect hour > 20.9
+weather blizzard now
+wait 5
+expect nonfinite == 0

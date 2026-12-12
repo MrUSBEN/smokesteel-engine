@@ -52,6 +52,7 @@ pub mod structures;
 pub mod terrain;
 pub mod thermal;
 pub mod tools;
+pub mod weather;
 pub mod world;
 
 pub use game::{Game, Key};

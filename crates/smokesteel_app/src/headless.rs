@@ -91,6 +91,11 @@ impl Ctx {
             "hot" => g.heat.len() as f64,
             "money" => g.money as f64,
             "tick" => g.tick as f64,
+            "wet" => g.weather.wet as f64,
+            "snow_cover" => g.weather.snow_cover as f64,
+            "wind" => g.wind.len() as f64,
+            "hour" => g.weather.now.hour as f64,
+            "doused" => g.weather.doused as f64,
             "player_y" => g.pl.p.y as f64,
             "player_gy" => os.map(|o| o.to_global(g.pl.p).y).unwrap_or(g.pl.p.y) as f64,
             "on_ground" => g.pl.ground as u8 as f64,
@@ -532,6 +537,17 @@ impl Ctx {
                 self.game.place_lamp(k, p, d, [1.0, 0.97, 0.92]);
             }
             "unlamp" => self.game.lamps.clear(),
+            "weather" | "hour" => {
+                let mut a: Vec<&str> = parts[1..].to_vec();
+                if parts[0] == "hour" {
+                    a.insert(0, "hour");
+                    a.push("now");
+                }
+                match self.game.weather.command(&a) {
+                    Ok(m) => println!("{m}"),
+                    Err(e) => return Err(e),
+                }
+            }
             "ambient" => self.game.ambient = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(20.0),
             "settings" => self.hud.settings_open = parts.get(1) != Some(&"off"),
             "preset" => {

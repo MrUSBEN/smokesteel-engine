@@ -25,6 +25,10 @@ struct Globals {
     smoke_max: vec4<f32>,   // w = time
     sun_vp2: mat4x4<f32>,   // big world: far shadow cascade (far terrain + LOD casters)
     origin: vec4<f32>,      // big world: window origin in global metres (w = 1), else 0
+    wsun: vec4<f32>,        // weather: sun colour multiplier (rgb), sky light multiplier (w); 1 in rooms
+    wx: vec4<f32>,          // weather: ground wetness, snow cover, cloud cover, time (s)
+    fogp: vec4<f32>,        // ground fog density (/km), ground fog top (global m), height fog density (/km), its base (global m)
+    fogq: vec4<f32>,        // fog banks (0..1), haze multiplier, wind x, wind z (m/s)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -89,9 +93,13 @@ const GI_DIM: vec3<f32> = vec3<f32>(120.0, 20.0, 128.0);
 const GI_CELL: f32 = 0.2;
 const VS_M: f32 = 0.05;
 const LSH_SLOTS: u32 = 24u;
-const SKY_AMB: vec3<f32> = vec3<f32>(0.564, 0.583, 0.62);     // 0xe8f0ff * 0.62: the open-sky ambient
-const GROUND_AMB: vec3<f32> = vec3<f32>(0.219, 0.185, 0.151);  // 0x5a4c3e * 0.62
-const SUN_COL: vec3<f32> = vec3<f32>(0.85, 0.8, 0.72);         // 0xfff0d8 * 0.85
+const SKY_AMB0: vec3<f32> = vec3<f32>(0.564, 0.583, 0.62);     // 0xe8f0ff * 0.62: the open-sky ambient
+const GROUND_AMB0: vec3<f32> = vec3<f32>(0.219, 0.185, 0.151);  // 0x5a4c3e * 0.62
+const SUN_COL0: vec3<f32> = vec3<f32>(0.85, 0.8, 0.72);         // 0xfff0d8 * 0.85
+// weather scales the sun (time of day, cloud) and the sky light (night, overcast); both are 1 in rooms
+fn sun_c() -> vec3<f32> { return SUN_COL0 * g.wsun.rgb; }
+fn sky_amb() -> vec3<f32> { return SKY_AMB0 * g.wsun.w; }
+fn ground_amb() -> vec3<f32> { return GROUND_AMB0 * mix(g.wsun.w, 1.0, 0.25); }
 
 fn gi_slab(p: vec3<f32>, slab: f32) -> vec4<f32> {
     let c = clamp(p / GI_CELL - 0.5, vec3<f32>(0.0), GI_DIM - 1.0);
@@ -105,9 +113,9 @@ var<private> far_frag: bool = false;
 /// Light arriving at `p` from around normal `n` (sky, bounce and glow), from the irradiance volume.
 fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (g.misc.y < 0.5) {
-        return mix(GROUND_AMB, SKY_AMB, n.y * 0.5 + 0.5) * g.misc.w;
+        return mix(ground_amb(), sky_amb(), n.y * 0.5 + 0.5) * g.misc.w;
     }
-    let hemi = mix(GROUND_AMB, SKY_AMB, n.y * 0.5 + 0.5) * g.misc.w;
+    let hemi = mix(ground_amb(), sky_amb(), n.y * 0.5 + 0.5) * g.misc.w;
     // toward and past the side of the window's GI volume (big-world far terrain): open-sky ambient, blended over
     // the last metre inside (edge probes see past the window and read dark)
     let e3 = max(-p, p - GI_DIM * GI_CELL);
@@ -276,8 +284,11 @@ fn sky_haze(d: vec3<f32>) -> vec3<f32> {
     let up = clamp(d.y, 0.0, 1.0);
     var c = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
     let mu = max(dot(d, g.sun_dir.xyz), 0.0);
-    c += SUN_GLOW * (pow(mu, 5.0) * 0.16 + pow(mu, 48.0) * 0.32);
-    return c;
+    c += SUN_GLOW * g.wsun.rgb * (pow(mu, 5.0) * 0.16 + pow(mu, 48.0) * 0.32);
+    // overcast greys the sky; night darkens it (a little blue stays)
+    let oc = clamp((g.wx.z - 0.25) / 0.75, 0.0, 1.0);
+    c = mix(c, vec3<f32>(0.62, 0.65, 0.68), oc * 0.8);
+    return c * mix(vec3<f32>(0.05, 0.07, 0.12), vec3<f32>(1.0), g.wsun.w);
 }
 
 fn h2(q: vec2<f32>) -> f32 {
@@ -329,8 +340,8 @@ fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     let od_r = air_depth(d, dir.y, 1.0 / 700.0);
     let od_m = air_depth(d, dir.y, 1.0 / 260.0);
     // per-metre scattering at ground level: blue ~3.5x red
-    let beta_r = vec3<f32>(0.17, 0.30, 0.60) * 1e-3;
-    let beta_m = 0.07e-3;
+    let beta_r = vec3<f32>(0.17, 0.30, 0.60) * 1e-3 * g.fogq.y;
+    let beta_m = 0.07e-3 * g.fogq.y * g.fogq.y;
     let tr = exp(-(beta_r * od_r + vec3<f32>(beta_m * od_m)));
     let mu = max(dot(dir, g.sun_dir.xyz), 0.0);
     let ray_col = vec3<f32>(0.60, 0.72, 0.92);
@@ -344,9 +355,69 @@ fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     return mix(col, sky_haze(hz), edge);
 }
 
+/// Weather fog (big worlds): valley ground fog below a height, broken into drifting banks, and exponential height
+/// fog; light scattered toward the eye by the sky and the sun.
+fn weather_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
+    let gf = g.fogp.x * 1e-3;
+    let hf = g.fogp.z * 1e-3;
+    if (gf <= 0.0 && hf <= 0.0) {
+        return c;
+    }
+    let v = wpos - g.cam_pos.xyz;
+    let d = max(length(v), 1e-3);
+    let dir = v / d;
+    let y0 = g.cam_pos.y + g.origin.y;
+    let y1 = wpos.y + g.origin.y;
+    var od = 0.0;
+    // ground fog: the part of the ray below the top
+    if (gf > 0.0) {
+        let top = g.fogp.y;
+        var s0 = 0.0;
+        var s1 = 1.0;
+        if (abs(y1 - y0) < 1e-3) {
+            s1 = select(0.0, 1.0, y0 < top);
+        } else {
+            let sx = clamp((top - y0) / (y1 - y0), 0.0, 1.0);
+            if (y0 < top && y1 >= top) { s1 = sx; }
+            if (y0 >= top && y1 < top) { s0 = sx; }
+            if (y0 >= top && y1 >= top) { s1 = 0.0; }
+        }
+        let len = max(s1 - s0, 0.0) * d;
+        if (len > 0.0) {
+            // banks: noise along the stretch inside, drifting with the wind
+            var b = 0.0;
+            let drift = g.fogq.zw * g.wx.w;
+            if (g.fogq.x > 0.0) {
+                for (var k = 0; k < 3; k++) {
+                    let s = mix(s0, s1, (f32(k) + 0.5) / 3.0);
+                    let p = (g.cam_pos.xz + v.xz * s + g.origin.xz - drift) / 140.0;
+                    b += smoothstep(0.3, 0.7, n2(p * 3.0) * 0.65 + n2(p * 6.1 + vec2<f32>(17.0, 9.0)) * 0.35);
+                }
+            }
+            let bank = mix(1.0, b * (2.0 / 3.0), g.fogq.x);
+            od += gf * len * bank;
+        }
+    }
+    // height fog: density hf at the base height, falling off over 45 m above it
+    if (hf > 0.0) {
+        let k = 1.0 / 45.0;
+        let a = exp(clamp(-k * (y0 - g.fogp.w), -30.0, 4.0));
+        let b = k * dir.y;
+        var dd = a * d;
+        if (abs(b * d) > 1e-4) {
+            dd = a * (1.0 - exp(clamp(-b * d, -60.0, 60.0))) / b;
+        }
+        od += hf * max(dd, 0.0);
+    }
+    let tr = exp(-min(od, 60.0));
+    let mu = max(dot(dir, g.sun_dir.xyz), 0.0);
+    let fc = vec3<f32>(0.74, 0.77, 0.80) * g.wsun.w + sun_c() * (pow(mu, 8.0) * 0.35 + 0.12);
+    return c * tr + fc * (1.0 - tr);
+}
+
 fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     if (g.fog_far.w > 100.0) {
-        return big_fog(c, wpos);
+        return weather_fog(big_fog(c, wpos), wpos);
     }
     let d = distance(wpos, g.cam_pos.xyz);
     let f = clamp((d - g.fog.w) / (g.fog_far.x - g.fog.w), 0.0, 1.0);
@@ -375,21 +446,26 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     var c = sky_haze(d);
     let mu = dot(d, g.sun_dir.xyz);
     // sun disc (HDR: bloom gives it a glow)
-    c += vec3<f32>(14.0, 12.0, 9.0) * smoothstep(0.99955, 0.99975, mu);
-    // cloud layer 1.8 km up, drifting
+    c += vec3<f32>(14.0, 12.0, 9.0) * g.wsun.rgb * smoothstep(0.99955, 0.99975, mu);
+    // cloud layer 1.8 km up, drifting; cover from the weather
     if (d.y > 0.0) {
+        let lo = 0.48 - (g.wx.z - 0.25) * 0.62;
         let t = (1800.0 - g.cam_pos.y) / max(d.y, 0.02);
         let p = (g.cam_pos.xz + d.xz * t) / 2600.0 + vec2<f32>(g.smoke_max.w * 0.0025, g.smoke_max.w * 0.0011);
         let n = fbm2(p * 3.0);
-        let cov = smoothstep(0.48, 0.72, n);
+        let cov = smoothstep(lo, lo + 0.24, n);
         // light from the sun side: denser cloud toward the sun reads as shade
         let n_sun = fbm2(p * 3.0 + g.sun_dir.xz * 0.06);
         let lit = clamp(1.0 - (n_sun - n) * 4.0, 0.55, 1.15);
         let base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
-        let ccol = base + SUN_GLOW * pow(max(mu, 0.0), 12.0) * 0.25;
+        let storm = clamp((g.wx.z - 0.6) / 0.4, 0.0, 1.0);
+        let ccol = (base * (1.0 - 0.45 * storm) + SUN_GLOW * g.wsun.rgb * pow(max(mu, 0.0), 12.0) * 0.25) * mix(0.06, 1.0, g.wsun.w);
         // far clouds sink into the horizon haze
         let fade = smoothstep(0.02, 0.2, d.y) * exp(-t / 60000.0);
         c = mix(c, ccol, cov * fade * 0.92);
+    }
+    if (g.fog_far.w > 100.0) {
+        c = weather_fog(c, g.cam_pos.xyz + d * 4000.0);
     }
     return vec4<f32>(c, 1.0);
 }
@@ -407,7 +483,7 @@ fn rfl_hit(hp: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
         if (g.sun_dir.w > 0.5) {
             sh = shadow(hp, n);
         }
-        light += SUN_COL * g.misc.w * ndl * sh;
+        light += sun_c() * g.misc.w * ndl * sh;
     }
     return alb * light + em;
 }
@@ -566,7 +642,7 @@ fn lambert(n: vec3<f32>, albedo: vec3<f32>, wpos: vec3<f32>, shadows: bool) -> v
     if (ndl > 0.0 && shadows && g.sun_dir.w > 0.5) {
         sh = shadow(wpos, n);
     }
-    light += ndl * sh * SUN_COL * g.misc.w;
+    light += ndl * sh * sun_c() * g.misc.w;
     let v = normalize(g.cam_pos.xyz - wpos);
     light += dyn_lights(n, v, wpos, 8.0)[0];
     return albedo * light;
@@ -633,6 +709,17 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
         let k = (1.0 - smoothstep(0.0, 0.12, band)) * (0.55 + 0.45 * vnoise3(q * 3.1));
         alb = mix(alb, s.b.rgb, k * s.b.w);
     }
+    // weather on open ground (terrain voxels, far terrain and far buildings): wet darkens and glosses it, snow
+    // settles on what faces up
+    if (g.fog_far.w > 100.0 && (s.c.w > 0.5 || far_frag) && (g.wx.x > 0.0 || g.wx.y > 0.0)) {
+        let k_up = smoothstep(0.5, 0.85, n0.y);
+        let wn = vnoise3((wpos + g.origin.xyz) * 0.6);
+        let snow = clamp(g.wx.y * 1.6 - wn * 0.6, 0.0, 1.0) * k_up;
+        let wet = g.wx.x * mix(0.6, 1.0, k_up);
+        alb = mix(alb * (1.0 - 0.45 * wet), vec3<f32>(0.86, 0.88, 0.92), snow);
+        rough = mix(mix(rough, 0.12, wet * 0.85), 0.75, snow);
+        n = normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), snow * 0.8));
+    }
     let v = normalize(g.cam_pos.xyz - wpos);
     let ndv = max(dot(n, v), 0.0);
     let f0 = mix(vec3<f32>(0.04), alb, metal);
@@ -667,7 +754,7 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
             sh = shadow(wpos, n);
         }
         let h = normalize(g.sun_dir.xyz + v);
-        c += SUN_COL * g.misc.w * sh * ndl * (dif_alb + fres * pow(max(dot(n, h), 0.0), shin) * norm_k * gloss);
+        c += sun_c() * g.misc.w * sh * ndl * (dif_alb + fres * pow(max(dot(n, h), 0.0), shin) * norm_k * gloss);
     }
     let dl = dyn_lights(n, v, wpos, shin);
     c += dl[0] * dif_alb + dl[1] * fres * norm_k * gloss;
@@ -766,8 +853,8 @@ fn fs_puff(i: POut) -> @location(0) vec4<f32> {
     let z = sqrt(max(1.0 - r * r, 0.0));
     let n = normalize(g.cam_right.xyz * i.uv.x + g.cam_up.xyz * i.uv.y - g.cam_fwd.xyz * z);
     let sun = 0.55 + 0.45 * dot(n, g.sun_dir.xyz);
-    let sky = mix(GROUND_AMB, SKY_AMB, 0.5 + 0.5 * n.y);
-    let lit = i.col.rgb * (sky * 0.95 + SUN_COL * 0.75 * sun);
+    let sky = mix(ground_amb(), sky_amb(), 0.5 + 0.5 * n.y);
+    let lit = i.col.rgb * (sky * 0.95 + sun_c() * 0.75 * sun);
     let c = fog_mix(lit, i.wpos);
     return vec4<f32>(c, clamp(i.col.a * dens, 0.0, 1.0));
 }

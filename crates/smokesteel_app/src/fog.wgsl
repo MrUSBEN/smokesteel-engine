@@ -122,7 +122,7 @@ fn fs_fog(i: FOut) -> @location(0) vec4<f32> {
             var uvw = clamp((wp - lo) / size, vec3<f32>(0.5 / 64.0), vec3<f32>(1.0 - 0.5 / 64.0));
             uvw.z = (uvw.z + f32(b)) / FOG_SLABS;
             let v = textureSampleLevel(t_fog, s_fog, uvw, 0.0);
-            let light = v.rgb + SUN_COL * g.misc.w * v.a * sun_ph * 0.5;
+            let light = v.rgb + sun_c() * g.misc.w * v.a * sun_ph * 0.5;
             acc += tr * (1.0 - ts) * fq.col[b].rgb * light;
             tr *= ts;
             t += dt;

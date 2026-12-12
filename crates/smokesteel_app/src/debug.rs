@@ -396,6 +396,8 @@ pub const HELP: &[&str] = &[
     "timescale X              slow motion / fast forward (1 = normal)",
     "shadows on|off           sun shadows",
     "smokeres half|full       smoke raymarch resolution (half = default)",
+    "weather [PRESET|KEY V] [now]  weather: presets clear/overcast/storm/foggy morning/blizzard/dusk; keys as in the panel",
+    "hour H [now]             time of day",
     "sandbox                  all tools",
     "money N                  set money",
     "tool N                   select tool 1-8",
@@ -434,6 +436,14 @@ pub fn window_line(game: &smokesteel_core::Game, r: &crate::render::RenderStats)
             os.far.water.cells.len(),
             os.far.ms.iter().sum::<f32>(),
             os.collapse.falls
+        ) + &format!(
+            " · {:.1} h, wind {:.1} m/s, rain {:.2} snow {:.2}, fog {:.0}/{:.1} per km",
+            game.weather.now.hour,
+            game.wind.len(),
+            game.weather.now.rain,
+            game.weather.now.snow,
+            game.weather.now.ground_fog,
+            game.weather.now.height_fog
         ),
         None => String::new(),
     }

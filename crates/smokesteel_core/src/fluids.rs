@@ -60,6 +60,8 @@ pub struct Smoke {
     pub plumes: [Plume; PMAX],
     /// The window's sides are open land (a big world), so puffs fade out before them.
     pub open_sides: bool,
+    /// Wind (m/s, `Game::wind`): in a big world loose smoke and plumes drift with it (more above the window top).
+    pub wind: V3,
 }
 
 impl Default for Smoke {
@@ -103,6 +105,7 @@ impl Smoke {
             plume: vec![NO_PLUME; SMAX],
             plumes: [Plume { p: V3::ZERO, v: V3::ZERO, heat: 0.0, r: 0.0, age: 0.0, life: 0.0, alive: false }; PMAX],
             open_sides: false,
+            wind: V3::ZERO,
         }
     }
     /// A drifting puff.
@@ -194,6 +197,11 @@ impl Smoke {
             }
             pl.v.x *= 0.3f32.powf(dt);
             pl.v.z *= 0.3f32.powf(dt);
+            if self.open_sides {
+                // the wind leans the column (each plume is pushed toward half the wind speed)
+                pl.v.x += (self.wind.x * 0.5 - pl.v.x) * (1.0 - 0.3f32.powf(dt));
+                pl.v.z += (self.wind.z * 0.5 - pl.v.z) * (1.0 - 0.3f32.powf(dt));
+            }
             pl.heat *= 0.6f32.powf(dt);
             pl.p += pl.v * dt;
             // grows as it entrains air; spreads faster once it hits the ceiling
@@ -272,6 +280,13 @@ impl Smoke {
                     *v += swirl * (0.12 * dt);
                     *v *= 0.5f32.powf(dt);
                 }
+            }
+            if self.open_sides && !matches!(self.motion[i], Motion::Blast) {
+                // wind: older smoke and smoke over the window top go with it; a fresh column only leans
+                let k = if above > 0.0 { 1.0 } else { 0.25 + 0.5 * (age / 4.0).min(1.0) };
+                let r = (0.8 * dt).min(1.0);
+                v.x += (self.wind.x * k - v.x) * r;
+                v.z += (self.wind.z * k - v.z) * r;
             }
             if solid(self.p[i]) {
                 // spawned inside a wall or floor: float out instead of sticking

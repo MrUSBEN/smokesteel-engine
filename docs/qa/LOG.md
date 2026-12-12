@@ -11,3 +11,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-12 — qa quick: 19 passed, 0 failed, 0 notes (84 s)
 - 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (103 s)
 - 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (82 s)
+- 2026-12-12 — qa quick: 20 passed, 1 failed, 2 notes (96 s)
+  - scenario outskirts-weather: error: unknown command `the`
+- 2026-12-12 — qa quick: 23 passed, 0 failed, 0 notes (96 s)

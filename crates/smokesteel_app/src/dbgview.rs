@@ -30,6 +30,7 @@ pub enum Tab {
     Inspect,
     Systems,
     Tables,
+    Weather,
 }
 
 pub struct DbgView {
@@ -266,7 +267,7 @@ impl DbgView {
         }
         egui::Window::new("Debug").default_pos([12.0, 70.0]).default_width(430.0).resizable(true).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                for (t, n) in [(Tab::Views, "Views"), (Tab::Events, "Events"), (Tab::Inspect, "Inspect"), (Tab::Systems, "Systems"), (Tab::Tables, "Tables")] {
+                for (t, n) in [(Tab::Views, "Views"), (Tab::Events, "Events"), (Tab::Inspect, "Inspect"), (Tab::Systems, "Systems"), (Tab::Tables, "Tables"), (Tab::Weather, "Weather")] {
                     ui.selectable_value(&mut self.tab, t, n);
                 }
             });
@@ -295,6 +296,7 @@ impl DbgView {
                 }
                 Tab::Systems => self.systems_ui(ui, g),
                 Tab::Tables => self.tables_ui(ui),
+                Tab::Weather => weather_ui(ui, g),
             }
         });
     }
@@ -570,4 +572,39 @@ fn inspect_lines(ui: &mut egui::Ui, g: &Game, t: Target) {
             ui.label(RichText::new(format!("  {a}: {b}")).size(11.5).color(Color32::from_gray(225)));
         }
     }
+}
+
+/// Weather tab: presets, one slider per weather knob (they set the target; the weather rolls toward it), and what
+/// it is doing now.
+fn weather_ui(ui: &mut egui::Ui, g: &mut Game) {
+    use smokesteel_core::weather::{Weather, KNOBS, PRESETS};
+    ui.horizontal_wrapped(|ui| {
+        for p in PRESETS.iter() {
+            if ui.button(p.name).clicked() {
+                g.weather.set_preset(p, false);
+            }
+        }
+    });
+    let mut snap = false;
+    ui.horizontal(|ui| {
+        snap = ui.button("Jump to target now").clicked();
+        ui.label(RichText::new("sliders set the target: changes roll in over a few seconds").size(10.5).color(Color32::from_gray(160)));
+    });
+    egui::Grid::new("wx_grid").num_columns(2).show(ui, |ui| {
+        for k in KNOBS.iter() {
+            let mut v = (k.get)(&g.weather.target);
+            ui.label(k.name);
+            if ui.add(egui::Slider::new(&mut v, k.lo..=k.hi).fixed_decimals(2)).changed() {
+                (k.set)(&mut g.weather.target, v);
+            }
+            ui.end_row();
+        }
+    });
+    if snap {
+        g.weather.now = g.weather.target;
+    }
+    ui.separator();
+    let w: &Weather = &g.weather;
+    ui.label(RichText::new(w.status()).size(11.0));
+    ui.label(RichText::new(format!("wind now {:.1} m/s ({:.1}, {:.1})", g.wind.len(), g.wind.x, g.wind.z)).size(11.0));
 }

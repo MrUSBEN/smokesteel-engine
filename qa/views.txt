@@ -9,3 +9,5 @@ smoke: sandbox; freeze; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4
 settings: start; pause; settings
 village: outskirts; gpos 826 1000; look 3.14 -0.05; bench 400
 mountains: outskirts; key n 0.02; key space 4; look 0.8 -0.15; bench 400
+weather-fog: outskirts; gpos 826 1000; look 3.14 -0.05; weather foggy morning now; bench 400
+weather-storm: outskirts; gpos 826 1000; look 3.14 -0.05; weather storm now; weather ground 1 0; bench 400

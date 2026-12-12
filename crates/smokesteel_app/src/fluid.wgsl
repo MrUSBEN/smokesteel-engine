@@ -285,7 +285,7 @@ fn fs_wcomp(i: FOut) -> COut {
     if (g.sun_dir.w > 0.5) {
         sh = shadow(wpos, n);
     }
-    var light = gi_irr(wpos, n) + ndl * sh * SUN_COL * g.misc.w;
+    var light = gi_irr(wpos, n) + ndl * sh * sun_c() * g.misc.w;
     light += dyn_lights(n, v, wpos, 8.0)[0];
 
     // Beer-Lambert: the background seen through the fluid, plus light scattered back out by its body
@@ -350,7 +350,7 @@ fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
     var glint = vec3<f32>(0.0);
     if (dot(n, g.sun_dir.xyz) > 0.0) {
         let shin = exp2(1.0 + 11.0 * (1.0 - rough));
-        glint = SUN_COL * g.misc.w * pow(max(dot(n, h), 0.0), shin * 8.0) * 6.0 * (1.0 - rough) * shadow(i.wpos, n0);
+        glint = sun_c() * g.misc.w * pow(max(dot(n, h), 0.0), shin * 8.0) * 6.0 * (1.0 - rough) * shadow(i.wpos, n0);
     }
     let col = i.col.rgb;
     // what comes through: the frame bent by the wandering surface and blurred by frosting and haze

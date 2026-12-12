@@ -969,12 +969,27 @@ needed layers, then edit, instead of building from scratch.
   role); objects (furniture/prop kits with variation rules); weather (climate + timeline, drives the sim, see `[weather]`).
 - Existing seeds of this: `terrain.rs` (TerrainDesc + STRATA), `structures.rs` (villages, landmarks), `outskirts.rs`.
 
-## [weather] Weather and fog control (Idea, 2026-12-12)
-- Weather panel: time of day, cloud cover, wind speed/direction (one wind field used by smoke, gas, fire), rain and snow
-  amount; wetness and snow build up on surfaces and douse fire.
-- Fog levels: valley ground fog, height fog, drifting fog banks, haze density — each set and animated, to stress-test the
-  volumetrics at real-world scale with F3 timings.
-- Presets: clear, overcast, storm, foggy morning, blizzard. Generated climates/timelines later (`[procgen]`).
+## [weather] Weather and fog control (Built 2026-12-12, Phase A step 3)
+- Core `weather.rs`: `WeatherSet` (hour, cloud, rain, snow, wind, wind_dir, gust, ground_fog, ground_top, height_fog,
+  height_base, banks, haze); `PRESETS` table (clear, overcast, storm, foggy morning, blizzard, dusk); `KNOBS` table drives
+  the debug sliders and the `weather KEY V` command. Settings roll toward the target (~6 s); `now` jumps.
+- Wind: `Game::wind` set each step from speed, direction and gusts. Far gas/smoke drift with it (`farsim.rs`); in big
+  worlds window smoke puffs and plumes lean with it (more over the window top).
+- Rain and snow: ground wetness (~20 s to soak, minutes to dry) and snow cover (~2 min, melts above 0 °C ambient); rain
+  puts out window fires with open sky above and damps coarse fire. Drawn as streaks/flakes in a 36 m box around the
+  camera, hidden under anything solid (render only). Wet ground darkens and glosses, snow whitens up-facing terrain,
+  far terrain and far buildings.
+- Time of day: hour → sun direction (mid-latitude, ~32° at noon; default 13.64 h = the engine's old fixed sun) and sun
+  colour (warm and weak near the horizon, off at night); sky light and the sky itself darken at night and grey under
+  cloud; cloud cover sets the cloud layer.
+- Fog (big worlds, `voxel.wgsl` `weather_fog`): ground fog below a global height, broken into drifting banks (noise
+  moving with the wind), exponential height fog from a base height, and a haze multiplier on the aerial perspective;
+  applied to every surface and the sky. Cost at 1080p: ~+0.5 ms GPU for foggy morning, ~+1.2 ms for storm (rain).
+- Controls: Debug panel (F4) → Weather tab; console and headless `weather [PRESET|KEY V] [now]`, `weather ground WET
+  SNOW`, `hour H`; metrics wet, snow_cover, wind, hour, doused; F3 window line shows hour, wind, rain, snow, fog.
+- Not yet: the window gas grid is not pushed by the wind; room levels ignore weather visuals (rooms keep their fixed
+  sun); no puddles/streams from rain, no snow depth as voxels; fog volumes (`fog.wgsl`) ignore weather; no lightning;
+  generated climates/timelines later (`[procgen]`).
 
 ## [gaps] Engine tech gaps to close (2026-12-12; demo-only issues such as the knife casting are dropped)
 - People get back up after a knock-down (active ragdoll).

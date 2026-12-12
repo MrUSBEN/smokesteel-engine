@@ -294,6 +294,16 @@ impl State {
                 };
                 d.print(format!("smoke raymarch: {} res", if self.renderer.smoke_half { "half" } else { "full" }));
             }
+            "weather" | "hour" => {
+                let mut w: Vec<&str> = a[1..].to_vec();
+                if a[0] == "hour" {
+                    w.insert(0, "hour");
+                }
+                match g.weather.command(&w) {
+                    Ok(m) => d.print(m),
+                    Err(e) => d.error(e),
+                }
+            }
             "sandbox" => g.start(true),
             "money" => g.money = num(1).unwrap_or(0.0) as i64,
             "tool" => g.select((num(1).unwrap_or(1.0) as usize).clamp(1, 8) - 1),

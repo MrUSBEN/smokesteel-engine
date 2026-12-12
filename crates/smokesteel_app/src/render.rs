@@ -40,6 +40,11 @@ struct Globals {
     sun_vp2: [[f32; 4]; 4],
     /// Big world: the window origin in global metres (world-space ground texture), else zero.
     origin: [f32; 4],
+    /// Weather (voxel.wgsl `wsun`, `wx`, `fogp`, `fogq`): neutral in rooms.
+    wsun: [f32; 4],
+    wx: [f32; 4],
+    fogp: [f32; 4],
+    fogq: [f32; 4],
 }
 
 /// Far shadow cascade map size and the half width it covers (m).
@@ -1943,7 +1948,10 @@ impl Renderer {
         // big world: a lower afternoon sun (long shadows, a sun disc you can see near the horizon); the test room
         // keeps the prototype's sun
         let big = game.outskirts.is_some();
-        let sun_pos = if big { sun_tgt + Vec3::new(0.62, 0.5, -0.6).normalize() * 40.0 } else { Vec3::new(cxm + 4.0, 14.0, czm - 5.0) };
+        // big world: the sun follows the weather's time of day (kept above the horizon for shadows: at night its
+        // light is scaled to nothing instead)
+        let wsd = game.weather.sun_dir();
+        let sun_pos = if big { sun_tgt + Vec3::new(wsd.x, wsd.y.max(0.12), wsd.z).normalize() * 40.0 } else { Vec3::new(cxm + 4.0, 14.0, czm - 5.0) };
         // the shadow box is fitted around the whole level (anything outside it would count as sunlit: light leaks)
         let sun_view = Mat4::look_at_rh(sun_pos, sun_tgt, Vec3::Y);
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -2012,6 +2020,10 @@ impl Renderer {
                 let o = os.origin_m();
                 [o.x, o.y, o.z, if ground_ready { 2.0 } else { 1.0 }]
             }),
+            wsun: if big { let s = game.weather.sun_light(); [s[0], s[1], s[2], game.weather.sky_light()] } else { [1.0; 4] },
+            wx: { let w = &game.weather; [w.wet, w.snow_cover, if big { w.now.cloud } else { 0.25 }, game.now] },
+            fogp: if big { let s = &game.weather.now; [s.ground_fog, s.ground_top, s.height_fog, s.height_base] } else { [0.0; 4] },
+            fogq: { let s = &game.weather.now; [s.banks, if big { s.haze } else { 1.0 }, game.wind.x, game.wind.z] },
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         if big {
@@ -2267,6 +2279,55 @@ impl Renderer {
         let n = insts.len() as u32 - first;
         if n > 0 {
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+        }
+        // rain and snow around the camera (drawn only: nothing simulated). Each drop has a fixed spot in a box that
+        // wraps around the camera, moves with its fall speed and the wind, and is hidden under anything solid.
+        let (rain, snow) = (game.weather.now.rain, game.weather.now.snow);
+        if rain > 0.01 || snow > 0.01 {
+            use smokesteel_core::world::{idx, NX, NY, NZ, VS};
+            let cam = gv(game.cam_pos);
+            let wind = Vec3::new(game.wind.x, 0.0, game.wind.z);
+            let open = |p: Vec3| {
+                let (x, y, z) = ((p.x / VS) as i32, (p.y / VS).max(0.0) as i32, (p.z / VS) as i32);
+                if x < 0 || z < 0 || x >= NX || z >= NZ || y >= NY {
+                    return true;
+                }
+                (y..NY).step_by(2).all(|yy| game.world.mat[idx(x, yy, z)] == 0)
+            };
+            let hash = |i: u32, k: u32| {
+                let mut h = i.wrapping_mul(374761393) ^ k.wrapping_mul(668265263);
+                h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+                (h ^ (h >> 16)) as f32 / 4294967296.0
+            };
+            for (amount, fall, n_max, size, col, add) in [(rain, 9.0f32, 2600.0, 0.008f32, [0.22, 0.24, 0.27], true), (snow, 1.1, 3000.0, 0.03, [0.9, 0.92, 0.95], false)] {
+                let n = (amount * n_max) as u32;
+                if n == 0 {
+                    continue;
+                }
+                let first = insts.len() as u32;
+                let b = Vec3::new(36.0, 22.0, 36.0);
+                let lo = cam - b * 0.5;
+                for i in 0..n {
+                    let seed = Vec3::new(hash(i, 1), hash(i, 2), hash(i, 3)) * b;
+                    let sway = if add { Vec3::ZERO } else { Vec3::new((game.now * 0.9 + i as f32).sin(), 0.0, (game.now * 0.7 + i as f32 * 1.3).cos()) * 0.4 };
+                    let vel = Vec3::new(0.0, -fall * (0.85 + 0.3 * hash(i, 4)), 0.0) + wind * if add { 0.6 } else { 1.0 };
+                    let q = seed + vel * game.now + sway - lo;
+                    let p = lo + Vec3::new(q.x.rem_euclid(b.x), q.y.rem_euclid(b.y), q.z.rem_euclid(b.z));
+                    if !open(p) {
+                        continue;
+                    }
+                    let m = if add {
+                        Mat4::from_scale_rotation_translation(Vec3::new(size, size, 0.45), z_to(vel), p)
+                    } else {
+                        Mat4::from_scale_rotation_translation(Vec3::splat(size), GQuat::IDENTITY, p)
+                    };
+                    insts.push(inst(m, col, 1.0, [0.0; 3], NO_RECV));
+                }
+                let n = insts.len() as u32 - first;
+                if n > 0 {
+                    draws.push(Draw { pipe: if add { Pipe::Add } else { Pipe::Lit }, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+                }
+            }
         }
         // blood on surfaces: procedural splat decals
         let first = insts.len() as u32;

@@ -54,10 +54,10 @@ fn probe_irr(c: vec3<i32>, n: vec3<f32>) -> vec3<f32> {
 
 fn sky(d: vec3<f32>) -> vec3<f32> {
     if (d.y < -0.05) {
-        return GROUND_AMB;
+        return ground_amb();
     }
     // brighter towards the zenith, the horizon takes the fog colour
-    return mix(g.fog.rgb * 0.62, SKY_AMB, smoothstep(-0.05, 0.5, d.y));
+    return mix(g.fog.rgb * 0.62, sky_amb(), smoothstep(-0.05, 0.5, d.y));
 }
 
 /// How much sun reaches coarse position `o`: 0 behind anything solid, glass lets most of it through.
@@ -111,7 +111,7 @@ fn hit_light(cell: vec3<i32>, prev: vec3<i32>, axis: i32, stp: vec3<i32>, oc: ve
         if (sc.a < 0.5) {
             vis = sun_vis(hp + n * 0.02);
         }
-        sun = SUN_COL * ndl * vis;
+        sun = sun_c() * ndl * vis;
     }
     return em.rgb + oc.rgb * (sun + probe_irr(prev, n));
 }

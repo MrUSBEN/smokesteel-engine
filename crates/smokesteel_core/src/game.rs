@@ -207,8 +207,10 @@ pub struct Game {
     pub heat: crate::thermal::CellMap<f32>,
     /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
     pub ambient: f32,
-    /// Wind (m/s, world axes): far gas and smoke drift with it (`farsim.rs`); weather sets it.
+    /// Wind (m/s, world axes): far gas and smoke drift with it (`farsim.rs`); weather sets it each step.
     pub wind: V3,
+    /// Weather and fog (`weather.rs`).
+    pub weather: crate::weather::Weather,
     pub(crate) therm_t: f32,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
@@ -444,6 +446,7 @@ impl Game {
             heat: Default::default(),
             ambient: 20.0,
             wind: v3(1.5, 0.0, 0.5),
+            weather: Default::default(),
             therm_t: 0.0,
             contact_due: false,
             stab_work: 0.0,
@@ -914,6 +917,7 @@ impl Game {
             self.sim_parked(dt);
             self.park_strays();
             self.coarse_step(dt);
+            self.weather_step(dt);
             self.cd -= dt;
             self.beam_on = false;
             self.spray_on = false;
@@ -1080,6 +1084,7 @@ impl Game {
         }
         if !self.is_frozen(sys::SMOKE) {
             self.smoke.open_sides = self.outskirts.is_some();
+            self.smoke.wind = self.wind;
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
         }
         let mut tg = std::time::Instant::now();
