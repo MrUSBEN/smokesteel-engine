@@ -29,10 +29,15 @@ activity, never by a box.**
 - **Hard budgets, dynamic allocation**: every system gets a per-frame ms budget and memory cap, shared out by priority;
   far or overloaded activity slows down, the frame does not. Steam Deck stays smooth.
 - **Order**: look first (R1, R2), then storage and sims (S1–S3).
-- **Freeze and catch up at very large distances**: activity beyond a large radius from every player pauses (its state
-  kept) and is fast-forwarded with coarse steps when someone comes near; within the radius it runs under the budgets.
+- **Far activity keeps running** (user changed this the same day: long-range artillery and spotting need far results
+  to be real and visible). Far activity runs under the budgets with coarser time steps (sim LOD of the same rules).
+  Interest points are players plus anything that observes for them (spotters, drones, cameras, artillery targets).
+  Freeze-and-catch-up is only an overload fallback and an optional per-game setting, never the default.
 - **Saves hold edits, never meshes**: recipe + edits (big deterministic events as brush operations, chaotic sim results
   as compressed cell diffs, compacted over time); meshes and far-view mips are rebuilt or kept as a disposable cache.
+  Save size levers, in order: store state layers only (material, fill, char; shade and owner are derived); per-chunk
+  palette + bit packing + zstd; dedupe identical chunks; rubble and burnt interiors stored at 20 cm with seeded 5 cm
+  detail regenerated on load; settled debris bodies as source + transform; optional per-game reclaim of tiny debris.
 - Open, being discussed before any work starts: voxels as the sim substrate only, with lazily voxelised content and
   smooth/sharp meshes as the look (see the chat of 2026-12-12; to be written up once decided).
 
