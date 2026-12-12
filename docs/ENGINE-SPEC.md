@@ -612,6 +612,10 @@ one of three states, with converters between them:
   a fire by the van).
 - **Order:** sparse/chunked world storage first (it is also the base for streaming, distance LOD meshes and occlusion), then a
   down/up converter per sim, starting with fire/heat (already in real units).
+- **Every sim gets a coarse layer (user, 2026-12-12):** fire is the only one built (`coarse.rs`). Wanted, so the world is
+  seamless: heat/temperature (hot metal cools, ice melts), smoke + gas (drift with wind, pool), fluids (volume per cell, flow
+  downhill, fill basins, douse fire), structural collapse (burnt-through buildings fall offline), reactions (acid, electricity
+  grids, radiation), people (schedule agents), vehicles/traffic (lane agents). Each needs a down- and up-converter.
 
 ## [bigworld] City-scale worlds, terrain, lighting, fog (In progress, M4b)
 Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of
@@ -927,6 +931,45 @@ Decisions from the 2026-12-05 discussion with the user:
      project; it hot-reloads and shows up in the editor as a new block/component with editable fields.
   3. *Rust game modules* for heavy or engine-level behaviour (new vehicle physics, a new sim); Claude writes them.
   Every tier exposes its knobs as table fields, so the user tunes numbers, never code.
+- **How each kind of content gets made (2026-12-12 brainstorm, nothing decided):**
+  - *Structures:* hand-built with in-world brushes/sheets/hinges; MagicaVoxel `.vox` import with palette → material rows;
+    procedural (`[procgen]`); "keep the sim result" bakes a blown-up state into the level.
+  - *Objects:* prefabs = voxels + behaviour components (hinge, lock, loot, container, light, item, breakable) as inspector fields.
+  - *Characters:* per-bone voxel parts (MagicaVoxel or a small character editor), interior auto-filled with flesh; outfits are
+    swappable parts + tissue rows; roles stay data.
+  - *Rigging:* rigid parts on bones, no skin weights; the rig is the bone table (joint, limits).
+  - *Animation:* three blended sources — procedural wave clips (now), keyframed pose editor with gizmos + timeline, imported
+    mocap (BVH/glTF, Mixamo) retargeted to our bones; physics on top (ragdoll, active ragdoll get-up).
+  - *Systems:* table rows; tables move from Rust constants to hot-reloaded project data; new sims are Claude-written modules.
+  - *Missions:* logic blocks (When/If/Do, variables, timers) + zones, spawners, objective markers; scripts for the rest.
+  - Open questions for the user: MagicaVoxel or Blender? bought mocap or hand-keyed animation?
+
+## [procgen] Procedural generators as editable bases (Idea, 2026-12-12)
+Goal: generators are not only scatter tools but the starting point of unique hand-tuned content — generate the base with the
+needed layers, then edit, instead of building from scratch.
+- **Layer stack per area:** generator layer (seed + settings) → override layer (hand edits stored as diffs on the edit log) →
+  pins (locked things survive reseeding). Changing a setting or seed regenerates underneath and keeps edits (Houdini-like).
+- **Constraint mode:** describe what the story needs ("bank, vault on the ground floor, 2 entrances, back alley") → several
+  candidates → pick → edit.
+- **Domains:** world (terrain/strata → biomes → rivers → roads → plots); nature (scatter by biome/slope/height; trees grown as
+  voxel branches so they burn and fall); buildings (footprint → floors → rooms → facade/interior from style kits, real layered
+  materials so destruction works); cars (chassis template + parts + tuning numbers); characters (body params + outfit parts +
+  role); objects (furniture/prop kits with variation rules); weather (climate + timeline, drives the sim, see `[weather]`).
+- Existing seeds of this: `terrain.rs` (TerrainDesc + STRATA), `structures.rs` (villages, landmarks), `outskirts.rs`.
+
+## [weather] Weather and fog control (Idea, 2026-12-12)
+- Weather panel: time of day, cloud cover, wind speed/direction (one wind field used by smoke, gas, fire), rain and snow
+  amount; wetness and snow build up on surfaces and douse fire.
+- Fog levels: valley ground fog, height fog, drifting fog banks, haze density — each set and animated, to stress-test the
+  volumetrics at real-world scale with F3 timings.
+- Presets: clear, overcast, storm, foggy morning, blizzard. Generated climates/timelines later (`[procgen]`).
+
+## [gaps] Engine tech gaps to close (2026-12-12; demo-only issues such as the knife casting are dropped)
+- People get back up after a knock-down (active ragdoll).
+- NPC weapons and combat (guards shoot back).
+- Navigation and obstacle avoidance on a changing, destructible world.
+- Buoyancy for bodies and people.
+- Rendering: glass seen through glass shows only the opaque scene; acid fume shimmer shows through walls (screen-space).
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,

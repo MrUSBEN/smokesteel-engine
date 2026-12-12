@@ -53,6 +53,8 @@ region LOD for fire/heat first, basic editor tools (in-world face: fly, place, v
 MagicaVoxel `.vox` import test spot. Multiplayer-ready rules from here on (commands into `Game::step`, many players, fixed tick,
 stable ids, one edit log, seeded randomness, gameplay vs cosmetic state — ENGINE-SPEC `[netplan]`). Level/prefab storage is decided later (per-project stage). Proven on the "Outskirts" sandbox (~2 × 2 km terrain, sparse varied buildings). ENGINE-SPEC `[bigworld]`, `[simlod]`.
 
+Added 2026-12-12 (user): coarse background layer for every sim, not only fire (ENGINE-SPEC `[simlod]`); weather control tools and fog levels at world scale (`[weather]`); engine tech gaps (`[gaps]`). Procedural generators as editable bases are an idea for the editor stage (`[procgen]`).
+
 ## [M5] First level — Planned
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
 

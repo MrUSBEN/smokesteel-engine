@@ -110,6 +110,8 @@ From two reverse-engineered frame breakdowns ([acko.net](https://acko.net/blog/t
 8. **Amortise** — spread non-urgent work over frames (smoke lighting, far chunks, stability), budget per frame.
 
 ## [plan] Ordered plan as the game grows
+Status 2026-12-12: built — #4 (as 32³ chunks, `store.rs`), #6 (far heightfield, far LOD, surface-nets ground), #9 cascades (far cascade; static-map caching not yet), #10 partly (window moves, LOD and budgeted meshing on workers; blast remeshing still on the main thread), #5 partly (5 cm GPU occupancy, no 1-bit mips). Pending: #1 (most important: background sims and multiplayer need it), #2, #3, #7, #8, #11.
+
 | # | Work | Why | When |
 |---|---|---|---|
 | 1 | Fixed-rate sim tick (60 Hz) decoupled from render + interpolation | stable physics; lets sim and render overlap | M4 |
