@@ -29,6 +29,7 @@ struct Globals {
     wx: vec4<f32>,          // weather: ground wetness, snow cover, cloud cover, time (s)
     fogp: vec4<f32>,        // ground fog density (/km), ground fog top (global m), height fog density (/km), its base (global m)
     fogq: vec4<f32>,        // fog banks (0..1), haze multiplier, wind x, wind z (m/s)
+    under: vec4<f32>,       // x = camera under open water (1), y = that water's surface (window m)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -415,7 +416,16 @@ fn weather_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     return c * tr + fc * (1.0 - tr);
 }
 
+/// Seen from under open water: murky green-blue, thick within a few metres.
+const UNDER_COL: vec3<f32> = vec3<f32>(0.05, 0.16, 0.17);
+fn under_water(c: vec3<f32>, d: f32) -> vec3<f32> {
+    return mix(c * vec3<f32>(0.55, 0.85, 0.9), UNDER_COL * max(g.wsun.w, 0.1), 1.0 - exp(-d * 0.22));
+}
+
 fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
+    if (g.under.x > 0.5) {
+        return under_water(c, distance(wpos, g.cam_pos.xyz));
+    }
     if (g.fog_far.w > 100.0) {
         return weather_fog(big_fog(c, wpos), wpos);
     }
@@ -466,6 +476,9 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     }
     if (g.fog_far.w > 100.0) {
         c = weather_fog(c, g.cam_pos.xyz + d * 4000.0);
+    }
+    if (g.under.x > 0.5) {
+        c = under_water(c, 1e4);
     }
     return vec4<f32>(c, 1.0);
 }

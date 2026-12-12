@@ -991,12 +991,33 @@ needed layers, then edit, instead of building from scratch.
   sun); no puddles/streams from rain, no snow depth as voxels; fog volumes (`fog.wgsl`) ignore weather; no lightning;
   generated climates/timelines later (`[procgen]`).
 
-## [gaps] Engine tech gaps to close (2026-12-12; demo-only issues such as the knife casting are dropped)
-- People get back up after a knock-down (active ragdoll).
-- NPC weapons and combat (guards shoot back).
-- Navigation and obstacle avoidance on a changing, destructible world.
-- Buoyancy for bodies and people.
-- Rendering: glass seen through glass shows only the opaque scene; acid fume shimmer shows through walls (screen-space).
+## [gaps] Engine tech gaps (2026-12-12, Phase A step 4; demo-only issues such as the knife casting are dropped)
+- **Buoyancy — Built** (`buoyancy.rs`): materials have a `density` column (by class: metal 7800, masonry 2300, grains
+  1600, other 900, flammable 600, glass 2500, ice 917; `dens` overrides). Bodies keep their average (`Body::rho`).
+  Water: open water in big worlds (terrain below the river level, as the far terrain draws it) and poured fluid
+  summarised into 20 cm columns with the densest fluid's density (`FLUID_DENSITY` table; films under 12 cm float
+  nothing; a sample looks for fluid just outside itself, so a crate of water is not lifted by its own water). Lift
+  at the submerged samples' middle (rights tipped boxes), water drag. The player floats ~60 % under with the head
+  out, jump swims up (`Player::swim`); under open water the view turns murky green (`voxel.wgsl` `under_water`).
+  Not yet: ragdolls and people in water, currents, splash on entry.
+- **Getting up — Built** (`character.rs` `stand_up`, `gore.rs` `maybe_get_up`): someone knocked over (`contact.rs`
+  KNOCK) who is not badly hurt lies still `GETUP_DELAY` 2.5 s, then stands where the pelvis lies, facing the way the
+  body lay; parts blend from the ragdoll into the standing pose over `RISE_S` 1.1 s. Badly hurt, burning, legless or
+  irradiated people stay down. Not a balance-controlled active ragdoll (yet).
+- **Navigation — Built** (`nav.rs`): no navmesh; when the straight line to the next route point is blocked, A* on a
+  25 cm grid of standable cells (floor within 45 cm, 1.6 m head room, 20 cm clearance, no corner cutting) in a box
+  round start and goal (6000 nodes max; unreachable = walk as close as possible), shortened by line of sight;
+  re-checked every 1.5 s; any step into something solid is taken back and re-planned. Steering via
+  `Character::steer`. Not yet: other people as obstacles, doors, ladders, jumping gaps, big-world long trips.
+- **NPC combat — Built** (`combat.rs`): `RoleDef::weapon` (table `NpcWeapon`: range, interval, spread, damage, react
+  time; guards carry `PISTOL`). Aiming people with a fresh threat fire at the player's chest when facing them, in
+  range and with a clear line (cover blocks); spread per shot, a capsule hit test, tracers and sparks. Player health
+  (`Game::pl_hp`, regenerates after 4 s, down for 3 s at zero then half health), HUD bar, red hit flash, "You are
+  down"; console `god`. Not yet: NPC melee, NPCs shooting each other, ammo/reload, flanking or taking cover.
+- **Acid shimmer through walls — Fixed** (`render.rs` `acid_fumes`): a fume pool is only drawn when a ray from the
+  camera reaches it (middle or a corner); partly hidden pools still shimmer over the whole rectangle.
+- **Glass seen through glass — Not done** (time-boxed): the glass pass still shows only the opaque scene behind a
+  pane. Needs ordered transparent layers (sort glass chunks back to front, or a second refraction layer).
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,

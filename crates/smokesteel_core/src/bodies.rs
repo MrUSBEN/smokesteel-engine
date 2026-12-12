@@ -60,6 +60,8 @@ pub struct Body {
     /// Mass in voxels.
     pub m: f32,
     pub rad: f32,
+    /// Average density (kg/m³) of its voxels (buoyancy).
+    pub rho: f32,
     pub inv: [f32; 3],
     pub samp: Vec<V3>,
     pub heat: crate::thermal::CellMap<f32>,
@@ -296,6 +298,7 @@ impl Game {
             bump: -1.0,
             m: 0.0,
             rad: 0.0,
+            rho: 1000.0,
             inv: [1.0; 3],
             samp: Vec::new(),
             heat: Default::default(),
@@ -358,13 +361,15 @@ impl Game {
             return;
         }
         let nf = n as f64;
-        let mut es = 0.0;
+        let (mut es, mut rs) = (0.0, 0.0);
         for &m in &b.gm {
             if m != 0 {
                 es += material(m).bounce;
+                rs += material(m).density;
             }
         }
         b.e = es / n as f32;
+        b.rho = rs / n as f32;
         let cn = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
         b.pos += b.q.rot(cn - b.c);
         b.c = cn;
@@ -759,7 +764,7 @@ impl Game {
         self.snd_budget = (self.snd_budget + dt * 20.0).min(6.0);
         const SUB: usize = 2;
         let h = dt / SUB as f32;
-        for _ in 0..SUB {
+        for sub_i in 0..SUB {
             for b in &mut self.bodies {
                 if b.sleep {
                     continue;
@@ -771,6 +776,7 @@ impl Game {
                 b.q = Quat { x: b.q.x + w.x, y: b.q.y + w.y, z: b.q.z + w.z, w: b.q.w + w.w }.normalize();
                 b.hits = 0;
             }
+            self.buoyancy_step(h, sub_i == 0);
             if self.held.is_some() {
                 self.update_held(h);
             }

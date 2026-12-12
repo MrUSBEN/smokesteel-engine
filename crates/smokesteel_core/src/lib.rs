@@ -7,10 +7,12 @@
 
 pub mod actions;
 pub mod bodies;
+pub mod buoyancy;
 pub mod carry;
 pub mod cast;
 pub mod coarse;
 pub mod collapse;
+pub mod combat;
 pub mod contact;
 pub mod character;
 pub mod damage;
@@ -35,6 +37,7 @@ pub mod probe;
 pub mod react;
 pub mod gas;
 pub mod moisture;
+pub mod nav;
 pub mod outskirts;
 pub mod radiation;
 pub mod electric;

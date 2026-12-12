@@ -56,6 +56,7 @@ impl Game {
             let s = c.shove;
             c.shove = V3::ZERO;
             c.collapse("knocked over");
+            c.getup = crate::character::GETUP_DELAY;
             c.push(pi, s * 0.6, at);
         }
     }

@@ -93,6 +93,7 @@ impl Game {
         let n = self.chars.len();
         for ci in 0..n {
             if self.chars[ci].conscious {
+                self.nav_plan(ci, dt);
                 let w = &self.world;
                 let ground = |p: V3| {
                     let (x, _, z) = p.cell();
@@ -106,10 +107,14 @@ impl Game {
                     }
                     p.y
                 };
+                let before = self.chars[ci].pos;
                 self.chars[ci].think(dt, &ground);
+                self.nav_check(ci, before);
+                self.npc_fire(ci, dt);
             }
             self.chars[ci].simulate(dt, &self.world);
             self.bleed(ci, dt);
+            self.maybe_get_up(ci, dt);
             for p in &mut self.chars[ci].parts {
                 p.strain *= 0.5f32.powf(dt);
             }
@@ -133,6 +138,39 @@ impl Game {
         let body_at = |p: V3| bodies.iter().any(|b| b.pos.dist_sq(p) < b.rad * b.rad && b.contains(p));
         self.blood.step(dt, world, &body_at);
         self.prof.blood = t1.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// A knocked-over person who is not badly hurt gets up once they have lain still for `GETUP_DELAY` seconds.
+    fn maybe_get_up(&mut self, ci: usize, dt: f32) {
+        let c = &mut self.chars[ci];
+        if c.getup <= 0.0 || !c.ragdoll {
+            return;
+        }
+        let vit = c.def().vitals;
+        let legs = [bone::THIGH_L, bone::SHIN_L, bone::THIGH_R, bone::SHIN_R].iter().any(|&b| c.parts.iter().any(|p| p.bone == b && (p.free || p.n == 0)));
+        if !c.beating || c.health() < vit.down || legs || c.fire > 0.0 || c.dose > 4.0 {
+            c.getup = 0.0;
+            return;
+        }
+        let moving = c.parts.iter().any(|p| !p.free && p.v.len() > 0.6);
+        if !moving || c.asleep {
+            c.getup -= dt;
+        }
+        if c.getup > 0.0 {
+            return;
+        }
+        let x = c.parts[bone::PELVIS].x();
+        let w = &self.world;
+        let (gx, _, gz) = x.cell();
+        let mut y = ((x.y + 0.5) / VS).floor() as i32;
+        let floor = loop {
+            if y < 0 || w.solid(gx, y, gz) {
+                break (y + 1).max(0) as f32 * VS;
+            }
+            y -= 1;
+        };
+        c.stand_up(floor);
+        self.events.log(self.now, "People", "get up", x, || "got back up".to_string());
     }
 
     /// Wounds pour blood out with the heartbeat; blood left is health.

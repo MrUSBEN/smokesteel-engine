@@ -1881,6 +1881,110 @@ fn thrown_piece_knocks_down_and_acid_burns() {
     assert!(hot > 1.0, "acid burns the skin it touches: {hot:.2}");
 }
 
+/// A person whose route runs into a wall walks round it through the gap instead of through it (never stepping
+/// into the wall).
+#[test]
+fn people_walk_round_walls() {
+    use smokesteel_core::character::Waypoint;
+    let mut g = game();
+    g.chars.clear();
+    for y in 4..60 {
+        for z in 20..120 {
+            for x in 200..330 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+    // a wall across, with a gap at the far end
+    for y in 4..60 {
+        for z in 0..100 {
+            for x in 264..268 {
+                g.world.set(x, y, z, BRICK);
+            }
+        }
+    }
+    let route = vec![Waypoint { p: v3(15.5, 0.2, 2.5), act: None }, Waypoint { p: v3(11.0, 0.2, 2.5), act: None }];
+    g.spawn_person(0, v3(11.0, 0.2, 2.5), 1.57, route);
+    let ci = g.chars.len() - 1;
+    let mut through = false;
+    let mut reached = false;
+    for _ in 0..(40.0 / DT) as usize {
+        g.step(DT);
+        let p = g.chars[ci].pos;
+        if smokesteel_core::nav::stand_at(&g.world, p + v3(0.0, 0.05, 0.0)).is_none() {
+            through = true;
+        }
+        if p.x > 15.2 {
+            reached = true;
+            break;
+        }
+    }
+    assert!(!through, "never inside the wall");
+    assert!(reached, "got round the wall: at {:?} ({} plans)", g.chars[ci].pos, g.nav_plans);
+}
+
+/// An alerted guard shoots at the player in the open and holds fire when a wall is in the way.
+#[test]
+fn guards_shoot_back_unless_behind_cover() {
+    for cover in [false, true] {
+        let mut g = game();
+        g.chars.clear();
+        for y in 4..60 {
+            for z in 20..120 {
+                for x in 200..330 {
+                    g.world.set(x, y, z, 0);
+                }
+            }
+        }
+        if cover {
+            for y in 4..60 {
+                for z in 0..140 {
+                    for x in 264..268 {
+                        g.world.set(x, y, z, BRICK);
+                    }
+                }
+            }
+        }
+        g.spawn_person(0, v3(11.0, 0.2, 3.5), std::f32::consts::FRAC_PI_2, Vec::new());
+        g.pl.p = v3(16.0, 0.2, 3.5);
+        g.pl.v = V3::ZERO;
+        for _ in 0..(5.0 / DT) as usize {
+            let p = g.pl.p;
+            g.alert(p, 30.0);
+            g.step(DT);
+        }
+        if cover {
+            assert!(g.npc_shots == 0 && g.pl_hp >= 100.0, "no shots through a wall: {} shots, hp {:.0}", g.npc_shots, g.pl_hp);
+        } else {
+            assert!(g.npc_shots >= 3, "the guard fired: {} shots", g.npc_shots);
+            assert!(g.pl_hp < 100.0, "and hit at 5 m: {} hits, hp {:.0}", g.npc_hits, g.pl_hp);
+        }
+    }
+}
+
+/// Someone knocked over but not hurt lies still for a moment, then gets back up where they fell.
+#[test]
+fn knocked_over_person_gets_back_up() {
+    let mut g = game();
+    let (ci, cc) = still_person(&mut g);
+    let o = smokesteel_core::sandbox::ObjDef { name: "Block", mat: CONCRETE, accent: 0, shape: smokesteel_core::sandbox::Shape::Block, size: [0.1, 0.1, 0.1], fill: 0 };
+    g.spawn_object(&o, cc + v3(0.0, 0.2, -1.2), 0.0, Some(v3(0.0, 0.0, 12.0)));
+    run(&mut g, 0.6);
+    assert!(g.chars[ci].ragdoll, "knocked down");
+    let mut up_at = None;
+    for k in 0..90 {
+        run(&mut g, 0.1);
+        if up_at.is_none() && g.chars[ci].conscious && !g.chars[ci].ragdoll {
+            up_at = Some(k);
+        }
+    }
+    let c = &g.chars[ci];
+    assert!(up_at.is_some() && c.conscious && !c.ragdoll, "got back up (cause {:?}, health {:.2})", c.cause, c.health());
+    let pel = c.parts[smokesteel_core::character::bone::PELVIS].x();
+    assert!(pel.y - c.pos.y > 0.6, "standing: pelvis {:.2} m over the floor", pel.y - c.pos.y);
+    assert!(c.rise >= 1.0, "finished the blend into the stand");
+}
+
 // ---------------- round 9: gas gun ----------------
 
 /// The gas gun's wind pushes a loose ball away without harming it; its gas option fills the air ahead with that gas.

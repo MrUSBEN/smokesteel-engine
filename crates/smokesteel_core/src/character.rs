@@ -70,6 +70,10 @@ pub static TISSUES: [Tissue; 11] = [
     burn(t("hard", 2, 0.5, 0.8, 0.0, false, 0x1b1d20), 12.0, 35.0, false),
     burn(t("leather", 0, 0.05, 0.3, 0.0, false, 0x2a1d14), 4.0, 12.0, false),
 ];
+/// Seconds a knocked-over person takes to get up (blend from lying to standing), and how long they lie still first.
+pub const RISE_S: f32 = 1.1;
+pub const GETUP_DELAY: f32 = 2.5;
+
 #[inline]
 pub fn tissue(id: u8) -> &'static Tissue {
     &TISSUES[id as usize]
@@ -548,6 +552,8 @@ pub struct RoleDef {
     pub vitals: Vitals,
     /// Clip played on the knees while a threat is fresh (fight back or plead).
     pub down_threat_clip: usize,
+    /// What they shoot back with (`combat.rs`), if anything.
+    pub weapon: Option<&'static crate::combat::NpcWeapon>,
 }
 
 /// Stages of blood loss (fractions of the full blood volume). Above `limp` a person is fine; below it they limp
@@ -597,6 +603,7 @@ pub static ROLES: [RoleDef; 2] = [
         props: &[PropDef { boxes: PISTOL, clips: &[clip::AIM, clip::KNEEL_AIM], on: (FARM_R, [0.0, -0.42, 0.02]), other: Some((PELVIS, [-0.19, -0.04, 0.0])) }],
         vitals: Vitals { limp: 0.82, down: 0.52, out: 0.34, dead: 0.24, crawl: 0.32 },
         down_threat_clip: clip::KNEEL_AIM,
+        weapon: Some(&crate::combat::PISTOL),
     },
     RoleDef {
         name: "Civilian",
@@ -623,6 +630,7 @@ pub static ROLES: [RoleDef; 2] = [
         props: &[PropDef { boxes: PHONE, clips: &[clip::PHONE], on: (FARM_R, [0.0, -0.37, 0.05]), other: None }],
         vitals: Vitals { limp: 0.85, down: 0.58, out: 0.38, dead: 0.26, crawl: 0.28 },
         down_threat_clip: clip::KNEEL_COWER,
+        weapon: None,
     },
 ];
 
@@ -1074,6 +1082,20 @@ pub struct Character {
     pub flinch: [V3; NB],
     pub rest_t: f32,
     pub asleep: bool,
+    /// Knocked over but not badly hurt: seconds of lying still left before getting up (0 = staying down).
+    pub getup: f32,
+    /// Navigation (`nav.rs`): detour points to the next route point, seconds to the next check, the route point
+    /// the path was made for, and where to head now (None = straight to the route point).
+    pub path: Vec<V3>,
+    pub nav_t: f32,
+    pub nav_goal: usize,
+    pub steer: Option<V3>,
+    /// Seconds to the next shot (`combat.rs`).
+    pub shot_t: f32,
+    /// Getting up: progress 0..1 of the blend from where the ragdoll left each part into the animation, and those
+    /// part placements.
+    pub rise: f32,
+    pub rise_from: Vec<(V3, Quat)>,
     /// What put them down ("" while fine).
     pub cause: String,
     /// Radiation dose soaked up (Sv; see `radiation`).
@@ -1102,6 +1124,9 @@ impl Character {
         self.fire_at.1 += d;
         for w in &mut self.route {
             w.p += d;
+        }
+        for p in &mut self.path {
+            *p += d;
         }
         for p in &mut self.parts {
             p.pos += d;
@@ -1153,6 +1178,14 @@ impl Character {
             flinch: [V3::ZERO; NB],
             rest_t: 0.0,
             asleep: false,
+            getup: 0.0,
+            path: Vec::new(),
+            nav_t: 0.0,
+            nav_goal: usize::MAX,
+            steer: None,
+            shot_t: 0.7,
+            rise: 1.0,
+            rise_from: Vec::new(),
             cause: String::new(),
             frozen: false,
             shove: V3::ZERO,
@@ -1232,8 +1265,17 @@ impl Character {
             if part.free {
                 continue;
             }
-            let np = base + yq.rot(*pv);
-            let nq = yq.mul(*q);
+            let mut np = base + yq.rot(*pv);
+            let mut nq = yq.mul(*q);
+            if self.rise < 1.0 {
+                if let Some(&(fp, fq)) = self.rise_from.get(b) {
+                    // getting up: from where the part lay to where the animation has it (pivot and centre)
+                    let k = self.rise * self.rise * (3.0 - 2.0 * self.rise);
+                    let s = if fq.x * nq.x + fq.y * nq.y + fq.z * nq.z + fq.w * nq.w < 0.0 { -1.0 } else { 1.0 };
+                    nq = Quat { x: fq.x * (1.0 - k) + nq.x * k * s, y: fq.y * (1.0 - k) + nq.y * k * s, z: fq.z * (1.0 - k) + nq.z * k * s, w: fq.w * (1.0 - k) + nq.w * k * s }.normalize();
+                    np = fp.lerp(np, k);
+                }
+            }
             if dt > 0.0 {
                 let x0 = part.x();
                 let x1 = np + nq.rot(part.com);
@@ -1269,7 +1311,7 @@ impl Character {
                     self.play(clip::KNEEL);
                 } else {
                     self.play(clip::CRAWL);
-                    let turn = self.face(wpt.p, dt, 1.2);
+                    let turn = self.face(self.steer.unwrap_or(wpt.p), dt, 1.2);
                     speed = vit.crawl * (1.0 - turn.abs().min(1.2) / 1.2 * 0.9) * (0.4 + 0.6 * self.health());
                     let fwd = v3(self.yaw.sin(), 0.0, self.yaw.cos());
                     self.pos += fwd * (speed * dt);
@@ -1299,7 +1341,7 @@ impl Character {
                 }
             } else {
                 self.play(if hurt { clip::LIMP } else { def.gait });
-                let turn = self.face(wpt.p, dt, 2.6);
+                let turn = self.face(self.steer.unwrap_or(wpt.p), dt, 2.6);
                 // slow down while turning; wounded people limp slower
                 let limp = if hurt { 0.45 } else { 1.0 };
                 speed = def.walk_speed * limp * (1.0 - turn.abs().min(1.2) / 1.2 * 0.8) * (0.5 + 0.5 * self.health().powi(2));
@@ -1320,7 +1362,40 @@ impl Character {
         for f in &mut self.flinch {
             *f *= 0.002f32.powf(dt);
         }
+        if self.rise < 1.0 {
+            self.rise = (self.rise + dt / RISE_S).min(1.0);
+        }
         self.pose_parts(self.pose, dt);
+    }
+
+    /// Stand back up from a knock-down: awake and animated again where the pelvis lies (`ground` is the floor height
+    /// there), facing the way the body lay; the parts blend from the ragdoll into the standing pose over `RISE_S`.
+    pub fn stand_up(&mut self, ground: f32) {
+        let pel = &self.parts[bone::PELVIS];
+        let x = pel.x();
+        let mut f = pel.q.rot(v3(0.0, 0.0, 1.0));
+        if f.x * f.x + f.z * f.z < 0.1 {
+            // lying flat on the back or front: the head end says which way to face
+            f = pel.q.rot(V3::Y);
+        }
+        self.yaw = f.x.atan2(f.z);
+        self.pos = v3(x.x, ground, x.z);
+        self.rise_from = self.parts.iter().map(|p| (p.pos, p.q)).collect();
+        self.rise = 0.0;
+        self.conscious = true;
+        self.ragdoll = false;
+        self.asleep = false;
+        self.getup = 0.0;
+        self.cause.clear();
+        self.shove = V3::ZERO;
+        self.stagger = V3::ZERO;
+        self.clip = clip::IDLE;
+        self.clip_t = 0.0;
+        self.blend = 1.0;
+        for p in &mut self.parts {
+            p.v = V3::ZERO;
+            p.av = V3::ZERO;
+        }
     }
 
     /// Turn towards a point; returns the remaining angle.

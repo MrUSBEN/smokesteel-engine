@@ -1,0 +1,12 @@
+# The player floats in the river with the head out, a crate floats, a steel ball sinks.
+outskirts
+gpos 1128.4 1000
+wait 3
+obj 3 14.4 8.0 12.8
+obj 1 14.4 8.0 13.8
+wait 5
+expect swim == 1
+expect water_level > 0
+expect player_gy > 24
+expect floating >= 1
+expect nonfinite == 0

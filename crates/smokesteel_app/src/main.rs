@@ -294,6 +294,10 @@ impl State {
                 };
                 d.print(format!("smoke raymarch: {} res", if self.renderer.smoke_half { "half" } else { "full" }));
             }
+            "god" => {
+                g.god = on(1).unwrap_or(!g.god);
+                d.print(format!("god mode {}", if g.god { "on: nobody can hurt you" } else { "off" }));
+            }
             "weather" | "hour" => {
                 let mut w: Vec<&str> = a[1..].to_vec();
                 if a[0] == "hour" {

@@ -230,6 +230,9 @@ pub struct Material {
     /// A fed heat source (see `thermal`): the temperature (°C) it holds itself at, like a forge bed kept glowing by
     /// fuel and bellows the game doesn't model (0 = not one). Everything else heats from it by the usual conduction.
     pub hold_t: f32,
+    /// Density (kg/m³): what floats (below water's 1000) and what sinks. Set from the class (metal 7800, masonry
+    /// 2300, grains 1600, anything else 900), flammable things 600, glass 2500; `dens` overrides a row.
+    pub density: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -286,6 +289,15 @@ pub enum Phase {
 
 const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: f32, how: &'static str) -> Material {
     Material {
+        density: if class & class::METAL != 0 {
+            7800.0
+        } else if class & class::MASONRY != 0 {
+            2300.0
+        } else if class & class::GRAIN != 0 {
+            1600.0
+        } else {
+            900.0
+        },
         name,
         smooth: false,
         tier,
@@ -375,6 +387,11 @@ const fn source(mut mt: Material, v: f32) -> Material {
     mt.sigma = 4000.0;
     mt
 }
+/// Density override (kg/m³).
+const fn dens(mut mt: Material, d: f32) -> Material {
+    mt.density = d;
+    mt
+}
 /// Set how much water a voxel soaks up (kg).
 const fn absorb(mut mt: Material, kg: f32) -> Material {
     mt.absorb = kg;
@@ -425,6 +442,7 @@ const fn veins(mut mt: Material, col: u32, k: f32, f: f32) -> Material {
 /// Glass finish: haze (milky), wave amplitude and ripples per metre.
 const fn glazed(mut mt: Material, haze: f32, wave: f32, wave_f: f32) -> Material {
     mt.glass = true;
+    mt.density = 2500.0;
     mt.impact_j = 6.0;
     mt.absorb = 0.0003;
     mt.surf.haze = haze;
@@ -450,6 +468,9 @@ const fn glow(mut mt: Material, e: f32) -> Material {
 /// Flammable: catches fire at `ignite` heat and burns for `fuel` seconds per voxel.
 const fn burns(mut mt: Material) -> Material {
     mt.burns = true;
+    if mt.density == 900.0 {
+        mt.density = 600.0;
+    }
     mt.ignite = 300.0;
     mt.fuel = 7.0;
     mt.therm = WOOD_T;
@@ -587,7 +608,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     },
     {
         // water frozen by something colder (liquid nitrogen, or ice that just formed): clear, slick, melts back
-        let mut i = phase(sf(m("Ice", 1, SOFT, 10, 0xd4ecf7, 0.0, "Crowbar or bullets crack it · any heat melts it"), 0.06, 0.0, 0.0), Phase::Fluid(crate::fluids::fluid::WATER));
+        let mut i = dens(phase(sf(m("Ice", 1, SOFT, 10, 0xd4ecf7, 0.0, "Crowbar or bullets crack it · any heat melts it"), 0.06, 0.0, 0.0), Phase::Fluid(crate::fluids::fluid::WATER)), 917.0);
         i.glass = true;
         i.impact_j = 6.0;
         i.pattern = Pattern::Noise { base: 215, var: 30 };

@@ -18,6 +18,8 @@ pub struct Player {
     pub yaw: f32,
     pub pitch: f32,
     pub ground: bool,
+    /// Swimming (over half under water).
+    pub swim: bool,
     pub bob: f32,
     pub eye: f32,
     pub h: f32,
@@ -34,7 +36,7 @@ impl Default for Player {
 
 impl Player {
     pub fn new() -> Self {
-        Player { p: v3(4.85, 0.2, 1.4), v: V3::ZERO, yaw: std::f32::consts::PI, pitch: -0.05, ground: false, bob: 0.0, eye: 0.2, h: STAND, fly: false, fly_speed: 15.0 }
+        Player { p: v3(4.85, 0.2, 1.4), v: V3::ZERO, yaw: std::f32::consts::PI, pitch: -0.05, ground: false, swim: false, bob: 0.0, eye: 0.2, h: STAND, fly: false, fly_speed: 15.0 }
     }
 }
 
@@ -211,6 +213,11 @@ impl Game {
             wx = wx / l * sp;
             wz = wz / l * sp;
         }
+        if self.pl_down > 0.0 {
+            // down (out of health): no walking until back up
+            wx = 0.0;
+            wz = 0.0;
+        }
         let kk = if self.pl.ground { 14.0 } else { 3.0 };
         self.pl.v.x += (wx - self.pl.v.x) * (kk * dt).min(1.0);
         self.pl.v.z += (wz - self.pl.v.z) * (kk * dt).min(1.0);
@@ -228,6 +235,18 @@ impl Game {
         });
         // falling keeps its speed (air drag caps it at ~55 m/s, a skydiver's terminal speed)
         self.pl.v.y = (self.pl.v.y - 18.0 * dt).max(-55.0);
+        // in water: people float with the head out (lift balances gravity with ~60 % under), water drag, and
+        // jump swims up
+        if let Some((_, frac)) = self.body_in_water(self.pl.p, STAND) {
+            self.pl.swim = frac > 0.45;
+            self.pl.v.y += 18.0 * dt * (frac / 0.6).min(1.25);
+            self.pl.v *= (1.0 - 2.5 * frac * dt).max(0.0);
+            if self.keys.contains(&Key::Space) && frac > 0.3 {
+                self.pl.v.y = self.pl.v.y.max(2.2);
+            }
+        } else {
+            self.pl.swim = false;
+        }
         // while the window catches up, the stored world is the ground: fall onto it, never hover
         let store_floor = if settling { self.store_floor(p, (-self.pl.v.y * dt).max(0.0) + 0.3) } else { None };
         for ax in [0, 2] {

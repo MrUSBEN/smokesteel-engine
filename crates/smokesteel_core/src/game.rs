@@ -211,6 +211,20 @@ pub struct Game {
     pub wind: V3,
     /// Weather and fog (`weather.rs`).
     pub weather: crate::weather::Weather,
+    /// Buoyancy (`buoyancy.rs`): fluid columns, bodies floating.
+    pub buoy: crate::buoyancy::Buoy,
+    /// Navigation counters: paths planned, steps taken back.
+    pub nav_plans: u32,
+    pub nav_blocked: u32,
+    /// Player health (`combat.rs`): points, seconds since the last hurt, where it came from, seconds left down,
+    /// nobody can hurt the player (`god`), and NPC shots fired / hits.
+    pub pl_hp: f32,
+    pub pl_hurt_t: f32,
+    pub pl_hit_dir: V3,
+    pub pl_down: f32,
+    pub god: bool,
+    pub npc_shots: u32,
+    pub npc_hits: u32,
     pub(crate) therm_t: f32,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
@@ -447,6 +461,16 @@ impl Game {
             ambient: 20.0,
             wind: v3(1.5, 0.0, 0.5),
             weather: Default::default(),
+            buoy: Default::default(),
+            nav_plans: 0,
+            nav_blocked: 0,
+            pl_hp: crate::combat::PLAYER_HP,
+            pl_hurt_t: 99.0,
+            pl_hit_dir: V3::ZERO,
+            pl_down: 0.0,
+            god: false,
+            npc_shots: 0,
+            npc_hits: 0,
             therm_t: 0.0,
             contact_due: false,
             stab_work: 0.0,
@@ -1057,6 +1081,7 @@ impl Game {
         self.prof.water += lap(&mut t);
         if !self.is_frozen(sys::PEOPLE) {
             self.update_chars(dt);
+            self.player_health_step(dt);
             self.update_contact(dt);
         }
         let _ = lap(&mut t);

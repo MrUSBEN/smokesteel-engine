@@ -246,6 +246,29 @@ fn hud(ctx: &egui::Context, game: &Game) {
     panel(&p, r, 10.0, PANEL, 1.0);
     bold_text(&p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, &txt, disp(fs), GOLD);
 
+    // health: shown once hurt (a bar under the money), a red edge flash on a hit, and a notice while down
+    let full = smokesteel_core::combat::PLAYER_HP;
+    if game.pl_hp < full || game.pl_down > 0.0 {
+        let hr = Rect::from_min_size(pos2(16.0, r.bottom() + 8.0), vec2(150.0, 10.0));
+        panel(&p, hr.expand(3.0), 5.0, PANEL, 1.0);
+        let k = (game.pl_hp / full).clamp(0.0, 1.0);
+        let col = if k > 0.5 { Color32::from_rgb(120, 200, 110) } else if k > 0.25 { Color32::from_rgb(230, 180, 60) } else { Color32::from_rgb(230, 70, 60) };
+        p.rect_filled(Rect::from_min_size(hr.min, vec2(hr.width() * k, hr.height())), 4.0, col);
+    }
+    if game.pl_hurt_t < 0.35 {
+        let a = ((0.35 - game.pl_hurt_t) / 0.35 * 120.0) as u8;
+        let red = Color32::from_rgba_unmultiplied(200, 20, 20, a);
+        let w = 70.0;
+        p.rect_filled(Rect::from_min_size(scr.min, vec2(scr.width(), w * 0.6)), 0.0, red);
+        p.rect_filled(Rect::from_min_size(pos2(scr.left(), scr.bottom() - w * 0.6), vec2(scr.width(), w * 0.6)), 0.0, red);
+        p.rect_filled(Rect::from_min_size(scr.min, vec2(w * 0.6, scr.height())), 0.0, red);
+        p.rect_filled(Rect::from_min_size(pos2(scr.right() - w * 0.6, scr.top()), vec2(w * 0.6, scr.height())), 0.0, red);
+    }
+    if game.pl_down > 0.0 {
+        p.rect_filled(scr, 0.0, Color32::from_rgba_unmultiplied(40, 0, 0, 120));
+        bold_text(&p, scr.center() - vec2(0.0, 60.0), Align2::CENTER_CENTER, "You are down", disp(30.0), Color32::from_rgb(240, 200, 190));
+    }
+
     // mode pill
     let mode = if game.sandbox { "Sandbox: all tools" } else { "Heist mode" };
     let ts = text_size(ctx, mode, body(13.0));

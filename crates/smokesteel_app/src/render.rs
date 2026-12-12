@@ -45,6 +45,7 @@ struct Globals {
     wx: [f32; 4],
     fogp: [f32; 4],
     fogq: [f32; 4],
+    under: [f32; 4],
 }
 
 /// Far shadow cascade map size and the half width it covers (m).
@@ -318,6 +319,16 @@ fn acid_fumes(game: &Game, vp: Mat4) -> Vec<[f32; 4]> {
         }
         // the bottom edge sits at the surface's own screen height (its nearest point), not the box's lowest corner
         let mid = smokesteel_core::math::v3((lo.x + hi.x) * 0.5, top, (lo.z + hi.z) * 0.5);
+        // the shimmer is drawn in screen space without depth: leave out a pool no line of sight reaches (behind a
+        // wall), checked to its middle and two corners at fume height
+        let seen = [mid + smokesteel_core::math::v3(0.0, FUME_H * 0.5, 0.0), smokesteel_core::math::v3(lo.x, top + 0.1, lo.z), smokesteel_core::math::v3(hi.x, top + 0.1, hi.z)].iter().any(|&q| {
+            let d = q - cam;
+            let l = d.len();
+            l < 0.3 || game.raycast(cam, d * (1.0 / l), l - 0.25, None).is_none()
+        });
+        if !seen {
+            continue;
+        }
         let c = vp * Vec4::new(mid.x, mid.y, mid.z, 1.0);
         let vs = 0.5 - c.y / c.w * 0.5;
         out.push((mid.dist_sq(cam), [u0, v0, u1, vs.max(v0 + 1e-3).min(v1)]));
@@ -2024,6 +2035,7 @@ impl Renderer {
             wx: { let w = &game.weather; [w.wet, w.snow_cover, if big { w.now.cloud } else { 0.25 }, game.now] },
             fogp: if big { let s = &game.weather.now; [s.ground_fog, s.ground_top, s.height_fog, s.height_base] } else { [0.0; 4] },
             fogq: { let s = &game.weather.now; [s.banks, if big { s.haze } else { 1.0 }, game.wind.x, game.wind.z] },
+            under: game.open_water_level(game.cam_pos).filter(|l| game.cam_pos.y < *l).map_or([0.0; 4], |l| [1.0, l, 0.0, 0.0]),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         if big {

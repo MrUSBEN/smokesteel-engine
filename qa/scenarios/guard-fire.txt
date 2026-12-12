@@ -1,0 +1,13 @@
+# An alerted guard in the open shoots and hits the player, god mode keeps the player's health.
+start
+eye 8 1.7 6
+person 0 12 11.5 3.77
+wait 1
+alert 40
+wait 2.25
+expect npc_shots > 0
+expect player_hp < 100
+god
+wait 3
+expect player_hp > 0
+expect nonfinite == 0

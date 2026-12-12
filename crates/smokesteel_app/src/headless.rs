@@ -92,6 +92,14 @@ impl Ctx {
             "money" => g.money as f64,
             "tick" => g.tick as f64,
             "wet" => g.weather.wet as f64,
+            "swim" => g.pl.swim as u8 as f64,
+            "player_hp" => g.pl_hp as f64,
+            "npc_shots" => g.npc_shots as f64,
+            "npc_hits" => g.npc_hits as f64,
+            "nav_plans" => g.nav_plans as f64,
+            "nav_blocked" => g.nav_blocked as f64,
+            "floating" => g.buoy.floating as f64,
+            "water_level" => g.water_level(g.pl.p + smokesteel_core::math::v3(0.0, 0.3, 0.0)).map_or(-1e9, |l| l as f64),
             "snow_cover" => g.weather.snow_cover as f64,
             "wind" => g.wind.len() as f64,
             "hour" => g.weather.now.hour as f64,
@@ -537,6 +545,18 @@ impl Ctx {
                 self.game.place_lamp(k, p, d, [1.0, 0.97, 0.92]);
             }
             "unlamp" => self.game.lamps.clear(),
+            "person" => {
+                // person ROLE x z yaw: someone standing there (0 guard, 1 visitor), no route
+                let role = (f(1)? as usize).min(smokesteel_core::character::ROLES.len() - 1);
+                let p = v3(f(2)?, 1.0, f(3)?);
+                self.game.spawn_person(role, p, parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0.0), Vec::new());
+            }
+            "alert" => {
+                // alert R: everyone within R m of the player turns on them
+                let p = self.game.pl.p;
+                self.game.alert(p, parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(20.0));
+            }
+            "god" => self.game.god = parts.get(1) != Some(&"off"),
             "weather" | "hour" => {
                 let mut a: Vec<&str> = parts[1..].to_vec();
                 if parts[0] == "hour" {
