@@ -207,6 +207,8 @@ pub struct Game {
     pub heat: crate::thermal::CellMap<f32>,
     /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
     pub ambient: f32,
+    /// Wind (m/s, world axes): far gas and smoke drift with it (`farsim.rs`); weather sets it.
+    pub wind: V3,
     pub(crate) therm_t: f32,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
@@ -370,6 +372,8 @@ pub struct Game {
     /// View-model transform relative to the camera (position, rotation).
     pub vm_pos: V3,
     pub vm_q: Quat,
+    /// Moving things as they were before the last tick, for drawing between ticks (`present.rs`).
+    pub prev: Option<crate::present::Snap>,
 
     pub playing: bool,
     pub started: bool,
@@ -439,12 +443,14 @@ impl Game {
             next_body: 1,
             heat: Default::default(),
             ambient: 20.0,
+            wind: v3(1.5, 0.0, 0.5),
             therm_t: 0.0,
             contact_due: false,
             stab_work: 0.0,
             tick: 0,
             seed,
             recording: None,
+            prev: None,
             foreign_cmds: 0,
             wear: HashMap::new(),
             fx: Fx::new(seed),
@@ -887,6 +893,7 @@ impl Game {
     pub fn step(&mut self, raw: f32) {
         let t_step = std::time::Instant::now();
         let raw = raw.min(0.05);
+        self.snap();
         self.tick += 1;
         self.now += raw;
         let mut dt = raw;
@@ -1249,17 +1256,22 @@ impl Game {
         }
     }
 
-    pub(crate) fn update_camera(&mut self, raw: f32) {
-        let bob_a = if self.pl.ground { (self.pl.v.x.hypot(self.pl.v.z) / 4.0).min(1.0) } else { 0.0 };
-        self.pl.eye = if self.pl.ground { self.pl.eye + (self.pl.p.y - self.pl.eye) * (raw * 16.0).min(1.0) } else { self.pl.p.y };
+    /// Camera rotation from the current mouse look, recoil kick and shake.
+    pub(crate) fn look_q(&self) -> Quat {
         let sh = self.trauma * self.trauma * 0.06;
         let n = self.now;
-        self.cam_pos = v3(self.pl.p.x, self.pl.eye + self.pl.h - 0.1 + self.pl.bob.sin().abs() * 0.025 * bob_a, self.pl.p.z);
-        self.cam_q = Quat::from_euler_yxz(
+        Quat::from_euler_yxz(
             self.pl.pitch + self.kick_p + sh * (n * 47.0).sin(),
             self.pl.yaw + self.kick_y + sh * (n * 39.0 + 1.0).sin(),
             sh * 0.6 * (n * 31.0 + 2.0).sin(),
-        );
+        )
+    }
+
+    pub(crate) fn update_camera(&mut self, raw: f32) {
+        let bob_a = if self.pl.ground { (self.pl.v.x.hypot(self.pl.v.z) / 4.0).min(1.0) } else { 0.0 };
+        self.pl.eye = if self.pl.ground { self.pl.eye + (self.pl.p.y - self.pl.eye) * (raw * 16.0).min(1.0) } else { self.pl.p.y };
+        self.cam_pos = v3(self.pl.p.x, self.pl.eye + self.pl.h - 0.1 + self.pl.bob.sin().abs() * 0.025 * bob_a, self.pl.p.z);
+        self.cam_q = self.look_q();
         self.cam_dir = self.cam_q.rot(v3(0.0, 0.0, -1.0));
         self.fov = self.base_fov + self.fov_k;
     }

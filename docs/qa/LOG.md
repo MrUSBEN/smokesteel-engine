@@ -8,3 +8,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - scenario outskirts-walk: error: unknown command `#`
   - scenario room-start: error: unknown command `#`
   - scenario sandbox-physics: error: unknown command `#`
+- 2026-12-12 — qa quick: 19 passed, 0 failed, 0 notes (84 s)
+- 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (103 s)
+- 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (82 s)

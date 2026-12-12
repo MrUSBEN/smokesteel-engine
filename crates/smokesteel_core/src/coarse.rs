@@ -69,6 +69,8 @@ pub struct Coarse {
     /// Debug counters: cells burnt out, voxels the coarse fire removed from the store.
     pub burnt_out: u32,
     pub removed: u64,
+    /// Worst tick so far (ms).
+    pub worst_ms: f32,
 }
 
 impl Coarse {
@@ -115,20 +117,20 @@ fn survey(store: &Store, k: CKey, wlo: [i32; 3], whi: [i32; 3]) -> (u32, f32) {
 }
 
 #[inline]
-fn inside(lo: [i32; 3], hi: [i32; 3], x: i32, y: i32, z: i32) -> bool {
+pub(crate) fn inside(lo: [i32; 3], hi: [i32; 3], x: i32, y: i32, z: i32) -> bool {
     x >= lo[0] && y >= lo[1] && z >= lo[2] && x < hi[0] && y < hi[1] && z < hi[2]
 }
 
-fn window_box(o: (i32, i32, i32)) -> ([i32; 3], [i32; 3]) {
+pub(crate) fn window_box(o: (i32, i32, i32)) -> ([i32; 3], [i32; 3]) {
     ([o.0, o.1, o.2], [o.0 + NX, o.1 + NY, o.2 + NZ])
 }
 
-fn cell_overlaps(k: CKey, wlo: [i32; 3], whi: [i32; 3]) -> bool {
+pub(crate) fn cell_overlaps(k: CKey, wlo: [i32; 3], whi: [i32; 3]) -> bool {
     let lo = [k.0 * CM, k.1 * CM, k.2 * CM];
     (0..3).all(|a| lo[a] < whi[a] && lo[a] + CM > wlo[a])
 }
 
-fn cell_within(k: CKey, wlo: [i32; 3], whi: [i32; 3]) -> bool {
+pub(crate) fn cell_within(k: CKey, wlo: [i32; 3], whi: [i32; 3]) -> bool {
     let lo = [k.0 * CM, k.1 * CM, k.2 * CM];
     (0..3).all(|a| lo[a] >= wlo[a] && lo[a] + CM <= whi[a])
 }
@@ -225,11 +227,15 @@ impl Game {
     /// smoke over burning cells.
     pub fn coarse_step(&mut self, dt: f32) {
         let Some(mut os) = self.outskirts.take() else { return };
+        self.far_step(&mut os, dt);
+        self.collapse_step(&mut os);
         os.coarse.acc += dt;
         if os.coarse.acc >= TICK {
             let h = os.coarse.acc.min(TICK * 4.0);
             os.coarse.acc = 0.0;
+            let t0 = std::time::Instant::now();
             self.coarse_tick(&mut os, h);
+            os.coarse.worst_ms = os.coarse.worst_ms.max(t0.elapsed().as_secs_f32() * 1e3);
         }
         self.outskirts = Some(os);
     }
@@ -282,6 +288,10 @@ impl Game {
             let lo = [k.0 * CM, k.1 * CM, k.2 * CM];
             let n = os.store.edit_box(lo, [lo[0] + CM, lo[1] + CM, lo[2] + CM], |x, y, z, m| if flammable(m) && order(x, y, z) < t && !inside(wlo, whi, x, y, z) { 0 } else { m });
             os.coarse.removed += n as u64;
+            if n > 0 {
+                let g = os.store.terrain.height((lo[0] as f32 + 10.0) * VS, (lo[2] as f32 + 10.0) * VS);
+                os.collapse.mark([lo[0] + CM / 2, lo[1] + CM / 2, lo[2] + CM / 2], (g / VS) as i32);
+            }
             if let Some(e) = os.coarse.cells.get_mut(&k) {
                 e.applied = t;
             }

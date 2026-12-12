@@ -102,6 +102,11 @@ impl Ctx {
             "coarse_burnt" => os.map(|o| o.coarse.burnt_out).unwrap_or(0) as f64,
             "coarse_removed" => os.map(|o| o.coarse.removed).unwrap_or(0) as f64,
             "store_chunks" => os.map(|o| o.store.edited.len()).unwrap_or(0) as f64,
+            "far_heat" => os.map(|o| o.far.heat.cells.len()).unwrap_or(0) as f64,
+            "far_gas" => os.map(|o| o.far.gas.cells.values().map(|l| l.iter().sum::<f32>()).sum::<f32>()).unwrap_or(0.0) as f64,
+            "far_water" => os.map(|o| o.far.water.cells.values().map(|p| p.litres).sum::<f32>()).unwrap_or(0.0) as f64,
+            "collapses" => os.map(|o| o.collapse.falls).unwrap_or(0) as f64,
+            "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             _ => {
                 let (sys, cn) = name.split_once(':')?;
                 let norm = |s: &str| s.to_lowercase().replace(' ', "_");
@@ -283,7 +288,7 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {}", self.r.ground_counts(), self.r.triangle_count()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed);
+                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {}", self.r.ground_counts(), self.r.triangle_count()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed) + &format!(" · far heat {} cells, gas {} cells, water {} columns, {:.2}/{:.2}/{:.2} ms · collapse checked {} falls {} ({} voxels, {} queued)", os.far.heat.cells.len(), os.far.gas.cells.len(), os.far.water.cells.len(), os.far.ms[0], os.far.ms[1], os.far.ms[2], os.collapse.checked, os.collapse.falls, os.collapse.fell, os.collapse.queued()) + &format!(" · worst coarse tick {:.1} ms, collapse step {:.1} ms", os.coarse.worst_ms, os.collapse.worst_ms);
                     self.log.push(line);
                 }
             }
@@ -658,6 +663,7 @@ impl Ctx {
                     self.game.key_down(k);
                 }
                 let (mut slow, mut parts_worst) = (0usize, (0f64, 0f64, 0f64));
+                let mut parts_sum = (0f64, 0f64, 0f64);
                 let (w, h) = (self.r.width, self.r.height);
                 let t0 = std::time::Instant::now();
                 let lsh0 = self.r.lshadow.traced_total;
@@ -683,6 +689,9 @@ impl Ctx {
                     self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
                     self.r.device.poll(wgpu::Maintain::Wait);
                     let el = ft.elapsed().as_secs_f64();
+                    parts_sum.0 += t_step;
+                    parts_sum.1 += t_sync - t_step;
+                    parts_sum.2 += el - t_sync;
                     if el > worst {
                         parts_worst = (t_step, t_sync - t_step, el - t_sync);
                     }
@@ -709,6 +718,8 @@ impl Ctx {
                 self.log.push(format!("METRIC bench_avg_ms {:.3}", avg * 1e3));
                 self.log.push(format!("METRIC bench_worst_ms {:.3}", worst * 1e3));
                 self.log.push(format!("METRIC bench_slow {slow}"));
+                let k = 1e3 / n.max(1) as f64;
+                self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
                 self.log.push(format!(
                     "bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms (step {:.1} / sync {:.1} / render {:.1}), {slow} over 16.7 ms{gpu} · lamp grids traced {}",
                     avg * 1e3,

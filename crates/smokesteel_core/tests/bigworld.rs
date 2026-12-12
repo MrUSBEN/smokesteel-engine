@@ -262,15 +262,16 @@ fn things_left_behind_are_parked_and_come_back() {
     g.move_window((o.0 + 32, o.1, o.2));
     assert_eq!(g.water.n, n0, "water rides along a small move");
     assert!(g.bodies.iter().any(|b| b.id == id));
-    // far away: both parked
+    // far away: the crate parked, the water a far puddle (farsim.rs)
     g.move_window((o.0 + 2000, o.1, o.2));
     assert_eq!(g.water.n, 0);
     assert!(g.bodies.iter().all(|b| b.id != id));
-    let pk = &g.outskirts.as_ref().unwrap().parked;
-    assert!(pk.bodies.len() == 1 && pk.drops.len() == n0, "parked: {} bodies, {} drops", pk.bodies.len(), pk.drops.len());
+    let os = g.outskirts.as_ref().unwrap();
+    let litres: f32 = os.far.water.cells.values().map(|p| p.litres).sum();
+    assert!(os.parked.bodies.len() == 1 && (litres - n0 as f32 * 0.125).abs() < 0.5, "parked: {} bodies, {litres} L of far water", os.parked.bodies.len());
     // back: restored where they were
     g.move_window(o);
-    assert_eq!(g.water.n, n0, "water back");
+    assert!((g.water.n as i64 - n0 as i64).abs() <= 2, "water back: {} of {n0}", g.water.n);
     let b = g.bodies.iter().find(|b| b.id == id).expect("crate back");
     let cg = g.outskirts.as_ref().unwrap().to_global(b.pos);
     assert!((cg - crate_g).len() < 0.05, "crate back in place: {crate_g:?} → {cg:?}");
@@ -693,4 +694,119 @@ fn a_burning_crate_left_behind_burns_down() {
     let burning = g.bodies.iter().any(|b| !b.fire.is_empty());
     println!("crate voxels {n0} → {n1}, still burning {burning}");
     assert!(n1 < n0 / 2, "the crate burnt while away: {n0} → {n1} voxels");
+}
+
+#[test]
+fn heat_left_behind_cools_and_comes_back() {
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(6);
+    g.start(true);
+    let (px, pz) = ((g.pl.p.x / VS) as i32, (g.pl.p.z / VS) as i32);
+    let y = (0..NY).rev().find(|&y| g.world.solid(px + 40, y, pz)).unwrap();
+    let k = idx(px + 40, y, pz);
+    g.heat.insert(k, 800.0);
+    let o = g.outskirts.as_ref().unwrap().origin;
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    assert!(g.outskirts.as_ref().unwrap().far.heat.cells.len() >= 1, "the hot cell went far");
+    for _ in 0..60 * 20 {
+        g.step(1.0 / 60.0);
+    }
+    g.move_window(o);
+    let e = g.heat.get(&k).copied().unwrap_or(g.ambient);
+    assert!(e < 700.0 && e > g.ambient + 50.0, "came back cooler but still hot: {e}");
+}
+
+#[test]
+fn gas_left_behind_drifts_and_comes_back() {
+    use smokesteel_core::gas::gas::CO2;
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(6);
+    g.start(true);
+    g.wind = smokesteel_core::math::v3(0.0, 0.0, 0.0);
+    let p = g.pl.p + smokesteel_core::math::v3(2.0, 0.5, 0.0);
+    for _ in 0..20 {
+        g.emit_gas(p, CO2, 400.0, 0.0);
+    }
+    for _ in 0..30 {
+        g.step(1.0 / 60.0);
+    }
+    let o = g.outskirts.as_ref().unwrap().origin;
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    let far: f32 = g.outskirts.as_ref().unwrap().far.gas.cells.values().map(|l| l[CO2 as usize]).sum();
+    assert!(far > 2000.0, "the gas went far: {far} L");
+    for _ in 0..60 * 5 {
+        g.step(1.0 / 60.0);
+    }
+    g.move_window(o);
+    for _ in 0..12 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.gas.total[CO2 as usize] > 500.0, "gas back in the window: {} L", g.gas.total[CO2 as usize]);
+}
+
+#[test]
+fn water_left_behind_flows_and_comes_back() {
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(6);
+    g.start(true);
+    let c = g.pl.p + smokesteel_core::math::v3(3.0, 1.0, 0.0);
+    for i in 0..400 {
+        let o = smokesteel_core::math::v3((i % 10) as f32 * 0.05, (i / 100) as f32 * 0.05, ((i / 10) % 10) as f32 * 0.05);
+        g.water.add(c + o, smokesteel_core::math::V3::ZERO);
+    }
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    let n0 = g.water.n;
+    let o = g.outskirts.as_ref().unwrap().origin;
+    g.outskirts.as_mut().unwrap().hold = true;
+    g.move_window((o.0 + 3000, o.1, o.2));
+    assert_eq!(g.water.n, 0, "all water left the window");
+    let fw = &g.outskirts.as_ref().unwrap().far.water;
+    let litres: f32 = fw.cells.values().map(|p| p.litres).sum();
+    assert!(!fw.cells.is_empty() && litres > 0.0, "it became far puddles ({} drops, parked {})", n0, g.outskirts.as_ref().unwrap().parked.drops.len());
+    for _ in 0..60 * 3 {
+        g.step(1.0 / 60.0);
+    }
+    g.move_window(o);
+    assert!(g.water.n > 0, "puddles came back as drops");
+    assert!(g.water.n as f32 <= n0 as f32 * 1.5 + 10.0, "no water made: {} → {}", n0, g.water.n);
+}
+
+#[test]
+fn a_slab_whose_legs_burn_away_falls_outside_the_window() {
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(6);
+    g.start(true);
+    let o = g.outskirts.as_ref().unwrap().origin;
+    let (x0, z0) = (o.0 + 3000, o.2);
+    let os = g.outskirts.as_mut().unwrap();
+    let gy = (os.store.terrain.height(x0 as f32 * VS, z0 as f32 * VS) / VS) as i32 + 4;
+    // a table: two 4×4 legs 3 m tall and a 2 m slab on top, standing on a concrete pad
+    os.store.edit_box([x0 - 4, gy - 6, z0 - 4], [x0 + 44, gy, z0 + 44], |_, _, _, _| CONCRETE);
+    os.store.edit_box([x0, gy, z0], [x0 + 40, gy + 64, z0 + 40], |x, y, z, m| {
+        let leg = (x < x0 + 4 || x >= x0 + 36) && z < z0 + 4;
+        if y >= gy + 60 || leg { WOOD } else if y < gy + 60 { m * 0 } else { m }
+    });
+    let slab_before = { let mut n = 0; os.store.read_box([x0, gy + 60, z0], [x0 + 40, gy + 64, z0 + 40], |_, _, _, m| n += (m == WOOD) as u32); n };
+    assert!(slab_before > 6000, "slab built ({slab_before})");
+    // the legs burn away
+    os.store.edit_box([x0, gy, z0], [x0 + 40, gy + 60, z0 + 40], |_, _, _, _| 0);
+    os.collapse.mark([x0 + 20, gy + 30, z0 + 20], gy);
+    let mut os = g.outskirts.take().unwrap();
+    for _ in 0..20_000 {
+        g.collapse_step_for_test(&mut os);
+        if !os.collapse.busy() {
+            break;
+        }
+    }
+    let (mut high, mut low) = (0u32, 0u32);
+    os.store.read_box([x0, gy + 60, z0], [x0 + 40, gy + 64, z0 + 40], |_, _, _, m| high += (m == WOOD) as u32);
+    os.store.read_box([x0, gy, z0], [x0 + 40, gy + 8, z0 + 40], |_, _, _, m| low += (m == WOOD) as u32);
+    assert_eq!(os.collapse.falls, 1, "one collapse");
+    assert_eq!(high, 0, "nothing left up where the slab was");
+    assert!(low >= slab_before * 9 / 10, "the slab landed on the pad: {low} of {slab_before}");
+    g.outskirts = Some(os);
 }

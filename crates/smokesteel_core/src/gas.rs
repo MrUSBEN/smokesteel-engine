@@ -169,6 +169,9 @@ pub struct GasGrid {
     pub total: [f32; NGAS],
     /// Litres of each species burnt since start.
     pub burnt: [f32; NGAS],
+    /// Big worlds: litres that left through the window's sides last tick, per gas cell (picked up by the far gas
+    /// layer, `farsim.rs`; cleared by it).
+    pub vented: Vec<((i32, i32, i32), [f32; NGAS])>,
 }
 
 impl Default for GasGrid {
@@ -188,6 +191,7 @@ impl Default for GasGrid {
             roll: 0,
             total: [0.0; NGAS],
             burnt: [0.0; NGAS],
+            vented: Vec::new(),
         }
     }
 }
@@ -243,6 +247,61 @@ impl GasGrid {
         let (x, y, z) = gcell(p);
         if gin(x, y, z) { self.c[gidx(x, y, z)][s as usize] } else { 0.0 }
     }
+    /// Big worlds: the window moved by `d` voxels (multiples of `GC`); keep the gas that stays, return what left as
+    /// (gas cell in the old grid, litres per species). Openness is worked out again as the gas reaches cells.
+    pub fn shift(&mut self, d: (i32, i32, i32)) -> Vec<((i32, i32, i32), [f32; NGAS])> {
+        let mut out = Vec::new();
+        if !self.active {
+            return out;
+        }
+        let (dx, dy, dz) = (d.0 / GC, d.1 / GC, d.2 / GC);
+        let n = self.c.len();
+        let mut nc = vec![[0.0f32; NGAS]; n];
+        let mut nw = vec![0.0f32; n];
+        let (mut lo, mut hi) = ((GX, GY, GZ), (-1, -1, -1));
+        for y in self.lo.1..=self.hi.1 {
+            for z in self.lo.2..=self.hi.2 {
+                for x in self.lo.0..=self.hi.0 {
+                    let i = gidx(x, y, z);
+                    let c = self.c[i];
+                    if c.iter().sum::<f32>() <= 1e-6 {
+                        continue;
+                    }
+                    let (a, b, e) = (x - dx, y - dy, z - dz);
+                    if gin(a, b, e) {
+                        let j = gidx(a, b, e);
+                        nc[j] = c;
+                        nw[j] = self.warm[i];
+                        lo = (lo.0.min(a), lo.1.min(b), lo.2.min(e));
+                        hi = (hi.0.max(a), hi.1.max(b), hi.2.max(e));
+                    } else {
+                        let o = self.open[i];
+                        out.push(((x, y, z), c.map(|v| v * CELL_L * o)));
+                    }
+                }
+            }
+        }
+        self.c = nc;
+        self.warm = nw;
+        self.known = vec![false; n];
+        self.active = hi.0 >= 0;
+        if self.active {
+            self.lo = lo;
+            self.hi = hi;
+        }
+        out
+    }
+
+    /// Add volume fraction `f` of species `s` to gas cell (x, y, z) (big worlds: far gas coming back in).
+    pub fn add_frac(&mut self, x: i32, y: i32, z: i32, s: usize, f: f32) {
+        if !gin(x, y, z) || f <= 0.0 {
+            return;
+        }
+        self.grow(x, y, z);
+        let i = gidx(x, y, z);
+        self.c[i][s] = (self.c[i][s] + f).min(1.0);
+    }
+
     pub fn clear(&mut self) {
         let n = self.c.len();
         self.c.iter_mut().for_each(|c| *c = [0.0; NGAS]);
@@ -309,6 +368,8 @@ fn open_of(w: &crate::world::World, x: i32, y: i32, z: i32) -> f32 {
 struct MixOut {
     keep: [f32; NGAS],
     lost: [f32; NGAS],
+    /// Part of `lost` that left through the window's sides.
+    side: [f32; NGAS],
     vert: [f32; NGAS],
     vdy: i8,
     nw: f32,
@@ -437,6 +498,9 @@ impl Game {
             self.gas.known[i] = true;
         }
         self.warm_from_heat(lo, hi);
+        if self.outskirts.is_none() || self.gas.vented.len() > 100_000 {
+            self.gas.vented.clear();
+        }
         let amb = self.ambient;
         let gr = &mut self.gas;
         let (nx, ny, nz) = ((hi.0 - lo.0 + 1) as usize, (hi.1 - lo.1 + 1) as usize, (hi.2 - lo.2 + 1) as usize);
@@ -482,6 +546,9 @@ impl Game {
                         keep[s] += f;
                         if !inside {
                             out.lost[s] -= f;
+                            if ay < GY {
+                                out.side[s] -= f;
+                            }
                         }
                     }
                     out.nw += 0.1 * pass * (wn - w);
@@ -536,6 +603,10 @@ impl Game {
             for s in 0..NGAS {
                 nc[j][s] += out.keep[s];
                 lost[s] += out.lost[s];
+            }
+            if out.side.iter().any(|&v| v > 1e-7) {
+                let o = gr.open[gidx(x, y, z)];
+                gr.vented.push(((x, y, z), out.side.map(|v| v.max(0.0) * CELL_L * o)));
             }
             nw[j] += out.nw;
             if out.wup != 0.0 {

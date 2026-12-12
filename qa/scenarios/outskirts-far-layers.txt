@@ -1,0 +1,13 @@
+# Water, heat and gas left behind go on in the far layers and come back.
+outskirts
+pour water 13 3 13 300
+wait 2
+expect water > 200
+winhold
+winmove 3000 0 0
+expect water == 0
+expect far_water > 20
+wait 5
+winmove -3000 0 0
+expect water > 100
+expect nonfinite == 0

@@ -1,0 +1,191 @@
+//! Fixed-tick presentation (PERFORMANCE `[plan]` #1). The app steps the sim at a fixed 60 Hz (`TICK`) however fast it
+//! draws; a frame then shows the world part-way between the last two ticks. `Game::step` keeps a snapshot of the
+//! moving things from before the tick (`Snap`), and `present(alpha)` writes blended values into the game for drawing,
+//! returning what it replaced so `restore` puts the real tick state back before the next step.
+//!
+//! Blended: the camera position (its rotation follows the latest mouse look, so turning never waits for a tick; the
+//! held tool's view model is camera-relative and follows), loose bodies, people's roots. Particles, smoke and fluids keep their tick positions.
+//! Anything that jumped more than `SNAP_DIST` in one tick (teleport, window shift in the big world) is not blended.
+
+use crate::game::Game;
+use crate::math::{Quat, V3};
+
+/// The sim tick in seconds.
+pub const TICK: f32 = 1.0 / 60.0;
+/// Larger moves in one tick are jumps, shown as they are.
+const SNAP_DIST: f32 = 2.0;
+/// At most this many ticks per drawn frame; a longer frame drops the rest (slow motion instead of a spiral).
+pub const MAX_TICKS: u32 = 4;
+
+#[derive(Clone, Default, Debug)]
+pub struct Snap {
+    cam_pos: V3,
+    bodies: Vec<(u32, V3, Quat)>,
+    chars: Vec<(u32, V3, f32)>,
+}
+
+/// What `present` replaced.
+pub struct Saved {
+    cam_pos: V3,
+    cam_q: Quat,
+    cam_dir: V3,
+    bodies: Vec<(usize, V3, Quat)>,
+    chars: Vec<(usize, V3, f32)>,
+}
+
+/// Fixed-step clock for the app: feed real frame time, get how many ticks to run and the blend for drawing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Clock {
+    acc: f32,
+}
+
+impl Clock {
+    /// Add `real` seconds (already scaled by any time scale); returns the ticks to run now.
+    pub fn advance(&mut self, real: f32) -> u32 {
+        self.acc += real.clamp(0.0, 0.25);
+        let n = (self.acc / TICK).floor() as u32;
+        if n > MAX_TICKS {
+            self.acc = self.acc.rem_euclid(TICK);
+            return MAX_TICKS;
+        }
+        self.acc -= n as f32 * TICK;
+        n
+    }
+    /// How far the frame is between the last tick and the next (0..1).
+    pub fn alpha(&self) -> f32 {
+        (self.acc / TICK).clamp(0.0, 1.0)
+    }
+}
+
+fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    let s = if d < 0.0 { -1.0 } else { 1.0 };
+    Quat { x: a.x + (b.x * s - a.x) * t, y: a.y + (b.y * s - a.y) * t, z: a.z + (b.z * s - a.z) * t, w: a.w + (b.w * s - a.w) * t }.normalize()
+}
+
+fn lerp(a: V3, b: V3, t: f32) -> V3 {
+    a + (b - a) * t
+}
+
+impl Game {
+    /// Called by `step` before it changes anything.
+    pub(crate) fn snap(&mut self) {
+        let s = self.prev.get_or_insert_with(Snap::default);
+        s.cam_pos = self.cam_pos;
+        s.bodies.clear();
+        s.bodies.extend(self.bodies.iter().map(|b| (b.id, b.pos, b.q)));
+        s.chars.clear();
+        s.chars.extend(self.chars.iter().map(|c| (c.id, c.pos, c.yaw)));
+    }
+
+    /// Write the state `alpha` of the way from the previous tick to the current one into the game, for drawing.
+    pub fn present(&mut self, alpha: f32) -> Saved {
+        let mut saved = Saved {
+            cam_pos: self.cam_pos,
+            cam_q: self.cam_q,
+            cam_dir: self.cam_dir,
+            bodies: Vec::new(),
+            chars: Vec::new(),
+        };
+        // the view turns with the latest mouse look, whatever the tick
+        let q_new = self.look_q();
+        let p_new = match &self.prev {
+            Some(s) if (self.cam_pos - s.cam_pos).len() < SNAP_DIST => lerp(s.cam_pos, self.cam_pos, alpha),
+            _ => self.cam_pos,
+        };
+        self.cam_pos = p_new;
+        self.cam_q = q_new;
+        self.cam_dir = q_new.rot(crate::math::v3(0.0, 0.0, -1.0));
+        let Some(s) = self.prev.take() else {
+            return saved;
+        };
+        // bodies and people: matched by id (the lists keep their order between ticks, so try the same slot first)
+        let mut j = 0;
+        for (i, b) in self.bodies.iter_mut().enumerate() {
+            let hit = if s.bodies.get(j).is_some_and(|e| e.0 == b.id) { Some(j) } else { s.bodies.iter().position(|e| e.0 == b.id) };
+            if let Some(k) = hit {
+                j = k + 1;
+                let (_, p, q) = s.bodies[k];
+                if (b.pos - p).len() < SNAP_DIST && !b.sleep {
+                    saved.bodies.push((i, b.pos, b.q));
+                    b.pos = lerp(p, b.pos, alpha);
+                    b.q = nlerp(q, b.q, alpha);
+                }
+            }
+        }
+        for (i, c) in self.chars.iter_mut().enumerate() {
+            if c.ragdoll {
+                continue;
+            }
+            if let Some(&(_, p, yaw)) = s.chars.iter().find(|e| e.0 == c.id) {
+                if (c.pos - p).len() < SNAP_DIST {
+                    saved.chars.push((i, c.pos, c.yaw));
+                    let mut dy = c.yaw - yaw;
+                    dy -= (dy / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+                    c.pos = lerp(p, c.pos, alpha);
+                    c.yaw = yaw + dy * alpha;
+                }
+            }
+        }
+        self.prev = Some(s);
+        saved
+    }
+
+    /// Put back the tick state `present` replaced.
+    pub fn restore(&mut self, s: Saved) {
+        self.cam_pos = s.cam_pos;
+        self.cam_q = s.cam_q;
+        self.cam_dir = s.cam_dir;
+        for (i, p, q) in s.bodies {
+            if let Some(b) = self.bodies.get_mut(i) {
+                b.pos = p;
+                b.q = q;
+            }
+        }
+        for (i, p, y) in s.chars {
+            if let Some(c) = self.chars.get_mut(i) {
+                c.pos = p;
+                c.yaw = y;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_runs_whole_ticks_and_caps() {
+        let mut c = Clock::default();
+        assert_eq!(c.advance(TICK * 0.5), 0);
+        assert!((c.alpha() - 0.5).abs() < 1e-4);
+        assert_eq!(c.advance(TICK * 0.6), 1);
+        assert!((c.alpha() - 0.1).abs() < 1e-3);
+        assert_eq!(c.advance(1.0), MAX_TICKS);
+        assert!(c.alpha() < 1.0);
+        // 144 Hz for one second: 60 ticks
+        let mut c = Clock::default();
+        let n: u32 = (0..144).map(|_| c.advance(1.0 / 144.0)).sum();
+        assert!((59..=61).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn present_then_restore_leaves_the_tick_state() {
+        let mut g = Game::new(1);
+        g.start(true);
+        for _ in 0..30 {
+            g.step(TICK);
+        }
+        g.key_down(crate::game::Key::W);
+        for _ in 0..10 {
+            g.step(TICK);
+        }
+        let (h, cam) = (g.state_hash(), g.cam_pos);
+        let s = g.present(0.5);
+        assert!((g.cam_pos - cam).len() > 1e-4, "camera blended back toward the previous tick");
+        g.restore(s);
+        assert_eq!(g.state_hash(), h);
+        assert_eq!(g.cam_pos, cam);
+    }
+}

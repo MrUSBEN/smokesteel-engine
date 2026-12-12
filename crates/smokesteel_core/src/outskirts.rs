@@ -8,8 +8,9 @@
 //! in it by the same amount.
 //!
 //! A move shifts the dense arrays in place and generates only the newly exposed slabs (in parallel); heat, fire,
-//! cast cells and wear are re-keyed with them. Still dropped on a move (first version): gas, moisture, smoke,
-//! fluids, particles, people; the app rebuilds meshes/GI for the whole window. Region LOD (`[simlod]`) comes next.
+//! cast cells, wear, moisture and the gas grid are re-keyed with them. What leaves goes on in the far layers
+//! (`coarse.rs` fire, `farsim.rs` heat/gas/fluids, `collapse.rs`); bodies, items, lamps and people are parked.
+//! Still dropped on a move: reactions, radiation, electricity, soft things.
 
 use crate::game::Game;
 use crate::math::{v3, V3};
@@ -74,6 +75,10 @@ pub struct Outskirts {
     burnt: std::collections::HashSet<u32>,
     /// The coarse fire outside the window (`coarse.rs`, ENGINE-SPEC `[simlod]`).
     pub coarse: crate::coarse::Coarse,
+    /// Far heat, gas and fluids (`farsim.rs`).
+    pub far: crate::farsim::FarSim,
+    /// Collapse checks for stored edits outside the window (`collapse.rs`).
+    pub collapse: crate::collapse::Collapse,
     /// Last move: ms from start to swap (worker + copies, spread over frames) and ms of the swap step itself.
     pub prep_ms: f32,
 }
@@ -124,7 +129,7 @@ impl Game {
         world.clear_edits();
         world.stab_boxes.clear();
         let mut g = Game::blank(seed, world, Sheets::default(), Vec::new(), stab);
-        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default(), transition: None, spare: None, stab2: None, prep_ms: 0.0, coarse: Default::default(), burnt: Default::default() }));
+        g.outskirts = Some(Box::new(Outskirts { store, origin: o, moves: 0, move_ms: 0.0, hold: false, parked: Parked::default(), transition: None, spare: None, stab2: None, prep_ms: 0.0, coarse: Default::default(), far: Default::default(), collapse: Default::default(), burnt: Default::default() }));
         let om = g.outskirts.as_ref().unwrap().origin_m();
         g.pl.p = g.top_of_column(feet - om);
         g.pl.yaw = std::f32::consts::PI * 0.75;
@@ -363,14 +368,16 @@ impl Game {
         prep.write_floor(&mut self.world.floor);
         self.world.shade_origin = t.to;
         self.world.clear_edits();
-        // fires leaving the window go on in the coarse layer
+        // fires leaving the window go on in the coarse layer; heat and gas in the far layers
         crate::coarse::down_convert(&self.fires, d, t.from, os);
+        self.far_down(os, t.from, d);
         // support for the new cells was computed on the worker (the regions edited meanwhile were copied above)
         if t.whole {
             self.heat.clear();
             self.fires.clear();
             self.cast.clear();
             self.wear.clear();
+            self.moist.wet.clear();
         } else {
             self.shift_cell_maps(d);
         }
@@ -382,9 +389,17 @@ impl Game {
         // park what left (global metres), bring back what the window covers again
         let om = os.origin_m();
         gone.offset(om);
+        // runny fluid becomes far puddles; the rest is parked
+        let drops = std::mem::take(&mut gone.drops);
+        for dr in drops {
+            if let Some(dr) = os.far.take_drop(&os.store, dr) {
+                gone.drops.push(dr);
+            }
+        }
         os.park(gone);
         self.unpark(os);
         self.up_convert(os);
+        self.far_up(os);
         os.move_ms = t0.elapsed().as_secs_f32() * 1000.0;
         os.prep_ms = t.started.elapsed().as_secs_f32() * 1000.0;
     }
@@ -575,6 +590,7 @@ impl Game {
         self.fires = std::mem::take(&mut self.fires).into_iter().filter_map(|(i, v)| re(i).map(|j| (j, v))).collect();
         self.cast = std::mem::take(&mut self.cast).into_iter().filter_map(|(i, v)| re(i).map(|j| (j, v))).collect();
         self.wear = std::mem::take(&mut self.wear).into_iter().filter_map(|(i, v)| re(i).map(|j| (j, v))).collect();
+        self.moist.wet = std::mem::take(&mut self.moist.wet).into_iter().filter_map(|(i, v)| re(i).map(|j| (j, v))).collect();
     }
 
     /// Move everything that lives in the window by `d` metres (the window moved by `-d`). What leaves the window
@@ -647,9 +663,8 @@ impl Game {
         self.carry_prev.clear();
         self.last_boom = None;
         self.lay_spot = None;
-        // grids that are not re-keyed yet: gas, moisture, reactions, radiation, electricity, soft things
-        self.gas = Default::default();
-        self.moist = Default::default();
+        // gas and moisture were re-keyed by the move (`far_down`, `shift_cell_maps`); not yet: reactions, radiation,
+        // electricity, soft things
         self.reacting = Default::default();
         self.rad = Default::default();
         self.elec = Default::default();

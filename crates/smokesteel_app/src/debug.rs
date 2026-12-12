@@ -426,6 +426,14 @@ pub fn window_line(game: &smokesteel_core::Game, r: &crate::render::RenderStats)
             r.load_ms[2],
             r.stream.0,
             os.store.edited.len()
+        ) + &format!(
+            " · far: fire {} heat {} gas {} water {} cells, {:.2} ms · collapses {}",
+            os.coarse.cells.len(),
+            os.far.heat.cells.len(),
+            os.far.gas.cells.len(),
+            os.far.water.cells.len(),
+            os.far.ms.iter().sum::<f32>(),
+            os.collapse.falls
         ),
         None => String::new(),
     }

@@ -314,6 +314,10 @@ impl Game {
                 m
             }
         });
+        if n > 0 {
+            let g = os.store.terrain.height(gp.x, gp.z);
+            os.collapse.mark([c.x as i32, c.y as i32, c.z as i32], (g / VS) as i32);
+        }
         // parked things in reach are thrown and fall again
         let blast_r = tl.r * 3.0;
         for b in &mut os.parked.bodies {

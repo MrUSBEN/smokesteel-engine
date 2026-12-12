@@ -616,6 +616,18 @@ one of three states, with converters between them:
   seamless: heat/temperature (hot metal cools, ice melts), smoke + gas (drift with wind, pool), fluids (volume per cell, flow
   downhill, fill basins, douse fire), structural collapse (burnt-through buildings fall offline), reactions (acid, electricity
   grids, radiation), people (schedule agents), vehicles/traffic (lane agents). Each needs a down- and up-converter.
+- **Built 2026-12-12 (Phase A step 2):** far heat (`farsim.rs` `FarHeat`: hot/cold cells keep their heat content and
+  relax to the world temperature, τ 45 s; back into `Game::heat` on return), far gas and smoke (`FarGas`: 1 m cells of
+  litres per species from window moves, side venting and smoke particles; rise/sink, `Game::wind` drift, mixing and
+  settling by `GASES` rows; far smoke drawn as puffs within 500 m; pours back into the gas grid), far fluids
+  (`FarWater`: runny drops become litres per 1 m column, run off to lower neighbours, evaporate, douse coarse fire, come
+  back as drops; thick fluids stay parked drops), far collapse (`collapse.rs`: stored edits by coarse fire and far
+  blasts mark a box; it is read chunk by chunk under 1 ms a step into 25 cm blocks, flood-filled from the box floor
+  and sides; unreached blocks fall and pile onto what is below). The gas grid and moisture are now re-keyed on window
+  moves instead of cleared. Costs (far house fire): far gas ~0.7 ms per 0.5 s tick, collapse ≤ 2.3 ms a step, coarse
+  fire tick up to ~12 ms (its `survey` generates untouched chunks — next to budget). Tests: bigworld.rs
+  `*_left_behind_*`, `a_slab_whose_legs_burn_away_falls_outside_the_window`; QA `outskirts-far-layers`.
+  Not yet: far reactions/electricity/radiation/soft things (still dropped on a move), people and traffic agents.
 
 ## [bigworld] City-scale worlds, terrain, lighting, fog (In progress, M4b)
 Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of

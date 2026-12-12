@@ -89,6 +89,8 @@ struct State {
     dbg: dbgview::DbgView,
     fps_cap: Option<f32>,
     timescale: f32,
+    /// Fixed-tick accumulator.
+    clock: smokesteel_core::present::Clock,
     quit: bool,
     fps_t: f32,
     fps_n: u32,
@@ -141,12 +143,18 @@ impl State {
         let real = (now - self.last).as_secs_f32();
         let raw = real.min(0.05);
         self.last = now;
+        // fixed 60 Hz sim; frames between ticks draw a blend of the last two (`present.rs`)
+        let mut alpha = 1.0;
         if !self.dbg.paused {
-            self.game.step(raw * self.timescale);
+            for _ in 0..self.clock.advance(real * self.timescale) {
+                self.game.step(smokesteel_core::present::TICK);
+            }
+            alpha = self.clock.alpha();
         } else if self.dbg.step_req > 0 {
             self.dbg.step_req -= 1;
-            self.game.step(1.0 / 60.0);
+            self.game.step(smokesteel_core::present::TICK);
         }
+        let mut shown = Some(self.game.present(alpha));
         let t_step = now.elapsed().as_secs_f32() * 1000.0;
         // the first moments after starting: things spawned into the world are still settling (crates landing,
         // soft bodies dropping onto their pins) — their bumps are a burst of clicks, so they stay silent
@@ -185,6 +193,12 @@ impl State {
             dv.ui(ctx, game);
             cmd = dbg.ui(ctx, &counts);
         });
+        if !actions.is_empty() || cmd.is_some() {
+            // menus may replace or restart the game: put the tick state back first
+            if let Some(s) = shown.take() {
+                self.game.restore(s);
+            }
+        }
         if let Some(line) = cmd {
             self.exec(&line, &counts);
         }
@@ -215,6 +229,9 @@ impl State {
         std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
         let egui = &mut self.egui;
         self.renderer.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, size));
+        if let Some(s) = shown {
+            self.game.restore(s);
+        }
         let work = now.elapsed().as_secs_f32() * 1000.0;
         self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work });
         {
@@ -388,6 +405,7 @@ impl ApplicationHandler for App {
             dbg: dbgview::DbgView::new(),
             fps_cap: None,
             timescale: 1.0,
+            clock: Default::default(),
             quit: false,
             fps_t: 0.0,
             fps_n: 0,

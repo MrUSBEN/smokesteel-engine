@@ -110,7 +110,7 @@ From two reverse-engineered frame breakdowns ([acko.net](https://acko.net/blog/t
 8. **Amortise** — spread non-urgent work over frames (smoke lighting, far chunks, stability), budget per frame.
 
 ## [plan] Ordered plan as the game grows
-Status 2026-12-12: built — #4 (as 32³ chunks, `store.rs`), #6 (far heightfield, far LOD, surface-nets ground), #9 cascades (far cascade; static-map caching not yet), #10 partly (window moves, LOD and budgeted meshing on workers; blast remeshing still on the main thread), #5 partly (5 cm GPU occupancy, no 1-bit mips). Pending: #1 (most important: background sims and multiplayer need it), #2, #3, #7, #8, #11.
+Status 2026-12-12: built — #4 (as 32³ chunks, `store.rs`), #6 (far heightfield, far LOD, surface-nets ground), #9 cascades (far cascade; static-map caching not yet), #10 partly (window moves, LOD and budgeted meshing on workers; blast remeshing still on the main thread), #5 partly (5 cm GPU occupancy, no 1-bit mips). #1 built 2026-12-12 (`present.rs`: fixed 60 Hz tick, ≤4 ticks a frame, camera/bodies/people blended between ticks, mouse look per frame). #2 deferred: the smoke volume build is already parallel (~2.5 ms CPU in the heaviest smoke bench) and pipelining it needs the renderer restructured; record (~4.7 ms) is the bigger target → #3. Pending: #2, #3, #7, #8, #11. Bench prints the average step/sync/render split.
 
 | # | Work | Why | When |
 |---|---|---|---|
