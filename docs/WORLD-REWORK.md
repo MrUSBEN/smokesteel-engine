@@ -38,6 +38,12 @@ activity, never by a box.**
   Save size levers, in order: store state layers only (material, fill, char; shade and owner are derived); per-chunk
   palette + bit packing + zstd; dedupe identical chunks; rubble and burnt interiors stored at 20 cm with seeded 5 cm
   detail regenerated on load; settled debris bodies as source + transform; optional per-game reclaim of tiny debris.
+  Estimates (to be measured in S4): burnt house ~20–100 KB, nuked town ~1–5 MB, 30 h of heavy play ~5–30 MB. The same
+  compact edits are what multiplayer will send.
+- **Look**: voxels are the sim substrate; what is drawn is a mesh made from them, smooth or sharp-edged per material
+  (ground, rock, snow, debris smooth; masonry, wood, metal, glass sharp). Cells carry a fill amount so burning,
+  corrosion, melting and freezing move surfaces gradually. Untouched content is a recipe (generator or prefab) with a
+  cached mesh from the same mesher; touched chunks are voxelised, simulated, re-meshed and saved as edits.
 - Open, being discussed before any work starts: voxels as the sim substrate only, with lazily voxelised content and
   smooth/sharp meshes as the look (see the chat of 2026-12-12; to be written up once decided).
 
@@ -81,18 +87,27 @@ activity, never by a box.**
 - Gas/smoke: sparse 25 cm cells in active chunks, wind-driven outside; fluids: particles anywhere, store-backed when
   at rest. Bodies already work against the store.
 
-## Plan (each phase ships, QA green, play-tested)
-1. **R1 — One mesh path + continuous LOD.** Mesh store chunks at all distances with the voxel mesher; screen-error LOD
-   with cross-fade; window meshing becomes "store chunk, level 0". Kills roof steps and detail pops. (Largest visual win.)
-2. **R2 — Box-free lighting.** Baked vertex sky visibility/AO everywhere, camera clipmap GI and reflections; retire the
-   window GI volume. Kills the light band at 4 m and light pops while moving.
-3. **S1 — Chunked `World`.** Store as the only cell storage; `World` API by global coords; port the 144 `idx` call
-   sites system by system behind the API (tests stay green after each system). The window remains as a cache only.
-4. **S2 — Active set + scheduler.** Systems iterate active chunks; remove the window's role in deciding what
-   simulates; per-system budgets in F3. Coarse layers become fallback.
-5. **S3 — Whole-building structure, gas/fluids everywhere**, then delete window streaming (`shift_*`, `Parked`,
-   down/up converters) and whatever coarse layer is unused.
+## Plan (each phase ships, QA green, play-tested; perf checked against a Steam Deck–class budget profile)
+0. **P0 — Look test (one round, decision gate).** Prototype the per-material smooth/sharp mesher with fill amounts on
+   one house: blast a hole, burn and corrode it, freeze and melt water. Headless shots beside today's look, re-mesh
+   time per chunk. The user picks the look before R1 starts.
+1. **R1 — One mesher, continuous LOD, everywhere.** Store chunks meshed with the chosen mesher at every distance;
+   level by projected size with cross-fade; mesh style column in `MATERIALS`; fill byte in cells. Window meshing
+   becomes "chunk, level 0". Kills roof steps and detail pops.
+2. **R2 — Box-free lighting.** Sky visibility and AO baked into meshes from the store; camera-centred clipmap GI and
+   reflections with blended cascades; window GI retired. Kills the light band and light pops when moving fast.
+3. **S1 — World storage.** 64-bit global cell coordinates; chunked `World` API; recipes (generators, prefabs) with
+   voxelisation on touch; decoded-chunk cache with a memory cap. Port the core systems off window indices one by one,
+   tests green after each.
+4. **S2 — Activity and budgets.** Active set of chunks; budget scheduler with per-system ms and memory caps shared out
+   by priority; sim LOD in time (same rules, coarser steps far away); interest points (players, spotters, drones,
+   cameras, artillery targets); F3 shows budgets and throttling. Coarse layers become sim LOD or the overload fallback.
+5. **S3 — Whole-world systems.** Structure per building across chunks; gas and smoke in sparse cells everywhere;
+   resting water and ice as fill cells, converting to and from particles; then delete window streaming (`shift_*`,
+   `Parked`, down/up converters).
+6. **S4 — Saves.** Recipe + edits format: operations, packed diffs (palette, bit packing, zstd), coarse rubble with
+   seeded detail, debris as references, dedupe, compaction; edits streamed from disk for infinite worlds; save size
+   and load time tracked in QA.
 
-Risk and cost: R1–R2 are renderer-only and can land without touching sims. S1 is the big one (touches every core
-system); done behind the `World` API it stays incremental. Perf targets per phase go into PERFORMANCE.md before each
-phase starts.
+Risk: S1 touches every core system (done behind the `World` API so it stays incremental); the mesher (P0/R1) decides
+the look of everything, hence the gate. Perf targets per phase go into PERFORMANCE.md before each phase starts.
