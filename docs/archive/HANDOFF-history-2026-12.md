@@ -161,6 +161,7 @@ Moved out of HANDOFF.md on 2026-12-12 to keep it under 100 lines. Search, don't 
 5. M4: juice tuning, first editor tools.
 
 ## [log] Log entries before the last three (newest first)
+- 2026-12-12 — Project structure tidied (project-setup): handoff cut to ≤100 lines with a code map, old state/checks/log moved to docs/archive, headless command list moved to ENGINE-SPEC `[testing]`, CLAUDE.md pointer added.
 - 2026-12-05 — M4b phase 8 step 2: `ground.rs` quadtree of surface-nets tiles (`nets.rs`) draws all natural ground from one field; no box edge, no gap lines, craters visible from afar.
 - 2026-12-05 — M4b phase 8 step 1 (round 8): hybrid terrain plan agreed (ENGINE-SPEC `[bigworld]` phase 8); one
   world-space ground texture (`ground_albedo`) for voxel, LOD and far ground; Globals `origin`. Next: smooth ring mesher

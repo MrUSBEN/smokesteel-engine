@@ -1,0 +1,7 @@
+# Heist mode starts, people stand, nothing broken after 3 s.
+start
+wait 3
+expect people >= 2
+expect ragdolls == 0
+expect on_ground == 1
+expect nonfinite == 0

@@ -1,0 +1,12 @@
+# A house fire left behind keeps burning in the coarse layer and eats the stored house.
+outskirts
+gpos 826 1004
+ignite 826.5 33.0 1013.8 3
+wait 5
+expect fires > 50
+winhold
+winmove 3000 0 0
+expect coarse_cells > 0
+wait 40
+expect coarse_removed > 0
+expect nonfinite == 0

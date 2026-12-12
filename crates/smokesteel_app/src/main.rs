@@ -18,6 +18,7 @@ mod mesh;
 mod nets;
 mod ground;
 mod post;
+mod qa;
 mod render;
 mod settings;
 mod smoke_vol;
@@ -574,6 +575,10 @@ fn crash_log() {
 fn main() {
     crash_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--qa") {
+        qa::main(&args);
+        return;
+    }
     if args.iter().any(|a| a == "--shot") {
         headless::main(&args);
         return;

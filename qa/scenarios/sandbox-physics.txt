@@ -1,0 +1,17 @@
+# Objects, a blast, water and lava in the sandbox yard.
+sandbox
+obj 1 6 3 2
+obj 2 6.3 3 2
+wait 3
+expect bodies >= 2
+boom 6 0.3 2
+wait 0.2
+expect bodies:awake > 0
+pour water 5 1.5 3 100
+wait 2
+expect water >= 90
+pour lava 7 1.2 3 80
+wait 3
+expect hot > 0
+wait 5
+expect nonfinite == 0

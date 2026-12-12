@@ -1,0 +1,6 @@
+# name: script ending in a bench (the last bench counts; the first warms up). Baselines in qa/local/baselines.txt.
+room: start; bench 60; bench 300
+smoke: sandbox; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30; wait 1; bench 60; bench 300
+museum: sandbox; eye 22.4 1.7 14.6; aim 19.5 1.0 9.5; bench 60; bench 300
+outskirts-walk: outskirts; bench 60; bench 600 w
+outskirts-fly: outskirts; key n 0.02; key space 2; bench 60; bench 600 w

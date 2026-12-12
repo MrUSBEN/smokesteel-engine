@@ -28,6 +28,13 @@ Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
 - `prototype/vault-toy.html`: the browser prototype and reference for behaviour (open it in a browser)
 - `tools/`: scrub check and git hooks
 
+## QA
+```
+sh tools/qa.sh quick      # tests, build, scenarios, screenshots vs references, perf vs baselines
+sh tools/qa.sh full       # + long random-input soak runs
+sh tools/qa.sh accept     # store current screenshots/perf as the references (per machine, qa/local/)
+```
+
 ## Git hook (once per clone)
 ```
 git config core.hooksPath tools/hooks

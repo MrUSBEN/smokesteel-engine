@@ -10,6 +10,7 @@
 !/prototype/
 !/tools/
 !/assets/
+!/qa/
 
 # Always private
 /HANDOFF.md
@@ -17,6 +18,7 @@
 /personal/
 
 # Generated
+/qa/local/
 /target/
 **/target/
 .env

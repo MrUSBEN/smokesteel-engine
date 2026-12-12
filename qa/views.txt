@@ -1,0 +1,11 @@
+# name: script — small screenshots compared with approved references (qa/local/refs). Keep scenes still (freeze people).
+# Big-world views need rendered frames (bench) so streaming and LOD finish before the shot.
+plaza: start; freeze; eye 8 1.7 6; aim 12 1 11.5; wait 0.5
+museum: sandbox; freeze; eye 22.4 1.7 14.6; aim 19.5 1.0 9.5; wait 0.5
+chest: sandbox; freeze; pos 20.4 12.6; aim 20.4 0.93 13.9; wait 0.5
+fog-shed: sandbox; freeze; pos 17.1 2.5; aim 21 1.2 2.4; wait 0.5
+glow-fluid: sandbox; freeze; pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1; wait 1
+smoke: sandbox; freeze; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30; wait 3
+settings: start; pause; settings
+village: outskirts; gpos 826 1000; look 3.14 -0.05; bench 400
+mountains: outskirts; key n 0.02; key space 4; look 0.8 -0.15; bench 400

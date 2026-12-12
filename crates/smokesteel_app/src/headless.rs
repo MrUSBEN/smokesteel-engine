@@ -22,6 +22,9 @@
 //!   ui on|off                  draw the HUD or not
 //!   shadows on|off             toggle sun shadows
 //!   shot FILE                  save a screenshot now
+//!   expect NAME OP V           QA check: a metric (see `metric`) compared with < <= > >= == != ; logs PASS/FAIL
+//!   soak S SEED                QA: S seconds of seeded random input, checks every second for broken state
+//! Any FAIL line or error makes the process exit with code 1 (the `--qa` runner in qa.rs relies on it).
 
 use std::path::{Path, PathBuf};
 
@@ -69,9 +72,127 @@ struct Ctx {
     shots: usize,
     debug: crate::debug::Debug,
     dbg: crate::dbgview::DbgView,
+    fails: usize,
 }
 
 impl Ctx {
+    /// A named number about the running game, for `expect` and the QA runner. Also any debug counter as
+    /// `system:counter` (lower case, spaces as `_`), e.g. `bodies:awake`.
+    fn metric(&self, name: &str) -> Option<f64> {
+        let g = &self.game;
+        let os = g.outskirts.as_ref();
+        let v = match name {
+            "bodies" => g.bodies.len() as f64,
+            "people" => g.chars.len() as f64,
+            "ragdolls" => g.chars.iter().filter(|c| c.ragdoll).count() as f64,
+            "water" => g.water.n as f64,
+            "smoke" => g.smoke.live() as f64,
+            "fires" => g.fires.len() as f64,
+            "hot" => g.heat.len() as f64,
+            "money" => g.money as f64,
+            "tick" => g.tick as f64,
+            "player_y" => g.pl.p.y as f64,
+            "player_gy" => os.map(|o| o.to_global(g.pl.p).y).unwrap_or(g.pl.p.y) as f64,
+            "on_ground" => g.pl.ground as u8 as f64,
+            "nonfinite" => self.nonfinite() as f64,
+            "hash" => (g.state_hash() & 0xffff_ffff) as f64,
+            "tris" => self.r.triangle_count() as f64,
+            "moves" => os.map(|o| o.moves).unwrap_or(0) as f64,
+            "coarse_cells" => os.map(|o| o.coarse.cells.len()).unwrap_or(0) as f64,
+            "coarse_burnt" => os.map(|o| o.coarse.burnt_out).unwrap_or(0) as f64,
+            "coarse_removed" => os.map(|o| o.coarse.removed).unwrap_or(0) as f64,
+            "store_chunks" => os.map(|o| o.store.edited.len()).unwrap_or(0) as f64,
+            _ => {
+                let (sys, cn) = name.split_once(':')?;
+                let norm = |s: &str| s.to_lowercase().replace(' ', "_");
+                let s = smokesteel_core::probe::systems().iter().find(|s| norm(s.name) == sys)?;
+                let c = s.counters.iter().find(|c| norm(c.name) == cn)?;
+                (c.get)(g) as f64
+            }
+        };
+        Some(v)
+    }
+
+    /// Positions that went NaN/inf: player, bodies, people, water.
+    fn nonfinite(&self) -> usize {
+        let g = &self.game;
+        let bad = |p: smokesteel_core::math::V3| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        bad(g.pl.p) as usize
+            + bad(g.cam_pos) as usize
+            + g.bodies.iter().filter(|b| bad(b.pos)).count()
+            + g.chars.iter().filter(|c| bad(c.pos)).count()
+            + g.water.p[..g.water.n.min(g.water.p.len())].iter().filter(|p| bad(**p)).count()
+    }
+
+    /// Simulate and draw one frame without the HUD or a readback (soak runs exercise the renderer too).
+    fn frame(&mut self) {
+        self.game.step(DT);
+        self.t += DT as f64;
+        self.game.fx.sounds.clear();
+        self.r.sync(&mut self.game);
+        self.r.render(&self.game, &mut |_, _, _, _| {});
+        self.r.device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Seeded random input for `secs` seconds; every second checks the state is still sane.
+    fn soak(&mut self, secs: f32, seed: u64) {
+        use smokesteel_core::input::Cmd;
+        let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rnd = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        const KEYS: [Key; 8] = [Key::W, Key::A, Key::S, Key::D, Key::Space, Key::Shift, Key::C, Key::E];
+        let frames = (secs / DT) as u32;
+        let mut held: Vec<Key> = Vec::new();
+        for f in 0..frames {
+            if f % 15 == 0 {
+                let cmd = match rnd() % 9 {
+                    0 | 1 => {
+                        let k = KEYS[(rnd() % KEYS.len() as u64) as usize];
+                        if let Some(i) = held.iter().position(|h| *h == k) {
+                            held.remove(i);
+                            Cmd::KeyUp(k)
+                        } else {
+                            held.push(k);
+                            Cmd::KeyDown(k)
+                        }
+                    }
+                    2 | 3 => Cmd::Look((rnd() % 400) as f32 - 200.0, (rnd() % 160) as f32 - 80.0),
+                    4 => Cmd::Select((rnd() % smokesteel_core::tools::NTOOLS as u64) as usize),
+                    5 => Cmd::MouseDown(if rnd() % 3 == 0 { 2 } else { 0 }),
+                    6 => Cmd::MouseUp(if rnd() % 2 == 0 { 2 } else { 0 }),
+                    7 => Cmd::Wheel((rnd() % 3) as i32 - 1),
+                    _ => Cmd::KeyUp(Key::E),
+                };
+                self.game.apply(0, cmd);
+            }
+            if f % 20 == 0 {
+                self.frame();
+            } else {
+                self.game.step(DT);
+                self.t += DT as f64;
+                self.game.fx.sounds.clear();
+            }
+            if f % 60 == 59 {
+                let bad = self.nonfinite();
+                if bad > 0 {
+                    self.fails += 1;
+                    self.log.push(format!("FAIL soak seed {seed}: {bad} non-finite positions at {:.0} s", f as f32 * DT));
+                    return;
+                }
+            }
+        }
+        for k in held {
+            self.game.key_up(k);
+        }
+        self.game.mouse_up(0);
+        self.game.mouse_up(2);
+        self.log.push(format!("PASS soak seed {seed}: {secs:.0} s, {} bodies, {} fires, tick {}", self.game.bodies.len(), self.game.fires.len(), self.game.tick));
+    }
+
     fn counts(&self) -> crate::debug::Counts {
         crate::debug::Counts {
             water: self.game.water.n,
@@ -143,7 +264,7 @@ impl Ctx {
 
     fn run(&mut self, cmd: &str, default_shot: &Path) -> Result<(), String> {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
-        if parts.is_empty() {
+        if parts.is_empty() || parts[0].starts_with('#') {
             return Ok(());
         }
         let f = |i: usize| -> Result<f32, String> { parts.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| format!("bad number in `{cmd}`")) };
@@ -585,6 +706,9 @@ impl Ctx {
                 if let Some(k) = held {
                     self.game.key_up(k);
                 }
+                self.log.push(format!("METRIC bench_avg_ms {:.3}", avg * 1e3));
+                self.log.push(format!("METRIC bench_worst_ms {:.3}", worst * 1e3));
+                self.log.push(format!("METRIC bench_slow {slow}"));
                 self.log.push(format!(
                     "bench {n} frames: avg {:.2} ms ({:.0} fps), worst {:.2} ms (step {:.1} / sync {:.1} / render {:.1}), {slow} over 16.7 ms{gpu} · lamp grids traced {}",
                     avg * 1e3,
@@ -595,6 +719,30 @@ impl Ctx {
                     parts_worst.2 * 1e3,
                     self.r.lshadow.traced_total - lsh0
                 ));
+            }
+            "expect" => {
+                let name = parts.get(1).ok_or("expect NAME OP VALUE")?;
+                let op = *parts.get(2).ok_or("expect NAME OP VALUE")?;
+                let want = f(3)? as f64;
+                let got = self.metric(name).ok_or_else(|| format!("unknown metric `{name}`"))?;
+                let ok = match op {
+                    "<" => got < want,
+                    "<=" => got <= want,
+                    ">" => got > want,
+                    ">=" => got >= want,
+                    "==" => (got - want).abs() < 1e-6,
+                    "!=" => (got - want).abs() >= 1e-6,
+                    _ => return Err(format!("bad operator `{op}`")),
+                };
+                if !ok {
+                    self.fails += 1;
+                }
+                self.log.push(format!("{} expect {name} {op} {want} (got {got})", if ok { "PASS" } else { "FAIL" }));
+            }
+            "soak" => {
+                let secs = f(1)?;
+                let seed = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(1u64);
+                self.soak(secs, seed);
             }
             "shot" => {
                 let p = parts.get(1).map(PathBuf::from).unwrap_or_else(|| default_shot.to_path_buf());
@@ -641,12 +789,13 @@ pub fn main(args: &[String]) {
     let mut r = Renderer::new_headless(w, h);
     r.load_world(&mut game);
     let egui = EguiPainter::new(&r.device, r.format);
-    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new() };
+    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), fails: 0 };
     // no fade-in animations in still shots
     c.hud.ctx.style_mut(|s| s.animation_time = 0.0);
     c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));
     for cmd in script.split([';', '\n']) {
         if let Err(e) = c.run(cmd.trim(), &shot) {
+            c.fails += 1;
             c.log.push(format!("error: {e}"));
         }
     }
@@ -657,6 +806,9 @@ pub fn main(args: &[String]) {
     let text = c.log.join("\n");
     println!("{text}");
     let _ = std::fs::write(shot.with_extension("log"), text + "\n");
+    if c.fails > 0 {
+        std::process::exit(1);
+    }
 }
 
 // ---------------- minimal PNG writer (stored deflate) ----------------

@@ -1010,6 +1010,24 @@ Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke
 `pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30`.
 
+## [qa] QA system (Built 2026-12-12)
+`sh tools/qa.sh quick|full|accept` — core tests, release build (copied to `dist/`), then `smokesteel --qa MODE` (`qa.rs`),
+which runs this exe headless in a child process per check (a crash fails one check). `--only scenarios|views|perf|soak`.
+- **Scenarios** `qa/scenarios/*.txt`: headless scripts with `expect METRIC OP VALUE` lines (metrics in `headless.rs`
+  `metric`: bodies, people, ragdolls, water, smoke, fires, hot, player_y/gy, on_ground, nonfinite, moves, coarse_cells/
+  burnt/removed, store_chunks, tris, hash, or any debug counter as `system:counter`). Any FAIL/error/crash fails. A first
+  line containing `full-only` runs only in full. Turn every manual check that a script can see into a scenario.
+- **Views** `qa/views.txt`: 480×270 shots vs approved references in `qa/local/refs/`; fail above mean channel diff 5 or 3 %
+  changed pixels, a `diff-NAME.png` is written to `qa/local/out/`. Rendering is deterministic (repeat runs diff ≤ 0.03).
+  Big-world views need `bench N` before the shot so streaming and LOD finish (`wait` only steps the game).
+- **Perf** `qa/perf.txt`: last `bench` of each script vs `qa/local/baselines.txt`; fail when avg > base×1.25+0.5 ms or
+  worst > base×1.6+3 ms. Warm up with a short bench first (the first frames compile pipelines).
+- **Soak** `qa/soak.txt` (full only): `soak SECONDS SEED` seeded random input (keys, look, tools, mouse, wheel), renders every
+  20th frame, checks for non-finite positions every second. Same seed reruns the same way.
+- `accept` stores the current views and perf numbers as references (after an intended change, or on a new machine).
+  `qa/local/` is git-ignored (references are per machine). Every quick/full run appends a line to `docs/qa/LOG.md`.
+- Times on the RTX 4070: core tests ~3.5 min (gameplay suite), QA quick ~1.5 min, full ~4 min more (soak).
+
 ## [perf] Performance targets
 Details, budget, Teardown notes and the plan: `docs/PERFORMANCE.md`.
 60 fps at 1080p on a mid GPU in the test room; 144 fps on the RTX 4070 at 1440p (now ~170 fps with fire, blast smoke and 2 600 water

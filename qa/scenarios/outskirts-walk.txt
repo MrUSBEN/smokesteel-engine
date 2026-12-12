@@ -1,0 +1,6 @@
+# Big world: walking 20 s streams the window along (async moves).
+outskirts
+bench 1200 w
+expect moves >= 2
+expect on_ground == 1
+expect nonfinite == 0

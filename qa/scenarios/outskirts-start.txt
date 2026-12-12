@@ -1,0 +1,7 @@
+# Big world: starts on the ground, flight works, nothing broken.
+outskirts
+expect on_ground == 1
+key n 0.02
+key space 3
+expect player_gy > 40
+expect nonfinite == 0

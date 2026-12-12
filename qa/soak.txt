@@ -1,0 +1,4 @@
+# name: script with soak (full mode only). Seeded, so a failure reruns the same way.
+room-1: sandbox; soak 120 1
+room-2: sandbox; soak 120 2
+outskirts-3: outskirts; soak 90 3
