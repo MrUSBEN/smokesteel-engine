@@ -99,7 +99,9 @@ activity, never by a box.**
    one-voxel bevel. Cost per 16³ chunk, single thread: cubes 0.17 ms, smooth 0.41 ms, flat 0.26 ms, triangles −5 %.
    Known prototype faults, all fixed by R1's one mesher: seams where the window meets the LOD clusters, a hairline
    crack where a wall foot meets the ground tiles, thin glass panes look bevelled. Acid recession not seen in the shot
-   (the acid ran off before eating far). Waiting for the user's pick.
+   (the acid ran off before eating far). **User's pick (2026-12-13): style 2, flat facets.** User noted it shows
+   seams along building joints and that window glass no longer shades right; both are to be fixed in R1 (glass panes go
+   back to flat faces, joint seams are tracked down rather than assumed to be box seams).
 1. **R1 — One mesher, continuous LOD, everywhere.** Store chunks meshed with the chosen mesher at every distance;
    level by projected size with cross-fade; mesh style column in `MATERIALS`; fill byte in cells. Window meshing
    becomes "chunk, level 0". Kills roof steps and detail pops.
