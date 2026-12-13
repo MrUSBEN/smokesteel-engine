@@ -201,3 +201,17 @@ Ash batches (see ENGINE-SPEC `[heat]`) + mark-only re-mesh every 8 frames: awake
 in the headless 13-rocket repro. Left: body–body contacts are per voxel sample (1.3–1.9 ms at ~45 pieces, grows with
 pairs): simple-shape contacts are the "cheap pieces" step of S2b. Fixed a crash in `blast_ignite` (index into the body
 list after a split removed one).
+
+Second pass, rocket-hit frames (13-rocket repro, 2560×1369). Each hit was 150–266 ms; the worst-frame split showed
+stability, the blast and the store write-back:
+| Cost | Before | After | How |
+|---|---|---|---|
+| Piece–piece contacts | 1.3–1.9 ms/frame | ~0.3 ms | 96 spread samples per piece (`bsamp`), reach check first |
+| Store write-back | 30–80 ms | 3–5 ms | grouped per store chunk, one terrain generate, `par_each` |
+| Support check | 20–190 ms | 8–25 ms (copy only) | solved on a worker, applied 6 ticks later |
+| Blast fireball ignite | ~30 ms | ~5 ms | one dense box read instead of 7 lookups a cell |
+| Blast carve | 40–78 ms | 18–34 ms | `mark_dirty` skips chunks marked lately |
+| Steam condensing | ~5 ms/gas tick | <1.5 ms | block read, direct share, `soak` only on overflow |
+Result: hit frames 54–84 ms, burning house 23–30 ms avg (was 31–40). Left: render CPU 13–17 ms every frame, gas
+tick ~12–17 ms every 6th frame (page setup, mix, gather each 2–5 ms), support copy 8–25 ms for 2–5M-cell boxes, and
+carve still visits ~80k cells for an RPG (area weapons making chunks plus dust is the real fix).

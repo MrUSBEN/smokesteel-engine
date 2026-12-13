@@ -73,6 +73,15 @@ pub struct Store {
     pub marks: HashMap<Key, Marks>,
 }
 
+/// What `write_back` found for one store chunk: its new material (`Some(None)`: back to generated), its new marks
+/// (`Some(None)`: none left), and whether its material changed.
+#[derive(Default)]
+struct WriteBack {
+    mat: Option<Option<Chunk>>,
+    marks: Option<Option<Marks>>,
+    changed: bool,
+}
+
 /// Per-cell burn (char) and crack levels of one chunk, index as `Chunk`.
 #[derive(Clone)]
 pub struct Marks {
@@ -209,82 +218,125 @@ impl Store {
     /// everything drawn from the store sees an edit the frame it happens. Returns the store chunks whose material
     /// changed (also queued in `saved`, for the far LOD).
     pub fn write_through(&mut self, w: &World, list: &[usize]) -> Vec<Key> {
-        use world::{idx, CS};
-        let mut out: Vec<Key> = Vec::new();
+        use world::CS;
+        // world chunks grouped by the store chunk they sit in: each store chunk is read, compared and rebuilt once
+        let mut groups: Vec<(Key, Vec<usize>)> = Vec::new();
         for &ci in list {
             let (cx, cy, cz) = world::chunk_xyz(ci);
-            let g0 = (cx * CS, cy * CS, cz * CS);
-            let k = Self::key_of(g0.0, g0.1, g0.2);
-            let ko = [k.0 * SC, k.1 * SC, k.2 * SC];
-            let (lo, hi) = ([g0.0, g0.1, g0.2], [g0.0 + CS, g0.1 + CS, g0.2 + CS]);
-            // material can only differ where the world has its own page
-            let mat_edit = w.mat.has_page(ci);
-            let cur = if mat_edit { self.chunk(k) } else { Chunk::Uniform(0) };
-            let mk = self.marks.get(&k);
+            let k = Self::key_of(cx * CS, cy * CS, cz * CS);
+            match groups.iter_mut().find(|g| g.0 == k) {
+                Some(g) => g.1.push(ci),
+                None => groups.push((k, vec![ci])),
+            }
+        }
+        let mut res: Vec<WriteBack> = (0..groups.len()).map(|_| WriteBack::default()).collect();
+        let this = &*self;
+        crate::pool::par_each(&mut res, |i, r| *r = this.write_back(w, groups[i].0, &groups[i].1));
+        let mut out: Vec<Key> = Vec::new();
+        for ((k, _), r) in groups.iter().zip(res) {
+            match r.mat {
+                Some(Some(c)) => {
+                    self.edited.insert(*k, c);
+                }
+                Some(None) => {
+                    self.edited.remove(k);
+                }
+                None => {}
+            }
+            match r.marks {
+                Some(Some(m)) => {
+                    self.marks.insert(*k, m);
+                }
+                Some(None) => {
+                    self.marks.remove(k);
+                }
+                None => {}
+            }
+            if r.changed {
+                out.push(*k);
+                if !self.saved.contains(k) {
+                    self.saved.push(*k);
+                }
+            }
+        }
+        out
+    }
+
+    /// `write_through` for one store chunk `k` and the world chunks `cis` inside it (read only: runs on the pool).
+    fn write_back(&self, w: &World, k: Key, cis: &[usize]) -> WriteBack {
+        use world::{idx, CS};
+        let ko = [k.0 * SC, k.1 * SC, k.2 * SC];
+        let li = |x: i32, y: i32, z: i32| ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
+        // material can only differ where the world has its own page
+        let mat_edit = cis.iter().any(|&ci| w.mat.has_page(ci));
+        let cur = if mat_edit { self.chunk(k) } else { Chunk::Uniform(0) };
+        let mk = self.marks.get(&k);
+        let mut v: Option<Box<[u8]>> = None;
+        let mut marks: Option<(Vec<u8>, Vec<u8>)> = None;
+        for &ci in cis {
+            let (cx, cy, cz) = world::chunk_xyz(ci);
+            let (lo, hi) = ([cx * CS, cy * CS, cz * CS], [cx * CS + CS, cy * CS + CS, cz * CS + CS]);
+            let own = w.mat.has_page(ci);
             let (mut diff_m, mut diff_k) = (false, false);
             for y in lo[1]..hi[1] {
                 for z in lo[2]..hi[2] {
                     for x in lo[0]..hi[0] {
                         let wi = idx(x, y, z);
-                        let li = ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
-                        diff_m |= mat_edit && cur.get(x - ko[0], y - ko[1], z - ko[2]) != w.mat[wi];
-                        let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[li], m.burn[li]));
+                        let l = li(x, y, z);
+                        diff_m |= own && cur.get(x - ko[0], y - ko[1], z - ko[2]) != w.mat[wi];
+                        let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[l], m.burn[l]));
                         diff_k |= c0 != w.crack[wi] || b0 != w.burn[wi];
                     }
                 }
             }
             if diff_m {
-                let mut v = cur.to_vec();
+                let v = v.get_or_insert_with(|| cur.to_vec());
                 for y in lo[1]..hi[1] {
                     for z in lo[2]..hi[2] {
                         for x in lo[0]..hi[0] {
-                            v[((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize] = w.mat[idx(x, y, z)];
+                            v[li(x, y, z)] = w.mat[idx(x, y, z)];
                         }
                     }
                 }
-                let c = Chunk::compact(v);
-                // identical to what the terrain makes again: drop the stored copy
-                let gen = self.generate(k);
-                let same = match (&c, &gen) {
-                    (Chunk::Uniform(a), Chunk::Uniform(b)) => a == b,
-                    (Chunk::Dense(a), Chunk::Dense(b)) => a[..] == b[..],
-                    _ => false,
-                };
-                if same {
-                    self.edited.remove(&k);
-                } else {
-                    self.edited.insert(k, c);
-                }
             }
             if diff_k {
-                let (mut cr, mut bu) = match self.marks.get(&k) {
+                let (cr, bu) = marks.get_or_insert_with(|| match mk {
                     Some(m) => (m.crack.to_vec(), m.burn.to_vec()),
                     None => (vec![0u8; SC3], vec![0u8; SC3]),
-                };
+                });
                 for y in lo[1]..hi[1] {
                     for z in lo[2]..hi[2] {
                         for x in lo[0]..hi[0] {
                             let wi = idx(x, y, z);
-                            let li = ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
-                            cr[li] = w.crack[wi];
-                            bu[li] = w.burn[wi];
+                            cr[li(x, y, z)] = w.crack[wi];
+                            bu[li(x, y, z)] = w.burn[wi];
                         }
                     }
                 }
-                if cr.iter().all(|&v| v == 0) && bu.iter().all(|&v| v == 0) {
-                    self.marks.remove(&k);
-                } else {
-                    self.marks.insert(k, Marks { crack: Arc::from(cr), burn: Arc::from(bu) });
-                }
-            }
-            if diff_m && !out.contains(&k) {
-                out.push(k);
-                if !self.saved.contains(&k) {
-                    self.saved.push(k);
-                }
             }
         }
-        out
+        let mut r = WriteBack::default();
+        if let Some(v) = v {
+            let c = Chunk::compact(v);
+            // identical to what the terrain makes again: drop the stored copy
+            // (a chunk not edited before was read from the terrain just now: that is what it generates)
+            let gen = if self.edited.contains_key(&k) { self.generate(k) } else { cur };
+            let same = match (&c, &gen) {
+                (Chunk::Uniform(a), Chunk::Uniform(b)) => a == b,
+                (Chunk::Dense(a), Chunk::Dense(b)) => a[..] == b[..],
+                _ => false,
+            };
+            r.mat = Some(if same { None } else { Some(c) });
+            r.changed = true;
+        }
+        if let Some((cr, bu)) = marks {
+            r.marks = Some(if cr.iter().all(|&v| v == 0) && bu.iter().all(|&v| v == 0) {
+                None
+            } else {
+                Some(Marks { crack: Arc::from(cr), burn: Arc::from(bu) })
+            });
+        }
+        r
     }
 
     /// A world over this store: untouched cells generated from the terrain and its structures, the stored edits and

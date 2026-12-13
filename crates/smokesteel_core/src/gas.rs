@@ -1051,13 +1051,22 @@ impl Game {
 
     /// `kg` of water condensed out of gas cell (x, y, z): onto the solid voxels in it, else gone as mist.
     fn condense_into(&mut self, x: i32, y: i32, z: i32, kg: f32) {
-        let mut cells: Vec<usize> = Vec::new();
+        // the gas cell's voxels read in one go; each that soaks takes its share directly (what one cannot hold goes
+        // on through `soak`, which spreads it to its neighbours)
+        let lo = [x * GC, y * GC, z * GC];
+        let mut m = [0u8; (GC * GC * GC) as usize];
+        self.world.mat.read_box(lo, [GC, GC, GC], &mut m);
+        let mut cells: Vec<(usize, f32)> = Vec::new();
         for b in 0..GC {
             for c in 0..GC {
                 for a in 0..GC {
-                    let (vx, vy, vz) = (x * GC + a, y * GC + b, z * GC + c);
-                    if in_bounds(vx, vy, vz) && self.world.get(vx, vy, vz) != 0 && material(self.world.get(vx, vy, vz)).absorb > 0.0 {
-                        cells.push(idx(vx, vy, vz));
+                    let v = m[(a + GC * (c + GC * b)) as usize];
+                    let (vx, vy, vz) = (lo[0] + a, lo[1] + b, lo[2] + c);
+                    if v != 0 && in_bounds(vx, vy, vz) {
+                        let cap = material(v).absorb;
+                        if cap > 0.0 {
+                            cells.push((idx(vx, vy, vz), cap));
+                        }
                     }
                 }
             }
@@ -1066,8 +1075,13 @@ impl Game {
             return;
         }
         let each = kg / cells.len() as f32;
-        for k in cells {
-            self.soak(k, each);
+        for (k, cap) in cells {
+            let w = self.moist.wet.entry(k).or_insert(0.0);
+            let put = (cap - *w).max(0.0).min(each);
+            *w += put;
+            if each - put > 1e-7 {
+                self.soak(k, each - put);
+            }
         }
     }
 }

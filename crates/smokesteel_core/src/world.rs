@@ -513,6 +513,10 @@ pub struct World {
     /// Edit log (multiplayer-ready rule, `[netplan]`): chunks changed since the level loaded (`edited_set`) and
     /// chunks changed since a consumer last took them (`edits`).
     edited_set: HashSet<usize>,
+    /// Chunks marked lately in all four edit lists (`mark_dirty` skips their hash sets: a blast marks tens of
+    /// thousands of cells in a few chunks); emptied whenever any of the lists is taken or cleared.
+    marked: [usize; 8],
+    marked_at: usize,
     edits: Vec<usize>,
     edits_set: HashSet<usize>,
     /// Chunks changed since the gas last took them (it works out what is open again there).
@@ -554,6 +558,8 @@ impl World {
             dirty: Vec::new(),
             dirty_set: HashSet::new(),
             edited_set: HashSet::new(),
+            marked: [usize::MAX; 8],
+            marked_at: 0,
             edits: Vec::new(),
             edits_set: HashSet::new(),
             gas_edits: Vec::new(),
@@ -582,6 +588,11 @@ impl World {
                 }
                 for &c in &zs {
                     let ci = chunk_id(a, b, c);
+                    if self.marked.contains(&ci) {
+                        continue;
+                    }
+                    self.marked[self.marked_at] = ci;
+                    self.marked_at = (self.marked_at + 1) & 7;
                     if self.dirty_set.insert(ci) {
                         self.dirty.push(ci);
                     }
@@ -615,6 +626,7 @@ impl World {
     /// Take the list of chunks to remesh (chunk ids).
     pub fn take_dirty(&mut self) -> Vec<usize> {
         self.dirty_set.clear();
+        self.marked = [usize::MAX; 8];
         std::mem::take(&mut self.dirty)
     }
     /// Mark every chunk that has cells of its own for remeshing.
@@ -658,10 +670,12 @@ impl World {
     /// Take the chunks changed since the gas last asked (chunk ids).
     pub fn take_gas_edits(&mut self) -> Vec<usize> {
         self.gas_edits_set.clear();
+        self.marked = [usize::MAX; 8];
         std::mem::take(&mut self.gas_edits)
     }
     pub fn take_edits(&mut self) -> Vec<usize> {
         self.edits_set.clear();
+        self.marked = [usize::MAX; 8];
         std::mem::take(&mut self.edits)
     }
     /// Has this chunk changed since the level loaded?
@@ -676,6 +690,7 @@ impl World {
     pub fn clear_edits(&mut self) {
         self.take_edits();
         self.edited_set.clear();
+        self.marked = [usize::MAX; 8];
     }
     pub fn has_dirty(&self) -> bool {
         !self.dirty.is_empty()

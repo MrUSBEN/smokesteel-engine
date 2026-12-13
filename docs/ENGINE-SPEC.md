@@ -91,6 +91,10 @@ Loot (cash $3/8, jewels $10/8, gold $25/8 per voxel) has tier 99: never broken, 
 - Metal also links across the 12 voxel **edges** so stepped dents stay one piece: cost +1 if the edge step has a vertical part, +2 if both parts are horizontal (keeps cost ≥ horizontal distance).
 - Regional recompute: box around the edit ± `MAX_SPAN + 2` (50) cells, full height, seeded from stored `dist` of the ring just outside. Tests prove it matches a full recompute.
 - Unsupported connected components (6-neighbour, plus edges between metal) become loose bodies.
+- **Off the main thread:** in play the box is copied out of the world (`stability::snap`, rows in parallel on the pool)
+  and solved on a worker; the game applies the result exactly `STAB_DELAY` = 6 ticks (0.1 s) later, whatever the
+  worker's speed, so replays match. Cells changed since the copy are left out (their edits queued a new check).
+  `Game::run_stability` still runs one synchronously (tests, tools).
 
 ## [sheets] Sheet metal as height fields (Built in prototype; data ported)
 Every metal panel is a `Sheet`: thickness axis `ax`, in-plane axes `ua`,`va`, size U×V, thickness T (1-4 cells). Per column:
@@ -962,7 +966,10 @@ A new start-menu sandbox next to the current test room, built to exercise all of
 ### World rework S1a: the store is what is drawn (Built 2026-12-13, `docs/WORLD-REWORK.md`)
 - **Write-through:** every frame the window's changed render chunks go into the store (`Store::write_through`):
   material into the edited chunks, burn and crack into per-chunk `Marks` (only chunks that have any). Store chunks are
-  `Arc` shared, so a snapshot for a worker is a reference count. `apply_marks` puts marks back when the window loads
+  `Arc` shared, so a snapshot for a worker is a reference count. The changed render chunks are grouped by store chunk
+  and each store chunk is compared and rebuilt once, in parallel (`pool::par_each`: one heavy item per task); a store
+  chunk not edited before is read from the terrain once and reused as the "same as generated?" reference.
+  `apply_marks` puts marks back when the window loads
   or moves. `save_window` on a move now writes nothing already written through.
 - **Near mesher** (`near.rs`): in a big world every store chunk within `FINE_REACH` (40 m) that a structure reaches
   or an edit touched is meshed at 5 cm from the store (structures, then terrain, edited chunks as stored, marks for
@@ -1137,7 +1144,7 @@ settings [off], preset 0-3, lamp KIND X Y Z DX DY DZ, perf, console, say, dump, 
 gaim X Y Z (global m), structs N, rockets, winfo, winhold [off], winmove DX DY DZ, `wield 14` (RPG), `key n 0.02` (flight),
 `wheel K`. `bench` renders frames (LOD/uploads advance), `wait` only steps the game; `bench N [key]` holds a key and reports
 the worst frame split into step/sync/render, and the average of each sim system (`step systems avg`). `heathist` bins the
-listed hot cells by |T − ambient|; `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
+listed hot cells by |T − ambient|; `bench` also prints the worst frame's step systems and sync split; `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
 `--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
 Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke

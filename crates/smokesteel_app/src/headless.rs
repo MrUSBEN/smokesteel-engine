@@ -791,7 +791,9 @@ impl Ctx {
                 let lsh0 = self.r.lshadow.traced_total;
                 let mut worst = 0f64;
                 let (mut gsum, mut gn) = ([0f32; 7], 0);
+                let mut worst_sync = ([0f32; 5], [0f32; 3], 0u32, 0u32);
                 let mut sys_sum: Vec<(&'static str, f32)> = Vec::new();
+                let mut sys_worst: Vec<(&'static str, f32)> = Vec::new();
                 for _ in 0..n {
                     let ft = std::time::Instant::now();
                     self.game.step(DT);
@@ -827,6 +829,8 @@ impl Ctx {
                     bodies_re += self.r.stats.bodies_remeshed as usize;
                     if el > worst {
                         parts_worst = (t_step, t_sync - t_step, el - t_sync);
+                        worst_sync = (self.r.stats.sync_parts, self.r.stats.stream_parts, self.r.stats.chunks_remeshed, self.r.stats.bodies_remeshed);
+                        sys_worst = self.game.prof.rows();
                     }
                     worst = worst.max(el);
                     if el > 1.0 / 60.0 {
@@ -853,10 +857,15 @@ impl Ctx {
                 self.log.push(format!("METRIC bench_slow {slow}"));
                 let k = 1e3 / n.max(1) as f64;
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
+                let (sp, st, wc, wb) = worst_sync;
+                self.log.push(format!("worst frame sync: stream {:.1} (window {:.1}, ground {:.1}, lod {:.1}) / chunk mesh {:.1} ({wc} chunks) / gi+fog+shadow {:.1} / body boxes {:.1} / body mesh {:.1} ({wb} bodies) ms", sp[0], st[0], st[1], st[2], sp[1], sp[2], sp[3], sp[4]));
                 let ks = 1.0 / n.max(1) as f32;
                 sys_sum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                 let top: Vec<String> = sys_sum.iter().filter(|s| s.1 * ks >= 0.05).map(|s| format!("{} {:.2}", s.0, s.1 * ks)).collect();
                 self.log.push(format!("step systems avg: {} ms", top.join(", ")));
+                sys_worst.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top: Vec<String> = sys_worst.iter().filter(|s| s.1 >= 0.5).map(|s| format!("{} {:.1}", s.0, s.1)).collect();
+                self.log.push(format!("worst frame step: {} ms", top.join(", ")));
                 self.log.push(format!(
                     "sync split avg: stream {:.2} (window {:.2}, ground {:.2}, lod {:.2}) / chunk mesh {:.2} ({:.1} chunks) / gi+fog+shadow {:.2} / body boxes {:.2} / body mesh {:.2} ({:.1} bodies) ms",
                     sync_sum[0] * ks, stream_sum[0] * ks, stream_sum[1] * ks, stream_sum[2] * ks, sync_sum[1] * ks, remeshed as f32 * ks, sync_sum[2] * ks, sync_sum[3] * ks, sync_sum[4] * ks, bodies_re as f32 * ks

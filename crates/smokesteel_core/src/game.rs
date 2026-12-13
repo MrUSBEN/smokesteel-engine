@@ -148,6 +148,16 @@ pub struct Pop {
 /// at most).
 /// Seconds of wait before the next support check per column the last one covered (deterministic: work, not time).
 const STAB_GAP: f32 = 4e-6;
+/// Sim ticks between taking a support check's copy of the world and applying what it found (the solve runs on a
+/// worker meanwhile; applied on exactly this tick whatever the worker's speed, so replays match).
+pub const STAB_DELAY: u64 = 6;
+
+/// A support check running on a worker: the tick its result is applied, and where it comes back (the solver with
+/// its updated costs, and the unsupported components).
+pub(crate) struct StabJob {
+    due: u64,
+    rx: std::sync::mpsc::Receiver<(Stability, Vec<Vec<usize>>)>,
+}
 
 /// Per-system timings of the last `Game::step` in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
@@ -230,6 +240,8 @@ pub struct Game {
     pub(crate) contact_due: bool,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
+    /// The support check in flight (`self.stab` is with it until it lands).
+    pub(crate) stab_job: Option<StabJob>,
     /// Sim ticks since the start (one per `step`); commands are stamped with it.
     pub tick: u64,
     /// The seed this game was made with (replays start from it).
@@ -474,6 +486,7 @@ impl Game {
             therm_t: 0.0,
             contact_due: false,
             stab_work: 0.0,
+            stab_job: None,
             tick: 0,
             seed,
             recording: None,
@@ -1147,10 +1160,13 @@ impl Game {
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
         // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
         let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
+        if self.stab_job.as_ref().is_some_and(|j| self.tick >= j.due) {
+            self.land_stability();
+        }
         // (not on a frame the gas ticked: two heavy passes in one frame are a stutter)
-        if !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && !self.is_frozen(sys::STRUCTURE) {
+        if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
-            self.stab_work = self.run_stability();
+            self.stab_work = self.launch_stability();
         }
         self.prof.stability = lap(&mut t);
         self.fx.update(dt, &self.world);
@@ -1325,23 +1341,54 @@ impl Game {
         self.cam_pos + self.cam_q.rot(local)
     }
 
-    /// Run the queued support checks; returns how many columns they covered.
-    fn run_stability(&mut self) -> f32 {
+    /// Copy the queued support boxes out of the world and solve them on a worker (`STAB_DELAY` ticks to land);
+    /// returns how many columns they cover.
+    fn launch_stability(&mut self) -> f32 {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
         let mut work = 0.0;
-        for b in boxes {
-            let r = Region::around(&self.world, b);
-            work += ((r.x1 - r.x0 + 1) * (r.z1 - r.z0 + 1)) as f32;
-            let comps = self.stab.run(&self.world, r);
-            for c in comps {
-                // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
-                // forming against; the cast rule lifts it out whole once it has set
-                if c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
-                    continue;
-                }
-                self.detach_component(c);
+        let snaps: Vec<crate::stability::Snap> = boxes
+            .into_iter()
+            .map(|b| {
+                let r = Region::around(&self.world, b);
+                work += ((r.x1 - r.x0 + 1) * (r.z1 - r.z0 + 1)) as f32;
+                crate::stability::snap(&self.world, r)
+            })
+            .collect();
+        let mut stab = std::mem::take(&mut self.stab);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("smokesteel-stability".into())
+            .spawn(move || {
+                let comps: Vec<Vec<usize>> = snaps.into_iter().flat_map(|s| stab.solve(s)).collect();
+                let _ = tx.send((stab, comps));
+            })
+            .expect("spawn stability worker");
+        self.stab_job = Some(StabJob { due: self.tick + STAB_DELAY, rx });
+        work
+    }
+
+    /// Wait for the support check in flight and break off what it found unsupported. Cells changed since the copy
+    /// was taken are left out (their own edits queued a new check).
+    pub(crate) fn land_stability(&mut self) {
+        let Some(job) = self.stab_job.take() else { return };
+        let Ok((stab, comps)) = job.rx.recv() else { return };
+        self.stab = stab;
+        for mut c in comps {
+            c.retain(|&i| self.world.mat[i] != 0);
+            // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
+            // forming against; the cast rule lifts it out whole once it has set
+            if c.is_empty() || c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
+                continue;
             }
+            self.detach_component(c);
         }
+    }
+
+    /// Run the queued support checks now, on this thread (tests, tools); returns how many columns they covered.
+    pub fn run_stability(&mut self) -> f32 {
+        self.land_stability();
+        let work = self.launch_stability();
+        self.land_stability();
         work
     }
 }

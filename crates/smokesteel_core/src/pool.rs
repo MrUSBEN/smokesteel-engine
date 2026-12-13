@@ -140,6 +140,16 @@ impl Pool {
     }
 }
 
+/// `par_for` for few, heavy items (a millisecond or more each): one item per task, parallel from two items up.
+pub fn par_each<T: Send>(out: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    let n = out.len();
+    let base = out.as_mut_ptr() as usize;
+    Pool::get().run(n, &|i| {
+        // SAFETY: each task gets its own item of `out`, which outlives the run
+        f(i, unsafe { &mut *(base as *mut T).add(i) });
+    });
+}
+
 /// Run `f(i, &mut out[i])` over every item on the pool (serial for small counts).
 pub fn par_for<T: Send>(out: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
     let n = out.len();

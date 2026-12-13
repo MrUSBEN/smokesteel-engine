@@ -47,3 +47,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-13 — qa quick: 25 passed, 1 failed, 0 notes (179 s)
   - scenario outskirts-house-rpg: error: unknown command `heat,`
 - 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (180 s)
+- 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (162 s)

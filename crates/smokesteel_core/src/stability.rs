@@ -10,6 +10,10 @@
 //! Nothing farther away can have been supported through the edited cells. The box is copied out of the paged world
 //! (`World::read_box`), solved densely, and its support costs written back to `Stability::dist` (a paged layer over
 //! global cells; cells never checked read 0, standing, as everything the generator made stands).
+//!
+//! In play the copy is taken on the main thread (`snap`, rows in parallel) and solved on a worker (`solve`); the
+//! game applies what it found a fixed number of ticks later (`Game::stab_job`), so a check over a burning house
+//! does not stall a frame and replays stay the same.
 
 use crate::material::{class, material, MAX_SPAN};
 use crate::world::{idx, Def, Layer, World, NX, NY, NZ};
@@ -34,6 +38,52 @@ impl Default for Stability {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A box copied out of the world, ready to solve off the main thread.
+pub struct Snap {
+    lo: [i32; 3],
+    n: [i32; 3],
+    r: Region,
+    mat: Vec<u8>,
+    /// 1 where the cell is as generated and undamaged (spans `MAX_SPAN`).
+    intact: Vec<u8>,
+}
+
+impl Snap {
+    /// Cells in the box (with its border).
+    pub fn cells(&self) -> usize {
+        self.mat.len()
+    }
+}
+
+/// Copy box `r` (plus a one-cell border) out of the world: materials, and which cells are intact. Rows of the box
+/// are read in parallel on the pool.
+pub fn snap(w: &World, r: Region) -> Snap {
+    let lo = [r.x0 - 1, r.y0 - 1, r.z0 - 1];
+    let n = [r.x1 - r.x0 + 3, r.y1 - r.y0 + 3, r.z1 - r.z0 + 3];
+    let len = (n[0] * n[1] * n[2]) as usize;
+    let mut mat = vec![0u8; len];
+    let mut intact = vec![0u8; len];
+    const ROWS: i32 = 8;
+    let layer = (n[0] * n[2]) as usize;
+    let mut parts: Vec<(i32, &mut [u8], &mut [u8])> =
+        mat.chunks_mut(layer * ROWS as usize).zip(intact.chunks_mut(layer * ROWS as usize)).enumerate().map(|(k, (m, d))| (k as i32 * ROWS, m, d)).collect();
+    crate::pool::par_each(&mut parts, |_, (y0, m, d)| {
+        let ny = (m.len() / layer) as i32;
+        let (l, nn) = ([lo[0], lo[1] + *y0, lo[2]], [n[0], ny, n[2]]);
+        // built as generated and not damaged: counts as properly built (beams, lintels, joists the voxels do not
+        // show), so it spans `MAX_SPAN`; damaged, burnt or player-made cells span what their material does
+        w.mat.read_box_with(l, nn, m, Some(&mut **d));
+        let mut ck = vec![0u8; m.len()];
+        w.crack.read_box(l, nn, &mut ck);
+        let mut bu = vec![0u8; m.len()];
+        w.burn.read_box(l, nn, &mut bu);
+        for i in 0..m.len() {
+            d[i] = (d[i] != 0 && d[i] == m[i] && ck[i] == 0 && bu[i] == 0) as u8;
+        }
+    });
+    Snap { lo, n, r, mat, intact }
 }
 
 /// Inclusive global cell box.
@@ -84,28 +134,17 @@ impl Stability {
     /// Recompute support inside `r` and return every unsupported connected component (global cell ids).
     /// The caller removes those cells from the world (they become loose bodies).
     pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<usize>> {
-        // the box plus a one-cell border (the border only seeds: its costs are kept)
-        let lo = [r.x0 - 1, r.y0 - 1, r.z0 - 1];
-        let n = [r.x1 - r.x0 + 3, r.y1 - r.y0 + 3, r.z1 - r.z0 + 3];
-        let len = (n[0] * n[1] * n[2]) as usize;
+        self.solve(snap(w, r))
+    }
+
+    /// Solve a box copied by `snap` (reads and writes only `self`: runs on a worker). The box's border only seeds:
+    /// its stored costs are kept.
+    pub fn solve(&mut self, s: Snap) -> Vec<Vec<usize>> {
+        let Snap { lo, n, r, mat, intact } = s;
+        let len = mat.len();
         let t0 = std::time::Instant::now();
-        let mut mat = vec![0u8; len];
-        // built as generated and not damaged: counts as properly built (beams, lintels, joists the voxels do not
-        // show), so it spans `MAX_SPAN`; damaged, burnt or player-made cells span what their material does
-        let mut intact = vec![0u8; len];
-        w.mat.read_box_with(lo, n, &mut mat, Some(&mut intact));
-        let t_read = t0.elapsed();
         let mut dist = vec![0u8; len];
         self.dist.read_box(lo, n, &mut dist);
-        {
-            let mut ck = vec![0u8; len];
-            w.crack.read_box(lo, n, &mut ck);
-            let mut bu = vec![0u8; len];
-            w.burn.read_box(lo, n, &mut bu);
-            for i in 0..len {
-                intact[i] = (intact[i] != 0 && intact[i] == mat[i] && ck[i] == 0 && bu[i] == 0) as u8;
-            }
-        }
         let t_def = t0.elapsed();
         let (sx, sy) = (1usize, (n[0] * n[2]) as usize);
         let sz = n[0] as usize;
@@ -297,7 +336,7 @@ impl Stability {
         }
         self.dist.write_box([r.x0, r.y0, r.z0], ni, &out);
         if std::env::var_os("SMOKESTEEL_STABDBG").is_some() {
-            eprintln!("stab {}x{}x{} = {} cells: read {:?} default {:?} solve {:?} total {:?}", n[0], n[1], n[2], len, t_read, t_def - t_read, t_solve - t_def, t0.elapsed());
+            eprintln!("stab {}x{}x{} = {} cells: read costs {:?} solve {:?} total {:?}", n[0], n[1], n[2], len, t_def, t_solve - t_def, t0.elapsed());
         }
         comps
     }

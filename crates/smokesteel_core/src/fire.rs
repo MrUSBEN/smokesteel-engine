@@ -515,25 +515,36 @@ impl Game {
         }
         let rr = (r / VS).ceil() as i32;
         let (cx, cy, cz) = c.cell();
-        for y in cy - rr..=cy + rr {
-            for z in cz - rr..=cz + rr {
-                for x in cx - rr..=cx + rr {
-                    if !in_bounds(x, y, z) {
+        // the ball's box (and a one-cell border) read once: the surface test looks at neighbours there
+        let lo = [cx - rr - 1, cy - rr - 1, cz - rr - 1];
+        let n = 2 * rr + 3;
+        let mut mat = vec![0u8; (n * n * n) as usize];
+        self.world.mat.read_box(lo, [n, n, n], &mut mat);
+        let at = |x: i32, y: i32, z: i32| (x + n * (z + n * y)) as usize;
+        let mut lit: Vec<(usize, f32)> = Vec::new();
+        for ly in 1..n - 1 {
+            for lz in 1..n - 1 {
+                for lx in 1..n - 1 {
+                    let i = at(lx, ly, lz);
+                    if mat[i] == 0 {
                         continue;
                     }
-                    let k = idx(x, y, z);
+                    let (x, y, z) = (lo[0] + lx, lo[1] + ly, lo[2] + lz);
                     let d = center(x, y, z).dist(c);
-                    if self.world.mat[k] == 0 || d > r {
+                    if d > r || !in_bounds(x, y, z) {
                         continue;
                     }
                     // the fireball plays on surfaces: a cell buried in the wall (no open face) is not touched by it
-                    let w = &self.world;
-                    if [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().all(|&(a, b, e)| w.get(x + a, y + b, z + e) != 0) {
+                    let (sy, sz) = ((n * n) as usize, n as usize);
+                    if mat[i - 1] != 0 && mat[i + 1] != 0 && mat[i - sz] != 0 && mat[i + sz] != 0 && mat[i - sy] != 0 && mat[i + sy] != 0 {
                         continue;
                     }
-                    self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);
+                    lit.push((idx(x, y, z), d));
                 }
             }
+        }
+        for (k, d) in lit {
+            self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);
         }
         // by id: a body splitting (or burning away) changes the list under us
         let near: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) <= r + b.rad).map(|b| b.id).collect();

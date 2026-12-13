@@ -64,6 +64,9 @@ pub struct Body {
     pub rho: f32,
     pub inv: [f32; 3],
     pub samp: Vec<V3>,
+    /// A few of `samp` spread over the surface (farthest-point picks, at most `PIECE_SAMPLES`): piece-to-piece
+    /// contacts test these against the other piece's voxels; the world still sees every sample.
+    pub bsamp: Vec<V3>,
     pub heat: crate::thermal::CellMap<f32>,
     /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
     pub fire: HashMap<usize, f32>,
@@ -300,6 +303,7 @@ impl Game {
             rho: 1000.0,
             inv: [1.0; 3],
             samp: Vec::new(),
+            bsamp: Vec::new(),
             heat: Default::default(),
             fire: HashMap::new(),
             ash: Vec::new(),
@@ -402,6 +406,7 @@ impl Game {
         let cnt = smp.len();
         let step = (cnt.div_ceil(380)).max(1);
         b.samp = smp.into_iter().step_by(step).collect();
+        b.bsamp = spread_pick(&b.samp, PIECE_SAMPLES);
         b.rev += 1;
     }
 
@@ -607,8 +612,12 @@ impl Game {
                 let (l, r) = self.bodies.split_at_mut(ai);
                 (&mut r[0], &mut l[bi])
             };
-            for k in 0..a.samp.len() {
-                let p = a.q.rot(a.samp[k]) + a.pos;
+            let reach = (b.rad + VS) * (b.rad + VS);
+            for k in 0..a.bsamp.len() {
+                let p = a.q.rot(a.bsamp[k]) + a.pos;
+                if p.dist_sq(b.pos) > reach {
+                    continue;
+                }
                 let l = b.to_grid(p);
                 let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
                 if b.get(cx, cy, cz) == 0 {
@@ -710,7 +719,7 @@ impl Game {
             let hp = p - d * 0.08 + d * h.t;
             any |= self.impact_on(&h, hp, d, e);
         }
-        let own = {
+        let own = self.body_index(id).and_then(|bi| {
             let b = &self.bodies[bi];
             let l = b.to_grid(p - d * 0.03);
             let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
@@ -719,7 +728,7 @@ impl Game {
             } else {
                 None
             }
-        };
+        });
         // (the first hit may have shattered or split bodies: indices move, ids do not)
         if let Some(h) = own {
             if self.body_index(id).is_some() {
@@ -935,6 +944,28 @@ impl Game {
         let r = &mut self.fx.rng;
         (Some(p.norm() * (5.5 * (1.0 - d / (br * 2.5)) / (n / 8.0).powf(0.18))), Some(v3(r.r(3.0), r.r(3.0), r.r(3.0))))
     }
+}
+
+/// Most contact samples a piece tests against another piece (`Body::bsamp`).
+pub const PIECE_SAMPLES: usize = 96;
+
+/// Up to `n` of `pts` spread out: start from the one farthest from the centre, then keep taking the point farthest
+/// from all taken so far (corners and edges first, then faces fill in).
+fn spread_pick(pts: &[V3], n: usize) -> Vec<V3> {
+    if pts.len() <= n {
+        return pts.to_vec();
+    }
+    let first = (0..pts.len()).max_by(|&a, &b| pts[a].len_sq().total_cmp(&pts[b].len_sq())).unwrap();
+    let mut out = vec![pts[first]];
+    let mut d: Vec<f32> = pts.iter().map(|p| p.dist_sq(pts[first])).collect();
+    while out.len() < n {
+        let k = (0..pts.len()).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
+        out.push(pts[k]);
+        for (i, p) in pts.iter().enumerate() {
+            d[i] = d[i].min(p.dist_sq(pts[k]));
+        }
+    }
+    out
 }
 
 /// Cut a broken-off piece into chunks by its materials' `frag` sizes: random seeds about `frag` apart, every cell
