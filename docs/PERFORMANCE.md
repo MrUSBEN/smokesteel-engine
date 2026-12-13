@@ -176,3 +176,20 @@ The look is right (user: "very nice"); perf is not. F3 readings from the user's 
   3. **Re-mesh churn:** something re-meshes 80 chunks a frame far from the player (wet/settling cells marking dirty
      every frame?); the view-volume refresh backlog (4176) suggests the volume keeps being moved or invalidated.
   4. **GPU:** GI 15 ms and opaque 16.6 ms at 2560×1369 in the fly-away view (many near/LOD meshes drawn).
+
+### Round 1 on it (2026-12-13, headless 1280×720, RTX 4070; repro = qa scenario `outskirts-house-rpg` + 2000 water)
+Findings: the "heat with nothing burning" was a burning house (rockets set it alight: ~40k listed cells, 26k of them
+100–500 K over ambient), so the list is real; the cost was serial passes. Gas was the biggest system: one cloud's box
+grew to 640k cells over the burning house while 170 pages held gas, and the face/open refresh redid 1/10 of the box a tick.
+| Item | Before | After |
+|---|---|---|
+| `thermal_world` at ~39k cells (per heat tick) | 8.1 ms (par 2.0, merge 2.9, retain 3.3) | 4.0 ms (settle test on the pool) |
+| `fires` map | SipHash `HashMap` | `CellMap` (one multiply) |
+| Gas per tick, house burning | ~60–130 ms (warmth walked 44k hot cells per cloud, whole box stepped) | ~30–47 ms |
+| Gas avg per frame, far away | 17.5 ms | 5.5 ms |
+| Gas + stability on one frame | 65 ms spikes | never together (stability waits a frame) |
+| Frame avg near house / 300 m away (settled) | 52 / 53 ms | 36–40 / 23–32 ms |
+Re-mesh "churn" far away was the view-volume backlog after a 300 m jump (all new chunks, 3 ms a frame): once drained,
+0 chunks a frame. Still open: gas tick ~30–47 ms in one frame (spread it over frames: S2 budgets); stability 3–13 ms
+avg while breaking (async, item 3); render CPU near the fire: smoke volume ~9 ms and record ~15 ms at 2.4 M tris;
+stream window step ~3.5 ms a frame near a burning house; condensing steam ~6 ms a gas tick (64 world reads a cell).

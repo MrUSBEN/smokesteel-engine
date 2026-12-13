@@ -727,6 +727,24 @@ impl Ctx {
                 self.log.push(format!("events: {} total", self.game.events.total));
                 self.log.extend(lines);
             }
+            "heathist" => {
+                // how far from ambient the listed hot/cold world cells are (K bins), and how many sit in a fire
+                let amb = g.ambient;
+                let edges = [0.5f32, 2.0, 5.0, 20.0, 100.0, 500.0, f32::MAX];
+                let mut n = [0usize; 7];
+                let mut lit = 0;
+                for (&k, &e) in &g.heat {
+                    let m = g.world.mat[k];
+                    if m == 0 {
+                        continue;
+                    }
+                    let mt = smokesteel_core::material::material(m);
+                    let d = (smokesteel_core::thermal::temp(e, mt.melt, mt.therm.lk()) - amb).abs();
+                    n[edges.iter().position(|&x| d < x).unwrap_or(6)] += 1;
+                    lit += g.fires.contains_key(&k) as usize;
+                }
+                self.log.push(format!("heat cells {} (amb {:.1}) by |T-amb|: <0.5 {} · <2 {} · <5 {} · <20 {} · <100 {} · <500 {} · more {} · in fires {} · fires {}", g.heat.len(), amb, n[0], n[1], n[2], n[3], n[4], n[5], n[6], lit, g.fires.len()));
+            }
             "counters" => {
                 for s in smokesteel_core::probe::systems() {
                     for c in s.counters {
@@ -756,10 +774,17 @@ impl Ctx {
                 let lsh0 = self.r.lshadow.traced_total;
                 let mut worst = 0f64;
                 let (mut gsum, mut gn) = ([0f32; 7], 0);
+                let mut sys_sum: Vec<(&'static str, f32)> = Vec::new();
                 for _ in 0..n {
                     let ft = std::time::Instant::now();
                     self.game.step(DT);
                     let t_step = ft.elapsed().as_secs_f64();
+                    for (i, (name, v)) in self.game.prof.rows().into_iter().enumerate() {
+                        match sys_sum.get_mut(i) {
+                            Some(e) => e.1 += v,
+                            None => sys_sum.push((name, v)),
+                        }
+                    }
                     self.game.fx.sounds.clear();
                     self.t += DT as f64;
                     self.r.sync(&mut self.game);
@@ -812,6 +837,9 @@ impl Ctx {
                 let k = 1e3 / n.max(1) as f64;
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
                 let ks = 1.0 / n.max(1) as f32;
+                sys_sum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                let top: Vec<String> = sys_sum.iter().filter(|s| s.1 * ks >= 0.05).map(|s| format!("{} {:.2}", s.0, s.1 * ks)).collect();
+                self.log.push(format!("step systems avg: {} ms", top.join(", ")));
                 self.log.push(format!(
                     "sync split avg: stream {:.2} (window {:.2}, ground {:.2}, lod {:.2}) / chunk mesh {:.2} ({:.1} chunks) / gi+fog+shadow {:.2} / body boxes {:.2} / body mesh {:.2} ({:.1} bodies) ms",
                     sync_sum[0] * ks, stream_sum[0] * ks, stream_sum[1] * ks, stream_sum[2] * ks, sync_sum[1] * ks, remeshed as f32 * ks, sync_sum[2] * ks, sync_sum[3] * ks, sync_sum[4] * ks, bodies_re as f32 * ks

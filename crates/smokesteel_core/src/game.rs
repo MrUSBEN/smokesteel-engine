@@ -283,7 +283,7 @@ pub struct Game {
     /// Debug fires (position, seconds left): flames and a soot column, from the console or test scripts.
     pub debug_fires: Vec<(V3, f32)>,
     /// Burning world voxels (cell -> fuel seconds left), see `fire.rs`.
-    pub fires: std::collections::HashMap<usize, f32>,
+    pub fires: crate::thermal::CellMap<f32>,
     /// World cells formed by a process (see `cast.rs`) and when.
     pub cast: std::collections::HashMap<usize, f32>,
     pub cast_t: f32,
@@ -1113,6 +1113,7 @@ impl Game {
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
         }
         let mut tg = std::time::Instant::now();
+        self.gas.ticked = false;
         if !self.is_frozen(sys::GAS) {
             self.update_gas(dt);
             self.gas_haze(dt);
@@ -1146,7 +1147,8 @@ impl Game {
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
         // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
         let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
-        if !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.is_frozen(sys::STRUCTURE) {
+        // (not on a frame the gas ticked: two heavy passes in one frame are a stutter)
+        if !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
             self.stab_work = self.run_stability();
         }

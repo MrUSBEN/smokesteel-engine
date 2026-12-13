@@ -64,6 +64,46 @@ pub const SIGMA: f32 = 5.67e-8;
 pub const FACE: f32 = VS * VS;
 /// A voxel closer than this (K) to the world temperature is dropped from the heat list.
 const SETTLE_K: f32 = 0.5;
+/// One listed world cell's result from the parallel heat pass: its new energy, whether it stays listed, and what it
+/// gave its unlisted neighbours (cell, joules).
+#[derive(Clone, Copy, Default)]
+struct WorldStep {
+    e: f32,
+    state: Settle,
+    out: [(u32, f32); 6],
+    n: u8,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Settle {
+    /// back at the world temperature (or no longer solid): leaves the list
+    #[default]
+    Drop,
+    Keep,
+    /// hot enough to melt: stays listed and melts after the pass
+    Melt,
+}
+
+/// Whether a listed world cell of material `m` with energy `e` stays on the heat list: burning cells hold at least
+/// their ignition energy, fed sources (`hold_t`) hold theirs, cells past melting melt, and the rest stay while they
+/// are more than `SETTLE_K` from the world temperature.
+fn settle(m: u8, k: usize, e: &mut f32, amb: f32, fires: &CellMap<f32>) -> Settle {
+    let mt = material(m);
+    if fires.contains_key(&k) {
+        *e = e.max(mt.ignite);
+        return Settle::Keep;
+    }
+    if mt.hold_t > 0.0 {
+        *e = mt.hold_t;
+        return Settle::Keep;
+    }
+    let lk = mt.therm.lk();
+    if mt.melts() && *e >= mt.melt + lk {
+        return Settle::Melt;
+    }
+    if (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K { Settle::Keep } else { Settle::Drop }
+}
+
 /// Touching pieces (a crucible on forge coals, ore in the crucible, a casting on the floor) pass heat through their
 /// contact at this share of a solid joint's conductance: rough surfaces meet at points, not across the whole face.
 pub const CONTACT: f32 = 0.5;
@@ -430,13 +470,13 @@ impl Game {
             return;
         }
         let amb = self.ambient;
-        let w = &self.world;
-        let heat = &self.heat;
+        let (w, heat, fires) = (&self.world, &self.heat, &self.fires);
         // each listed cell works out its own exchange with all six neighbours on the pool (a listed pair is seen
-        // from both sides with the same conductance, so what one gains the other loses); what it gives to unlisted
-        // neighbours is handed back to be added after
+        // from both sides with the same conductance, so what one gains the other loses), its new energy and whether
+        // it stays listed; what it gives to unlisted neighbours is handed back to be added after. Doing the update
+        // and the settle test here keeps the serial part to one walk of the list (a burning house lists ~40k cells)
         let keys: Vec<(usize, f32)> = heat.iter().map(|(&k, &e)| (k, e)).collect();
-        let mut res: Vec<(f32, [(u32, f32); 6], u8)> = vec![(0.0, [(0, 0.0); 6], 0); keys.len()];
+        let mut res: Vec<WorldStep> = vec![WorldStep::default(); keys.len()];
         crate::pool::par_for(&mut res, |i, r| {
             let (k, e) = keys[i];
             let m = w.mat[k];
@@ -466,66 +506,64 @@ impl Game {
                 let f = limit_g(cond_between(&th, &mtj.therm), th.c(), mtj.therm.c(), dt) * (tj - t);
                 q += f;
                 if listed.is_none() && f != 0.0 {
-                    r.1[r.2 as usize] = (j as u32, -f * dt);
-                    r.2 += 1;
+                    r.out[r.n as usize] = (j as u32, -f * dt);
+                    r.n += 1;
                 }
             }
-            r.0 = q * dt;
+            r.e = e + q * dt / th.c().max(1.0);
+            r.state = settle(m, k, &mut r.e, amb, fires);
         });
         // the listed cells come back in the order they were read (the map has not changed since), so no lookups
-        let mut de: CellMap<f32> = CellMap::default();
-        for r in &res {
-            for &(j, d) in &r.1[..r.2 as usize] {
-                *de.entry(j as usize).or_insert(0.0) += d;
-            }
-        }
-        for ((&k, e), r) in self.heat.iter_mut().zip(&res) {
-            let m = self.world.mat[k];
-            if m != 0 {
-                *e += r.0 / material(m).therm.c().max(1.0);
-            }
-        }
+        let mut gone: Vec<usize> = Vec::new();
         let mut melt: Vec<usize> = Vec::new();
-        for (k, d) in de {
+        for ((&k, e), r) in self.heat.iter_mut().zip(&res) {
+            match r.state {
+                Settle::Keep => *e = r.e,
+                Settle::Melt => {
+                    *e = r.e;
+                    melt.push(k);
+                }
+                Settle::Drop => gone.push(k),
+            }
+        }
+        for k in &gone {
+            self.heat.remove(k);
+        }
+        // what the listed cells gave their unlisted neighbours (summed per neighbour: several may touch one)
+        let mut out: Vec<(u32, f32)> = Vec::with_capacity(res.iter().map(|r| r.n as usize).sum());
+        for r in &res {
+            out.extend_from_slice(&r.out[..r.n as usize]);
+        }
+        out.sort_unstable_by_key(|o| o.0);
+        let mut i = 0;
+        while i < out.len() {
+            let k = out[i].0;
+            let mut d = 0.0;
+            while i < out.len() && out[i].0 == k {
+                d += out[i].1;
+                i += 1;
+            }
+            let k = k as usize;
             let m = self.world.mat[k];
             if m == 0 {
                 continue;
             }
-            let th = material(m).therm;
-            let c = th.c().max(1.0);
-            let dk = d / c;
-            match self.heat.get_mut(&k) {
-                Some(e) => *e += dk,
-                None => {
-                    // a neighbour warmed or chilled by a listed voxel joins the list once it is measurably off
-                    if dk.abs() > 0.02 {
-                        self.heat.insert(k, amb + dk);
+            let dk = d / material(m).therm.c().max(1.0);
+            // a neighbour warmed or chilled by a listed voxel joins the list once it is measurably off, and stays if
+            // it passes the same settle test as the rest
+            if dk.abs() > 0.02 {
+                let mut e = amb + dk;
+                match settle(m, k, &mut e, amb, &self.fires) {
+                    Settle::Drop => {}
+                    s => {
+                        self.heat.insert(k, e);
+                        if s == Settle::Melt {
+                            melt.push(k);
+                        }
                     }
                 }
             }
         }
-        let (w, fires) = (&self.world, &self.fires);
-        self.heat.retain(|&k, e| {
-            let m = w.mat[k];
-            if m == 0 {
-                return false;
-            }
-            let mt = material(m);
-            if fires.contains_key(&k) {
-                *e = e.max(mt.ignite);
-                return true;
-            }
-            if mt.hold_t > 0.0 {
-                *e = mt.hold_t;
-                return true;
-            }
-            let lk = mt.therm.lk();
-            if mt.melts() && *e >= mt.melt + lk {
-                melt.push(k);
-                return true;
-            }
-            (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K
-        });
         for k in melt {
             let m = self.world.mat[k];
             if m == 0 {

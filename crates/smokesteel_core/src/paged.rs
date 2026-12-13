@@ -72,6 +72,14 @@ impl<T: Copy + PartialEq> Paged<T> {
         self.slots[h] = slot;
         self.used += 1;
     }
+    /// Copy the page holding cell `i` into `out` (`P3` values in page order: x, then z, then y), or the default
+    /// where it has no page.
+    pub fn copy_page(&self, i: usize, out: &mut [T]) {
+        match self.find(key(i)) {
+            Some(s) => out.copy_from_slice(&self.pages[s][..]),
+            None => out.fill(self.def),
+        }
+    }
     /// Whether cell `i` has a page.
     #[inline]
     pub fn has(&self, i: usize) -> bool {
