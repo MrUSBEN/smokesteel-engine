@@ -669,6 +669,9 @@ pub struct RenderStats {
     pub bodies_remeshed: u32,
     /// Building the smoke volume (ms).
     pub smoke_vol_ms: f32,
+    /// The view volume's corner (global cells) and how often it moved.
+    pub view: (i32, i32, i32),
+    pub view_moves: u32,
     /// Building people, props and blood instances (ms).
     pub chars_ms: f32,
     /// Building instance lists and recording commands (ms).
@@ -826,9 +829,9 @@ pub struct Renderer {
     chunks: Vec<GpuChunk>,
     /// Big world: the far terrain mesh and the window move it was built for (`Outskirts::moves`).
     far: Option<GpuMesh>,
-    win_moves: Option<u32>,
-    /// Big world: the window origin the GPU data was built for, and per chunk how far (cells) its mesh must be
-    /// moved to sit where it now is (meshes are moved with the window, not rebuilt).
+    /// The view volume's corner (global cells): the GI, fog, reflection and lamp-shadow volumes cover `NX × NY ×
+    /// NZ` cells from there. The test room's is (0, 0, 0); a big world's follows the player (`view_target`). Per
+    /// chunk, how far (cells) its mesh must be moved to sit where it now is (test room: always 0).
     win_origin: Option<(i32, i32, i32)>,
     chunk_off: Vec<[i32; 3]>,
     /// Big-world streaming (ENGINE-SPEC `[bigworld]`): chunks still to mesh after a move (nearest first, a time
@@ -838,7 +841,6 @@ pub struct Renderer {
     ready: Vec<u32>,
     ready_dirty: bool,
     far_anchor: Option<(i32, i32, i32)>,
-    far_off: [i32; 3],
     far_job: Option<((i32, i32, i32), std::sync::mpsc::Receiver<MeshData>)>,
     far_done: Option<((i32, i32, i32), MeshData)>,
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
@@ -847,7 +849,6 @@ pub struct Renderer {
     lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
     /// World occupancy for the sky light baked into chunk meshes (`occ.rs`): the store's, and the window's own.
     occ: crate::occ::Occ,
-    win_occ: crate::occ::WinOcc,
     /// When each cluster's current mesh arrived (it fades in over `LOD_FADE`), and meshes it replaced (fading out).
     lod_born: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     lod_old: std::collections::HashMap<crate::lod::CKey, (GpuMesh, std::time::Instant)>,
@@ -1427,20 +1428,17 @@ impl Renderer {
         let mut r = Renderer {
             chunks: (0..(CX * CY * CZ) as usize).map(|_| GpuChunk::default()).collect(),
             far: None,
-            win_moves: None,
             win_origin: None,
             chunk_off: vec![[0; 3]; (CX * CY * CZ) as usize],
             pending: Vec::new(),
             ready: vec![0; READY_WORDS],
             ready_dirty: true,
             far_anchor: None,
-            far_off: [0; 3],
             far_job: None,
             far_done: None,
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
             occ: Default::default(),
-            win_occ: Default::default(),
             lod_born: std::collections::HashMap::new(),
             lod_old: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
@@ -1600,6 +1598,40 @@ impl Renderer {
     /// Nothing here waits: chunk meshes move to their new index with an offset, GI and occupancy shift on the GPU,
     /// the new chunks are meshed over the next frames (`stream_step`), meshes that left stay on screen and the old far
     /// mesh stays (moved) until the new one, built on a worker, can replace them without a gap.
+    /// The view volume's corner (global cells; the test room's is 0).
+    fn vo(&self) -> (i32, i32, i32) {
+        self.win_origin.unwrap_or((0, 0, 0))
+    }
+    /// The same in metres.
+    fn vo_m(&self) -> smokesteel_core::math::V3 {
+        let o = self.vo();
+        smokesteel_core::math::v3(o.0 as f32 * VS, o.1 as f32 * VS, o.2 as f32 * VS)
+    }
+    /// Put the view volume's corner at `o` (every volume reads the world from there).
+    fn set_view(&mut self, o: (i32, i32, i32)) {
+        self.win_origin = Some(o);
+        self.gi.o = o;
+        self.fog.o = o;
+        self.lshadow.o = o;
+        if self.stats.view != o {
+            self.stats.view_moves += 1;
+        }
+        self.stats.view = o;
+    }
+    /// World chunk ids → the view-volume chunk indices of those inside it.
+    fn to_view(&self, list: &[usize]) -> Vec<usize> {
+        let cs = smokesteel_core::world::CS;
+        let o = self.vo();
+        let (ox, oy, oz) = (o.0.div_euclid(cs), o.1.div_euclid(cs), o.2.div_euclid(cs));
+        list.iter()
+            .filter_map(|&ci| {
+                let (x, y, z) = smokesteel_core::world::chunk_xyz(ci);
+                let (x, y, z) = (x - ox, y - oy, z - oz);
+                (x >= 0 && y >= 0 && z >= 0 && x < CX && y < CY && z < CZ).then(|| smokesteel_core::world::chunk_index(x, y, z))
+            })
+            .collect()
+    }
+
     fn shift_world(&mut self, game: &mut Game, d: (i32, i32, i32)) {
         let t = std::time::Instant::now();
         let cs = smokesteel_core::world::CS;
@@ -1611,7 +1643,6 @@ impl Renderer {
             [i % CX, i / (CX * CZ), (i / CX) % CZ]
         };
         let inside = |c: [i32; 3]| (0..3).all(|a| c[a] >= 0 && c[a] < dims[a]);
-        self.win_occ.shift(dc);
         let old_ready = std::mem::replace(&mut self.ready, vec![0; READY_WORDS]);
         self.ready_dirty = true;
         let mut old: Vec<GpuChunk> = std::mem::take(&mut self.chunks);
@@ -1645,7 +1676,14 @@ impl Renderer {
                 inside(to).then(|| smokesteel_core::world::chunk_index(to[0], to[1], to[2]))
             })
             .collect();
-        pend.extend(game.world.take_dirty());
+        // the volume's new cells: every chunk whose cells were outside it before
+        for ni in 0..n {
+            let c = coords(ni);
+            if !inside([c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]]) {
+                pend.push(ni);
+            }
+        }
+        let _ = &game;
         pend.sort_unstable();
         pend.dedup();
         // nearest first
@@ -1661,7 +1699,6 @@ impl Renderer {
         self.fog.shift(d);
         let all: Vec<usize> = (0..n).collect();
         self.lshadow.chunks_changed(&all);
-        self.far_off = [self.far_off[0] - d.0, self.far_off[1] - d.1, self.far_off[2] - d.2];
         self.stats.load_ms = [t.elapsed().as_secs_f32() * 1e3, 0.0, 0.0];
     }
 
@@ -1670,7 +1707,7 @@ impl Renderer {
     fn stream_step(&mut self, game: &Game) {
         // far terrain: rebuilt on a worker for a new anchor once the window has moved far enough from the old one
         if let Some(os) = game.outskirts.as_ref() {
-            let o = os.origin;
+            let o = self.vo();
             let away = self.far_anchor.map_or(f32::MAX, |a| ((a.0 - o.0) as f32).hypot((a.2 - o.2) as f32) * VS + ((a.1 - o.1) as f32 * VS).abs());
             if self.far_job.is_none() && self.far_done.is_none() && (away > crate::far::REANCHOR || (self.far_force && self.tops_todo.is_empty())) {
                 self.far_force = false;
@@ -1694,15 +1731,16 @@ impl Renderer {
         }
         if !self.pending.is_empty() {
             const BUDGET_MS: f32 = 3.0;
-            const BATCH: usize = 48;
+            const BATCH: usize = 8;
             let t = std::time::Instant::now();
             let mut done = 0;
             while !self.pending.is_empty() && t.elapsed().as_secs_f32() * 1e3 < BUDGET_MS {
                 let k = BATCH.min(self.pending.len());
                 let batch: Vec<usize> = self.pending.drain(..k).collect();
-                self.win_occ.update(&game.world, &batch);
-                let meshes = mesh::mesh_chunks(&game.world, &batch, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
-                self.set_chunks(&meshes);
+                if game.outskirts.is_none() {
+                    let meshes = mesh::mesh_chunks(&game.world, &batch);
+                    self.set_chunks(&meshes);
+                }
                 self.gi.chunks_changed(&self.queue, &game.world, &batch);
                 self.fog.chunks_changed(&self.queue, &game.world, &batch);
                 self.lshadow.chunks_changed(&batch);
@@ -1711,11 +1749,10 @@ impl Renderer {
             self.stats.chunks_remeshed += done as u32;
             self.stats.load_ms[1] = t.elapsed().as_secs_f32() * 1e3;
         }
-        if let (Some((a, m)), Some(os)) = (self.far_done.take(), game.outskirts.as_ref()) {
+        if let (Some((a, m)), Some(_)) = (self.far_done.take(), game.outskirts.as_ref()) {
             let t = std::time::Instant::now();
             self.far = self.upload(&m);
             self.far_anchor = Some(a);
-            self.far_off = [a.0 - os.origin.0, a.1 - os.origin.1, a.2 - os.origin.2];
             self.stats.load_ms[2] = t.elapsed().as_secs_f32() * 1e3;
         }
     }
@@ -1738,9 +1775,8 @@ impl Renderer {
         if !os.store.saved.is_empty() {
             g.chunks_saved(&os.store.saved);
         }
-        let om = os.origin_m();
-        let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
-        let done = g.step(&game.world, &os.store.edited, os.origin, cam);
+        let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
+        let done = g.step(&game.world, &os.store.edited, self.win_origin.unwrap_or((0, 0, 0)), cam);
         for k in std::mem::take(&mut g.dropped) {
             self.ground_mesh.remove(&k);
         }
@@ -1770,8 +1806,7 @@ impl Renderer {
     fn lod_step(&mut self, game: &mut Game) {
         let Some(os) = game.outskirts.as_mut() else { return };
         let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
-        let om = os.origin_m();
-        let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+        let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
         // edited store chunks: their occupancy is stale
         self.occ.forget(&os.store.saved);
         // edited store columns: rescan their ground surface for the far terrain (a little each frame)
@@ -1796,7 +1831,7 @@ impl Renderer {
         // the near mesher: what the store changed (edits far from the window too), then its own step
         let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
         near.changed(&os.store.saved, true);
-        let done = near.step(&os.store, cam, os.origin);
+        let done = near.step(&os.store, cam, (0, 0, 0));
         self.near_todo.extend(done);
         for k in std::mem::take(&mut near.dropped) {
             self.near_mesh.remove(&k);
@@ -1883,13 +1918,14 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.ready.iter_mut().for_each(|w| *w = 0);
         self.occ.clear();
-        self.win_occ.reset();
-        if game.outskirts.is_some() {
-            let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
-            self.win_occ.update(&game.world, &all);
+        // the view volume where the player is (the test room's is the room)
+        let vo = if game.outskirts.is_some() { smokesteel_core::outskirts::window_origin(game.pl.p) } else { (0, 0, 0) };
+        self.set_view(vo);
+        self.chunks.iter_mut().for_each(|c| *c = GpuChunk::default());
+        if game.outskirts.is_none() {
+            let meshes = mesh::mesh_all(&game.world);
+            self.set_chunks(&meshes);
         }
-        let meshes = mesh::mesh_all(&game.world, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
-        self.set_chunks(&meshes);
         game.world.take_dirty();
         let t_mesh = t.elapsed();
         self.gi.load(&self.queue, &game.world);
@@ -1906,14 +1942,11 @@ impl Renderer {
         }).unwrap_or_default();
         self.far_force = !self.tops_todo.is_empty();
         let tops = std::mem::take(&mut self.far_tops);
-        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os, &tops)));
+        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os, vo, &tops)));
         self.far_tops = tops;
-        self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
-        self.win_origin = game.outskirts.as_ref().map(|os| os.origin);
         self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
         self.pending.clear();
-        self.far_anchor = game.outskirts.as_ref().map(|os| os.origin);
-        self.far_off = [0; 3];
+        self.far_anchor = game.outskirts.as_ref().map(|_| vo);
         self.far_job = None;
         self.far_done = None;
         self.lod = None;
@@ -1930,10 +1963,9 @@ impl Renderer {
         self.near_off.clear();
         if let Some(os) = game.outskirts.as_ref() {
             // everything near is meshed before the first frame
-            let om = os.origin_m();
-            let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+            let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
             let mut near = crate::near::Near::new(os.store.terrain.clone());
-            let ms = near.prime(&os.store, cam, os.origin);
+            let ms = near.prime(&os.store, cam, (0, 0, 0));
             for m in ms {
                 let up = (self.upload(&m.opaque), self.upload(&m.glass));
                 if up.0.is_some() || up.1.is_some() {
@@ -1982,27 +2014,27 @@ impl Renderer {
         // touches the GPU textures on that frame: the shift is copied on the GPU first thing in the frame, and an
         // upload now would land before it.
         let mut moved_now = false;
-        if game.outskirts.as_ref().map(|os| os.moves) != self.win_moves {
-            let o = game.outskirts.as_ref().map(|os| os.origin);
-            let cs = smokesteel_core::world::CS;
-            let d = match (o, self.win_origin) {
-                (Some(n), Some(p)) => Some((n.0 - p.0, n.1 - p.1, n.2 - p.2)),
-                _ => None,
-            };
-            // a move by whole chunks (a jump included) streams; anything else (a new level) reloads it all
-            match d {
-                Some(d) if d.0 % cs == 0 && d.1 % cs == 0 && d.2 % cs == 0 => {
-                    self.shift_world(game, d);
-                    moved_now = true;
+        // big world: the view volume follows the player (GI, occupancy and lamp shadows move with it, without
+        // waiting). Nothing else touches the GPU textures on that frame: the shift is copied on the GPU first thing in
+        // the frame, and an upload now would land before it.
+        if game.outskirts.is_some() {
+            let t = smokesteel_core::outskirts::window_origin(game.pl.p);
+            match self.win_origin {
+                Some(c) => {
+                    let cs = smokesteel_core::world::CS;
+                    let d = (t.0 - c.0, t.1 - c.1, t.2 - c.2);
+                    // a couple of chunks of slack sideways, one up and down: walking about does not move it each step
+                    if d.0.abs() >= 3 * cs || d.2.abs() >= 3 * cs || d.1.abs() >= cs {
+                        self.set_view(t);
+                        self.shift_world(game, d);
+                        moved_now = true;
+                    }
                 }
-                _ => {
+                None => {
                     self.load_world(game);
                     self.gi.spread_bake(2);
-                    self.stats.chunks_remeshed = (CX * CY * CZ) as u32;
                 }
             }
-            self.win_moves = game.outskirts.as_ref().map(|os| os.moves);
-            self.win_origin = o;
         }
         let mut sp = [0.0f32; 5];
         let mut lap = std::time::Instant::now();
@@ -2041,25 +2073,26 @@ impl Renderer {
             }
         }
         if !moved_now && game.world.has_dirty() {
+            // world chunk ids; the volumes take the ones inside the view, by their index there
             let list = game.world.take_dirty();
-            if let (Some(g), Some(os)) = (self.ground.as_mut(), game.outskirts.as_ref()) {
-                g.window_changed(&game.world, &list, os.origin);
-            }
-            self.pending.retain(|c| !list.contains(c));
-            self.gi.chunks_changed(&self.queue, &game.world, &list);
-            self.fog.chunks_changed(&self.queue, &game.world, &list);
-            self.lshadow.chunks_changed(&list);
+            let view = self.to_view(&list);
+            self.pending.retain(|c| !view.contains(c));
+            self.gi.chunks_changed(&self.queue, &game.world, &view);
+            self.fog.chunks_changed(&self.queue, &game.world, &view);
+            self.lshadow.chunks_changed(&view);
             tick(2, &mut sp);
-            self.win_occ.update(&game.world, &list);
-            // big world: the window's changes go to the store now, and the store chunks they touch re-mesh
+            // big world: the changes go to the store now, and the store chunks they touch re-mesh
             if let Some(os) = game.outskirts.as_mut() {
-                let mat = os.store.write_through(&game.world, os.origin, &list);
+                let mat = os.store.write_through(&game.world, &list);
+                if let Some(g) = self.ground.as_mut() {
+                    g.store_changed(&mat);
+                }
                 if let Some(near) = self.near.as_mut() {
                     let mut keys: Vec<smokesteel_core::store::Key> = Vec::new();
+                    let cs = smokesteel_core::world::CS;
                     for &ci in &list {
-                        let (cx, cz, cy) = (ci as i32 % CX, (ci as i32 / CX) % CZ, ci as i32 / (CX * CZ));
-                        let cs = smokesteel_core::world::CS;
-                        let k = smokesteel_core::store::Store::key_of(os.origin.0 + cx * cs, os.origin.1 + cy * cs, os.origin.2 + cz * cs);
+                        let (cx, cy, cz) = smokesteel_core::world::chunk_xyz(ci);
+                        let k = smokesteel_core::store::Store::key_of(cx * cs, cy * cs, cz * cs);
                         if !keys.contains(&k) {
                             keys.push(k);
                         }
@@ -2067,10 +2100,11 @@ impl Renderer {
                     near.changed(&keys, false);
                     near.changed(&mat, true);
                 }
+            } else {
+                let meshes = mesh::mesh_chunks(&game.world, &view);
+                self.stats.chunks_remeshed = meshes.len() as u32;
+                self.set_chunks(&meshes);
             }
-            let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
-            self.stats.chunks_remeshed = meshes.len() as u32;
-            self.set_chunks(&meshes);
             tick(1, &mut sp);
         }
         if !moved_now {
@@ -2079,9 +2113,7 @@ impl Renderer {
         }
         tick(3, &mut sp);
         let mut seen = std::collections::HashSet::new();
-        // parked bodies (outside the window) keep their meshes: they stay drawn at any distance
-        let parked = game.outskirts.as_ref().map(|os| &os.parked);
-        for b in game.bodies.iter().chain(parked.into_iter().flat_map(|p| p.bodies.iter())) {
+        for b in game.bodies.iter() {
             seen.insert(b.id);
             let stale = self.bodies.get(&b.id).map_or(true, |g| g.rev != b.rev);
             if stale {
@@ -2093,7 +2125,7 @@ impl Renderer {
         }
         self.bodies.retain(|id, _| seen.contains(id));
         let mut seen_p = std::collections::HashSet::new();
-        for c in game.chars.iter().chain(parked.into_iter().flat_map(|p| p.chars.iter())) {
+        for c in game.chars.iter() {
             for (i, p) in c.parts.iter().enumerate() {
                 if p.n == 0 {
                     continue;
@@ -2195,7 +2227,7 @@ impl Renderer {
         };
         self.big_sky = big;
         let t_sv = std::time::Instant::now();
-        let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z));
+        let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z), self.vo_m());
         self.stats.smoke_vol_ms = t_sv.elapsed().as_secs_f32() * 1000.0;
         let sky = hex(SKY);
         // dynamic lights, nearest first
@@ -2233,10 +2265,10 @@ impl Renderer {
             smoke_min: smoke_box.map_or([0.0; 4], |(a, _)| [a.x, a.y, a.z, 1.0]),
             smoke_max: smoke_box.map_or([0.0, 0.0, 0.0, game.now], |(_, b)| [b.x, b.y, b.z, game.now]),
             sun_vp2: sun_vp2.to_cols_array_2d(),
-            origin: game.outskirts.as_ref().map_or([0.0; 4], |os| {
-                let o = os.origin_m();
-                [o.x, o.y, o.z, if ground_ready { 2.0 } else { 1.0 }]
-            }),
+            origin: {
+                let o = self.vo_m();
+                [o.x, o.y, o.z, if game.outskirts.is_none() { 0.0 } else if ground_ready { 2.0 } else { 1.0 }]
+            },
             wsun: if big { let s = game.weather.sun_light(); [s[0], s[1], s[2], game.weather.sky_light()] } else { [1.0; 4] },
             wx: { let w = &game.weather; [w.wet, w.snow_cover, if big { w.now.cloud } else { 0.25 }, game.now] },
             fogp: if big { let s = &game.weather.now; [s.ground_fog, s.ground_top, s.height_fog, s.height_base] } else { [0.0; 4] },
@@ -2315,17 +2347,17 @@ impl Renderer {
         }
         self.stats.chunks_culled = culled;
         if self.far.is_some() {
-            let o = self.far_off;
+            let o = self.far_anchor.unwrap_or((0, 0, 0));
             let first = insts.len() as u32;
-            insts.push(inst(Mat4::from_translation(Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_LAND));
+            insts.push(inst(Mat4::from_translation(Vec3::new(o.0 as f32, o.1 as f32, o.2 as f32) * VS), [1.0; 3], 1.0, [0.0; 3], FAR_LAND));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
             if !ground_ready {
                 shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Far, first, count: 1 });
             }
         }
         // natural ground tiles, moved into the window's frame
-        if let (Some(os), Some(gr)) = (game.outskirts.as_ref(), self.ground.as_ref()) {
-            let om = os.origin_m();
+        if let (Some(_), Some(gr)) = (game.outskirts.as_ref(), self.ground.as_ref()) {
+            let om = Vec3::ZERO;
             for &k in &gr.draw {
                 let Some((_, yr)) = self.ground_mesh.get(&k) else { continue };
                 let t = (crate::ground::C << k.0) as f32 * VS;
@@ -2354,7 +2386,7 @@ impl Renderer {
         // near store chunks (`near.rs`), moved into the window's frame; a cluster handed over to or from the far mesh
         // fades (emis.x as for the far meshes)
         let mut near_glass: Vec<Draw> = Vec::new();
-        if let Some(os) = game.outskirts.as_ref() {
+        if let Some(_) = game.outskirts.as_ref() {
             let now = std::time::Instant::now();
             let sc = smokesteel_core::store::SC;
             for (&k, m) in &self.near_mesh {
@@ -2367,7 +2399,7 @@ impl Renderer {
                 } else {
                     continue;
                 };
-                let o = [k.0 * sc - os.origin.0, k.1 * sc - os.origin.1, k.2 * sc - os.origin.2];
+                let o = [k.0 * sc, k.1 * sc, k.2 * sc];
                 let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
                 let hi = lo + Vec3::splat(sc as f32 * VS);
                 let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
@@ -2390,7 +2422,7 @@ impl Renderer {
             }
         }
         // far LOD clusters, moved into the window's frame
-        if let Some(os) = game.outskirts.as_ref() {
+        if let Some(_) = game.outskirts.as_ref() {
             let cs = crate::lod::CLC;
             // fade (emis.x of a far instance): 0 drawn whole, t in (0, 1) fading in, -t fading out (the two cover
             // complementary pixels of one dither pattern)
@@ -2399,7 +2431,7 @@ impl Renderer {
             self.lod_old.retain(|_, o| (now - o.1).as_secs_f32() < LOD_FADE);
             let keys: Vec<_> = self.lod_mesh.keys().map(|k| (*k, false)).chain(self.lod_old.keys().map(|k| (*k, true))).collect();
             for (k, old) in keys {
-                let o = [k.0 * cs - os.origin.0, k.1 * cs - os.origin.1, k.2 * cs - os.origin.2];
+                let o = [k.0 * cs, k.1 * cs, k.2 * cs];
                 let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
                 if !fr_cam.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
                     continue;
@@ -2452,36 +2484,6 @@ impl Renderer {
                 if gb.glass.is_some() {
                     body_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::BodyGlass(b.id), first, count: 1 });
                 }
-            }
-        }
-        // parked things outside the window: drawn where they were left (global position minus the window origin)
-        if let Some(os) = game.outskirts.as_ref() {
-            let om = os.origin_m();
-            let off = Vec3::new(om.x, om.y, om.z);
-            for b in &os.parked.bodies {
-                let Some(gb) = self.bodies.get(&b.id) else { continue };
-                if gb.opaque.is_none() {
-                    continue;
-                }
-                let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_rotation_translation(gq(b.q), gv(b.pos) - off), [1.0; 3], 1.0, [0.0; 3], RECV));
-                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::BodyOpaque(b.id), first, count: 1 });
-            }
-            for c in &os.parked.chars {
-                for (i, p) in c.parts.iter().enumerate() {
-                    if p.n == 0 || !self.parts.contains_key(&(c.id, i)) {
-                        continue;
-                    }
-                    let first = insts.len() as u32;
-                    insts.push(inst(Mat4::from_rotation_translation(gq(p.q), gv(p.pos) - off), [1.0; 3], 1.0, [0.0; 3], RECV));
-                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::CharPart(c.id, i), first, count: 1 });
-                }
-            }
-            for it in &os.parked.items {
-                let base = Mat4::from_rotation_translation(GQuat::from_rotation_y(it.yaw), gv(it.p) - off);
-                let first = insts.len() as u32;
-                let n = push_model(&mut insts, base, it.item, RECV);
-                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             }
         }
         // hinged parts mid-swing (at rest their voxels are in the world)
@@ -2577,7 +2579,7 @@ impl Renderer {
         // wraps around the camera, moves with its fall speed and the wind, and is hidden under anything solid.
         let (rain, snow) = (game.weather.now.rain, game.weather.now.snow);
         if rain > 0.01 || snow > 0.01 {
-            use smokesteel_core::world::{idx, NX, NY, NZ, VS};
+            use smokesteel_core::world::VS;
             let cam = gv(game.cam_pos);
             let wind = Vec3::new(game.wind.x, 0.0, game.wind.z);
             let dt = (game.now - self.precip.2).clamp(0.0, 0.1) as f64;
@@ -2587,12 +2589,10 @@ impl Renderer {
                 self.precip.1[a] += wind[a] as f64 * dt;
             }
             let (ft, wi) = (self.precip.0, self.precip.1);
+            // open sky over a point: nothing solid in the 20 m above it
             let open = |p: Vec3| {
-                let (x, y, z) = ((p.x / VS) as i32, (p.y / VS).max(0.0) as i32, (p.z / VS) as i32);
-                if x < 0 || z < 0 || x >= NX || z >= NZ || y >= NY {
-                    return true;
-                }
-                (y..NY).step_by(2).all(|yy| game.world.mat[idx(x, yy, z)] == 0)
+                let (x, y, z) = ((p.x / VS).floor() as i32, (p.y / VS).max(0.0) as i32, (p.z / VS).floor() as i32);
+                (y..y + 400).step_by(2).all(|yy| game.world.get(x, yy, z) == 0)
             };
             let hash = |i: u32, k: u32| {
                 let mut h = i.wrapping_mul(374761393) ^ k.wrapping_mul(668265263);
@@ -2767,7 +2767,7 @@ impl Renderer {
         }
         // smoke puffs, farthest first (alpha blended)
         let puff_range = {
-            let om = game.world_origin();
+            let om = smokesteel_core::math::V3::ZERO;
             let cam = game.cam_pos;
             let mut ps: Vec<(f32, SpriteInst)> = game
                 .puffs
@@ -2784,6 +2784,12 @@ impl Renderer {
                     Some((lp.dist_sq(cam), SpriteInst { center: [lp.x, lp.y, lp.z, p.r * 2.0], col: c }))
                 })
                 .collect();
+            // smoke past the volumetric grid (a big world's far fires): the same puffs as soft sprites
+            for &(p, s, c) in &self.smoke_vol.outside {
+                if c[3] >= 0.01 {
+                    ps.push((p.dist_sq(cam), SpriteInst { center: [p.x, p.y, p.z, s], col: [c[0], c[1], c[2], c[3].min(0.85)] }));
+                }
+            }
             ps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let start = sprites.len() as u32;
             sprites.extend(ps.into_iter().map(|(_, s)| s));

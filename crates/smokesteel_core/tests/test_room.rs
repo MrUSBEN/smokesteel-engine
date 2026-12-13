@@ -1,7 +1,7 @@
 //! Behaviour locked in from the prototype's headless tests.
 
 use smokesteel_core::material::id::*;
-use smokesteel_core::world::{hash, idx, NX, NZ};
+use smokesteel_core::world::{hash, idx, NX, NY, NZ};
 use smokesteel_core::{test_room, Region, Stability, World};
 
 fn room() -> (World, smokesteel_core::Sheets) {
@@ -53,7 +53,7 @@ fn regional_recompute_matches_global() {
             }
         }
     }
-    let comps = st.run(&w, Region::around(172, 179, 72, 79));
+    let comps = st.run(&w, Region::around(&w, [172, 179, 72, 79, 0, NY - 1]));
     assert_eq!(comps.len(), 1, "the slab overhang should fall as one piece");
     assert!(comps[0].len() > 100);
     for c in &comps {
@@ -74,7 +74,7 @@ fn cutting_the_roll_door_drops_the_brick_above_it() {
             w.mat[idx(x, y, 217)] = AIR;
         }
     }
-    let comps = st.run(&w, Region::around(84, 115, 217, 217));
+    let comps = st.run(&w, Region::around(&w, [84, 115, 217, 217, 4, 43]));
     let bricks: usize = comps.iter().filter(|c| w.mat[c[0] as usize] == BRICK).map(|c| c.len()).sum();
     assert!(bricks > 1000, "brick above the door should fall, got {bricks}");
 }

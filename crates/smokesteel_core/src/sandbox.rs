@@ -681,10 +681,10 @@ impl Game {
         self.elec_note(idx(x, y, z));
         // a grain landing never takes support away (it is loose itself)
         if material(m).class & class::GRAIN == 0 {
-            self.world.mark_stab(x, z);
+            self.world.mark_stab(x, y, z);
         }
         if material(m).class & class::GRAIN != 0 {
-            self.world.grain_wake.push(idx(x, y, z) as u32);
+            self.world.grain_wake.push(idx(x, y, z));
         }
         true
     }
@@ -1206,7 +1206,7 @@ impl Game {
             self.world.mat[j] = m;
             self.world.shade[j] = shade;
             self.world.mark_dirty(nx, ny, nz);
-            next.push(j as u32);
+            next.push(j);
         }
         next.extend_from_slice(&act[budget..]);
         self.world.grain_wake.extend(next);

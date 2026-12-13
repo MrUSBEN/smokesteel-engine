@@ -910,7 +910,6 @@ impl Game {
             v.push(Light { pos: p + v3(0.0, 0.25, 0.0), color: [1.0, 0.55, 0.2], intensity: 1.2 * f * t.min(1.0), range: 4.5, ..Default::default() });
         }
         self.fire_light_list(&mut v);
-        self.coarse_light_list(&mut v);
         self.sandbox_lights(&mut v);
         v
     }
@@ -941,10 +940,6 @@ impl Game {
         self.carry_begin();
         if self.playing {
             self.move_player(dt);
-            self.stream_window();
-            self.sim_parked(dt);
-            self.park_strays();
-            self.coarse_step(dt);
             self.weather_step(dt);
             self.cd -= dt;
             self.beam_on = false;
@@ -1113,6 +1108,7 @@ impl Game {
         }
         if !self.is_frozen(sys::SMOKE) {
             self.smoke.open_sides = self.outskirts.is_some();
+            self.smoke.origin = self.view_origin_m();
             self.smoke.wind = self.wind;
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
         }
@@ -1332,7 +1328,7 @@ impl Game {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
         let mut work = 0.0;
         for b in boxes {
-            let r = Region::around(b[0], b[1], b[2], b[3]);
+            let r = Region::around(&self.world, b);
             work += ((r.x1 - r.x0 + 1) * (r.z1 - r.z0 + 1)) as f32;
             let comps = self.stab.run(&self.world, r);
             for c in comps {

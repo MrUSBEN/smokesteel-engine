@@ -60,6 +60,8 @@ pub struct SmokeVol {
     alb: Vec<[f32; 3]>,
     out: Vec<[u8; 4]>,
     parts: Vec<(V3, f32, [f32; 4])>,
+    /// Puffs (global position, size, rgba) outside the grid this frame: the renderer draws them as soft sprites.
+    pub outside: Vec<(V3, f32, [f32; 4])>,
     /// (centre, radius, peak extinction, albedo) per puff; kept between frames so the hot path does not allocate.
     sp: Vec<(V3, f32, f32, [f32; 3])>,
 }
@@ -92,14 +94,32 @@ impl SmokeVol {
             alb: Vec::new(),
             out: Vec::new(),
             parts: Vec::new(),
+            outside: Vec::new(),
             sp: Vec::new(),
         }
     }
 
     /// Rebuild and upload the volume from the smoke sprites. Returns the world-space box holding smoke, if any.
-    pub fn update(&mut self, queue: &wgpu::Queue, smoke: &smokesteel_core::fluids::Smoke, sun_dir: V3) -> Option<(V3, V3)> {
+    /// `o`: the view volume's corner (global metres); the grid covers the room-sized box from there and the box
+    /// returned is in global metres.
+    pub fn update(&mut self, queue: &wgpu::Queue, smoke: &smokesteel_core::fluids::Smoke, sun_dir: V3, o: V3) -> Option<(V3, V3)> {
         self.parts.clear();
         smoke.sprites(&mut self.parts);
+        // the grid's box (view-volume metres): puffs outside it are drawn as sprites instead (`outside`)
+        let (ex, ey, ez) = (GX as f32 * G, GY as f32 * G, GZ as f32 * G);
+        self.outside.clear();
+        let mut k = 0;
+        for j in 0..self.parts.len() {
+            let (p, s, c) = self.parts[j];
+            let l = p - o;
+            if l.x < 0.0 || l.z < 0.0 || l.y < 0.0 || l.x > ex || l.z > ez || l.y > ey {
+                self.outside.push((p, s, c));
+            } else {
+                self.parts[k] = (l, s, c);
+                k += 1;
+            }
+        }
+        self.parts.truncate(k);
         // particles as (centre, radius, peak extinction, albedo), small ones spread over at least ~1 voxel
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
@@ -228,7 +248,7 @@ impl SmokeVol {
         let all = cur.iter().copied().reduce(|a, b| a.union(b));
         self.last = cur;
         let c = all?;
-        Some((v3(c.lo[0] as f32 * G, c.lo[1] as f32 * G, c.lo[2] as f32 * G), v3(c.hi[0] as f32 * G, c.hi[1] as f32 * G, c.hi[2] as f32 * G)))
+        Some((v3(c.lo[0] as f32 * G, c.lo[1] as f32 * G, c.lo[2] as f32 * G) + o, v3(c.hi[0] as f32 * G, c.hi[1] as f32 * G, c.hi[2] as f32 * G) + o))
     }
 
     /// Splat the puffs `mine` (of `sp`) into box `region`, shade it and upload it.

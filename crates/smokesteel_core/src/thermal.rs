@@ -207,10 +207,9 @@ impl Game {
         if fed.is_empty() {
             return;
         }
-        for (k, &m) in self.world.mat.iter().enumerate() {
-            if fed.contains(&m) {
-                self.heat.insert(k, material(m).hold_t);
-            }
+        for k in self.world.find_cells(|m| fed.contains(&m)) {
+            let m = self.world.mat[k];
+            self.heat.insert(k, material(m).hold_t);
         }
     }
 

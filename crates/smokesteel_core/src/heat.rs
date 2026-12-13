@@ -358,7 +358,7 @@ impl Game {
             let (x, y, z) = xyz(k);
             self.world.set(x, y, z, to);
             self.world.mark_dirty(x, y, z);
-            self.world.mark_stab(x, z);
+            self.world.mark_stab(x, y, z);
             let t = temp(self.cell_e(k), material(m).melt, material(m).therm.lk());
             self.heat.insert(k, t.min(material(to).melt - 1.0));
             self.mark_cast(k);

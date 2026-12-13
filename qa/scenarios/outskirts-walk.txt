@@ -1,4 +1,4 @@
-# Big world: walking 20 s streams the window along (async moves).
+# Big world: walking 20 s moves the view volume along with the player.
 outskirts
 bench 1200 w
 expect moves >= 2

@@ -110,15 +110,9 @@ impl Ctx {
             "nonfinite" => self.nonfinite() as f64,
             "hash" => (g.state_hash() & 0xffff_ffff) as f64,
             "tris" => self.r.triangle_count() as f64,
-            "moves" => os.map(|o| o.moves).unwrap_or(0) as f64,
-            "coarse_cells" => os.map(|o| o.coarse.cells.len()).unwrap_or(0) as f64,
-            "coarse_burnt" => os.map(|o| o.coarse.burnt_out).unwrap_or(0) as f64,
-            "coarse_removed" => os.map(|o| o.coarse.removed).unwrap_or(0) as f64,
+            "moves" => self.r.stats.view_moves as f64,
             "store_chunks" => os.map(|o| o.store.edited.len()).unwrap_or(0) as f64,
-            "far_heat" => os.map(|o| o.far.heat.cells.len()).unwrap_or(0) as f64,
-            "far_gas" => os.map(|o| o.far.gas.cells.values().map(|l| l.iter().sum::<f32>()).sum::<f32>()).unwrap_or(0.0) as f64,
-            "far_water" => os.map(|o| o.far.water.cells.values().map(|p| p.litres).sum::<f32>()).unwrap_or(0.0) as f64,
-            "collapses" => os.map(|o| o.collapse.falls).unwrap_or(0) as f64,
+            "world_pages" => g.world.mat.page_count() as f64,
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             _ => {
                 let (sys, cn) = name.split_once(':')?;
@@ -301,7 +295,7 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?} · near pending {} chunks {} batch {:?}", *crate::lod::LAST.lock().unwrap(), self.r.near_pending(), self.r.near_count(), *crate::near::LAST.lock().unwrap()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed) + &format!(" · far heat {} cells, gas {} cells, water {} columns, {:.2}/{:.2}/{:.2} ms · collapse checked {} falls {} ({} voxels, {} queued)", os.far.heat.cells.len(), os.far.gas.cells.len(), os.far.water.cells.len(), os.far.ms[0], os.far.ms[1], os.far.ms[2], os.collapse.checked, os.collapse.falls, os.collapse.fell, os.collapse.queued()) + &format!(" · worst coarse tick {:.1} ms, collapse step {:.1} ms", os.coarse.worst_ms, os.collapse.worst_ms);
+                    let line = format!("bodies {} player {:?} cam {:?} dir {:?} · view {:?} moves {} · store {} chunks {} KB · world {} pages", g.bodies.len(), gp, g.cam_pos, g.cam_dir, self.r.stats.view, self.r.stats.view_moves, os.store.edited.len(), os.store.edited_bytes() / 1024, g.world.mat.page_count()) + &format!(" · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?} · near pending {} chunks {} batch {:?}", *crate::lod::LAST.lock().unwrap(), self.r.near_pending(), self.r.near_count(), *crate::near::LAST.lock().unwrap()) + &format!(" · fires {} · gas clouds {} pages {}", g.fires.len(), g.gas.boxes.len(), g.gas.c.page_count());
                     self.log.push(line);
                 }
             }
@@ -335,9 +329,10 @@ impl Ctx {
                 self.log.push(format!("ignite: {lit} voxels alight · around: {seen:?}"));
             }
             "winmove" => {
-                // big world: move the window by DX DY DZ cells (the player shifts with it)
-                let o = g.outskirts.as_ref().ok_or("winmove needs the outskirts")?.origin;
-                g.move_window((o.0 + f(1)? as i32, o.1 + f(2)? as i32, o.2 + f(3)? as i32));
+                // big world: move the player by DX DY DZ cells (the view follows)
+                g.outskirts.as_ref().ok_or("winmove needs the outskirts")?;
+                let vs = smokesteel_core::world::VS;
+                g.pl.p = g.pl.p + v3(f(1)? * vs, f(2)? * vs, f(3)? * vs);
                 self.step(DT);
             }
             "winhold" => {
@@ -537,7 +532,7 @@ impl Ctx {
                             if smokesteel_core::world::in_bounds(x, y, z) {
                                 g.world.set(x, y, z, m);
                                 g.world.mark_dirty(x, y, z);
-                                g.world.mark_stab(x, z);
+                                g.world.mark_stab(x, y, z);
                             }
                         }
                     }
@@ -620,16 +615,12 @@ impl Ctx {
             }
             // single-threaded meshing cost of the window's non-empty chunks in the current style
             "mtime" => {
-                let (occ, mut win) = (crate::occ::Occ::default(), crate::occ::WinOcc::default());
-                let all: Vec<usize> = (0..(smokesteel_core::world::CX * smokesteel_core::world::CY * smokesteel_core::world::CZ) as usize).collect();
-                win.update(&self.game.world, &all);
-                let big = self.game.outskirts.as_ref().map(|os| crate::mesh::Outside { store: &os.store, origin: os.origin, occ: &occ, win: &win });
+                // the test room's chunks (a big world meshes the store: `near.rs`)
                 let n = (smokesteel_core::world::CX * smokesteel_core::world::CY * smokesteel_core::world::CZ) as usize;
                 let (mut ms, mut cnt, mut tris) = (0.0f64, 0usize, 0usize);
-                crate::mesh::MESH_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
                 for ci in 0..n {
                     let t = std::time::Instant::now();
-                    let m = crate::mesh::mesh_chunk(&self.game.world, ci, big.as_ref());
+                    let m = crate::mesh::mesh_chunk(&self.game.world, ci);
                     let e = t.elapsed().as_secs_f64() * 1e3;
                     if !m.opaque.idx.is_empty() {
                         ms += e;
@@ -637,7 +628,6 @@ impl Ctx {
                         tris += m.opaque.idx.len() / 3;
                     }
                 }
-                crate::mesh::MESH_WINDOW.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.log.push(format!("mtime style {}: {cnt} chunks, {:.3} ms per chunk, {} tris per chunk", crate::pmesh::style(), ms / cnt.max(1) as f64, tris / cnt.max(1)));
             }
             "lshadow" => self.r.lshadow.on = parts.get(1) != Some(&"off"),

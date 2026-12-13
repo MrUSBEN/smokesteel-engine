@@ -102,9 +102,9 @@ pub fn column_tops(store: &smokesteel_core::store::Store, kx: i32, kz: i32) -> s
     out.into()
 }
 
-/// Build the far mesh in window-local metres.
-pub fn build(os: &Outskirts, tops: &Tops) -> MeshData {
-    build_at(&os.store.terrain, os.origin, true, tops)
+/// Build the far mesh around anchor `o` (global cells), in metres from there.
+pub fn build(os: &Outskirts, o: (i32, i32, i32), tops: &Tops) -> MeshData {
+    build_at(&os.store.terrain, o, true, tops)
 }
 
 /// Build the far mesh for a window at global cell origin `o`, in that window's local metres. `par` uses the shared

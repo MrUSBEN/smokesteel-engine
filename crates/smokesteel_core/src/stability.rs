@@ -5,11 +5,14 @@
 //! holds anything up. Metal also connects across voxel edges (a stepped dent stays one piece); a diagonal step with
 //! two horizontal components costs 2, so cost is never less than horizontal distance.
 //!
-//! Because of that bound, after an edit only a box around it (plus `MAX_SPAN + 2` cells, full height) needs
-//! recomputing: nothing farther away can have been supported through the edited cells.
+//! Because of that bound, after an edit only a box around it needs recomputing: `MAX_SPAN + 2` cells sideways and
+//! below, and up to the first all-air layer above (moving up is free, so everything stacked on the edit counts).
+//! Nothing farther away can have been supported through the edited cells. The box is copied out of the paged world
+//! (`World::read_box`), solved densely, and its support costs written back to `Stability::dist` (a paged layer over
+//! global cells; cells never checked read 0, standing, as everything the generator made stands).
 
 use crate::material::{class, material, MAX_SPAN};
-use crate::world::{idx, in_bounds, World, FLOOR, NX, NY, NZ, N};
+use crate::world::{idx, Def, Layer, World, NX, NY, NZ};
 
 const EDGE: [(i32, i32, i32); 12] = [
     (-1, -1, 0), (-1, 1, 0), (1, -1, 0), (1, 1, 0),
@@ -17,15 +20,14 @@ const EDGE: [(i32, i32, i32); 12] = [
     (0, -1, -1), (0, -1, 1), (0, 1, -1), (0, 1, 1),
 ];
 const LEVELS: usize = MAX_SPAN as usize + 4;
+/// Highest a box reaches above its edits (cells) when looking for the first all-air layer.
+const MAX_UP: i32 = 4096;
 
 pub struct Stability {
-    /// Support cost per cell (255 = unsupported / not reached). Must persist between runs:
-    /// cells just outside a recomputed box seed it with their stored cost.
-    pub dist: Vec<u8>,
-    /// While a window move is being prepared: every region a run recomputed (the move copies them again).
-    pub log: Option<Vec<Region>>,
+    /// Support cost per global cell (255 = unsupported). Must persist between runs: cells just outside a recomputed
+    /// box seed it with their stored cost.
+    pub dist: Layer,
     levels: Vec<Vec<u32>>,
-    seen: Vec<u8>,
 }
 
 impl Default for Stability {
@@ -34,44 +36,39 @@ impl Default for Stability {
     }
 }
 
-/// Inclusive cell box on x and z (all heights).
+/// Inclusive global cell box.
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
     pub x0: i32,
     pub x1: i32,
     pub z0: i32,
     pub z1: i32,
+    pub y0: i32,
+    pub y1: i32,
 }
 
 impl Region {
+    /// The test room's volume.
     pub fn whole() -> Self {
-        Region { x0: 0, x1: NX - 1, z0: 0, z1: NZ - 1 }
+        Region { x0: 0, x1: NX - 1, z0: 0, z1: NZ - 1, y0: 0, y1: NY - 1 }
     }
-    /// The edit box grown by the reach of any support path.
-    pub fn around(x0: i32, x1: i32, z0: i32, z1: i32) -> Self {
+    /// The edit box `b` (x0, x1, z0, z1, y0, y1) grown by the reach of any support path: `MAX_SPAN + 2` sideways and
+    /// below, and up to the first layer of the grown box that is all air.
+    pub fn around(w: &World, b: [i32; 6]) -> Self {
         let m = MAX_SPAN as i32 + 2;
-        Region { x0: x0 - m, x1: x1 + m, z0: z0 - m, z1: z1 + m }
-    }
-}
-
-/// `f(0..n)` on the pool, or on a few threads of our own off the main thread.
-fn par_run(par: bool, n: usize, f: &(dyn Fn(usize) + Sync)) {
-    if par {
-        crate::pool::Pool::get().run(n, f);
-        return;
-    }
-    let th = 4usize;
-    std::thread::scope(|s| {
-        for t in 0..th {
-            s.spawn(move || {
-                let mut i = t;
-                while i < n {
-                    f(i);
-                    i += th;
-                }
-            });
+        let (x0, x1, z0, z1) = (b[0] - m, b[1] + m, b[2] - m, b[3] + m);
+        let n = [x1 - x0 + 1, 1, z1 - z0 + 1];
+        let mut layer = vec![0u8; (n[0] * n[2]) as usize];
+        let mut y1 = b[5];
+        while y1 < b[5] + MAX_UP {
+            y1 += 1;
+            w.mat.read_box([x0, y1, z0], n, &mut layer);
+            if layer.iter().all(|&v| v == 0) {
+                break;
+            }
         }
-    });
+        Region { x0, x1, z0, z1, y0: (b[4] - m).max(0), y1 }
+    }
 }
 
 #[inline]
@@ -81,147 +78,119 @@ fn is_metal(m: u8) -> bool {
 
 impl Stability {
     pub fn new() -> Self {
-        Stability { log: None,
-            dist: vec![255; N], levels: (0..LEVELS).map(|_| Vec::new()).collect(), seen: vec![0; N] }
+        Stability { dist: Layer::new(Def::Const(0)), levels: (0..LEVELS).map(|_| Vec::new()).collect() }
     }
 
-    /// The window moved by `d` cells (big worlds): keep the support costs of the cells both windows share. The
-    /// caller then reruns the new slabs (`Region` around them), which resets their cells.
-    pub fn shift(&mut self, d: (i32, i32, i32)) {
-        crate::world::shift_grid(&mut self.dist, d);
-    }
-
-    /// Recompute support inside `r` and return every unsupported connected component (cell indices).
+    /// Recompute support inside `r` and return every unsupported connected component (global cell ids).
     /// The caller removes those cells from the world (they become loose bodies).
-    pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<u32>> {
-        self.run_mat(&w.mat, &w.floor, r, true)
-    }
-
-    /// `run` on a bare window-sized material array. `par` uses the shared pool (main thread); off the main thread
-    /// (a window move preparing its next cells) it uses threads of its own.
-    /// `floor` is what lies under the window per column (`World::floor`): a column only stands on the window floor
-    /// where that is solid (a big-world window up in the air holds nothing up).
-    pub fn run_mat(&mut self, mat: &[u8], floor: &[u8], r: Region, par: bool) -> Vec<Vec<u32>> {
-        if let Some(l) = &mut self.log {
-            l.push(r);
+    pub fn run(&mut self, w: &World, r: Region) -> Vec<Vec<usize>> {
+        // the box plus a one-cell border (the border only seeds: its costs are kept)
+        let lo = [r.x0 - 1, r.y0 - 1, r.z0 - 1];
+        let n = [r.x1 - r.x0 + 3, r.y1 - r.y0 + 3, r.z1 - r.z0 + 3];
+        let len = (n[0] * n[1] * n[2]) as usize;
+        let t0 = std::time::Instant::now();
+        let mut mat = vec![0u8; len];
+        // built as generated and not damaged: counts as properly built (beams, lintels, joists the voxels do not
+        // show), so it spans `MAX_SPAN`; damaged, burnt or player-made cells span what their material does
+        let mut intact = vec![0u8; len];
+        w.mat.read_box_with(lo, n, &mut mat, Some(&mut intact));
+        let t_read = t0.elapsed();
+        let mut dist = vec![0u8; len];
+        self.dist.read_box(lo, n, &mut dist);
+        {
+            let mut ck = vec![0u8; len];
+            w.crack.read_box(lo, n, &mut ck);
+            let mut bu = vec![0u8; len];
+            w.burn.read_box(lo, n, &mut bu);
+            for i in 0..len {
+                intact[i] = (intact[i] != 0 && intact[i] == mat[i] && ck[i] == 0 && bu[i] == 0) as u8;
+            }
         }
-        let whole = r.x0 <= 0 && r.z0 <= 0 && r.x1 >= NX - 1 && r.z1 >= NZ - 1;
-        let (bx0, bx1, bz0, bz1) = (r.x0.max(0), r.x1.min(NX - 1), r.z0.max(0), r.z1.min(NZ - 1));
+        let t_def = t0.elapsed();
+        let (sx, sy) = (1usize, (n[0] * n[2]) as usize);
+        let sz = n[0] as usize;
+        let at = |x: i32, y: i32, z: i32| (x + n[0] * (z + n[2] * y)) as usize;
+        let inside = |x: i32, y: i32, z: i32| x >= 1 && y >= 1 && z >= 1 && x < n[0] - 1 && y < n[1] - 1 && z < n[2] - 1;
         for l in &mut self.levels {
             l.clear();
         }
-        // grounded runs: a solid column standing on the window floor is held at cost 0 all the way up (load sits on
-        // what is below), so it is filled directly, layer by layer; only its cells that touch something not yet held
-        // go in the queue. Big-world terrain is millions of such cells, and queueing them all made window moves slow.
+        for y in 0..n[1] {
+            for z in 0..n[2] {
+                for x in 0..n[0] {
+                    let i = at(x, y, z);
+                    let m = mat[i];
+                    if m == 0 {
+                        dist[i] = 255;
+                    } else if m == 1 {
+                        dist[i] = 0;
+                        self.levels[0].push(i as u32);
+                    } else if inside(x, y, z) {
+                        dist[i] = 255;
+                    } else if (dist[i] as usize) < LEVELS {
+                        self.levels[dist[i] as usize].push(i as u32);
+                    }
+                }
+            }
+        }
+        let _ = (sx, sz);
+        // grounded columns: solid cells stacked on something at cost 0 (bedrock, or a border cell that stands) are
+        // held at cost 0 all the way up (load sits on what is below), filled directly instead of through the queue
+        // (a box's ground is most of its cells); only those touching something not yet held are queued
         let soft = |m: u8| m != 0 && m != 1 && material(m).class & class::LOOT == 0;
-        // both passes run in parallel over bands of z rows: each band writes only its own rows of `dist` and keeps
-        // its own seed list (merged in band order, so the result does not depend on scheduling)
-        const BAND: i32 = 8;
-        let bands = ((bz1 - bz0 + 1 + BAND - 1) / BAND).max(0) as usize;
-        let dptr = self.dist.as_mut_ptr() as usize;
-        let seeds: Vec<std::sync::Mutex<Vec<u32>>> = (0..bands).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        let rw = (bx1 - bx0 + 1).max(0) as usize;
-        par_run(par, bands, &|bi| {
-            let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
-            let mut grounded: Vec<bool> = (z0..=z1).flat_map(|z| (bx0..=bx1).map(move |x| floor[(x + NX * z) as usize] != 0)).collect();
-            let mut out = Vec::new();
-            for y in 0..NY {
-                for z in z0..=z1 {
-                    let row = idx(0, y, z);
-                    let gr = (z - z0) as usize * rw;
-                    for x in bx0..=bx1 {
-                        let i = row + x as usize;
-                        let m = mat[i];
-                        let g = &mut grounded[gr + (x - bx0) as usize];
-                        *g = *g && soft(m);
-                        // the window floor rests on what lies below the window (`World::get` reads bedrock there):
-                        // big-world terrain windows hold no bedrock voxels of their own
-                        let v = if m == 1 || *g { 0 } else { 255 };
-                        if m == 1 && (y == FLOOR - 1 || x < 2 || z < 2 || x >= NX - 2 || z >= NZ - 2) {
-                            out.push(i as u32);
-                        }
-                        // SAFETY: each band writes only its own z rows of `dist`, which outlives the run
-                        unsafe { *(dptr as *mut u8).add(i) = v };
+        let mut grounded = vec![false; len];
+        for z in 1..n[2] - 1 {
+            for x in 1..n[0] - 1 {
+                let b = at(x, 0, z);
+                if dist[b] != 0 || mat[b] == 0 {
+                    continue;
+                }
+                let mut y = 1;
+                while y < n[1] - 1 {
+                    let i = at(x, y, z);
+                    if !soft(mat[i]) {
+                        break;
                     }
-                }
-            }
-            *seeds[bi].lock().unwrap() = out;
-        });
-        let dist = &self.dist;
-        par_run(par, bands, &|bi| {
-            let (z0, z1) = (bz0 + bi as i32 * BAND, (bz0 + (bi as i32 + 1) * BAND - 1).min(bz1));
-            let open = |x: i32, y: i32, z: i32| {
-                if x < bx0 || x > bx1 || z < bz0 || z > bz1 || y < 0 || y >= NY {
-                    return false;
-                }
-                let j = idx(x, y, z);
-                let m = mat[j];
-                m != 0 && m != 1 && dist[j] != 0
-            };
-            let mut out = Vec::new();
-            for y in 0..NY {
-                for z in z0..=z1 {
-                    let row = idx(0, y, z);
-                    for x in bx0..=bx1 {
-                        let i = row + x as usize;
-                        let m = mat[i];
-                        if m == 0 || m == 1 || dist[i] != 0 {
-                            continue;
-                        }
-                        let mut f = open(x, y + 1, z) || open(x - 1, y, z) || open(x + 1, y, z) || open(x, y, z - 1) || open(x, y, z + 1);
-                        if !f && is_metal(m) {
-                            f = EDGE.iter().any(|&(a, b, c)| open(x + a, y + b, z + c));
-                        }
-                        if f {
-                            out.push(i as u32);
-                        }
-                    }
-                }
-            }
-            seeds[bi].lock().unwrap().extend(out);
-        });
-        for sd in seeds {
-            self.levels[0].extend(sd.into_inner().unwrap());
-        }
-        if !whole {
-            let seed = |x: i32, y: i32, z: i32, levels: &mut Vec<Vec<u32>>, dist: &Vec<u8>| {
-                if x < 0 || z < 0 || x >= NX || z >= NZ {
-                    return;
-                }
-                let i = idx(x, y, z);
-                let m = mat[i];
-                if m != 0 && m != 1 && (dist[i] as usize) < LEVELS {
-                    levels[dist[i] as usize].push(i as u32);
-                }
-            };
-            for y in 0..NY {
-                for x in bx0 - 1..=bx1 + 1 {
-                    seed(x, y, bz0 - 1, &mut self.levels, &self.dist);
-                    seed(x, y, bz1 + 1, &mut self.levels, &self.dist);
-                }
-                for z in bz0..=bz1 {
-                    seed(bx0 - 1, y, z, &mut self.levels, &self.dist);
-                    seed(bx1 + 1, y, z, &mut self.levels, &self.dist);
+                    dist[i] = 0;
+                    grounded[i] = true;
+                    y += 1;
                 }
             }
         }
-        let inside = |x: i32, y: i32, z: i32| x >= bx0 && x <= bx1 && z >= bz0 && z <= bz1 && y >= 0 && y < NY;
+        for y in 1..n[1] - 1 {
+            for z in 1..n[2] - 1 {
+                for x in 1..n[0] - 1 {
+                    let i = at(x, y, z);
+                    if !grounded[i] {
+                        continue;
+                    }
+                    let open = |j: usize| dist[j] == 255 && mat[j] != 0 && mat[j] != 1;
+                    let mut f = open(i + sy) || open(i - 1) || open(i + 1) || open(i - n[0] as usize) || open(i + n[0] as usize) || open(i - sy);
+                    if !f && is_metal(mat[i]) {
+                        f = EDGE.iter().any(|&(a, b, c)| inside(x + a, y + b, z + c) && open(at(x + a, y + b, z + c)));
+                    }
+                    if f {
+                        self.levels[0].push(i as u32);
+                    }
+                }
+            }
+        }
+        drop(grounded);
         for d in 0..LEVELS {
             let mut k = 0;
             while k < self.levels[d].len() {
                 let i = self.levels[d][k] as usize;
                 k += 1;
-                if self.dist[i] as usize != d {
+                if dist[i] as usize != d {
                     continue;
                 }
-                let (x, y, z) = crate::world::xyz(i);
+                let (x, y, z) = (i as i32 % n[0], i as i32 / sy as i32, (i as i32 / n[0]) % n[2]);
                 let sm = mat[i];
                 let loot_src = material(sm).class & class::LOOT != 0;
-                let relax = |x: i32, y: i32, z: i32, nd: usize, metal_only: bool, s: &mut Self| {
+                let mut relax = |x: i32, y: i32, z: i32, nd: usize, metal_only: bool, levels: &mut Vec<Vec<u32>>| {
                     if !inside(x, y, z) {
                         return;
                     }
-                    let j = idx(x, y, z);
+                    let j = at(x, y, z);
                     let m = mat[j];
                     if m == 0 || m == 1 {
                         return;
@@ -233,68 +202,74 @@ impl Stability {
                     if metal_only && mt.class & class::METAL == 0 {
                         return;
                     }
-                    if nd > mt.span as usize || nd >= s.dist[j] as usize {
+                    let span = if intact[j] != 0 { MAX_SPAN } else { mt.span };
+                    if nd > span as usize || nd >= dist[j] as usize {
                         return;
                     }
-                    s.dist[j] = nd as u8;
-                    s.levels[nd].push(j as u32);
+                    dist[j] = nd as u8;
+                    levels[nd].push(j as u32);
                 };
-                relax(x, y + 1, z, d, false, self);
+                let lv = &mut self.levels;
+                relax(x, y + 1, z, d, false, lv);
                 let d1 = d + 1;
                 if d1 >= LEVELS {
                     continue;
                 }
-                relax(x, y - 1, z, d1, false, self);
-                relax(x - 1, y, z, d1, false, self);
-                relax(x + 1, y, z, d1, false, self);
-                relax(x, y, z - 1, d1, false, self);
-                relax(x, y, z + 1, d1, false, self);
+                relax(x, y - 1, z, d1, false, lv);
+                relax(x - 1, y, z, d1, false, lv);
+                relax(x + 1, y, z, d1, false, lv);
+                relax(x, y, z - 1, d1, false, lv);
+                relax(x, y, z + 1, d1, false, lv);
                 if is_metal(sm) {
                     for (a, b, c) in EDGE {
                         let nd = if b != 0 { d1 } else { d + 2 };
                         if nd < LEVELS {
-                            relax(x + a, y + b, z + c, nd, true, self);
+                            relax(x + a, y + b, z + c, nd, true, lv);
                         }
                     }
                 }
             }
         }
-        // Collect unsupported components.
+        let t_solve = t0.elapsed();
+        // unsupported components (inside the box only: everything outside still stands)
         let mut comps = Vec::new();
-        let mut touched: Vec<u32> = Vec::new();
-        let mut stack: Vec<u32> = Vec::new();
-        for y in 0..NY {
-            for z in bz0..=bz1 {
-                for x in bx0..=bx1 {
-                    let i = idx(x, y, z);
+        let mut seen = vec![false; len];
+        let mut stack: Vec<usize> = Vec::new();
+        let gid = |i: usize| {
+            let i = i as i32;
+            idx(lo[0] + i % n[0], lo[1] + i / (n[0] * n[2]), lo[2] + (i / n[0]) % n[2])
+        };
+        for y in 1..n[1] - 1 {
+            for z in 1..n[2] - 1 {
+                for x in 1..n[0] - 1 {
+                    let i = at(x, y, z);
                     let m = mat[i];
-                    if m == 0 || m == 1 || self.dist[i] != 255 || self.seen[i] != 0 {
+                    if m == 0 || m == 1 || dist[i] != 255 || seen[i] {
                         continue;
                     }
                     let mut comp = Vec::new();
                     stack.clear();
-                    stack.push(i as u32);
-                    self.seen[i] = 1;
-                    touched.push(i as u32);
+                    stack.push(i);
+                    seen[i] = true;
                     while let Some(j) = stack.pop() {
-                        comp.push(j);
-                        let (jx, jy, jz) = crate::world::xyz(j as usize);
-                        let met = is_metal(mat[j as usize]);
+                        comp.push(gid(j));
+                        let jj = j as i32;
+                        let (jx, jy, jz) = (jj % n[0], jj / (n[0] * n[2]), (jj / n[0]) % n[2]);
+                        let met = is_metal(mat[j]);
                         let mut try_n = |a: i32, b: i32, c: i32, metal_only: bool| {
-                            if !in_bounds(a, b, c) {
+                            if !inside(a, b, c) {
                                 return;
                             }
-                            let q = idx(a, b, c);
+                            let q = at(a, b, c);
                             let m = mat[q];
-                            if m == 0 || m == 1 || self.dist[q] != 255 || self.seen[q] != 0 {
+                            if m == 0 || m == 1 || dist[q] != 255 || seen[q] {
                                 return;
                             }
                             if metal_only && !is_metal(m) {
                                 return;
                             }
-                            self.seen[q] = 1;
-                            touched.push(q as u32);
-                            stack.push(q as u32);
+                            seen[q] = true;
+                            stack.push(q);
                         };
                         for (a, b, c) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
                             try_n(jx + a, jy + b, jz + c, false);
@@ -309,8 +284,20 @@ impl Stability {
                 }
             }
         }
-        for i in touched {
-            self.seen[i as usize] = 0;
+        // write the box's costs back (air stores 0, so untouched air never makes pages)
+        let ni = [n[0] - 2, n[1] - 2, n[2] - 2];
+        let mut out = vec![0u8; (ni[0] * ni[1] * ni[2]) as usize];
+        for y in 0..ni[1] {
+            for z in 0..ni[2] {
+                for x in 0..ni[0] {
+                    let i = at(x + 1, y + 1, z + 1);
+                    out[(x + ni[0] * (z + ni[2] * y)) as usize] = if mat[i] == 0 { 0 } else { dist[i] };
+                }
+            }
+        }
+        self.dist.write_box([r.x0, r.y0, r.z0], ni, &out);
+        if std::env::var_os("SMOKESTEEL_STABDBG").is_some() {
+            eprintln!("stab {}x{}x{} = {} cells: read {:?} default {:?} solve {:?} total {:?}", n[0], n[1], n[2], len, t_read, t_def - t_read, t_solve - t_def, t0.elapsed());
         }
         comps
     }
@@ -322,10 +309,10 @@ use crate::probe::{box_edges, cell_pos, world_mark, CounterDef, FieldDef, Mark, 
 
 fn dbg_boxes(g: &crate::game::Game, _: &View, out: &mut Vec<Shape>) {
     let s = crate::world::VS;
-    let top = crate::world::NY as f32 * s;
     for b in &g.world.stab_boxes {
         let (x0, x1, z0, z1) = (b[0] as f32 * s, (b[1] + 1) as f32 * s, b[2] as f32 * s, (b[3] + 1) as f32 * s);
-        let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::math::v3(if i & 1 != 0 { x1 } else { x0 }, if i & 2 != 0 { top } else { 0.0 }, if i & 4 != 0 { z1 } else { z0 }));
+        let (y0, y1) = (b[4] as f32 * s, (b[5] + 1) as f32 * s);
+        let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::math::v3(if i & 1 != 0 { x1 } else { x0 }, if i & 2 != 0 { y1 } else { y0 }, if i & 4 != 0 { z1 } else { z0 }));
         box_edges(c, [1.0, 0.3, 0.8], out);
     }
 }

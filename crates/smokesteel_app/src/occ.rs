@@ -6,7 +6,7 @@
 
 use smokesteel_core::material::material;
 use smokesteel_core::store::{Chunk, Key, Store, SC};
-use smokesteel_core::world::{idx, World, CS, CX, CY, CZ, NX, NY, NZ, VS};
+use smokesteel_core::world::VS;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -162,125 +162,15 @@ fn reduce(ch: &Chunk) -> OccChunk {
     }
 }
 
-/// The window's own coarse occupancy (fresher than the store: edits land here first), valid per render chunk.
-pub struct WinOcc {
-    bits: Vec<u64>,
-    valid: Vec<bool>,
-}
-
-const WX: i32 = NX / OC;
-const WY: i32 = NY / OC;
-const WZ: i32 = NZ / OC;
-/// Coarse cells per render chunk edge.
-const RC: i32 = CS / OC;
-
-impl Default for WinOcc {
-    fn default() -> Self {
-        WinOcc { bits: vec![0; ((WX * WY * WZ) as usize).div_ceil(64)], valid: vec![false; (CX * CY * CZ) as usize] }
-    }
-}
-
-impl WinOcc {
-    #[inline]
-    fn bit(x: i32, y: i32, z: i32) -> usize {
-        (x + WX * (z + WZ * y)) as usize
-    }
-    pub fn reset(&mut self) {
-        self.valid.iter_mut().for_each(|v| *v = false);
-    }
-    /// Re-read render chunks `list` from the window.
-    pub fn update(&mut self, w: &World, list: &[usize]) {
-        for &ci in list {
-            let (cx, cz, cy) = (ci as i32 % CX, (ci as i32 / CX) % CZ, ci as i32 / (CX * CZ));
-            for gy in cy * RC..(cy + 1) * RC {
-                for gz in cz * RC..(cz + 1) * RC {
-                    for gx in cx * RC..(cx + 1) * RC {
-                        let mut n = 0;
-                        for y in 0..OC {
-                            for z in 0..OC {
-                                for x in 0..OC {
-                                    n += solid(w.mat[idx(gx * OC + x, gy * OC + y, gz * OC + z)]) as i32;
-                                }
-                            }
-                        }
-                        let b = Self::bit(gx, gy, gz);
-                        if n >= 16 {
-                            self.bits[b >> 6] |= 1 << (b & 63);
-                        } else {
-                            self.bits[b >> 6] &= !(1 << (b & 63));
-                        }
-                    }
-                }
-            }
-            self.valid[ci] = true;
-        }
-    }
-    /// The window moved by `dc` render chunks: keep what is still inside, the rest is invalid until re-read.
-    pub fn shift(&mut self, dc: [i32; 3]) {
-        let old = std::mem::take(&mut self.bits);
-        let old_v = std::mem::take(&mut self.valid);
-        *self = WinOcc::default();
-        let d = [dc[0] * RC, dc[1] * RC, dc[2] * RC];
-        for y in 0..WY {
-            let sy = y + d[1];
-            if !(0..WY).contains(&sy) {
-                continue;
-            }
-            for z in 0..WZ {
-                let sz = z + d[2];
-                if !(0..WZ).contains(&sz) {
-                    continue;
-                }
-                for x in 0..WX {
-                    let sx = x + d[0];
-                    if !(0..WX).contains(&sx) {
-                        continue;
-                    }
-                    let s = Self::bit(sx, sy, sz);
-                    if old[s >> 6] >> (s & 63) & 1 != 0 {
-                        let b = Self::bit(x, y, z);
-                        self.bits[b >> 6] |= 1 << (b & 63);
-                    }
-                }
-            }
-        }
-        for ci in 0..old_v.len() {
-            if !old_v[ci] {
-                continue;
-            }
-            let (cx, cz, cy) = (ci as i32 % CX - dc[0], (ci as i32 / CX) % CZ - dc[2], ci as i32 / (CX * CZ) - dc[1]);
-            if (0..CX).contains(&cx) && (0..CY).contains(&cy) && (0..CZ).contains(&cz) {
-                self.valid[smokesteel_core::world::chunk_index(cx, cy, cz)] = true;
-            }
-        }
-    }
-    /// Window coarse cell (x, y, z), if it is inside and read.
-    #[inline]
-    fn get(&self, x: i32, y: i32, z: i32) -> Option<bool> {
-        if x < 0 || y < 0 || z < 0 || x >= WX || y >= WY || z >= WZ {
-            return None;
-        }
-        let ci = smokesteel_core::world::chunk_index(x / RC, y / RC, z / RC);
-        if !self.valid[ci] {
-            return None;
-        }
-        let b = Self::bit(x, y, z);
-        Some(self.bits[b >> 6] >> (b & 63) & 1 != 0)
-    }
-}
-
-/// Where occupancy comes from: the store (through its cache), and the live window when there is one (`origin` =
-/// window origin in global cells, a multiple of `OC`).
+/// Where occupancy comes from: the store (through its cache; edits reach it the frame they happen).
 pub struct Src<'a> {
     pub store: &'a Store,
     pub occ: &'a Occ,
-    pub win: Option<(&'a WinOcc, (i32, i32, i32))>,
 }
 
-/// The occupancy around one mesh, looked up once per store chunk: the live window where it has read cells, the
-/// store's chunks elsewhere.
+/// The occupancy around one mesh, looked up once per store chunk.
 pub struct Block<'a> {
-    win: Option<(&'a WinOcc, [i32; 3])>,
+    _src: std::marker::PhantomData<&'a ()>,
     /// Store chunk keys `k0 .. k0 + kn` (coarse cells beyond them read as open).
     k0: [i32; 3],
     kn: [i32; 3],
@@ -301,16 +191,11 @@ impl<'a> Block<'a> {
                 }
             }
         }
-        Block { win: src.win.map(|(w, o)| (w, [o.0 / OC, o.1 / OC, o.2 / OC])), k0: a, kn, chunks }
+        Block { _src: std::marker::PhantomData, k0: a, kn, chunks }
     }
 
     #[inline]
     fn get(&self, x: i32, y: i32, z: i32) -> bool {
-        if let Some((w, o)) = self.win {
-            if let Some(s) = w.get(x - o[0], y - o[1], z - o[2]) {
-                return s;
-            }
-        }
         // relative to the block's first chunk: never negative inside the block, so plain shifts and masks
         let (rx, ry, rz) = (x - self.k0[0] * ON, y - self.k0[1] * ON, z - self.k0[2] * ON);
         if rx < 0 || ry < 0 || rz < 0 {

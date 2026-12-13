@@ -149,11 +149,12 @@ impl Frames {
         }
         // window moves
         if let Some(os) = g.outskirts.as_ref() {
-            if self.moves != Some(os.moves) {
+            let _ = os;
+            if self.moves != Some(r.view_moves) {
                 if self.moves.is_some() {
-                    line("MOVE", format!("#{} origin {:?} · swap {:.1} ms · prep {:.1} ms · pending meshes {}", os.moves, os.origin, os.move_ms, os.prep_ms, r.stream.0));
+                    line("MOVE", format!("#{} view {:?} · shift {:.1} ms · to refresh {}", r.view_moves, r.view, r.load_ms[0], r.stream.0));
                 }
-                self.moves = Some(os.moves);
+                self.moves = Some(r.view_moves);
             }
         }
         // hitches (skip the first frames: loading and the GI bake)
@@ -173,7 +174,7 @@ impl Frames {
                     r.load_ms[1],
                     r.load_ms[2],
                     r.chunks_remeshed,
-                    g.outskirts.as_ref().is_some_and(|o| o.transition.is_some())
+                    false
                 ),
             );
         }
@@ -191,20 +192,20 @@ impl Frames {
             if let Some(os) = g.outskirts.as_ref() {
                 let gp = os.to_global(g.pl.p);
                 s += &format!(
-                    " · player ({:.1},{:.1},{:.1}) {}{} · window {:?} moves {} · stream {} · store {} chunks {} KB · lod {}/{} · parked {}",
+                    " · player ({:.1},{:.1},{:.1}) {}{} · view {:?} moves {} · stream {} · store {} chunks {} KB · lod {}/{} · world {} pages",
                     gp.x,
                     gp.y,
                     gp.z,
                     if g.pl.fly { "fly " } else { "" },
                     if g.pl.fly { format!("{:.0} m/s", g.pl.fly_speed) } else { String::new() },
-                    os.origin,
-                    os.moves,
+                    r.view,
+                    r.view_moves,
                     r.stream.0,
                     os.store.edited.len(),
                     os.store.edited_bytes() / 1024,
                     lod.0,
                     lod.1,
-                    os.parked.len()
+                    g.world.mat.page_count()
                 );
             } else {
                 s += &format!(" · player ({:.1},{:.1},{:.1})", g.pl.p.x, g.pl.p.y, g.pl.p.z);

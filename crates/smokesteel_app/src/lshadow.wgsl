@@ -17,8 +17,8 @@ const LROW_WORDS: u32 = 64u;
 
 /// Fraction of light from `b` (the light) that reaches `a`, marching the 5 cm grid.
 fn reach(a: vec3<f32>, b: vec3<f32>) -> f32 {
-    let o = a / VS_M;
-    let e = b / VS_M;
+    let o = (a - g.origin.xyz) / VS_M;
+    let e = (b - g.origin.xyz) / VS_M;
     let dv = e - o;
     let len = length(dv);
     if (len < 1.0) {

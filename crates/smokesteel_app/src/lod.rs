@@ -222,7 +222,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         let t1 = std::time::Instant::now();
         let t2 = t1;
         let cache_ref = &cache;
-        let src = crate::occ::Src { store: &view, occ: &occ, win: None };
+        let src = crate::occ::Src { store: &view, occ: &occ };
         let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: mesh_cluster(cache_ref, c, l, &src) });
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
         *LAST.lock().unwrap() = ([ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now())], built.len());

@@ -94,8 +94,8 @@ impl Game {
                     for c in comp {
                         self.cast.remove(&c);
                         // now it is ordinary world: let the support rule judge it
-                        let (x, _, z) = xyz(c);
-                        self.world.mark_stab(x, z);
+                        let (x, y, z) = xyz(c);
+                        self.world.mark_stab(x, y, z);
                     }
                 }
             }
@@ -195,7 +195,7 @@ impl Game {
             self.heat.remove(&i);
             self.fires.remove(&i);
             self.world.mark_dirty(x, y, z);
-            self.world.mark_stab(x, z);
+            self.world.mark_stab(x, y, z);
         }
         cells.extend(extra);
         let n = cells.len() as f32;

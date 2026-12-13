@@ -10,7 +10,7 @@ use crate::material::{class, color_of, id, material};
 use crate::math::{v3, V3};
 use crate::raycast::Hit;
 use crate::tools::{can_break, chip_at, TOOLS};
-use crate::world::{hash, idx, in_bounds, shade_for, xyz, NX, NY, NZ, VS};
+use crate::world::{hash, idx, in_bounds, shade_for, xyz, VS};
 
 /// Options for a metal impact (prototype `o`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,10 +179,10 @@ impl Game {
         q[s.ua] = s.u0 + u0;
         q[s.va] = s.v0 + v0;
         q[s.ax] = s.b0;
-        w.mark_stab(q[0], q[2]);
+        w.mark_stab(q[0], q[1], q[2]);
         q[s.ua] = s.u0 + u1;
         q[s.va] = s.v0 + v1;
-        w.mark_stab(q[0], q[2]);
+        w.mark_stab(q[0], q[1], q[2]);
     }
 
     /// Push a sheet at `cell` from side `sg` (see docs `[sheets]`).
@@ -453,12 +453,12 @@ impl Game {
         let sh = if o.shell > 0.0 { o.shell } else { 0.08 };
         let rr = r + sh;
         let (r2_out, r2) = (rr * rr, r * r);
-        let x0 = ((c.x - rr) / VS).floor().max(0.0) as i32;
-        let x1 = (((c.x + rr) / VS).floor() as i32).min(NX - 1);
+        let x0 = ((c.x - rr) / VS).floor() as i32;
+        let x1 = ((c.x + rr) / VS).floor() as i32;
         let y0 = ((c.y - rr) / VS).floor().max(0.0) as i32;
-        let y1 = (((c.y + rr) / VS).floor() as i32).min(NY - 1);
-        let z0 = ((c.z - rr) / VS).floor().max(0.0) as i32;
-        let z1 = (((c.z + rr) / VS).floor() as i32).min(NZ - 1);
+        let y1 = ((c.y + rr) / VS).floor() as i32;
+        let z0 = ((c.z - rr) / VS).floor() as i32;
+        let z1 = ((c.z + rr) / VS).floor() as i32;
         let mut res = CarveResult::default();
         let mut glass = Vec::new();
         let mut kept: Vec<usize> = Vec::new();
@@ -743,9 +743,9 @@ impl Game {
         }
         let (cx, cy, cz, rc) = (p.x / VS, p.y / VS, p.z / VS, rs / VS);
         let mut near: std::collections::BTreeMap<u8, (f32, i32, i32, i32)> = Default::default();
-        for y in ((cy - rc).floor().max(0.0) as i32)..=(((cy + rc).floor() as i32).min(NY - 1)) {
-            for z in ((cz - rc).floor().max(0.0) as i32)..=(((cz + rc).floor() as i32).min(NZ - 1)) {
-                for x in ((cx - rc).floor().max(0.0) as i32)..=(((cx + rc).floor() as i32).min(NX - 1)) {
+        for y in ((cy - rc).floor().max(0.0) as i32)..=((cy + rc).floor() as i32) {
+            for z in ((cz - rc).floor() as i32)..=((cz + rc).floor() as i32) {
+                for x in ((cx - rc).floor() as i32)..=((cx + rc).floor() as i32) {
                     let sid = self.world.owner[idx(x, y, z)];
                     if sid == 0 || done.contains(&sid) {
                         continue;

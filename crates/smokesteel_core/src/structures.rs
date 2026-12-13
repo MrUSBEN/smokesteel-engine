@@ -100,6 +100,33 @@ impl Structure {
         }
         r
     }
+    /// Stamp the structure into the box of `n` cells at `o` (index `x + n.x (z + n.z y)`), prim by prim in order
+    /// (later prims win, as in `cell`): only the prims that reach the box are visited.
+    pub fn stamp(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        let hi = [o[0] + n[0], o[1] + n[1], o[2] + n[2]];
+        for p in &self.prims {
+            let a = [0, 1, 2].map(|k| p.lo[k].max(o[k]));
+            let b = [0, 1, 2].map(|k| p.hi[k].min(hi[k]));
+            if a[0] >= b[0] || a[1] >= b[1] || a[2] >= b[2] {
+                continue;
+            }
+            let boxy = matches!(p.shape, Shape::Box);
+            for y in a[1]..b[1] {
+                for z in a[2]..b[2] {
+                    let row = ((z - o[2]) * n[0] + (y - o[1]) * n[0] * n[2] - o[0]) as isize;
+                    if boxy {
+                        out[(row + a[0] as isize) as usize..(row + b[0] as isize) as usize].fill(p.mat);
+                    } else {
+                        for x in a[0]..b[0] {
+                            if p.contains(x, y, z) {
+                                out[(row + x as isize) as usize] = p.mat;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub fn overlaps(&self, lo: [i32; 3], hi: [i32; 3]) -> bool {
         (0..3).all(|k| self.lo[k] < hi[k] && lo[k] < self.hi[k])
     }
@@ -287,12 +314,17 @@ fn house(t: &Terrain, cx: f32, cz: f32, w: f32, d: f32, floors: i32, seed: i32) 
     // ceiling, then the roof shell: ridge along the long side, 45°, resting on the walls
     p.push(Prim::new([x0 + WALL, top, z0 + WALL], [x1 - WALL, top + SLAB, z1 - WALL], Shape::Box, id::WOOD));
     let tall = 2000;
+    // a ridge wall in the attic under the ridge (the roof's middle is too far from the walls to span)
     if x1 - x0 >= z1 - z0 {
         p.push(Prim::new([x0, top, z0 - 2], [x1, top + tall, z1 + 2], Shape::GableX, roof));
         p.push(Prim::new([x0 + WALL, top + SLAB, z0 + 2 * WALL], [x1 - WALL, top + tall, z1 - 2 * WALL], Shape::GableX, id::AIR));
+        let ridge = top + (z1 - z0 + 5) / 2 - 1;
+        p.push(Prim::new([x0 + WALL, top + SLAB, zm - 1], [x1 - WALL, ridge, zm + 1], Shape::Box, id::WOOD));
     } else {
         p.push(Prim::new([x0 - 2, top, z0], [x1 + 2, top + tall, z1], Shape::GableZ, roof));
         p.push(Prim::new([x0 + 2 * WALL, top + SLAB, z0 + WALL], [x1 - 2 * WALL, top + tall, z1 - WALL], Shape::GableZ, id::AIR));
+        let ridge = top + (x1 - x0 + 5) / 2 - 1;
+        p.push(Prim::new([xm - 1, top + SLAB, z0 + WALL], [xm + 1, ridge, z1 - WALL], Shape::Box, id::WOOD));
     }
     let mut s = Structure::new("house", p);
     // the gables' boxes are tall: clip the bounds to where the roof can be
@@ -320,6 +352,8 @@ fn mast(t: &Terrain, cx: f32, cz: f32, h: f32) -> Structure {
         p.push(Prim::new([x1 - 3, y, z0], [x1, y + 3, z1], Shape::Box, id::STEEL_PLATE));
         y += 60;
     }
+    // a central core under the top deck: its middle is too far from the legs for steel to span
+    p.push(Prim::new([x0 + 24, fy, z0 + 24], [x0 + 36, top, z0 + 36], Shape::Box, id::STEEL_PLATE));
     p.push(Prim::new([x0, top, z0], [x1, top + 4, z1], Shape::Box, id::STEEL_PLATE));
     p.push(Prim::new([x0 + 24, top + 4, z0 + 24], [x0 + 36, top + 16, z0 + 36], Shape::Box, id::LAMP));
     Structure::new("mast", p)
@@ -330,9 +364,11 @@ fn tower(p: &mut Vec<Prim>, x: i32, z: i32, r: i32, wall: i32, fy: i32, top: i32
     p.push(Prim::new([x - r, fy, z - r], [x + r, top, z + r], Shape::Cyl, mat));
     p.push(Prim::new([x - r + wall, fy + 4, z - r + wall], [x + r - wall, top + 1, z + r - wall], Shape::Cyl, id::AIR));
     if cap {
-        p.push(Prim::new([x - r, top, z - r], [x + r, top + r, z + r], Shape::Cone, mat));
+        // a steel cone roof on a steel post in the middle: masonry cannot span a roof this wide
+        p.push(Prim::new([x - r, top, z - r], [x + r, top + r, z + r], Shape::Cone, id::STEEL_PLATE));
         let i = r - wall;
         p.push(Prim::new([x - i, top - 1, z - i], [x + i, top + i, z + i], Shape::Cone, id::AIR));
+        p.push(Prim::new([x - 3, fy, z - 3], [x + 3, top + r, z + 3], Shape::Box, id::STEEL_PLATE));
     }
 }
 
@@ -357,8 +393,9 @@ fn chimney(t: &Terrain, cx: f32, cz: f32, h: f32) -> Structure {
     Structure::new("chimney", p)
 }
 
-/// A factory hall `l` m long and 0.6 l wide, 9 m tall: concrete walls, high window bands, a big door, and a flat
-/// roof on a 4 m column grid.
+/// A factory hall `l` m long and 0.6 l wide, 9 m tall: reinforced concrete walls, high window bands, a big door,
+/// and a flat roof on a 2.4 m column grid (the support rule: nothing hangs more than its material's span from what
+/// holds it up, and reinforced concrete spans 2 m).
 fn hall(t: &Terrain, cx: f32, cz: f32, l: f32) -> Structure {
     let wd = (l * 0.6 / 4.0).round() * 4.0;
     let l = (l / 4.0).round() * 4.0;
@@ -369,7 +406,7 @@ fn hall(t: &Terrain, cx: f32, cz: f32, l: f32) -> Structure {
     let top = fy + c(9.0);
     const WALL: i32 = 6;
     let mut p = vec![foundation(x0, z0, x1, z1, glo, fy, id::CONCRETE)];
-    p.push(Prim::new([x0, fy, z0], [x1, top, z1], Shape::Box, id::CONCRETE));
+    p.push(Prim::new([x0, fy, z0], [x1, top, z1], Shape::Box, id::REINFORCED));
     p.push(Prim::new([x0 + WALL, fy, z0 + WALL], [x1 - WALL, top, z1 - WALL], Shape::Box, id::AIR));
     // window bands high on the long walls
     let mut x = x0 + 40;
@@ -378,20 +415,21 @@ fn hall(t: &Terrain, cx: f32, cz: f32, l: f32) -> Structure {
         p.push(Prim::new([x, top - 50, z1 - WALL], [x + 60, top - 20, z1], Shape::Box, id::GLASS));
         x += 80;
     }
-    // columns every 4 m
-    let mut cx_ = x0 + 80;
-    while cx_ < x1 - 40 {
-        let mut cz_ = z0 + 80;
-        while cz_ < z1 - 40 {
+    // columns every 2.4 m
+    const GRID: i32 = 48;
+    let mut cx_ = x0 + GRID;
+    while cx_ < x1 - GRID / 2 {
+        let mut cz_ = z0 + GRID;
+        while cz_ < z1 - GRID / 2 {
             p.push(Prim::new([cx_ - 4, fy, cz_ - 4], [cx_ + 4, top, cz_ + 4], Shape::Box, id::REINFORCED));
-            cz_ += 80;
+            cz_ += GRID;
         }
-        cx_ += 80;
+        cx_ += GRID;
     }
     p.push(Prim::new([x0, top, z0], [x1, top + 6, z1], Shape::Box, id::REINFORCED));
     // loading door on the short side
     let zm = (z0 + z1) / 2;
-    p.push(Prim::new([x0, fy, zm - 50], [x0 + WALL, fy + 100, zm + 50], Shape::Box, id::AIR));
+    p.push(Prim::new([x0, fy, zm - 35], [x0 + WALL, fy + 100, zm + 35], Shape::Box, id::AIR));
     Structure::new("hall", p)
 }
 

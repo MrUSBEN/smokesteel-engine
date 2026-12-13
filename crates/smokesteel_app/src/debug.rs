@@ -421,26 +421,17 @@ pub const HELP: &[&str] = &[
 pub fn window_line(game: &smokesteel_core::Game, r: &crate::render::RenderStats) -> String {
     match game.outskirts.as_ref() {
         Some(os) => format!(
-            "{:.0},{:.0} m · {} moves{} · swap {:.1} ms (ready in {:.0} ms) · draw {:.1}/{:.1}/{:.1} ms · {} to mesh · store {} chunks",
-            os.origin.0 as f32 * smokesteel_core::world::VS,
-            os.origin.2 as f32 * smokesteel_core::world::VS,
-            os.moves,
-            if os.transition.is_some() { " (moving)" } else { "" },
-            os.move_ms,
-            os.prep_ms,
+            "view {:.0},{:.0} m · {} moves · shift {:.1} ms · stream {:.1}/{:.1} ms · {} to refresh · store {} chunks · world {} pages · gas {} pages",
+            r.view.0 as f32 * smokesteel_core::world::VS,
+            r.view.2 as f32 * smokesteel_core::world::VS,
+            r.view_moves,
             r.load_ms[0],
             r.load_ms[1],
             r.load_ms[2],
             r.stream.0,
-            os.store.edited.len()
-        ) + &format!(
-            " · far: fire {} heat {} gas {} water {} cells, {:.2} ms · collapses {}",
-            os.coarse.cells.len(),
-            os.far.heat.cells.len(),
-            os.far.gas.cells.len(),
-            os.far.water.cells.len(),
-            os.far.ms.iter().sum::<f32>(),
-            os.collapse.falls
+            os.store.edited.len(),
+            game.world.mat.page_count(),
+            game.gas.c.page_count()
         ) + &format!(
             " · {:.1} h, wind {:.1} m/s, rain {:.2} snow {:.2}, fog {:.0}/{:.1} per km",
             game.weather.now.hour,

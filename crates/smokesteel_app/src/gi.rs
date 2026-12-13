@@ -16,7 +16,7 @@
 //! so a dark hall becomes readable after a moment while its sunlit patch blows out, as an eye or camera would.
 
 use smokesteel_core::material::{color_of, material};
-use smokesteel_core::world::{idx, World, CS, CX, CZ, NX, NY, NZ};
+use smokesteel_core::world::{World, CS, CX, CZ, NX, NY, NZ};
 
 pub const GX: u32 = (NX / 4) as u32;
 pub const GY: u32 = (NY / 4) as u32;
@@ -61,6 +61,8 @@ struct Hot {
 }
 
 pub struct Gi {
+    /// The view volume's corner in the world (cells): the grid covers `NX × NY × NZ` voxels from there.
+    pub o: (i32, i32, i32),
     pub occ: wgpu::Texture,
     pub emi: wgpu::Texture,
     /// Big-world window moves: the shift (GI cells) the next `encode` applies to the textures on the GPU, through a
@@ -115,8 +117,28 @@ fn tex3(device: &wgpu::Device, label: &str, w: u32, h: u32, d: u32, format: wgpu
     })
 }
 
-/// Colour, blocking, glow and glass of one coarse cell.
-fn summarise(w: &World, cx: i32, cy: i32, cz: i32) -> ([f32; 4], [f32; 4]) {
+/// The voxels of a box read out of the world (material, shade, crack, burn; index `x + n.x (z + n.z y)`).
+struct Vox {
+    n: [i32; 3],
+    m: Vec<u8>,
+    s: Vec<u8>,
+    c: Vec<u8>,
+    b: Vec<u8>,
+}
+impl Vox {
+    fn read(w: &World, lo: [i32; 3], n: [i32; 3]) -> Vox {
+        let len = (n[0] * n[1] * n[2]) as usize;
+        let (mut m, mut s, mut c, mut b) = (vec![0u8; len], vec![0u8; len], vec![0u8; len], vec![0u8; len]);
+        w.mat.read_box(lo, n, &mut m);
+        w.read_shade_box(lo, n, &m, &mut s);
+        w.crack.read_box(lo, n, &mut c);
+        w.burn.read_box(lo, n, &mut b);
+        Vox { n, m, s, c, b }
+    }
+}
+
+/// Colour, blocking, glow and glass of the coarse cell whose first voxel is at (cx, cy, cz) * 4 in `v`.
+fn summarise(v: &Vox, cx: i32, cy: i32, cz: i32) -> ([f32; 4], [f32; 4]) {
     let (mut px, mut py, mut pz) = (0u16, 0u16, 0u16);
     let (mut gx, mut gy, mut gz) = (0u16, 0u16, 0u16);
     let mut col = [0.0f32; 3];
@@ -128,13 +150,13 @@ fn summarise(w: &World, cx: i32, cy: i32, cz: i32) -> ([f32; 4], [f32; 4]) {
         for lz in 0..4 {
             for lx in 0..4 {
                 let (x, y, z) = (cx * 4 + lx, cy * 4 + ly, cz * 4 + lz);
-                let i = idx(x, y, z);
-                let m = w.mat[i];
+                let i = (x + v.n[0] * (z + v.n[2] * y)) as usize;
+                let m = v.m[i];
                 if m == 0 {
                     continue;
                 }
                 let mt = material(m);
-                let c = color_of(m, w.shade[i], w.crack[i], w.burn[i]);
+                let c = color_of(m, v.s[i], v.c[i], v.b[i]);
                 let (bx, by, bz) = (1u16 << (ly * 4 + lz), 1u16 << (lx * 4 + lz), 1u16 << (lx * 4 + ly));
                 if mt.glass {
                     gx |= bx;
@@ -221,6 +243,7 @@ impl Gi {
             .collect();
         let n = (GX * GY * GZ) as usize;
         Gi {
+            o: (0, 0, 0),
             occ,
             emi,
             scratch,
@@ -413,10 +436,14 @@ impl Gi {
     }
 
     fn summarise_box(&mut self, w: &World, lo: [u32; 3], size: [u32; 3]) {
+        // the box's voxels, from the view volume's corner `o` in the world
+        let o = self.o;
+        let v = Vox::read(w, [o.0 + lo[0] as i32 * 4, o.1 + lo[1] as i32 * 4, o.2 + lo[2] as i32 * 4], [size[0] as i32 * 4, size[1] as i32 * 4, size[2] as i32 * 4]);
+        let v = &v;
         let one = |z: u32, occ: *mut [f32; 4], emi: *mut [f32; 4]| {
             for y in lo[1]..lo[1] + size[1] {
                 for x in lo[0]..lo[0] + size[0] {
-                    let (o, e) = summarise(w, x as i32, y as i32, z as i32);
+                    let (o, e) = summarise(v, (x - lo[0]) as i32, (y - lo[1]) as i32, (z - lo[2]) as i32);
                     let k = Self::ci(x, y, z);
                     // SAFETY: each z slice is written by one job only; the arrays outlive the run
                     unsafe {
@@ -564,9 +591,9 @@ impl Gi {
 
     fn eye_copy(&self, enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, cam: [f32; 3]) {
         let c = [
-            ((cam[0] / 0.2) as i64).clamp(0, GX as i64 - 1) as u32,
-            ((cam[1] / 0.2) as i64).clamp(0, GY as i64 - 1) as u32,
-            ((cam[2] / 0.2) as i64).clamp(0, GZ as i64 - 1) as u32,
+            (((cam[0] - self.o.0 as f32 * smokesteel_core::world::VS) / 0.2) as i64).clamp(0, GX as i64 - 1) as u32,
+            (((cam[1] - self.o.1 as f32 * smokesteel_core::world::VS) / 0.2) as i64).clamp(0, GY as i64 - 1) as u32,
+            (((cam[2] - self.o.2 as f32 * smokesteel_core::world::VS) / 0.2) as i64).clamp(0, GZ as i64 - 1) as u32,
         ];
         for s in 0..6u32 {
             enc.copy_texture_to_buffer(

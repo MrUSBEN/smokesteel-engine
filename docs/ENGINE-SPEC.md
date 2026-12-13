@@ -660,6 +660,28 @@ ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this sect
 - **Distance fog = aerial perspective + height fog**, not linear: distance fades to blue-grey with a warm tint toward the sun,
   mist pools low; it hides LOD rings, the streaming edge and coarse terrain; view distance is a per-level + settings value.
 
+### Current state (2026-12-13, world rework S1b) — supersedes the window, coarse and far layers below
+- **One global world.** `World` (core `world.rs`) is paged: a cell id packs x and z (biased by 2^20) and y (0..2^20);
+  each `Layer` holds 16³ pages created on first write. Untouched cells read the layer default: `Def::Const` or
+  `Def::Gen` (the store's generator: terrain columns + `Structure::stamp`, `store::gen_box`), cached per layer in a
+  sharded page cache (16 MB cap, deterministic so dropping is safe). `World::set` does not mark dirty: callers
+  `mark_dirty`; `mark_stab(x, y, z)` queues support boxes. `read_box` / `read_box_with` / `write_box` move whole boxes.
+- **Store** (`store.rs`): `world_for()` builds the world from the generator plus edited chunks and marks;
+  `write_through(world, chunks)` copies changed chunks to the store every frame (the near mesher and LOD read it) and
+  drops copies equal to the generated chunk.
+- **Sims are global.** Fire, heat, gas, fluids, bodies, damage, rockets run wherever things happen; there is no window,
+  parking or coarse/far layer any more (`coarse.rs`, `farsim.rs`, `collapse.rs` deleted). Stability: `Region::around`
+  reads a dense box around each edit (48 cells sideways and down, up to the first open layer, on the pool) and solves
+  it; cells still as generated span 48 (`MAX_SPAN`), edited or damaged cells their material's span. Gas: `Paged<T>`
+  (8³ pages, `paged.rs`) stepped per cloud box (`GasBox`), unbounded in big worlds with 40 m of sky over a cloud. Smoke:
+  global; in big worlds open-air dispersion comes from a sampled sky check, not a box top.
+- **Renderer view volume.** The renderer's GPU volumes (GI 20 cm, fog/lamp occupancy 5 cm, reflections, volumetric
+  smoke 10 cm) cover 480×80×512 cells from a corner `vo` that follows the player (`window_origin`, 3 chunks of slack
+  sideways, 1 up/down); `shift_world` moves them on the GPU and refreshes new chunks within 3 ms a frame. Shaders draw
+  in global metres; volume lookups subtract `g.origin` (= `vo` in metres). Big-world voxels are drawn only by the store
+  meshers (`near.rs`, `lod.rs`, `ground.rs`); window chunk meshes exist only in the test room. Smoke past the volume's
+  grid draws as soft sprites (`SmokeVol::outside`).
+
 ### Built so far (2026-12-05, M4b phases 1–2 core)
 - **Active window over a sparse store (decision).** The full sim keeps running on the dense `World` grid unchanged; it
   becomes a window over `store.rs` (32³-cell chunks in global cell coordinates, `Uniform(mat)` or `Dense`, only chunks that

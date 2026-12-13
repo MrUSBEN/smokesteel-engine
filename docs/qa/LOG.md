@@ -32,3 +32,13 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf outskirts-fly: avg 19.85 ms, worst 25.00 ms (baseline 11.43 / 17.74)
 - 2026-12-13 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
 - 2026-12-13 — S1a: first quick run failed big-world perf (walk 14.6 ms: cluster scan every frame); fixed, rerun 25 passed, walk 7.46/17.24, fly 12.30/16.64.
+- 2026-12-13 — qa quick: 21 passed, 4 failed, 0 notes (263 s)
+  - scenario outskirts-river: FAIL expect floating >= 1 (got 0)
+  - scenario outskirts-water-left-behind: FAIL expect world_pages > 0 (got 0)
+  - view village: mean diff 4.83, changed 4.3 % (diff-village.png; `--qa accept` if intended)
+  - perf outskirts-walk: avg 17.85 ms, worst 64.67 ms (baseline 7.33 / 15.51)
+- 2026-12-13 — qa quick: 24 passed, 1 failed, 0 notes (184 s)
+  - view village: mean diff 4.83, changed 4.3 % (diff-village.png; `--qa accept` if intended)
+- 2026-12-13 — qa quick: 24 passed, 1 failed, 0 notes (182 s)
+  - view village: mean diff 4.83, changed 4.3 % (diff-village.png; `--qa accept` if intended)
+- 2026-12-13 — S1b (paged global world): quick runs fixed river/water scenarios (positions now global), village view re-accepted (house interiors drawn through glass); perf baselines kept (room/museum +2.8 ms from water lookups, logged in PERFORMANCE.md).

@@ -148,3 +148,13 @@ snapshot and a few chunk uploads a frame). First cut re-scanned ~9000 clusters e
 after the camera moves 1 m and content per cluster is cached: walk 7.5 / 16.4 ms (baseline 7.3/15.5), fly 12.3 / 16.6.
 Burning house (same view as 2026-12-12): 16.7 ms frame, was 18.8. Window chunks are no longer meshed in big worlds.
 
+## World rework S1b: paged global world (2026-12-13)
+First cut: walk 17.9 ms. Sim step 6.6 ms standing still: every read of an untouched cell (player collision, weather,
+GI) ran the terrain generator. Generated pages are now cached per layer (32 shards × 128 pages, a per-thread last-page
+shortcut): step 0.18 ms. GI shade comes from the material read (`World::read_shade_box`), not a second generator pass.
+View-volume refresh after a move: 8 chunks a batch within 3 ms (~0.2 ms a chunk: GI summary + fog occupancy). QA
+quick: walk 8.5 / 14.0 ms (baseline 7.3/15.5), fly 9.8 / 13.4 (11.4/17.7). Known: room 12.7 ms vs 9.9 baseline and
+museum 14.4 vs 11.2 — water does ~2× its old time (each `fsolid` is two page-hash lookups instead of dense indexing);
+levers: a per-step dense snapshot of the water's box, or a page cache in the water grid. Stability: whole-structure
+checks 0.25–1.3 s (hall), a blast near a house ~46 ms; levers: async solve, parallel BFS, cached generated boxes.
+

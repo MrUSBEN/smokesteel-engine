@@ -40,6 +40,8 @@ struct Slot {
 }
 
 pub struct LShadow {
+    /// The view volume's corner (global cells): edits come as its chunk indices, the trace sees its voxels only.
+    pub o: (i32, i32, i32),
     pub tex: wgpu::Texture,
     pub info: wgpu::Buffer,
     stage: wgpu::Buffer,
@@ -111,7 +113,7 @@ impl LShadow {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: stage.as_entire_binding() }],
         });
         let empty = Slot { key: None, lo: [0.0; 3], size: [1.0; 3], used: 0, traced_at: 0, stale: false };
-        LShadow { tex, info, stage, params, bgl, bind, pipe: None, slots: vec![empty; SLOTS], jobs: Vec::new(), frame: 0, on: true, traced: 0, traced_total: 0 }
+        LShadow { o: (0, 0, 0), tex, info, stage, params, bgl, bind, pipe: None, slots: vec![empty; SLOTS], jobs: Vec::new(), frame: 0, on: true, traced: 0, traced_total: 0 }
     }
 
     pub fn bgl(&self) -> &wgpu::BindGroupLayout {
@@ -128,7 +130,7 @@ impl LShadow {
         let c = CS as f32 * VS;
         for &ci in list {
             let (x, z, y) = (ci % cx, (ci / cx) % cz, ci / (cx * cz));
-            let lo = [x as f32 * c, y as f32 * c, z as f32 * c];
+            let lo = [(x as f32 + self.o.0 as f32 / CS as f32) * c, (y as f32 + self.o.1 as f32 / CS as f32) * c, (z as f32 + self.o.2 as f32 / CS as f32) * c];
             for s in &mut self.slots {
                 if s.key.is_some() && (0..3).all(|a| lo[a] < s.lo[a] + s.size[a] && lo[a] + c > s.lo[a]) {
                     s.stale = true;
@@ -214,7 +216,7 @@ impl LShadow {
                 }
                 refresh += 1;
             }
-            let (lo, size) = light_box(&key);
+            let (lo, size) = light_box(&key, self.o);
             self.slots[s] = Slot { key: Some(key), lo, size, used: self.frame, traced_at: self.frame, stale: false };
             let j = self.jobs.len();
             params[j] = [
@@ -278,9 +280,10 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 pub static UNCLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The box a light can reach, clipped to the world: its range around it, or for a spot the box around its cone.
-fn light_box(k: &Key) -> ([f32; 3], [f32; 3]) {
+fn light_box(k: &Key, o: (i32, i32, i32)) -> ([f32; 3], [f32; 3]) {
     let clip = !UNCLIPPED.load(std::sync::atomic::Ordering::Relaxed);
-    let world = [NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS];
+    let base = [o.0 as f32 * VS, o.1 as f32 * VS, o.2 as f32 * VS];
+    let world = [base[0] + NX as f32 * VS, base[1] + NY as f32 * VS, base[2] + NZ as f32 * VS];
     let (mut lo, mut hi) = ([0f32; 3], [0f32; 3]);
     for a in 0..3 {
         lo[a] = k.pos[a] - k.range;
@@ -300,7 +303,7 @@ fn light_box(k: &Key) -> ([f32; 3], [f32; 3]) {
     let mut size = [0f32; 3];
     for a in 0..3 {
         if clip {
-            lo[a] = lo[a].max(0.0);
+            lo[a] = lo[a].max(base[a]);
             hi[a] = hi[a].min(world[a]);
         }
         hi[a] = hi[a].max(lo[a] + 0.4);

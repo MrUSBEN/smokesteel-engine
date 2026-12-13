@@ -44,17 +44,6 @@ fn is_ground(m: u8) -> bool {
     m != 0 && material(m).smooth
 }
 
-fn ground_lut() -> &'static [bool; 256] {
-    static LUT: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut t = [false; 256];
-        for (m, v) in t.iter_mut().enumerate() {
-            *v = m != 0 && (m as usize) < smokesteel_core::material::MATERIALS.len() && material(m as u8).smooth;
-        }
-        t
-    })
-}
-
 /// The voxel window's cells over a box (global cell `lo`, size `n`): materials, natural ground only (0 elsewhere).
 pub struct WinPatch {
     pub lo: [i32; 3],
@@ -63,50 +52,10 @@ pub struct WinPatch {
 }
 
 impl WinPatch {
-    /// Copy the window's ground cells that fall in global box `lo..hi` (window origin `o`).
-    pub fn take(w: &World, o: (i32, i32, i32), lo: [i32; 3], hi: [i32; 3]) -> Option<WinPatch> {
-        let a = [lo[0].max(o.0), lo[1].max(o.1), lo[2].max(o.2)];
-        let b = [hi[0].min(o.0 + NX), hi[1].min(o.1 + NY), hi[2].min(o.2 + NZ)];
-        if (0..3).any(|k| b[k] <= a[k]) {
-            return None;
-        }
-        // the window only differs from the store where it was edited since it was loaded or saved
-        {
-            use smokesteel_core::world::{chunk_index, CS};
-            let (c0, c1) = ([a[0] - o.0, a[1] - o.1, a[2] - o.2].map(|v| v / CS), [b[0] - 1 - o.0, b[1] - 1 - o.1, b[2] - 1 - o.2].map(|v| v / CS));
-            let mut edited = false;
-            'e: for cy in c0[1]..=c1[1] {
-                for cz in c0[2]..=c1[2] {
-                    for cx in c0[0]..=c1[0] {
-                        if w.is_edited(chunk_index(cx, cy, cz)) {
-                            edited = true;
-                            break 'e;
-                        }
-                    }
-                }
-            }
-            if !edited {
-                return None;
-            }
-        }
-        let n = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let lut = ground_lut();
-        let mut m = vec![0u8; (n[0] * n[1] * n[2]) as usize];
-        let (lx, lz) = (a[0] - o.0, a[2] - o.2);
-        for y in 0..n[1] {
-            let ly = a[1] + y - o.1;
-            for z in 0..n[2] {
-                let src = smokesteel_core::world::idx(lx, ly, lz + z);
-                let row = &w.mat[src..src + n[0] as usize];
-                let dst = (n[0] * (z + n[2] * y)) as usize;
-                for (d, &v) in m[dst..dst + n[0] as usize].iter_mut().zip(row) {
-                    if lut[v as usize] {
-                        *d = v;
-                    }
-                }
-            }
-        }
-        Some(WinPatch { lo: a, n, m })
+    /// Kept for the tile builder's interface: edits reach the store the frame they happen (write-through), so the
+    /// tiles read them there and no window patch is taken.
+    pub fn take(_w: &World, _o: (i32, i32, i32), _lo: [i32; 3], _hi: [i32; 3]) -> Option<WinPatch> {
+        None
     }
     #[inline]
     fn get(&self, x: i32, y: i32, z: i32) -> Option<u8> {
@@ -166,10 +115,6 @@ pub struct Ground {
     pub dropped: Vec<TKey>,
     /// Every wanted tile has been built once (the far heightfield's land can stop drawing).
     pub complete: bool,
-    /// Per window render chunk: a hash of where its ground cells are (window origin it was taken at). A chunk
-    /// edited without its ground changing (a house burning, a wall blown out) rebuilds no tiles.
-    ground_hash: HashMap<usize, u64>,
-    hash_origin: (i32, i32, i32),
 }
 
 impl Ground {
@@ -193,56 +138,24 @@ impl Ground {
             last: None,
             dropped: Vec::new(),
             complete: false,
-            ground_hash: HashMap::new(),
-            hash_origin: (0, 0, 0),
         }
     }
 
-    /// Store chunks rewritten (window saved on a move, far blasts): every tile whose field reads them is rebuilt.
+    /// Store chunks edited this frame (digging, blasts): the level-0 tiles that read them are rebuilt right away.
+    pub fn store_changed(&mut self, keys: &[Key]) {
+        for k in keys {
+            let lo = [k.0 * SC - 4, k.2 * SC - 4];
+            let hi = [(k.0 + 1) * SC + 4, (k.2 + 1) * SC + 4];
+            self.mark(lo, hi, true);
+        }
+    }
+
+    /// Store chunks rewritten (a load): every tile whose field reads them is rebuilt.
     pub fn chunks_saved(&mut self, keys: &[Key]) {
         for k in keys {
             let lo = [k.0 * SC - 4, k.2 * SC - 4];
             let hi = [(k.0 + 1) * SC + 4, (k.2 + 1) * SC + 4];
             self.mark(lo, hi, false);
-        }
-    }
-
-    /// Window render chunks changed (digging, blasts in the window): their level-0 tiles are rebuilt right away.
-    pub fn window_changed(&mut self, w: &World, list: &[usize], o: (i32, i32, i32)) {
-        use smokesteel_core::world::{CS, CX, CZ};
-        if o != self.hash_origin {
-            self.ground_hash.clear();
-            self.hash_origin = o;
-        }
-        let lut = ground_lut();
-        for &ci in list {
-            let i = ci as i32;
-            let (cx, cz, cy) = (i % CX, (i / CX) % CZ, i / (CX * CZ));
-            // where the chunk's ground cells are (FNV over their indices); unchanged ground: nothing to rebuild
-            let mut h: u64 = 0xcbf29ce484222325;
-            let mut any = false;
-            for y in cy * CS..(cy + 1) * CS {
-                for z in cz * CS..(cz + 1) * CS {
-                    let row = smokesteel_core::world::idx(cx * CS, y, z);
-                    for (k, &m) in w.mat[row..row + CS as usize].iter().enumerate() {
-                        if lut[m as usize] {
-                            any = true;
-                            h = (h ^ (row + k) as u64 ^ ((m as u64) << 40)).wrapping_mul(0x100000001b3);
-                        }
-                    }
-                }
-            }
-            if !any {
-                h = 0;
-            }
-            // first sight of a chunk with no ground: assume it had none (a full rescan on every move is not worth it)
-            let prev = self.ground_hash.insert(ci, h).unwrap_or(if any { !h } else { 0 });
-            if prev == h {
-                continue;
-            }
-            let lo = [o.0 + cx * CS - 4, o.2 + cz * CS - 4];
-            let hi = [o.0 + (cx + 1) * CS + 4, o.2 + (cz + 1) * CS + 4];
-            self.mark(lo, hi, true);
         }
     }
 

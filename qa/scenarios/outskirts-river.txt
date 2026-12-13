@@ -2,8 +2,8 @@
 outskirts
 gpos 1128.4 1000
 wait 3
-obj 3 14.4 8.0 12.8
-obj 1 14.4 8.0 13.8
+obj 3 1130.4 31.2 1000.0
+obj 1 1130.4 31.2 1001.0
 wait 5
 expect swim == 1
 expect water_level > 0

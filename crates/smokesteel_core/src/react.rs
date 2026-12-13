@@ -206,7 +206,7 @@ impl Game {
                 let (x, y, z) = crate::world::xyz(k);
                 self.world.set(x, y, z, to);
                 self.world.mark_dirty(x, y, z);
-                self.world.mark_stab(x, z);
+                self.world.mark_stab(x, y, z);
             }
             (Cell::Body(bi, k), p) => {
                 let b = &mut self.bodies[bi];

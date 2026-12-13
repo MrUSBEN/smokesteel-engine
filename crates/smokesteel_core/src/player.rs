@@ -228,11 +228,8 @@ impl Game {
         // big world: nothing loaded under the player yet (landing from a flight, outrunning the window): hover until
         // the window has caught up instead of falling through the world
         let p = self.pl.p;
-        let settling = self.outskirts.as_ref().is_some_and(|os| {
-            let (wx, wz) = (crate::world::NX as f32 * VS, crate::world::NZ as f32 * VS);
-            let outside = p.x < 0.5 || p.z < 0.5 || p.x > wx - 0.5 || p.z > wz - 0.5 || p.y < 0.2;
-            (os.transition.is_some() || outside) && (outside || self.ground_at(p.x, p.y, p.z).is_none())
-        });
+        let _ = p;
+        let settling = false;
         // falling keeps its speed (air drag caps it at ~55 m/s, a skydiver's terminal speed)
         self.pl.v.y = (self.pl.v.y - 18.0 * dt).max(-55.0);
         // in water: people float with the head out (lift balances gravity with ~60 % under), water drag, and

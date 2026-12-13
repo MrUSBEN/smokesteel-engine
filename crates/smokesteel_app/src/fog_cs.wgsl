@@ -32,8 +32,8 @@ fn occ_at(c: vec3<i32>) -> u32 {
 
 /// Fraction of light that gets from `a` to `b` through the voxels (glass lets most through).
 fn vis_between(a: vec3<f32>, b: vec3<f32>) -> f32 {
-    let o = a / VS_M;
-    let e = b / VS_M;
+    let o = (a - g.origin.xyz) / VS_M;
+    let e = (b - g.origin.xyz) / VS_M;
     let dv = e - o;
     let len = length(dv);
     if (len < 1.0) {

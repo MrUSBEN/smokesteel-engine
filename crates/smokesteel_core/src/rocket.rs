@@ -9,12 +9,10 @@
 //! volume only covers the window). Each kind is a row in `PUFFS`: a rocket trail holds its shape for a few seconds
 //! without rising, then spreads and thins out fast; a blast cloud rises and drifts.
 
-use crate::fx::{Filter, Wave};
+use crate::fx::Filter;
 use crate::game::Game;
 use crate::math::{v3, V3};
 use crate::raycast::{dda, Hit};
-use crate::tools::TOOLS;
-use crate::world::{idx, in_bounds, NX, NY, NZ, VS};
 
 /// One kind of smoke puff (table-driven: tune here, not in code).
 #[derive(Clone, Copy, Debug)]
@@ -169,16 +167,7 @@ impl Game {
     /// stored world outside it, loose bodies and people. Returns (distance, surface normal).
     pub fn rocket_cast(&self, o: V3, d: V3, max: f32) -> Option<(f32, V3)> {
         let w = &self.world;
-        let os = self.outskirts.as_ref().map(|os| (os.origin, &os.store));
-        let cell = dda(o, d, max, |x, y, z| {
-            if in_bounds(x, y, z) {
-                w.mat[idx(x, y, z)] != 0
-            } else if let Some(((ox, oy, oz), s)) = os {
-                s.cell(x + ox, y + oy, z + oz) != 0
-            } else {
-                w.get(x, y, z) != 0
-            }
-        })
+        let cell = dda(o, d, max, |x, y, z| w.get(x, y, z) != 0)
         .map(|(x, y, z, t, n)| Hit { body: None, x, y, z, t, n: v3(n[0] as f32, n[1] as f32, n[2] as f32), ln: n });
         let mut best = self.raycast_bodies(o, d, cell.map_or(max, |h| h.t), None, cell).map(|h| (h.t, h.n));
         if let Some(c) = self.raycast_chars(o, d, best.map_or(max, |b| b.0)) {
@@ -189,11 +178,6 @@ impl Game {
 
     /// Fly every rocket one step; trails, hits and blasts.
     pub(crate) fn update_rockets(&mut self, dt: f32) {
-        if !self.far_blasts.is_empty() && self.outskirts.as_ref().map_or(true, |o| o.transition.is_none()) {
-            for (p, t) in std::mem::take(&mut self.far_blasts) {
-                self.far_carve(p, t);
-            }
-        }
         let om = self.world_origin();
         let mut i = 0;
         while i < self.rockets.len() {
@@ -269,97 +253,9 @@ impl Game {
         });
     }
 
-    /// A rocket goes off at global `gp` (surface normal `n`). In or near the window: the full blast on the dense
-    /// grid; the stored world outside the window is carved either way; far away it shows as a fireball and cloud.
+    /// A rocket goes off at `gp` (surface normal `n`): the full blast wherever it is (the world has no window).
     pub fn rocket_blast(&mut self, gp: V3, n: V3, t: usize) {
-        let tl = TOOLS[t];
-        let om = self.world_origin();
-        let lp = gp - om;
-        let span = v3(NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS);
-        let near = (0..3).all(|a| lp.get(a) > -tl.r && lp.get(a) < span.get(a) + tl.r);
-        if self.outskirts.is_none() || near {
-            self.explode(lp, t, None);
-        }
-        if let Some(os) = self.outskirts.as_ref() {
-            if os.transition.is_some() {
-                self.far_blasts.push((gp, t));
-            } else {
-                self.far_carve(gp, t);
-            }
-        }
-        if self.outskirts.is_some() && !near {
-            self.far_blast_fx(gp, n, t);
-        }
-    }
-
-    /// Carve the stored world outside the window (material tiers as a near blast). Returns cells removed.
-    pub fn far_carve(&mut self, gp: V3, t: usize) -> usize {
-        let Some(os) = self.outskirts.as_mut() else { return 0 };
-        let tl = TOOLS[t];
-        let (ox, oy, oz) = os.origin;
-        let c = gp * (1.0 / VS);
-        let rc = tl.r / VS;
-        let r2 = rc * rc;
-        let lo = [(c.x - rc).floor() as i32, (c.y - rc).floor() as i32, (c.z - rc).floor() as i32];
-        let hi = [(c.x + rc).ceil() as i32 + 1, (c.y + rc).ceil() as i32 + 1, (c.z + rc).ceil() as i32 + 1];
-        let n = os.store.edit_box(lo, hi, |x, y, z, m| {
-            if m == 0 || in_bounds(x - ox, y - oy, z - oz) {
-                return m;
-            }
-            let (dx, dy, dz) = (x as f32 + 0.5 - c.x, y as f32 + 0.5 - c.y, z as f32 + 0.5 - c.z);
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 > r2 {
-                return m;
-            }
-            let pw = if d2 > r2 * 0.3 { tl.p.saturating_sub(1) } else { tl.p };
-            if crate::tools::can_break(t, m, pw) {
-                0
-            } else {
-                m
-            }
-        });
-        if n > 0 {
-            let g = os.store.terrain.height(gp.x, gp.z);
-            os.collapse.mark([c.x as i32, c.y as i32, c.z as i32], (g / VS) as i32);
-        }
-        // parked things in reach are thrown and fall again
-        let blast_r = tl.r * 3.0;
-        for b in &mut os.parked.bodies {
-            let dp = b.pos - gp;
-            let dd = dp.len();
-            if dd < blast_r {
-                b.sleep = false;
-                b.v += dp.norm() * (9.0 * (1.0 - dd / blast_r)) + v3(0.0, 3.0, 0.0);
-            }
-        }
-        n
-    }
-
-    /// What a far blast looks and sounds like from here: fireball, flash, rising cloud, dust ring, a late boom.
-    fn far_blast_fx(&mut self, gp: V3, n: V3, t: usize) {
-        let tl = TOOLS[t];
-        let lp = gp - self.world_origin();
-        for _ in 0..16 {
-            let rng = &mut self.fx.rng;
-            let d = (v3(rng.r(1.0), rng.r(1.0), rng.r(1.0)) + n * 0.8).norm();
-            let v = d * (3.0 + rng.f() * 5.0);
-            self.add_puff(puff::BLAST, gp + d * tl.r * 0.5, v);
-        }
-        for i in 0..12 {
-            let a = i as f32 / 12.0 * std::f32::consts::TAU;
-            let v = v3(a.cos(), 0.15, a.sin()) * 8.0;
-            self.add_puff(puff::DUST, gp, v);
-        }
-        self.fx.fire(lp, 40, 7.0, true);
-        self.fx.sparks(lp, 30, 0xffe2a0, 12.0, n);
-        self.flash.pos = lp;
-        self.flash.intensity = 9.0;
-        let dist = self.cam_pos.dist(lp);
-        let delay = dist / 343.0;
-        let vol = (30.0 / dist.max(1.0)).clamp(0.08, 1.0);
-        self.fx.noise_at(1.9, Filter::Low, 200.0, 1.3 * vol, delay);
-        self.fx.tone_at(85.0, 28.0, 1.2, 0.7 * vol, Wave::Sine, delay);
-        self.last_boom = Some((lp, self.now, tl.r));
-        self.events.log(self.now, "Blast", "far", lp, || format!("{} went off outside the window at {:.0} m (global {:.1}, {:.1}, {:.1})", tl.name, dist, gp.x, gp.y, gp.z));
+        let _ = n;
+        self.explode(gp, t, None);
     }
 }

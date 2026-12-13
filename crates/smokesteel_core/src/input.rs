@@ -95,9 +95,13 @@ impl Game {
             h ^= v;
             h = h.wrapping_mul(0x100000001b3);
         };
-        for (i, &m) in self.world.mat.iter().enumerate() {
-            if m != 0 {
-                mix(i as u64 ^ ((m as u64) << 40));
+        let mut pages: Vec<(usize, &[u8; 4096])> = self.world.mat.pages().collect();
+        pages.sort_by_key(|p| p.0);
+        for (c, p) in pages {
+            for (o, &m) in p.iter().enumerate() {
+                if m != 0 {
+                    mix((c as u64).wrapping_mul(4099) ^ o as u64 ^ ((m as u64) << 40));
+                }
             }
         }
         let q = |f: f32| (f * 1000.0).round() as i64 as u64;

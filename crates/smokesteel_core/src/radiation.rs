@@ -14,7 +14,7 @@ use crate::gas::{gcell, gcentre, gidx, GSIZE};
 use crate::material::material;
 use crate::math::V3;
 use crate::probe::{cell_pos, CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, View};
-use crate::world::{in_bounds, idx, NX, NY, NZ, VS};
+use crate::world::{in_bounds, idx, VS};
 
 /// Seconds between radiation updates.
 pub const RAD_TICK: f32 = 0.25;
@@ -192,9 +192,9 @@ fn dbg_dose(g: &Game, v: &View, out: &mut Vec<Mark>) {
     let cost = g.rad.clusters.len().max(1);
     let most = (40_000 / cost).min(v.budget);
     let mut n = 0;
-    for y in (cy - r).max(0)..(cy + r).min(NY / 4) {
-        for z in (cz - r).max(0)..(cz + r).min(NZ / 4) {
-            for x in (cx - r).max(0)..(cx + r).min(NX / 4) {
+    for y in (cy - r).max(0)..cy + r {
+        for z in cz - r..cz + r {
+            for x in cx - r..cx + r {
                 if n >= most {
                     return;
                 }

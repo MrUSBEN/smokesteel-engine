@@ -1,11 +1,18 @@
-//! The voxel world: a dense grid of 5 cm cells with per-voxel material, shade, crack, burn and sheet owner.
-//! Dense grids are fine for the 24 x 25.6 m test room (19.7 M cells, ~98 MB). Larger levels move to sparse chunks
-//! (see docs/ENGINE-SPEC.md, `[voxel]`).
+//! The voxel world: 5 cm cells with material, shade, crack, burn and sheet owner, addressed by global cell
+//! coordinates (WORLD-REWORK S1b). Storage is paged: a 16³ page (one render chunk) is allocated the first time
+//! something writes into it; every other cell reads from the level's generator (the terrain and its structures in a
+//! big world, air in a room). There is no window: any cell anywhere can be read, edited and simulated, and what is
+//! resident is a memory question, not a boundary of the simulation.
 
 use crate::material::{self, id};
+use std::collections::HashSet;
+use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 /// Voxel edge in metres.
 pub const VS: f32 = 0.05;
+/// Size of a room level (the test room, sandbox, museum) and of the renderer's view volumes (GI, fog, reflections),
+/// in cells. Not a limit of the world.
 pub const NX: i32 = 480;
 pub const NY: i32 = 80;
 pub const NZ: i32 = 512;
@@ -14,32 +21,420 @@ pub const N: usize = (NX * NY * NZ) as usize;
 pub const FLOOR: i32 = 4;
 /// Height of the bedrock perimeter wall in cells.
 pub const WALL_H: i32 = 60;
-/// Render chunk edge in cells; edits mark chunks dirty so the app remeshes only those.
+/// Page and render chunk edge in cells; edits mark chunks dirty so the app remeshes only those.
 pub const CS: i32 = 16;
 pub const CX: i32 = NX / CS;
 pub const CY: i32 = NY / CS;
 pub const CZ: i32 = NZ / CS;
 pub const CHUNKS: usize = (CX * CY * CZ) as usize;
+/// Index of a render chunk inside the view volume (renderer side).
 #[inline]
 pub fn chunk_index(cx: i32, cy: i32, cz: i32) -> usize {
     (cx + CX * (cz + CZ * cy)) as usize
 }
 
+const PS3: usize = (CS * CS * CS) as usize;
+/// Bits per axis of a packed cell id; x and z are biased so the world may extend to negative coordinates.
+pub(crate) const B: u32 = 21;
+const M: usize = (1 << B) - 1;
+const BIAS: i32 = 1 << 20;
+/// Highest cell row (exclusive).
+pub const Y_MAX: i32 = 1 << 20;
+
+/// Packed id of global cell (x, y, z) (valid when `in_bounds`).
 #[inline]
 pub fn idx(x: i32, y: i32, z: i32) -> usize {
-    (x + NX * (z + NZ * y)) as usize
+    ((x + BIAS) as usize & M) | (((z + BIAS) as usize & M) << B) | ((y as usize & M) << (2 * B))
 }
 #[inline]
 pub fn in_bounds(x: i32, y: i32, z: i32) -> bool {
-    x >= 0 && y >= 0 && z >= 0 && x < NX && y < NY && z < NZ
+    y >= 0 && y < Y_MAX && x > -BIAS && x < BIAS && z > -BIAS && z < BIAS
 }
 #[inline]
 pub fn xyz(i: usize) -> (i32, i32, i32) {
-    let i = i as i32;
-    let y = i / (NX * NZ);
-    let r = i - y * NX * NZ;
-    let z = r / NX;
-    (r - z * NX, y, z)
+    ((i & M) as i32 - BIAS, ((i >> (2 * B)) & M) as i32, ((i >> B) & M) as i32 - BIAS)
+}
+/// Render chunk (page) id of the chunk at chunk coordinates (cx, cy, cz): the packed id of its first cell.
+#[inline]
+pub fn chunk_id(cx: i32, cy: i32, cz: i32) -> usize {
+    idx(cx * CS, cy * CS, cz * CS)
+}
+/// The chunk holding cell `i`.
+#[inline]
+pub fn chunk_of(i: usize) -> usize {
+    let (x, y, z) = xyz(i);
+    chunk_id(x.div_euclid(CS), y.div_euclid(CS), z.div_euclid(CS))
+}
+/// Chunk coordinates of chunk id `c`.
+#[inline]
+pub fn chunk_xyz(c: usize) -> (i32, i32, i32) {
+    let (x, y, z) = xyz(c);
+    (x.div_euclid(CS), y.div_euclid(CS), z.div_euclid(CS))
+}
+#[inline]
+fn page_key(i: usize) -> u64 {
+    // the id with the in-page bits cleared
+    (i & !(0xF | (0xF << B) | (0xF << (2 * B)))) as u64
+}
+#[inline]
+fn page_off(i: usize) -> usize {
+    (i & 0xF) | (((i >> B) & 0xF) << 4) | (((i >> (2 * B)) & 0xF) << 8)
+}
+
+/// Every byte value, so a read of a cell that has no page can hand out a reference.
+static VALUES: [u8; 256] = {
+    let mut v = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        v[i] = i as u8;
+        i += 1;
+    }
+    v
+};
+
+/// What a cell holds before anything wrote it: one value, or a generator (global cell -> value; `page` fills a page
+/// at its first cell, index `x + 16 (z + 16 y)`).
+#[derive(Clone)]
+pub enum Def {
+    Const(u8),
+    Gen { cell: Arc<dyn Fn(i32, i32, i32) -> u8 + Send + Sync>, page: Arc<dyn Fn((i32, i32, i32), &mut [u8]) + Send + Sync> },
+}
+
+/// Generated pages kept for reading: a place nothing wrote is generated once, not on every read (player collision,
+/// weather, the renderer's volumes all read untouched ground). Sharded so pool threads rarely meet on a lock; a full
+/// shard is emptied (the generator is deterministic, so a dropped page is only made again).
+struct GenCache {
+    /// Unique per cache (never reused, unlike an address), for the per-thread last-page check.
+    id: usize,
+    shards: Vec<std::sync::Mutex<std::collections::HashMap<u64, Arc<[u8; PS3]>>>>,
+}
+const GEN_SHARDS: usize = 32;
+/// Pages per shard (32 × 128 pages × 4 KB = 16 MB a layer at most).
+const GEN_CAP: usize = 128;
+
+thread_local! {
+    /// The last generated page this thread read (cache, page key, page): runs of reads in one page skip the lock.
+    static GEN_LAST: std::cell::RefCell<(usize, u64, Option<Arc<[u8; PS3]>>)> = const { std::cell::RefCell::new((0, u64::MAX, None)) };
+}
+
+/// One cell layer, paged. `layer[i]` reads (the default where no page exists); `layer[i] = v` writes (allocating
+/// the page from the default).
+#[derive(Clone)]
+pub struct Layer {
+    def: Def,
+    gen: Arc<GenCache>,
+    // open addressing: page key -> slot
+    keys: Vec<u64>,
+    slots: Vec<u32>,
+    used: usize,
+    pages: Vec<Box<[u8; PS3]>>,
+    page_keys: Vec<u64>,
+}
+
+const EMPTY: u64 = u64::MAX;
+
+impl Layer {
+    pub fn new(def: Def) -> Layer {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let gen = Arc::new(GenCache { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), shards: (0..GEN_SHARDS).map(|_| Default::default()).collect() });
+        Layer { def, gen, keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() }
+    }
+    /// The generated page with key `k` (a `Gen` default only), from the cache or made now.
+    fn gen_page(&self, k: u64) -> Arc<[u8; PS3]> {
+        let id = self.gen.id;
+        if let Some(p) = GEN_LAST.with(|l| {
+            let l = l.borrow();
+            if l.0 == id && l.1 == k {
+                l.2.clone()
+            } else {
+                None
+            }
+        }) {
+            return p;
+        }
+        let shard = &self.gen.shards[(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % GEN_SHARDS];
+        let hit = shard.lock().unwrap().get(&k).cloned();
+        let p = match hit {
+            Some(p) => p,
+            None => {
+                let mut p = Box::new([0u8; PS3]);
+                if let Def::Gen { page, .. } = &self.def {
+                    let (x, y, z) = xyz(k as usize);
+                    page((x, y, z), &mut p[..]);
+                }
+                let p: Arc<[u8; PS3]> = Arc::from(p);
+                let mut s = shard.lock().unwrap();
+                if s.len() >= GEN_CAP {
+                    s.clear();
+                }
+                s.insert(k, p.clone());
+                p
+            }
+        };
+        GEN_LAST.with(|l| *l.borrow_mut() = (id, k, Some(p.clone())));
+        p
+    }
+    #[inline]
+    fn find(&self, k: u64) -> Option<usize> {
+        let mask = self.keys.len() - 1;
+        let mut h = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        loop {
+            let e = self.keys[h];
+            if e == k {
+                return Some(self.slots[h] as usize);
+            }
+            if e == EMPTY {
+                return None;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+    fn insert_key(&mut self, k: u64, slot: u32) {
+        if (self.used + 1) * 2 > self.keys.len() {
+            let old: Vec<(u64, u32)> = self.keys.iter().zip(&self.slots).filter(|(k, _)| **k != EMPTY).map(|(k, s)| (*k, *s)).collect();
+            let n = self.keys.len() * 2;
+            self.keys = vec![EMPTY; n];
+            self.slots = vec![0; n];
+            self.used = 0;
+            for (k, s) in old {
+                self.insert_key(k, s);
+            }
+        }
+        let mask = self.keys.len() - 1;
+        let mut h = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        while self.keys[h] != EMPTY {
+            h = (h + 1) & mask;
+        }
+        self.keys[h] = k;
+        self.slots[h] = slot;
+        self.used += 1;
+    }
+    /// The default value of cell `i`.
+    #[inline]
+    pub fn default_at(&self, i: usize) -> u8 {
+        match &self.def {
+            Def::Const(v) => *v,
+            Def::Gen { .. } => self.gen_page(page_key(i))[page_off(i)],
+        }
+    }
+    /// The page holding chunk `c` (a chunk id), if any.
+    #[inline]
+    pub fn page(&self, c: usize) -> Option<&[u8; PS3]> {
+        self.find(page_key(c)).map(|s| &*self.pages[s])
+    }
+    /// The page of chunk `c`, created from the default if missing.
+    pub fn page_mut(&mut self, c: usize) -> &mut [u8; PS3] {
+        let k = page_key(c);
+        let s = match self.find(k) {
+            Some(s) => s,
+            None => {
+                let mut p: Box<[u8; PS3]> = Box::new([0u8; PS3]);
+                match &self.def {
+                    Def::Const(v) => p.fill(*v),
+                    Def::Gen { .. } => p.copy_from_slice(&self.gen_page(k)[..]),
+                }
+                let s = self.pages.len();
+                self.pages.push(p);
+                self.page_keys.push(k);
+                self.insert_key(k, s as u32);
+                s
+            }
+        };
+        &mut self.pages[s]
+    }
+    /// Copy the box of `n` cells at global cell `lo` into `out` (index `x + n.x (z + n.z y)`), page by page.
+    pub fn read_box(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        self.read_box_with(lo, n, out, None);
+    }
+    /// `read_box`, and what the box held before anything wrote it (the default or the generator) into `def` in the
+    /// same layout. Big boxes are read on the pool, a page per task.
+    pub fn read_box_with(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8], def: Option<&mut [u8]>) {
+        let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+        let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
+        let pn = [0, 1, 2].map(|a| (p1[a] - p0[a] + 1) as usize);
+        let count = pn[0] * pn[1] * pn[2];
+        let want_def = def.is_some();
+        // a constant default: fill once, then copy only the pages that exist
+        let cfill = match self.def {
+            Def::Const(v) if lo[1] >= 0 && !want_def => {
+                out.fill(v);
+                true
+            }
+            _ => false,
+        };
+        if cfill && self.pages.is_empty() {
+            return;
+        }
+        let (op, dp) = (out.as_mut_ptr() as usize, def.map_or(0, |d| d.as_mut_ptr() as usize));
+        let task = |t: usize| {
+            let (px, pz, py) = (p0[0] + (t % pn[0]) as i32, p0[2] + ((t / pn[0]) % pn[2]) as i32, p0[1] + (t / (pn[0] * pn[2])) as i32);
+            let po = [px * CS, py * CS, pz * CS];
+            let mut gen = [0u8; PS3];
+            let have = if py < 0 { None } else { self.page(idx(po[0], po[1], po[2])) };
+            if cfill && have.is_none() {
+                return;
+            }
+            let need_gen = have.is_none() || want_def;
+            if need_gen {
+                if py < 0 {
+                    gen.fill(id::BEDROCK);
+                } else {
+                    match &self.def {
+                        Def::Const(v) => gen.fill(*v),
+                        Def::Gen { .. } => gen.copy_from_slice(&self.gen_page(page_key(idx(po[0], po[1], po[2])))[..]),
+                    }
+                }
+            }
+            let src: &[u8] = match have {
+                Some(p) => &p[..],
+                None => &gen[..],
+            };
+            let a = [0, 1, 2].map(|k| lo[k].max(po[k]));
+            let b = [0, 1, 2].map(|k| (lo[k] + n[k]).min(po[k] + CS));
+            let len = (b[0] - a[0]) as usize;
+            for y in a[1]..b[1] {
+                for z in a[2]..b[2] {
+                    let s0 = ((a[0] - po[0]) + CS * ((z - po[2]) + CS * (y - po[1]))) as usize;
+                    let d0 = ((a[0] - lo[0]) + n[0] * ((z - lo[2]) + n[2] * (y - lo[1]))) as usize;
+                    // SAFETY: every page writes its own part of the box, and the buffers outlive the run
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr().add(s0), (op as *mut u8).add(d0), len);
+                        if want_def {
+                            std::ptr::copy_nonoverlapping(gen.as_ptr().add(s0), (dp as *mut u8).add(d0), len);
+                        }
+                    }
+                }
+            }
+        };
+        if count >= 32 {
+            crate::pool::Pool::get().run(count, &task);
+        } else {
+            (0..count).for_each(task);
+        }
+    }
+    /// Copy what the box of `n` cells at `lo` held before anything wrote it (the default or the generator), in the
+    /// layout of `read_box`.
+    pub fn read_default_box(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        match &self.def {
+            Def::Const(v) => out.fill(*v),
+            Def::Gen { .. } => {
+                let mut tmp = vec![0u8; PS3];
+                let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+                let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
+                for py in p0[1]..=p1[1] {
+                    for pz in p0[2]..=p1[2] {
+                        for px in p0[0]..=p1[0] {
+                            let po = [px * CS, py * CS, pz * CS];
+                            if py < 0 {
+                                tmp.fill(id::BEDROCK);
+                            } else {
+                                tmp.copy_from_slice(&self.gen_page(page_key(idx(po[0], po[1], po[2])))[..]);
+                            }
+                            let a = [0, 1, 2].map(|k| lo[k].max(po[k]));
+                            let b = [0, 1, 2].map(|k| (lo[k] + n[k]).min(po[k] + CS));
+                            for y in a[1]..b[1] {
+                                for z in a[2]..b[2] {
+                                    let s0 = ((a[0] - po[0]) + CS * ((z - po[2]) + CS * (y - po[1]))) as usize;
+                                    let d0 = ((a[0] - lo[0]) + n[0] * ((z - lo[2]) + n[2] * (y - lo[1]))) as usize;
+                                    let len = (b[0] - a[0]) as usize;
+                                    out[d0..d0 + len].copy_from_slice(&tmp[s0..s0 + len]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Write the box of `n` cells at `lo` from `data` (layout as `read_box`); pages that do not exist are only
+    /// created where a value differs from the constant default.
+    pub fn write_box(&mut self, lo: [i32; 3], n: [i32; 3], data: &[u8]) {
+        let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+        let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
+        let cdef = if let Def::Const(v) = self.def { Some(v) } else { None };
+        for py in p0[1].max(0)..=p1[1] {
+            for pz in p0[2]..=p1[2] {
+                for px in p0[0]..=p1[0] {
+                    let po = [px * CS, py * CS, pz * CS];
+                    let a = [0, 1, 2].map(|k| lo[k].max(po[k]));
+                    let b = [0, 1, 2].map(|k| (lo[k] + n[k]).min(po[k] + CS));
+                    let c = idx(po[0], po[1], po[2]);
+                    if !self.has_page(c) {
+                        let need = cdef.map_or(true, |v| {
+                            (a[1]..b[1]).any(|y| (a[2]..b[2]).any(|z| (a[0]..b[0]).any(|x| data[((x - lo[0]) + n[0] * ((z - lo[2]) + n[2] * (y - lo[1]))) as usize] != v)))
+                        });
+                        if !need {
+                            continue;
+                        }
+                    }
+                    let page = self.page_mut(c);
+                    for y in a[1]..b[1] {
+                        for z in a[2]..b[2] {
+                            let d0 = ((a[0] - po[0]) + CS * ((z - po[2]) + CS * (y - po[1]))) as usize;
+                            let s0 = ((a[0] - lo[0]) + n[0] * ((z - lo[2]) + n[2] * (y - lo[1]))) as usize;
+                            let len = (b[0] - a[0]) as usize;
+                            page[d0..d0 + len].copy_from_slice(&data[s0..s0 + len]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Put a whole page in (a prepared page for chunk `c`).
+    pub fn set_page(&mut self, c: usize, data: &[u8]) {
+        self.page_mut(c).copy_from_slice(data);
+    }
+    /// Is there a page for chunk `c`?
+    pub fn has_page(&self, c: usize) -> bool {
+        self.find(page_key(c)).is_some()
+    }
+    /// Chunk ids of every page.
+    pub fn page_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.page_keys.iter().map(|k| *k as usize)
+    }
+    /// Pages and their chunk ids.
+    pub fn pages(&self) -> impl Iterator<Item = (usize, &[u8; PS3])> + '_ {
+        self.page_keys.iter().zip(self.pages.iter()).map(|(k, p)| (*k as usize, &**p))
+    }
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+    /// Drop every page (everything reads as the default again).
+    pub fn clear(&mut self) {
+        self.keys.iter_mut().for_each(|k| *k = EMPTY);
+        self.used = 0;
+        self.pages.clear();
+        self.page_keys.clear();
+    }
+    /// Set every page to the default value (scratch layers with a constant default keep their pages).
+    pub fn reset(&mut self) {
+        if let Def::Const(v) = self.def {
+            for p in &mut self.pages {
+                p.fill(v);
+            }
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl Index<usize> for Layer {
+    type Output = u8;
+    #[inline]
+    fn index(&self, i: usize) -> &u8 {
+        match self.find(page_key(i)) {
+            Some(s) => &self.pages[s][page_off(i)],
+            None => &VALUES[self.default_at(i) as usize],
+        }
+    }
+}
+
+impl IndexMut<usize> for Layer {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut u8 {
+        let o = page_off(i);
+        &mut self.page_mut(i)[o]
+    }
 }
 
 /// Deterministic per-cell hash in 0..1 (bit-identical to the prototype's `hash`).
@@ -100,47 +495,36 @@ pub fn shade_for(m: u8, x: i32, y: i32, z: i32) -> u8 {
 }
 
 pub struct World {
-    pub mat: Vec<u8>,
-    pub shade: Vec<u8>,
+    pub mat: Layer,
+    pub shade: Layer,
     /// Crack level 0..3 (visual damage, see docs `[wear]`).
-    pub crack: Vec<u8>,
+    pub crack: Layer,
     /// Burn/soot level 0..15.
-    pub burn: Vec<u8>,
+    pub burn: Layer,
     /// Owning sheet id (0 = none), see `sheet`.
-    pub owner: Vec<u8>,
-    /// Chunks whose mesh is stale (flag per chunk plus a list without duplicates).
-    dirty_flag: Vec<bool>,
+    pub owner: Layer,
     /// Cells loose bodies fill this frame, as fluids see them (a crate holds water, a ball displaces it). Only the
     /// fluid solver reads it (`fsolid`); everything else collides with bodies its own way.
-    pub fmask: Vec<u8>,
-    fmask_list: Vec<u32>,
+    pub fmask: Layer,
+    fmask_list: Vec<usize>,
+    /// Chunks whose mesh is stale (chunk ids, without duplicates).
     dirty: Vec<usize>,
-    /// Edit log (multiplayer-ready rule, `[netplan]`): chunks changed since the level loaded (`edited_flag`) and
-    /// chunks changed since a consumer last took them (`edits`). Saves, streaming, region LOD and the network read
-    /// these; the renderer's `dirty` list is separate.
-    edited_flag: Vec<bool>,
+    dirty_set: HashSet<usize>,
+    /// Edit log (multiplayer-ready rule, `[netplan]`): chunks changed since the level loaded (`edited_set`) and
+    /// chunks changed since a consumer last took them (`edits`).
+    edited_set: HashSet<usize>,
     edits: Vec<usize>,
-    edits_flag: Vec<bool>,
-    /// Box (x0, x1, z0, z1) of cells edited since the last stability run.
-    /// Column boxes (x0, x1, z0, z1) whose support must be recomputed; edits close together share a box, scattered
+    edits_set: HashSet<usize>,
+    /// Boxes (x0, x1, z0, z1, y0, y1) whose support must be recomputed; edits close together share a box, scattered
     /// ones keep their own (one box around a whole blast spray would recompute the whole level).
-    pub stab_boxes: Vec<[i32; 4]>,
+    pub stab_boxes: Vec<[i32; 6]>,
     /// Grain cells (sand) that may move: next to a cell that was just emptied, or just placed.
-    pub grain_wake: Vec<u32>,
-    /// A cell index outside the window was passed to `clear_cell` (a bug upstream): the first caller and index,
-    /// logged by `Game::step` instead of crashing.
+    pub grain_wake: Vec<usize>,
+    /// An invalid cell was passed to `clear_cell` (a bug upstream): the first caller and index, logged by
+    /// `Game::step` instead of crashing.
     pub bad_cell: Option<(&'static std::panic::Location<'static>, usize)>,
-    /// Global cell of window cell (0, 0, 0): patterns (`shade_for`) use global coordinates, so a wall looks the same
-    /// wherever a big world's window sits. Zero in the test room.
+    /// Kept for patterns (`shade_for` takes global coordinates; cells are global now, so it is zero).
     pub shade_origin: (i32, i32, i32),
-    /// Material just under the window floor per column (`x + NX * z`): what the window's bottom faces show when you
-    /// dig down to it (big worlds). Bedrock in the test room.
-    pub floor: Vec<u8>,
-    /// Chunks changed while a window move is being prepared (`start_tracking`), copied again at the swap.
-    touched_flag: Vec<bool>,
-    touched: Vec<usize>,
-    tracking: bool,
-    touched_all: bool,
 }
 
 impl Default for World {
@@ -150,62 +534,54 @@ impl Default for World {
 }
 
 impl World {
+    /// An empty world of air (a room level builds its floor and walls into it).
     pub fn new() -> Self {
+        Self::with_def(Def::Const(0), Def::Const(0))
+    }
+    /// A world whose untouched cells come from a generator: `mat` its materials, `shade` their shades.
+    pub fn with_def(mat: Def, shade: Def) -> Self {
         World {
-            mat: vec![0; N],
-            shade: vec![0; N],
-            crack: vec![0; N],
-            burn: vec![0; N],
-            owner: vec![0; N],
-            dirty_flag: vec![false; CHUNKS],
-            edited_flag: vec![false; CHUNKS],
-            edits: Vec::new(),
-            edits_flag: vec![false; CHUNKS],
-            fmask: vec![0; N],
+            mat: Layer::new(mat),
+            shade: Layer::new(shade),
+            crack: Layer::new(Def::Const(0)),
+            burn: Layer::new(Def::Const(0)),
+            owner: Layer::new(Def::Const(0)),
+            fmask: Layer::new(Def::Const(0)),
             fmask_list: Vec::new(),
             dirty: Vec::new(),
+            dirty_set: HashSet::new(),
+            edited_set: HashSet::new(),
+            edits: Vec::new(),
+            edits_set: HashSet::new(),
             stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
             bad_cell: None,
             shade_origin: (0, 0, 0),
-            floor: vec![id::BEDROCK; (NX * NZ) as usize],
-            touched_flag: vec![false; CHUNKS],
-            touched: Vec::new(),
-            tracking: false,
-            touched_all: false,
         }
     }
     /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
     pub fn mark_dirty(&mut self, x: i32, y: i32, z: i32) {
-        let axis = |v: i32, n: i32| -> [i32; 2] {
+        let axis = |v: i32| -> [i32; 2] {
             let a = v.div_euclid(CS);
-            if v % CS == 0 && v > 0 {
-                [a, a - 1]
-            } else if v % CS == CS - 1 && v < n - 1 {
-                [a, a + 1]
-            } else {
-                [a, a]
+            match v.rem_euclid(CS) {
+                0 => [a, a - 1],
+                r if r == CS - 1 => [a, a + 1],
+                _ => [a, a],
             }
         };
-        let (xs, ys, zs) = (axis(x, NX), axis(y, NY), axis(z, NZ));
+        let (xs, ys, zs) = (axis(x), axis(y), axis(z));
         for &a in &xs {
             for &b in &ys {
+                if b < 0 {
+                    continue;
+                }
                 for &c in &zs {
-                    if a < 0 || b < 0 || c < 0 || a >= CX || b >= CY || c >= CZ {
-                        continue;
-                    }
-                    let ci = chunk_index(a, b, c);
-                    if !self.dirty_flag[ci] {
-                        self.dirty_flag[ci] = true;
+                    let ci = chunk_id(a, b, c);
+                    if self.dirty_set.insert(ci) {
                         self.dirty.push(ci);
                     }
-                    self.edited_flag[ci] = true;
-                    if self.tracking && !self.touched_flag[ci] {
-                        self.touched_flag[ci] = true;
-                        self.touched.push(ci);
-                    }
-                    if !self.edits_flag[ci] {
-                        self.edits_flag[ci] = true;
+                    self.edited_set.insert(ci);
+                    if self.edits_set.insert(ci) {
                         self.edits.push(ci);
                     }
                 }
@@ -213,160 +589,80 @@ impl World {
         }
     }
     /// Grow the box that the next stability run must cover.
-    pub fn mark_stab(&mut self, x: i32, z: i32) {
+    pub fn mark_stab(&mut self, x: i32, y: i32, z: i32) {
         const JOIN: i32 = 16;
         for b in &mut self.stab_boxes {
-            if x >= b[0] - JOIN && x <= b[1] + JOIN && z >= b[2] - JOIN && z <= b[3] + JOIN {
+            if x >= b[0] - JOIN && x <= b[1] + JOIN && z >= b[2] - JOIN && z <= b[3] + JOIN && y >= b[4] - JOIN && y <= b[5] + JOIN {
                 b[0] = b[0].min(x);
                 b[1] = b[1].max(x);
                 b[2] = b[2].min(z);
                 b[3] = b[3].max(z);
+                b[4] = b[4].min(y);
+                b[5] = b[5].max(y);
                 return;
             }
         }
-        self.stab_boxes.push([x, x, z, z]);
+        self.stab_boxes.push([x, x, z, z, y, y]);
     }
-    /// Take the list of chunks to remesh.
+    /// Take the list of chunks to remesh (chunk ids).
     pub fn take_dirty(&mut self) -> Vec<usize> {
-        for &c in &self.dirty {
-            self.dirty_flag[c] = false;
-        }
+        self.dirty_set.clear();
         std::mem::take(&mut self.dirty)
     }
-    /// Mark every render chunk for remeshing (after the window was refilled).
+    /// Mark every chunk that has cells of its own for remeshing.
     pub fn mark_all_dirty(&mut self) {
-        if self.tracking {
-            self.touched_all = true;
-        }
-        for ci in 0..CHUNKS {
-            if !self.dirty_flag[ci] {
-                self.dirty_flag[ci] = true;
+        let ids: Vec<usize> = self.mat.page_ids().collect();
+        for ci in ids {
+            if self.dirty_set.insert(ci) {
                 self.dirty.push(ci);
             }
         }
     }
-    /// The window moved by `d` cells (big worlds): cell (x, y, z) now holds what was at (x + d). Cells the old
-    /// window did not cover are left as they were, for the caller to fill. Per-frame scratch (body mask, grain wake,
-    /// support boxes) is cleared.
-    pub fn shift_cells(&mut self, d: (i32, i32, i32)) {
-        for a in [&mut self.mat, &mut self.shade, &mut self.crack, &mut self.burn, &mut self.owner] {
-            shift_grid(a, d);
-        }
-        self.shifted(d);
-    }
-    /// Indices of every cell whose material passes `want` (in index order). Layers are scanned in parallel on the
-    /// pool: systems that look for their sources (radiation, electricity) rescan after a level load or window move.
+    /// Ids of every resident cell whose material passes `want` (pages in parallel on the pool): systems that look
+    /// for their sources (radiation, electricity) rescan after a level load. Untouched generated cells are not
+    /// scanned.
     pub fn find_cells(&self, want: impl Fn(u8) -> bool + Sync) -> Vec<usize> {
         let lut: [bool; 256] = std::array::from_fn(|m| want(m as u8));
         if !lut.iter().any(|&b| b) {
             return Vec::new();
         }
-        let layer = (NX * NZ) as usize;
-        let parts: Vec<std::sync::Mutex<Vec<usize>>> = (0..NY).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        crate::pool::Pool::get().run(NY as usize, &|y| {
-            let base = y * layer;
-            let v: Vec<usize> = self.mat[base..base + layer].iter().enumerate().filter(|(_, &m)| lut[m as usize]).map(|(i, _)| base + i).collect();
-            *parts[y].lock().unwrap() = v;
+        let pages: Vec<(usize, &[u8; PS3])> = self.mat.pages().collect();
+        let parts: Vec<std::sync::Mutex<Vec<usize>>> = (0..pages.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::pool::Pool::get().run(pages.len(), &|j| {
+            let (c, p) = pages[j];
+            let (x0, y0, z0) = xyz(c);
+            let v: Vec<usize> = p
+                .iter()
+                .enumerate()
+                .filter(|(_, &m)| lut[m as usize])
+                .map(|(o, _)| {
+                    let o = o as i32;
+                    idx(x0 + (o & 15), y0 + (o >> 8), z0 + ((o >> 4) & 15))
+                })
+                .collect();
+            *parts[j].lock().unwrap() = v;
         });
-        parts.into_iter().flat_map(|p| p.into_inner().unwrap()).collect()
-    }
-    /// Start recording which chunks change (a window move is being prepared from a copy of the cells).
-    pub fn start_tracking(&mut self) {
-        for &c in &self.touched {
-            self.touched_flag[c] = false;
-        }
-        self.touched.clear();
-        self.tracking = true;
-        self.touched_all = false;
-    }
-    /// Stop recording; the chunks changed since `start_tracking` (None: all of them).
-    pub fn take_touched(&mut self) -> Option<Vec<usize>> {
-        self.tracking = false;
-        for &c in &self.touched {
-            self.touched_flag[c] = false;
-        }
-        let t = std::mem::take(&mut self.touched);
-        if std::mem::take(&mut self.touched_all) {
-            None
-        } else {
-            Some(t)
-        }
-    }
-    /// The cell arrays, for a window move to swap in prepared copies.
-    pub fn cell_arrays(&mut self) -> [&mut Vec<u8>; 5] {
-        [&mut self.mat, &mut self.shade, &mut self.crack, &mut self.burn, &mut self.owner]
-    }
-    /// Everything but the cell arrays after the window moved by `d` (the arrays were shifted or swapped already).
-    pub fn shifted(&mut self, d: (i32, i32, i32)) {
-        // floor values move with the columns (new columns are filled by the caller)
-        if d.0 != 0 || d.2 != 0 {
-            self.floor = shift_floor(&self.floor, d);
-        }
-        // pending support boxes follow the cells
-        let mut boxes = std::mem::take(&mut self.stab_boxes);
-        boxes.retain_mut(|b| {
-            *b = [(b[0] - d.0).max(0), (b[1] - d.0).min(NX - 1), (b[2] - d.2).max(0), (b[3] - d.2).min(NZ - 1)];
-            b[0] <= b[1] && b[2] <= b[3]
-        });
-        self.stab_boxes = boxes;
-        self.fmask.iter_mut().for_each(|v| *v = 0);
-        self.fmask_list.clear();
-        self.grain_wake.clear();
-        // remesh list: when the move is whole render chunks, keep the stale chunks (re-indexed) and add the new
-        // slab plus the one-chunk seam where the old window edge now meets new ground; the renderer moves the rest
-        if d.0 % CS != 0 || d.1 % CS != 0 || d.2 % CS != 0 {
-            self.mark_all_dirty();
-            return;
-        }
-        let dc = [d.0 / CS, d.1 / CS, d.2 / CS];
-        let dims = [CX, CY, CZ];
-        let coords = |ci: usize| {
-            let i = ci as i32;
-            [i % CX, i / (CX * CZ), (i / CX) % CZ]
-        };
-        let old = self.take_dirty();
-        for ci in old {
-            let c = coords(ci);
-            let n = [c[0] - dc[0], c[1] - dc[1], c[2] - dc[2]];
-            if (0..3).all(|a| n[a] >= 0 && n[a] < dims[a]) {
-                let ni = chunk_index(n[0], n[1], n[2]);
-                if !self.dirty_flag[ni] {
-                    self.dirty_flag[ni] = true;
-                    self.dirty.push(ni);
-                }
-            }
-        }
-        for ni in 0..CHUNKS {
-            let c = coords(ni);
-            let src = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
-            let fresh = (0..3).any(|a| src[a] < 0 || src[a] >= dims[a]);
-            // the bottom row shows the floor under the window, which changes on a vertical move
-            let seam = (0..3).any(|a| (dc[a] > 0 && src[a] == dims[a] - 1) || (dc[a] < 0 && src[a] == 0)) || (dc[1] != 0 && c[1] == 0);
-            if (fresh || seam) && !self.dirty_flag[ni] {
-                self.dirty_flag[ni] = true;
-                self.dirty.push(ni);
-            }
-        }
+        let mut out: Vec<usize> = parts.into_iter().flat_map(|p| p.into_inner().unwrap()).collect();
+        out.sort_unstable();
+        out
     }
     /// Take the chunks changed since the last call (edit log consumers).
     pub fn take_edits(&mut self) -> Vec<usize> {
-        for &c in &self.edits {
-            self.edits_flag[c] = false;
-        }
+        self.edits_set.clear();
         std::mem::take(&mut self.edits)
     }
     /// Has this chunk changed since the level loaded?
     pub fn is_edited(&self, chunk: usize) -> bool {
-        self.edited_flag[chunk]
+        self.edited_set.contains(&chunk)
     }
     /// How many chunks have changed since the level loaded.
     pub fn edited_count(&self) -> usize {
-        self.edited_flag.iter().filter(|&&e| e).count()
+        self.edited_set.len()
     }
     /// Forget the edit log (after building a level: what the level is made of is not an edit).
     pub fn clear_edits(&mut self) {
         self.take_edits();
-        self.edited_flag.iter_mut().for_each(|e| *e = false);
+        self.edited_set.clear();
     }
     pub fn has_dirty(&self) -> bool {
         !self.dirty.is_empty()
@@ -375,21 +671,28 @@ impl World {
     #[inline]
     #[track_caller]
     pub fn clear_cell(&mut self, i: usize) {
-        if i >= self.mat.len() {
+        let (x, y, z) = xyz(i);
+        if !in_bounds(x, y, z) {
             self.bad_cell.get_or_insert((std::panic::Location::caller(), i));
             return;
         }
         // a grain leaving only matters for support if something that is not a grain rested on it
-        let was_grain = self.mat[i] > 1 && crate::material::material(self.mat[i]).class & crate::material::class::GRAIN != 0;
+        let was = self.mat[i];
+        let was_grain = was > 1 && crate::material::material(was).class & crate::material::class::GRAIN != 0;
         self.mat[i] = 0;
-        self.crack[i] = 0;
-        self.burn[i] = 0;
-        self.owner[i] = 0;
-        let (x, y, z) = xyz(i);
+        if self.crack[i] != 0 {
+            self.crack[i] = 0;
+        }
+        if self.burn[i] != 0 {
+            self.burn[i] = 0;
+        }
+        if self.owner[i] != 0 {
+            self.owner[i] = 0;
+        }
         self.mark_dirty(x, y, z);
-        let above = if y + 1 < NY { self.mat[idx(x, y + 1, z)] } else { 0 };
+        let above = self.mat[idx(x, y + 1, z)];
         if !was_grain || (above > 1 && crate::material::material(above).class & crate::material::class::GRAIN == 0) {
-            self.mark_stab(x, z);
+            self.mark_stab(x, y, z);
         }
         // grains above or beside the hole may now fall into it
         for (a, b, c) in [(0, 1, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
@@ -398,20 +701,55 @@ impl World {
                 let j = idx(nx, ny, nz);
                 let m = self.mat[j];
                 if m != 0 && material::material(m).class & material::class::GRAIN != 0 {
-                    self.grain_wake.push(j as u32);
+                    self.grain_wake.push(j);
                 }
             }
         }
     }
     #[inline]
+    /// The shade of a box whose materials `mat` were just read (`Layer::read_box` layout): stored shade where the
+    /// cell's page was written, else the shade the material gets there (what the generator would give, without
+    /// running it again).
+    pub fn read_shade_box(&self, lo: [i32; 3], n: [i32; 3], mat: &[u8], out: &mut [u8]) {
+        let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+        let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
+        let pn = [0, 1, 2].map(|a| (p1[a] - p0[a] + 1) as usize);
+        let count = pn[0] * pn[1] * pn[2];
+        let op = out.as_mut_ptr() as usize;
+        let task = |t: usize| {
+            let (px, pz, py) = (p0[0] + (t % pn[0]) as i32, p0[2] + ((t / pn[0]) % pn[2]) as i32, p0[1] + (t / (pn[0] * pn[2])) as i32);
+            let po = [px * CS, py * CS, pz * CS];
+            let have = if py < 0 { None } else { self.shade.page(idx(po[0], po[1], po[2])) };
+            let a = [0, 1, 2].map(|k| lo[k].max(po[k]));
+            let b = [0, 1, 2].map(|k| (lo[k] + n[k]).min(po[k] + CS));
+            for y in a[1]..b[1] {
+                for z in a[2]..b[2] {
+                    for x in a[0]..b[0] {
+                        let d = ((x - lo[0]) + n[0] * ((z - lo[2]) + n[2] * (y - lo[1]))) as usize;
+                        let v = match have {
+                            Some(p) => p[((x - po[0]) + CS * ((z - po[2]) + CS * (y - po[1]))) as usize],
+                            None => {
+                                let m = mat[d];
+                                if m != 0 { shade_for(m, x, y, z) } else { 0 }
+                            }
+                        };
+                        // SAFETY: every page writes its own part of the box, and the buffer outlives the run
+                        unsafe { *(op as *mut u8).add(d) = v };
+                    }
+                }
+            }
+        };
+        if count >= 32 {
+            crate::pool::Pool::get().run(count, &task);
+        } else {
+            (0..count).for_each(task);
+        }
+    }
+
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
         if y < 0 {
-            // what lies under the window: bedrock in a room, the stored ground (or air, high up) in a big world
-            if x >= 0 && z >= 0 && x < NX && z < NZ {
-                self.floor[(x + NX * z) as usize]
-            } else {
-                id::BEDROCK
-            }
+            // under the world: bedrock
+            id::BEDROCK
         } else if in_bounds(x, y, z) {
             self.mat[idx(x, y, z)]
         } else {
@@ -430,7 +768,7 @@ impl World {
     /// Forget last frame's body cells.
     pub fn fmask_clear(&mut self) {
         for &i in &self.fmask_list {
-            self.fmask[i as usize] = 0;
+            self.fmask[i] = 0;
         }
         self.fmask_list.clear();
     }
@@ -439,7 +777,7 @@ impl World {
             let i = idx(x, y, z);
             if self.fmask[i] == 0 {
                 self.fmask[i] = 1;
-                self.fmask_list.push(i as u32);
+                self.fmask_list.push(i);
             }
         }
     }
@@ -449,9 +787,15 @@ impl World {
         self.mat[i] = m;
         let o = self.shade_origin;
         self.shade[i] = if m != 0 { shade_for(m, x + o.0, y + o.1, z + o.2) } else { 0 };
-        self.owner[i] = 0;
-        self.crack[i] = 0;
-        self.burn[i] = 0;
+        if self.owner[i] != 0 {
+            self.owner[i] = 0;
+        }
+        if self.crack[i] != 0 {
+            self.crack[i] = 0;
+        }
+        if self.burn[i] != 0 {
+            self.burn[i] = 0;
+        }
     }
     /// Fill an axis-aligned box `[x0,x1) x [y0,y1) x [z0,z1)`. `f` may pick the material per cell (0 = skip).
     pub fn fill(&mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, m: u8, f: Option<&dyn Fn(i32, i32, i32) -> u8>) {
@@ -475,7 +819,9 @@ impl World {
                 for x in x0..x1 {
                     let i = idx(x, y, z);
                     self.mat[i] = 0;
-                    self.owner[i] = 0;
+                    if self.owner[i] != 0 {
+                        self.owner[i] = 0;
+                    }
                 }
             }
         }
@@ -513,100 +859,4 @@ impl World {
         }
         v
     }
-}
-
-/// Shift a dense window grid in place by `d` cells: cell (x, y, z) takes the value at (x + d) where that lies inside;
-/// cells with no source keep their old values (the caller refills them).
-/// Copy layers `ys` of a window-sized array shifted by `d` into another (`dst[x] = src[x + d]`); cells with no
-/// source are left alone. Layers run in parallel on the pool (call from the main thread only).
-pub fn copy_shifted(src: &[u8], dst: &mut [u8], d: (i32, i32, i32), ys: std::ops::Range<i32>) {
-    let (x0, x1) = (0.max(-d.0), NX.min(NX - d.0));
-    if x0 >= x1 {
-        return;
-    }
-    let len = (x1 - x0) as usize;
-    let ptr = dst.as_mut_ptr() as usize;
-    let y0 = ys.start;
-    crate::pool::Pool::get().run(ys.len(), &|l| {
-        let y = y0 + l as i32;
-        let sy = y + d.1;
-        if sy < 0 || sy >= NY {
-            return;
-        }
-        for z in 0..NZ {
-            let sz = z + d.2;
-            if sz < 0 || sz >= NZ {
-                continue;
-            }
-            let (s0, d0) = (idx(x0 + d.0, sy, sz), idx(x0, y, z));
-            // SAFETY: each job writes only its own layer y of `dst`, which outlives the run
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(s0), (ptr as *mut u8).add(d0), len) };
-        }
-    });
-}
-
-/// Copy one render chunk `ci` of `src` (old window) into `dst` at its place after a move by `d`, where it lands
-/// inside the window.
-pub fn copy_chunk_shifted(src: &[u8], dst: &mut [u8], d: (i32, i32, i32), ci: usize) {
-    let i = ci as i32;
-    let (cx, cz, cy) = (i % CX, (i / CX) % CZ, i / (CX * CZ));
-    for y in cy * CS..(cy + 1) * CS {
-        let ny = y - d.1;
-        if ny < 0 || ny >= NY {
-            continue;
-        }
-        for z in cz * CS..(cz + 1) * CS {
-            let nz = z - d.2;
-            if nz < 0 || nz >= NZ {
-                continue;
-            }
-            for x in cx * CS..(cx + 1) * CS {
-                let nx = x - d.0;
-                if nx >= 0 && nx < NX {
-                    dst[idx(nx, ny, nz)] = src[idx(x, y, z)];
-                }
-            }
-        }
-    }
-}
-
-pub fn shift_grid<T: Copy>(a: &mut [T], d: (i32, i32, i32)) {
-    let (dx, dy, dz) = d;
-    let (x0, x1) = (0.max(-dx), NX.min(NX - dx));
-    if x0 >= x1 {
-        return;
-    }
-    let len = (x1 - x0) as usize;
-    // walk rows so that a row is read before anything overwrites it
-    let ys: Vec<i32> = if dy > 0 { (0..NY).collect() } else { (0..NY).rev().collect() };
-    let zs: Vec<i32> = if dz > 0 { (0..NZ).collect() } else { (0..NZ).rev().collect() };
-    for &y in &ys {
-        let sy = y + dy;
-        if sy < 0 || sy >= NY {
-            continue;
-        }
-        for &z in &zs {
-            let sz = z + dz;
-            if sz < 0 || sz >= NZ {
-                continue;
-            }
-            let src = idx(x0 + dx, sy, sz);
-            let dst = idx(x0, y, z);
-            a.copy_within(src..src + len, dst);
-        }
-    }
-}
-
-/// The floor row after the window moved by `d` cells (columns that came in keep their old value until written).
-pub fn shift_floor(src: &[u8], d: (i32, i32, i32)) -> Vec<u8> {
-    let mut out = src.to_vec();
-    for z in 0..NZ {
-        for x in 0..NX {
-            let (sx, sz) = (x + d.0, z + d.2);
-            if sx >= 0 && sz >= 0 && sx < NX && sz < NZ {
-                out[(x + NX * z) as usize] = src[(sx + NX * sz) as usize];
-            }
-        }
-    }
-    out
 }

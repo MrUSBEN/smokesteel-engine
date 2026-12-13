@@ -629,7 +629,7 @@ impl Game {
                 self.world.burn[i] = c.b;
                 self.world.owner[i] = 0;
                 self.world.mark_dirty(x, y, z);
-                self.world.mark_stab(x, z);
+                self.world.mark_stab(x, y, z);
             }
             self.fx.mat_sound_at(self.hinges[k].cells[0].m, 0.35, 0.0);
         }

@@ -496,7 +496,7 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
         }
         f
     };
-    let src = crate::occ::Src { store: view, occ, win: None };
+    let src = crate::occ::Src { store: view, occ };
     let block = crate::occ::Block::around(&src, o, [o[0] + SC, o[1] + SC, o[2] + SC]);
     let om = [o[0] as f32 * VS, o[1] as f32 * VS, o[2] as f32 * VS];
     let sky = |p: [f32; 3], n: [f32; 3]| block.vis([p[0] + om[0], p[1] + om[1], p[2] + om[2]], n);

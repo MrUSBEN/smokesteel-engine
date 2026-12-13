@@ -121,15 +121,23 @@ activity, never by a box.**
    surface clusters far (fade only on a level change) — and the window's own chunk meshes are no longer drawn there.
    Glass is transparent at every near distance, every world mesh casts sun shadows, sky light reads the store only.
    Result: nothing drawn depends on the window. The window stays as the simulation working set until S2/S3.
-   Then S1b..:  64-bit global cell coordinates; chunked `World` API; recipes (generators, prefabs) with
-   voxelisation on touch; decoded-chunk cache with a memory cap. Port the core systems off window indices one by one,
-   tests green after each.
+   **S1b built 2026-12-13 (with the box-related parts of S2/S3):** the window is gone. `World` is paged and global:
+   packed 63-bit cell ids (x, z biased by 2^20, y up to 2^20), 16³ pages made on first write, reads of untouched cells
+   come from the generator (terrain + structures, `store::gen_box`) through a shared page cache (16 MB a layer; reads
+   no longer run terrain noise each time). Every sim (fire, heat, gas, fluids, bodies, damage, rockets) runs on global
+   cells: a fire 60 m away burns with the full sim. Stability solves a dense box around each edit (`Region::around`:
+   48 cells sideways and down, up to the first open layer; undamaged generated cells span 48 so buildings stand). Gas is
+   sparse pages (`paged.rs`) stepped per cloud box; smoke lives in global space (open-air dispersion from a sky check).
+   Deleted: coarse fire, far heat/gas/fluids, collapse layers, window streaming, parking, the window mesher in big worlds.
+   The renderer keeps only a *view volume* (480×80×512 cells, follows the player with 3 chunks of slack) for GI,
+   fog/lamp occupancy, reflections and the volumetric smoke grid; everything drawn and simulated is global. Smoke
+   outside that grid draws as soft sprites. Left for later: recipes/prefabs as data, a memory cap on edited pages.
 4. **S2 — Activity and budgets.** Active set of chunks; budget scheduler with per-system ms and memory caps shared out
    by priority; sim LOD in time (same rules, coarser steps far away); interest points (players, spotters, drones,
    cameras, artillery targets); F3 shows budgets and throttling. Coarse layers become sim LOD or the overload fallback.
-5. **S3 — Whole-world systems.** Structure per building across chunks; gas and smoke in sparse cells everywhere;
-   resting water and ice as fill cells, converting to and from particles; then delete window streaming (`shift_*`,
-   `Parked`, down/up converters).
+5. **S3 — Whole-world systems.** Structure per building across chunks (today: per-edit dense box solve);
+   resting water and ice as fill cells, converting to and from particles. Done in S1b: gas and smoke everywhere,
+   window streaming / parking / converters deleted.
 6. **S4 — Saves.** Recipe + edits format: operations, packed diffs (palette, bit packing, zstd), coarse rubble with
    seeded detail, debris as references, dedupe, compaction; edits streamed from disk for infinite worlds; save size
    and load time tracked in QA.

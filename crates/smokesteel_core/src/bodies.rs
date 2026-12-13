@@ -141,13 +141,8 @@ impl Body {
 /// the window's edge, above its top or below its floor meets the real ground instead of air or a copied floor.
 #[inline]
 pub fn solid_at(w: &World, os: Option<&crate::outskirts::Outskirts>, x: i32, y: i32, z: i32) -> bool {
-    if crate::world::in_bounds(x, y, z) {
-        return w.mat[crate::world::idx(x, y, z)] != 0;
-    }
-    match os {
-        Some(os) => os.store.cell(x + os.origin.0, y + os.origin.1, z + os.origin.2) != 0,
-        None => w.get(x, y, z) != 0,
-    }
+    let _ = os;
+    w.get(x, y, z) != 0
 }
 
 pub fn exit_normal(sol: &dyn Fn(i32, i32, i32) -> bool, cx: i32, cy: i32, cz: i32, fx: f32, fy: f32, fz: f32) -> (f32, V3) {
@@ -468,6 +463,8 @@ impl Game {
                 (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.pos)
             };
             for c in comps.iter().skip(1) {
+                // making a body may drop others (the body cap): find this one again each time
+                let Some(idx) = self.body_index(id) else { break };
                 let cells: Vec<Cell> = {
                     let b = &mut self.bodies[idx];
                     let cells = c
@@ -868,7 +865,7 @@ impl Game {
     }
 
     /// Unsupported world component -> loose body (thrown outward by a recent blast).
-    pub fn detach_component(&mut self, c: Vec<u32>) {
+    pub fn detach_component(&mut self, c: Vec<usize>) {
         if let Some(&k0) = c.first() {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
@@ -878,7 +875,7 @@ impl Game {
             let i = i as usize;
             // grains never ride along in a rigid piece: they stay voxels and fall by the grain rule
             if material(self.world.mat[i]).class & class::GRAIN != 0 {
-                self.world.grain_wake.push(i as u32);
+                self.world.grain_wake.push(i);
                 continue;
             }
             let (x, y, z) = xyz(i);
@@ -1068,9 +1065,9 @@ fn dbg_bounds(g: &Game, v: &View, out: &mut Vec<Shape>) {
 fn dbg_fmask(g: &Game, v: &View, out: &mut Vec<Shape>) {
     let r = ((v.r.min(3.0)) / VS).ceil() as i32;
     let (cx, cy, cz) = v.c.cell();
-    for y in (cy - r).max(0)..(cy + r).min(crate::world::NY) {
-        for z in (cz - r).max(0)..(cz + r).min(crate::world::NZ) {
-            for x in (cx - r).max(0)..(cx + r).min(crate::world::NX) {
+    for y in (cy - r).max(0)..cy + r {
+        for z in cz - r..cz + r {
+            for x in cx - r..cx + r {
                 if g.world.fmask[crate::world::idx(x, y, z)] != 0 && out.len() < 20000 {
                     let c = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                     out.push(Shape::Dot { c, r: VS * 0.25, col: [0.3, 0.6, 1.0] });

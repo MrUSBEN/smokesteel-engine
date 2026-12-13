@@ -24,7 +24,7 @@ struct Globals {
     smoke_min: vec4<f32>,   // box holding smoke, w = any smoke
     smoke_max: vec4<f32>,   // w = time
     sun_vp2: mat4x4<f32>,   // big world: far shadow cascade (far terrain + LOD casters)
-    origin: vec4<f32>,      // big world: window origin in global metres (w = 1), else 0
+    origin: vec4<f32>,      // the view volume's corner in global metres (GI, occupancy, ready bits); w: 1 big world, 2 ground ready
     wsun: vec4<f32>,        // weather: sun colour multiplier (rgb), sky light multiplier (w); 1 in rooms
     wx: vec4<f32>,          // weather: ground wetness, snow cover, cloud cover, time (s)
     fogp: vec4<f32>,        // ground fog density (/km), ground fog top (global m), height fog density (/km), its base (global m)
@@ -74,7 +74,7 @@ fn far_hidden(p: vec3<f32>) -> bool {
     return far_hidden_at(p + vec3<f32>(0.006)) && far_hidden_at(p - vec3<f32>(0.006));
 }
 fn far_hidden_at(p: vec3<f32>) -> bool {
-    let c = vec3<i32>(floor(p / 0.05));
+    let c = vec3<i32>(floor((p - g.origin.xyz) / 0.05));
     if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 80 || c.z >= 512) {
         return false;
     }
@@ -107,7 +107,7 @@ fn sky_amb() -> vec3<f32> { return SKY_AMB0 * g.wsun.w; }
 fn ground_amb() -> vec3<f32> { return GROUND_AMB0 * mix(g.wsun.w, 1.0, 0.25); }
 
 fn gi_slab(p: vec3<f32>, slab: f32) -> vec4<f32> {
-    let c = clamp(p / GI_CELL - 0.5, vec3<f32>(0.0), GI_DIM - 1.0);
+    let c = clamp((p - g.origin.xyz) / GI_CELL - 0.5, vec3<f32>(0.0), GI_DIM - 1.0);
     let uvw = vec3<f32>((c.x + 0.5) / GI_DIM.x, (c.y + 0.5 + slab * GI_DIM.y) / (GI_DIM.y * 7.0), (c.z + 0.5) / GI_DIM.z);
     return textureSampleLevel(gi_tex, gi_smp, uvw, 0.0);
 }
@@ -128,7 +128,8 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let hemi = mix(ground_amb(), sky_amb(), n.y * 0.5 + 0.5) * g.misc.w;
     // toward and past the side of the window's GI volume (big-world far terrain): open-sky ambient, blended over
     // the last metre inside (edge probes see past the window and read dark)
-    let e3 = max(-p, p - GI_DIM * GI_CELL);
+    let pl = p - g.origin.xyz;
+    let e3 = max(-pl, pl - GI_DIM * GI_CELL);
     // and over the top 40 cm, where the far ground overlaps the voxels (one light for both: no band)
     let k_out = select(0.0, max(clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), clamp(e3.y / 0.4 + 1.0, 0.0, 1.0)), g.fog_far.w > 100.0);
     if (k_out >= 1.0 || far_frag || baked_frag) {
@@ -158,7 +159,7 @@ fn hash3i(c: vec3<i32>) -> f32 {
 /// Fine 5 cm cell tone and grain fade out as a pixel grows past a cell (no moire), a 50 cm mottling takes over,
 /// and large patches (fields, dry grass, shade) tint everything.
 fn ground_albedo(base: vec3<f32>, wpos: vec3<f32>, n: vec3<f32>, grain: f32, grain_res: f32) -> vec3<f32> {
-    let gp = wpos + g.origin.xyz - n * 0.02;
+    let gp = wpos - n * 0.02;
     let d = distance(g.cam_pos.xyz, wpos);
     let px = d * 2.0 / max(g.proj.y * g.proj.w, 1.0);
     let k_fine = 1.0 - smoothstep(VS_M * 0.35, VS_M * 1.2, px);
@@ -400,8 +401,8 @@ fn weather_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     let v = wpos - g.cam_pos.xyz;
     let d = max(length(v), 1e-3);
     let dir = v / d;
-    let y0 = g.cam_pos.y + g.origin.y;
-    let y1 = wpos.y + g.origin.y;
+    let y0 = g.cam_pos.y;
+    let y1 = wpos.y;
     var od = 0.0;
     // ground fog: the part of the ray below the top
     if (gf > 0.0) {
@@ -424,7 +425,7 @@ fn weather_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
             if (g.fogq.x > 0.0) {
                 for (var k = 0; k < 3; k++) {
                     let s = mix(s0, s1, (f32(k) + 0.5) / 3.0);
-                    let p = (g.cam_pos.xz + v.xz * s + g.origin.xz - drift) / 140.0;
+                    let p = (g.cam_pos.xz + v.xz * s - drift) / 140.0;
                     b += smoothstep(0.3, 0.7, n2(p * 3.0) * 0.65 + n2(p * 6.1 + vec2<f32>(17.0, 9.0)) * 0.35);
                 }
             }
@@ -522,7 +523,9 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
 
 /// Light leaving a surface hit by a reflected ray: what lights a diffuse surface there (GI, the real shadow-mapped
 /// sun, glow), on the coarse cell's average colour.
-fn rfl_hit(hp: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
+fn rfl_hit(hl: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
+    // `hl` and `cc` are in the view volume's frame; the light is looked up in the world's
+    let hp = hl + g.origin.xyz;
     let k = clamp(cc, vec3<i32>(0), vec3<i32>(GI_DIM) - 1);
     let alb = textureLoad(r_occ, k, 0).rgb;
     let em = textureLoad(r_emi, k, 0).rgb;
@@ -538,6 +541,7 @@ fn rfl_hit(hp: vec3<f32>, n: vec3<f32>, cc: vec3<i32>) -> vec3<f32> {
     return alb * light + em;
 }
 
+/// The 5 cm occupancy at view-volume cell `c` (cells from `g.origin`).
 fn r_fine_at(c: vec3<i32>) -> u32 {
     if (any(c < vec3<i32>(0)) || c.x >= 480 || c.y >= 80 || c.z >= 512) {
         return 0u;
@@ -548,8 +552,8 @@ fn r_fine_at(c: vec3<i32>) -> u32 {
 /// What a mirror at `p` sees along `d`: a 5 cm march for the first `nf` cells (contact detail: a bar on a polished
 /// floor), then the coarse grid composited by coverage, then the sky. Quality 0 skips it (returns w = 0).
 fn reflect_trace(p: vec3<f32>, d: vec3<f32>, nf: i32) -> vec4<f32> {
-    // fine march
-    let o = p / VS_M;
+    // fine march, in the view volume's cells
+    let o = (p - g.origin.xyz) / VS_M;
     var cell = vec3<i32>(floor(o));
     let stp = vec3<i32>(sign(d));
     let inv = 1.0 / max(abs(d), vec3<f32>(1e-6));
@@ -767,7 +771,7 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     let rough_trace = rough;
     if (g.fog_far.w > 100.0 && (s.c.w > 0.5 || far_frag) && (g.wx.x > 0.0 || g.wx.y > 0.0)) {
         let k_up = smoothstep(0.5, 0.85, n0.y);
-        let wn = vnoise3((wpos + g.origin.xyz) * 0.6);
+        let wn = vnoise3(wpos * 0.6);
         let snow = clamp(g.wx.y * 1.6 - wn * 0.6, 0.0, 1.0) * k_up;
         let wet = g.wx.x * mix(0.6, 1.0, k_up);
         alb = mix(alb * (1.0 - 0.45 * wet), vec3<f32>(0.86, 0.88, 0.92), snow);

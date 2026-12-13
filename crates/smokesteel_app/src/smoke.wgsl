@@ -69,7 +69,7 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             break;
         }
         let wp = ro + dir * t;
-        let s = textureSampleLevel(t_smoke, s_smoke, wp / ROOM, 0.0);
+        let s = textureSampleLevel(t_smoke, s_smoke, (wp - g.origin.xyz) / ROOM, 0.0);
         if (s.r > 0.004) {
             var sig = s.r * s.r * SIGMA_MAX;
             // wisps: two octaves of rising, drifting noise eat into the blob
@@ -108,7 +108,7 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                 let lm = max(light.r, max(light.g, light.b));
                 light *= 1.0 / (1.0 + max(lm - SMOKE_KNEE, 0.0) / SMOKE_KNEE);
                 let ts = exp(-sig * dt);
-                let tint = textureSampleLevel(t_tint, s_smoke, wp / ROOM, 0.0).rgb;
+                let tint = textureSampleLevel(t_tint, s_smoke, (wp - g.origin.xyz) / ROOM, 0.0).rgb;
                 acc += tr * (1.0 - ts) * tint * light;
                 tr *= ts;
             }

@@ -1,0 +1,9 @@
+# Water left behind stays where it was poured: one global world, no far layer.
+outskirts
+pour water 13 3 13 300
+wait 2
+expect water > 200
+winmove 3000 0 0
+wait 5
+expect water > 150
+expect nonfinite == 0

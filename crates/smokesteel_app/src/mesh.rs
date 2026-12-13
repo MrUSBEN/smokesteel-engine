@@ -275,105 +275,44 @@ fn mesh_faces_ex(
     }
 }
 
-/// What lies outside the voxel window in a big world: the world store, and the window's origin (global cells).
-pub struct Outside<'a> {
-    pub store: &'a smokesteel_core::store::Store,
-    pub origin: (i32, i32, i32),
-    /// Occupancy for the baked sky light (`occ.rs`).
-    pub occ: &'a crate::occ::Occ,
-    pub win: &'a crate::occ::WinOcc,
-}
-
 /// Cells of margin read around a chunk (the surface mesher and its shading look this far past the chunk's edge).
 const PAD: i32 = 2;
 
-pub fn mesh_chunk(w: &World, ci: usize, big: Option<&Outside>) -> ChunkMesh {
+/// Mesh one render chunk of the test room (chunk index `ci` of the `NX × NY × NZ` volume at the world's corner). A
+/// big world draws its voxels from the store instead (`near.rs`).
+pub fn mesh_chunk(w: &World, ci: usize) -> ChunkMesh {
     let cx = ci as i32 % CX;
     let cz = (ci as i32 / CX) % CZ;
     let cy = ci as i32 / (CX * CZ);
     let mut out = ChunkMesh { chunk: chunk_index(cx, cy, cz), opaque: MeshData::default(), bed: MeshData::default(), glass: MeshData::default() };
-    // a big world draws its voxels from the store (`near.rs`), not from the window
-    if big.is_some() && !MESH_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
-        return out;
-    }
-    mesh_chunk_into(w, ci, big, &mut out);
+    mesh_chunk_into(w, ci, &mut out);
     out
 }
 
-/// Mesh the window's own chunks in a big world too (`mtime` timing only).
-pub static MESH_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn mesh_chunk_into(w: &World, ci: usize, big: Option<&Outside>, out: &mut ChunkMesh) {
-    let no_ground = big.is_some();
+fn mesh_chunk_into(w: &World, ci: usize, out: &mut ChunkMesh) {
     let cx = ci as i32 % CX;
     let cz = (ci as i32 / CX) % CZ;
     let cy = ci as i32 / (CX * CZ);
     let y0 = if cy == 0 { -1 } else { cy * CS };
     let inside = |x: i32, y: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ && y >= 0 && y < NY;
-    // the bottom row also meshes the layer just under the window (`World::floor`): dig down to the window floor and
-    // the hole shows the ground that continues below, never the sky. In a big world everything else past the
-    // window's edge comes from the store, so a surface carries on across the edge instead of closing there.
-    let raw = |x: i32, y: i32, z: i32| {
-        if inside(x, y, z) {
-            return w.mat[idx(x, y, z)];
-        }
-        if y == -1 && x >= 0 && z >= 0 && x < NX && z < NZ {
-            return w.floor[(x + NX * z) as usize];
-        }
-        match big {
-            Some(b) => b.store.cell(x + b.origin.0, y + b.origin.1, z + b.origin.2),
-            None => w.get(x, y, z),
-        }
-    };
-    // the chunk and its margin, read once; past the window, one terrain column per (x, z) (the terrain's noise is
-    // the costly part of a stored cell)
+    // the chunk and its margin, read once
     let lo = [cx * CS - PAD, y0 - PAD, cz * CS - PAD];
     let n = [CS + 2 * PAD, (cy + 1) * CS - y0 + 2 * PAD, CS + 2 * PAD];
     let mut cache = vec![0u8; (n[0] * n[1] * n[2]) as usize];
-    for z in 0..n[2] {
-        for x in 0..n[0] {
-            let (wx, wz) = (lo[0] + x, lo[2] + z);
-            let mut col_info: Option<smokesteel_core::terrain::Column> = None;
-            for y in 0..n[1] {
-                let wy = lo[1] + y;
-                let m = match big {
-                    Some(b) if !inside(wx, wy, wz) && !(wy == -1 && wx >= 0 && wz >= 0 && wx < NX && wz < NZ) => {
-                        let (gx, gy, gz) = (wx + b.origin.0, wy + b.origin.1, wz + b.origin.2);
-                        let k = smokesteel_core::store::Store::key_of(gx, gy, gz);
-                        if let Some(ch) = b.store.edited.get(&k) {
-                            let sc = smokesteel_core::store::SC;
-                            ch.get(gx - k.0 * sc, gy - k.1 * sc, gz - k.2 * sc)
-                        } else if let Some(m) = b.store.terrain.structures.cell(gx, gy, gz) {
-                            m
-                        } else {
-                            let t = &b.store.terrain;
-                            let (fx, fz) = ((gx as f32 + 0.5) * VS, (gz as f32 + 0.5) * VS);
-                            let c = col_info.get_or_insert_with(|| t.column(fx, fz));
-                            t.mat_below(c, fx, fz, c.h - (gy as f32 + 0.5) * VS)
-                        }
-                    }
-                    _ => raw(wx, wy, wz),
-                };
-                cache[(x + n[0] * (z + n[2] * y)) as usize] = m;
-            }
-        }
-    }
+    w.mat.read_box(lo, n, &mut cache);
     let get = |x: i32, y: i32, z: i32| {
         let (a, b, c) = (x - lo[0], y - lo[1], z - lo[2]);
         if a >= 0 && b >= 0 && c >= 0 && a < n[0] && b < n[1] && c < n[2] {
             cache[(a + n[0] * (c + n[2] * b)) as usize]
         } else {
-            raw(x, y, z)
+            w.get(x, y, z)
         }
     };
     let col = |x: i32, y: i32, z: i32, m: u8| {
         if !inside(x, y, z) {
-            let o = big.map_or(w.shade_origin, |b| b.origin);
-            return color_of(m, if material(m).smooth { 128 } else { smokesteel_core::world::shade_for(m, x + o.0, y + o.1, z + o.2) }, 0, 0);
+            return color_of(m, if material(m).smooth { 128 } else { smokesteel_core::world::shade_for(m, x, y, z) }, 0, 0);
         }
         let i = idx(x, y, z);
-        // natural ground takes its cell-to-cell tone from the shader's world-space ground texture (the same at every
-        // distance and level of detail), so its vertices carry the plain material colour
         color_of(m, if material(m).smooth { 128 } else { w.shade[i] }, w.crack[i], w.burn[i])
     };
     // wood thins as it chars; cells part-way through acid or melting carry their own fill
@@ -388,37 +327,25 @@ fn mesh_chunk_into(w: &World, ci: usize, big: Option<&Outside>, out: &mut ChunkM
         }
         f
     };
-    // big world: sky light baked from world occupancy (the same rule as the far meshes, so no light band at the
-    // window's edge)
-    let block = big.map(|b| {
-        let src = crate::occ::Src { store: b.store, occ: b.occ, win: Some((b.win, b.origin)) };
-        let o = b.origin;
-        (crate::occ::Block::around(&src, [lo[0] + PAD + o.0, lo[1] + PAD + o.1, lo[2] + PAD + o.2], [(cx + 1) * CS + o.0, (cy + 1) * CS + o.1, (cz + 1) * CS + o.2]), [o.0 as f32 * VS, o.1 as f32 * VS, o.2 as f32 * VS])
-    });
-    let sky_fn = |p: [f32; 3], nr: [f32; 3]| {
-        let (b, om) = block.as_ref().unwrap();
-        b.vis([p[0] + om[0], p[1] + om[1], p[2] + om[2]], nr)
-    };
-    let sky: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32> = if block.is_some() { Some(&sky_fn) } else { None };
-    mesh_styled(&get, no_ground, &col, &fill, sky, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    mesh_styled(&get, false, &col, &fill, None, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
 }
 
 /// Mesh a list of chunks in parallel on all cores.
-pub fn mesh_chunks(w: &World, list: &[usize], big: Option<&Outside>) -> Vec<ChunkMesh> {
+pub fn mesh_chunks(w: &World, list: &[usize]) -> Vec<ChunkMesh> {
     if list.len() <= 2 {
-        return list.iter().map(|&c| mesh_chunk(w, c, big)).collect();
+        return list.iter().map(|&c| mesh_chunk(w, c)).collect();
     }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1);
     let per = list.len().div_ceil(threads);
     std::thread::scope(|s| {
-        let handles: Vec<_> = list.chunks(per).map(|part| s.spawn(move || part.iter().map(|&c| mesh_chunk(w, c, big)).collect::<Vec<_>>())).collect();
+        let handles: Vec<_> = list.chunks(per).map(|part| s.spawn(move || part.iter().map(|&c| mesh_chunk(w, c)).collect::<Vec<_>>())).collect();
         handles.into_iter().flat_map(|h| h.join().expect("mesher thread panicked")).collect()
     })
 }
 
-pub fn mesh_all(w: &World, big: Option<&Outside>) -> Vec<ChunkMesh> {
+pub fn mesh_all(w: &World) -> Vec<ChunkMesh> {
     let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
-    mesh_chunks(w, &all, big)
+    mesh_chunks(w, &all)
 }
 
 /// Mesh a hinged part (door, lid) in its own frame: cells at their closed-pose offsets from the pivot.

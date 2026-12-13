@@ -7,7 +7,7 @@ use smokesteel_core::material::material;
 use smokesteel_core::sandbox::{LKind, LIGHT_KINDS};
 use smokesteel_core::bodies::Body;
 use smokesteel_core::math::v3;
-use smokesteel_core::world::{idx, in_bounds, World, CS, CX, CY, NX, NY, NZ, VS};
+use smokesteel_core::world::{World, CS, CX, CY, NX, NY, NZ, VS};
 
 /// In-scatter cells per box and boxes (stacked along z in one texture).
 pub const FD: [u32; 3] = [64, 48, 64];
@@ -29,6 +29,8 @@ struct Params {
 }
 
 pub struct Fog {
+    /// The view volume's corner in the world (cells).
+    pub o: (i32, i32, i32),
     pub occ: wgpu::Texture,
     /// Big-world window moves: the occupancy shifts on the GPU through this copy at the start of the next frame.
     scratch: wgpu::Texture,
@@ -59,7 +61,7 @@ struct Stamp {
 
 /// A body's world cells: each voxel's centre and, for a turned body, its corners too, so a tilted plate stays
 /// closed instead of leaving pinholes between the sampled centres.
-fn body_cells(b: &Body) -> Stamp {
+fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
     let vs = VS;
     let mut cells: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let turned = b.q.w.abs() < 0.9999;
@@ -78,11 +80,13 @@ fn body_cells(b: &Body) -> Stamp {
         let (lx, ly, lz) = b.cell_of(k);
         for &(a, c, d) in offs {
             let p = b.to_world(v3((lx as f32 + a) * vs, (ly as f32 + c) * vs, (lz as f32 + d) * vs));
+            // cells of the view volume (its corner `o` in the world)
             let (x, y, z) = p.cell();
-            if !in_bounds(x, y, z) {
+            let (x, y, z) = (x - vo.0, y - vo.1, z - vo.2);
+            if x < 0 || y < 0 || z < 0 || x >= NX || y >= NY || z >= NZ {
                 continue;
             }
-            let e = cells.entry(idx(x, y, z) as u32).or_insert(0);
+            let e = cells.entry((x + NX * (z + NZ * y)) as u32).or_insert(0);
             *e = (*e).max(o);
             for (a, v) in [x, y, z].into_iter().enumerate() {
                 lo[a] = lo[a].min(v);
@@ -95,6 +99,19 @@ fn body_cells(b: &Body) -> Stamp {
 
 fn pose_of(b: &Body) -> [f32; 7] {
     [b.pos.x, b.pos.y, b.pos.z, b.q.x, b.q.y, b.q.z, b.q.w]
+}
+
+/// `occ_of` for every material id.
+fn occ_lut() -> &'static [u8; 256] {
+    static L: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let mut l = [0u8; 256];
+        let n = smokesteel_core::material::MATERIALS.len();
+        for (m, v) in l.iter_mut().enumerate().take(n) {
+            *v = occ_of(m as u8);
+        }
+        l
+    })
 }
 
 fn occ_of(m: u8) -> u8 {
@@ -207,7 +224,7 @@ impl Fog {
                 wgpu::BindGroupEntry { binding: 2, resource: ubo.as_entire_binding() },
             ],
         });
-        Fog { occ, scratch, gpu_shift: None, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0, stamped: Default::default() }
+        Fog { o: (0, 0, 0), occ, scratch, gpu_shift: None, bgl_cs, bgl_fs, bind_cs, bind_fs, ubo, pipe: None, boxes: 0, frame: 0, stamped: Default::default() }
     }
 
     pub fn set_pipeline(&mut self, p: wgpu::ComputePipeline) {
@@ -217,15 +234,11 @@ impl Fog {
     /// Upload the whole occupancy grid (start-up).
     pub fn load(&mut self, queue: &wgpu::Queue, w: &World) {
         self.stamped.clear();
-        let mut data = vec![0u8; w.mat.len()];
-        let layer = (NX * NZ) as usize;
-        let ptr = data.as_mut_ptr() as usize;
-        smokesteel_core::pool::Pool::get().run(NY as usize, &|y| {
-            for i in y * layer..(y + 1) * layer {
-                // SAFETY: each job writes only its own layer of `data`, which outlives the run
-                unsafe { *(ptr as *mut u8).add(i) = occ_of(w.mat[i]) };
-            }
-        });
+        let o = self.o;
+        let mut data = vec![0u8; (NX * NY * NZ) as usize];
+        w.mat.read_box([o.0, o.1, o.2], [NX, NY, NZ], &mut data);
+        let lut = occ_lut();
+        data.iter_mut().for_each(|v| *v = lut[*v as usize]);
         queue.write_texture(
             wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &data,
@@ -244,14 +257,10 @@ impl Fog {
                 continue;
             }
             let (x0, y0, z0) = (cx * n, cy * n, cz * n);
-            for y in 0..n {
-                for z in 0..n {
-                    let row = x0 + NX as usize * ((z0 + z) + NZ as usize * (y0 + y));
-                    for x in 0..n {
-                        buf[x + n * (z + n * y)] = occ_of(w.mat[row + x]);
-                    }
-                }
-            }
+            let o = self.o;
+            w.mat.read_box([o.0 + x0 as i32, o.1 + y0 as i32, o.2 + z0 as i32], [CS; 3], &mut buf);
+            let lut = occ_lut();
+            buf.iter_mut().for_each(|v| *v = lut[*v as usize]);
             let (lo, hi) = ([x0 as i32, y0 as i32, z0 as i32], [(x0 + n - 1) as i32, (y0 + n - 1) as i32, (z0 + n - 1) as i32]);
             self.stamp_into(&mut buf, lo, hi);
             queue.write_texture(
@@ -301,7 +310,7 @@ impl Fog {
                     dirty.push((old.lo, old.hi));
                 }
             }
-            let st = body_cells(b);
+            let st = body_cells(b, self.o);
             if st.lo[0] <= st.hi[0] {
                 dirty.push((st.lo, st.hi));
             }
@@ -321,14 +330,10 @@ impl Fog {
             let (sx, sy, sz) = ((hi[0] - lo[0] + 1) as usize, (hi[1] - lo[1] + 1) as usize, (hi[2] - lo[2] + 1) as usize);
             buf.clear();
             buf.resize(sx * sy * sz, 0u8);
-            for y in 0..sy {
-                for z in 0..sz {
-                    let row = lo[0] as usize + NX as usize * ((lo[2] as usize + z) + NZ as usize * (lo[1] as usize + y));
-                    for x in 0..sx {
-                        buf[x + sx * (z + sz * y)] = occ_of(w.mat[row + x]);
-                    }
-                }
-            }
+            let o = self.o;
+            w.mat.read_box([o.0 + lo[0], o.1 + lo[1], o.2 + lo[2]], [sx as i32, sy as i32, sz as i32], &mut buf);
+            let lut = occ_lut();
+            buf.iter_mut().for_each(|v| *v = lut[*v as usize]);
             self.stamp_into(&mut buf, lo, hi);
             queue.write_texture(
                 wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 }, aspect: wgpu::TextureAspect::All },

@@ -42,7 +42,7 @@ fn aim_at(g: &mut Game, t: V3, secs: f32) {
 }
 
 fn count(g: &Game, m: u8) -> usize {
-    g.world.mat.iter().filter(|&&v| v == m).count()
+    g.world.find_cells(|v| v == m).len()
 }
 fn count_box(g: &Game, m: u8, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32) -> usize {
     let mut n = 0;
@@ -792,7 +792,7 @@ fn fire_spreads_burns_out_and_water_douses_it() {
     run(&mut g, 8.0);
     let spread = g.fires.len();
     assert!(spread > 12, "fire spread: {spread} burning");
-    let above = g.fires.keys().filter(|&&k| k / (NX as usize * NZ as usize) > 8).count();
+    let above = g.fires.keys().filter(|&&k| smokesteel_core::world::xyz(k).1 > 8).count();
     assert!(above > 0, "it climbed");
     run(&mut g, 20.0);
     let w1 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
@@ -802,7 +802,8 @@ fn fire_spreads_burns_out_and_water_douses_it() {
     let n0 = burning.len();
     if n0 > 0 {
         for &k in &burning {
-            let (x, y, z) = ((k % NX as usize) as f32, (k / (NX as usize * NZ as usize)) as f32, ((k / NX as usize) % NZ as usize) as f32);
+            let (x, y, z) = smokesteel_core::world::xyz(k);
+            let (x, y, z) = (x as f32, y as f32, z as f32);
             for dx in [-1.0, 1.0] {
                 g.water.add(v3((x + 0.5 + dx) * 0.05, (y + 0.5) * 0.05, (z + 0.5) * 0.05), V3::ZERO);
             }
@@ -1180,8 +1181,7 @@ fn a_blast_fireball_lights_what_is_close() {
 }
 
 fn crate_dist(k: usize, p: V3) -> f32 {
-    let (nx, nz) = (NX as usize, NZ as usize);
-    let (x, y, z) = (k % nx, k / (nx * nz), (k / nx) % nz);
+    let (x, y, z) = smokesteel_core::world::xyz(k);
     v3((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, (z as f32 + 0.5) * 0.05).dist(p)
 }
 

@@ -263,7 +263,7 @@ impl Game {
 
     /// Rain puts out fires open to the sky (nothing solid above them in the window), and the coarse layer's.
     fn rain_on_fires(&mut self, rain: f32, dt: f32) {
-        use crate::world::{idx, xyz, NY};
+        use crate::world::xyz;
         let p = (rain * dt * 0.5).min(1.0);
         let mut out = Vec::new();
         for (&k, _) in self.fires.iter() {
@@ -271,18 +271,14 @@ impl Game {
                 continue;
             }
             let (x, y, z) = xyz(k);
-            if (y + 1..NY).all(|yy| self.world.mat[idx(x, yy, z)] == 0) {
+            // open to the sky: nothing solid in the 20 m above
+            if (y + 1..y + 400).all(|yy| self.world.get(x, yy, z) == 0) {
                 out.push(k);
             }
         }
         for k in out {
             self.fires.remove(&k);
             self.weather.doused += 1;
-        }
-        if let Some(os) = self.outskirts.as_mut() {
-            for c in os.coarse.cells.values_mut() {
-                c.b *= 1.0 - (rain * dt * 0.08).min(0.5);
-            }
         }
     }
 }

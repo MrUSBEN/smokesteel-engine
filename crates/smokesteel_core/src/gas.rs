@@ -17,14 +17,20 @@ use crate::game::Game;
 use crate::material::material;
 use crate::math::{v3, V3};
 use crate::probe::{CounterDef, FieldDef, Mark, Ramp, SystemDebug, Target, View};
+use crate::paged::Paged;
 use crate::world::{idx, in_bounds, NX, NY, NZ, VS};
 
 /// Voxels per gas cell along each axis, and the cell size (m).
 pub const GC: i32 = 4;
 pub const GSIZE: f32 = VS * GC as f32;
+/// The test room's gas volume (gas cells): there the air leaves through its sides and its top at 4 m, as before
+/// the world was global. Big worlds have no box: gas goes where it drifts, and leaves `SKY` cells above where it
+/// started.
 pub const GX: i32 = NX / GC;
 pub const GY: i32 = NY / GC;
 pub const GZ: i32 = NZ / GC;
+/// Big worlds: gas this many cells (40 m) above the lowest cell its cloud has had leaves into the open sky.
+pub const SKY: i32 = 200;
 /// Litres in one gas cell.
 pub const CELL_L: f32 = GSIZE * GSIZE * GSIZE * 1000.0;
 /// Seconds between gas steps.
@@ -129,11 +135,12 @@ pub static KNOBS: [crate::live::Knob<GasDef>; 9] = {
 
 #[inline]
 pub fn gidx(x: i32, y: i32, z: i32) -> usize {
-    (y as usize * GZ as usize + z as usize) * GX as usize + x as usize
+    crate::world::idx(x, y, z)
 }
+/// A gas cell that exists (anywhere above the world's bottom).
 #[inline]
 pub fn gin(x: i32, y: i32, z: i32) -> bool {
-    x >= 0 && y >= 0 && z >= 0 && x < GX && y < GY && z < GZ
+    crate::world::in_bounds(x, y, z)
 }
 /// Gas cell holding point `p`.
 #[inline]
@@ -146,22 +153,33 @@ pub fn gcentre(x: i32, y: i32, z: i32) -> V3 {
     v3((x as f32 + 0.5) * GSIZE, (y as f32 + 0.5) * GSIZE, (z as f32 + 0.5) * GSIZE)
 }
 
-/// The gas grid.
+/// A cloud: the box of gas cells that may hold gas (inclusive) and its sky height (gas above `sky` leaves).
+#[derive(Clone, Copy, Debug)]
+pub struct GasBox {
+    pub lo: (i32, i32, i32),
+    pub hi: (i32, i32, i32),
+    pub sky: i32,
+}
+
+/// The gas grid: sparse pages over global gas cells, stepped box by box where there is gas.
 pub struct GasGrid {
     /// Volume fraction of each species per cell.
-    pub c: Vec<[f32; NGAS]>,
+    pub c: Paged<[f32; NGAS]>,
     /// Air temperature above the world's (K).
-    pub warm: Vec<f32>,
+    pub warm: Paged<f32>,
     /// Open (air) fraction of each cell's voxels: solid cells hold no gas.
-    pub open: Vec<f32>,
+    pub open: Paged<f32>,
     /// How open each cell's +x, +y and +z faces are: the share of straight voxel lines from its centre to the next
     /// cell's centre that are all air (a 5 cm wall anywhere between them closes the face).
-    pub face: Vec<[f32; 3]>,
-    known: Vec<bool>,
-    /// Box of cells that may hold gas (inclusive), and whether any do.
+    pub face: Paged<[f32; 3]>,
+    known: Paged<bool>,
+    /// Every cloud being stepped; `lo`..`hi` bounds them all (debug and tests).
+    pub boxes: Vec<GasBox>,
     pub lo: (i32, i32, i32),
     pub hi: (i32, i32, i32),
     pub active: bool,
+    /// The test room: the gas volume ends at `GX × GY × GZ` (its sides and top vent).
+    pub bounded: bool,
     pub t: f32,
     open_t: f32,
     roll: u32,
@@ -169,48 +187,102 @@ pub struct GasGrid {
     pub total: [f32; NGAS],
     /// Litres of each species burnt since start.
     pub burnt: [f32; NGAS],
-    /// Big worlds: litres that left through the window's sides last tick, per gas cell (picked up by the far gas
-    /// layer, `farsim.rs`; cleared by it).
-    pub vented: Vec<((i32, i32, i32), [f32; NGAS])>,
 }
 
 impl Default for GasGrid {
     fn default() -> Self {
-        let n = (GX * GY * GZ) as usize;
         GasGrid {
-            c: vec![[0.0; NGAS]; n],
-            warm: vec![0.0; n],
-            open: vec![1.0; n],
-            face: vec![[1.0; 3]; n],
-            known: vec![false; n],
+            c: Paged::new([0.0; NGAS]),
+            warm: Paged::new(0.0),
+            open: Paged::new(1.0),
+            face: Paged::new([1.0; 3]),
+            known: Paged::new(false),
+            boxes: Vec::new(),
             lo: (0, 0, 0),
             hi: (0, 0, 0),
             active: false,
+            bounded: true,
             t: GAS_TICK * crate::thermal::TICK_PHASE[2],
             open_t: 0.0,
             roll: 0,
             total: [0.0; NGAS],
             burnt: [0.0; NGAS],
-            vented: Vec::new(),
         }
     }
 }
 
 impl GasGrid {
-    fn grow(&mut self, x: i32, y: i32, z: i32) {
-        if !self.active {
-            self.lo = (x, y, z);
-            self.hi = (x, y, z);
-            self.active = true;
+    /// Whether gas cell (x, y, z) is part of the gas volume (the test room's box, or anywhere in big worlds).
+    #[inline]
+    pub fn has(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.bounded {
+            x >= 0 && y >= 0 && z >= 0 && x < GX && y < GY && z < GZ
         } else {
-            self.lo = (self.lo.0.min(x), self.lo.1.min(y), self.lo.2.min(z));
-            self.hi = (self.hi.0.max(x), self.hi.1.max(y), self.hi.2.max(z));
+            gin(x, y, z)
         }
+    }
+    /// Top gas row of a cloud whose sky is `sky` (gas above it leaves).
+    #[inline]
+    fn top(&self, sky: i32) -> i32 {
+        if self.bounded { GY - 1 } else { sky }
+    }
+    fn grow(&mut self, x: i32, y: i32, z: i32) {
+        const NEAR: i32 = 3;
+        let mut hit = None;
+        for (n, b) in self.boxes.iter_mut().enumerate() {
+            if x >= b.lo.0 - NEAR && x <= b.hi.0 + NEAR && y >= b.lo.1 - NEAR && y <= b.hi.1 + NEAR && z >= b.lo.2 - NEAR && z <= b.hi.2 + NEAR {
+                b.lo = (b.lo.0.min(x), b.lo.1.min(y), b.lo.2.min(z));
+                b.hi = (b.hi.0.max(x), b.hi.1.max(y), b.hi.2.max(z));
+                b.sky = b.sky.min(b.lo.1 + SKY);
+                hit = Some(n);
+                break;
+            }
+        }
+        if hit.is_none() {
+            self.boxes.push(GasBox { lo: (x, y, z), hi: (x, y, z), sky: y + SKY });
+        }
+        self.bound();
+    }
+    /// `lo`..`hi` and `active` from the boxes.
+    fn bound(&mut self) {
+        self.active = !self.boxes.is_empty();
+        if let Some(b0) = self.boxes.first() {
+            let (mut lo, mut hi) = (b0.lo, b0.hi);
+            for b in &self.boxes {
+                lo = (lo.0.min(b.lo.0), lo.1.min(b.lo.1), lo.2.min(b.lo.2));
+                hi = (hi.0.max(b.hi.0), hi.1.max(b.hi.1), hi.2.max(b.hi.2));
+            }
+            self.lo = lo;
+            self.hi = hi;
+        }
+    }
+    /// Merge boxes that overlap (or nearly touch).
+    fn merge(&mut self) {
+        let mut i = 0;
+        while i < self.boxes.len() {
+            let mut j = i + 1;
+            let mut merged = false;
+            while j < self.boxes.len() {
+                let (a, b) = (self.boxes[i], self.boxes[j]);
+                let near = a.lo.0 <= b.hi.0 + 2 && b.lo.0 <= a.hi.0 + 2 && a.lo.1 <= b.hi.1 + 2 && b.lo.1 <= a.hi.1 + 2 && a.lo.2 <= b.hi.2 + 2 && b.lo.2 <= a.hi.2 + 2;
+                if near {
+                    self.boxes[i] = GasBox { lo: (a.lo.0.min(b.lo.0), a.lo.1.min(b.lo.1), a.lo.2.min(b.lo.2)), hi: (a.hi.0.max(b.hi.0), a.hi.1.max(b.hi.1), a.hi.2.max(b.hi.2)), sky: a.sky.max(b.sky) };
+                    self.boxes.swap_remove(j);
+                    merged = true;
+                } else {
+                    j += 1;
+                }
+            }
+            if !merged {
+                i += 1;
+            }
+        }
+        self.bound();
     }
     /// Wind: carry share `frac` of the gas in the cell at `p` one cell along `d` (its main axis), through open faces.
     pub fn push(&mut self, p: V3, d: V3, frac: f32) {
         let (x, y, z) = gcell(p);
-        if !gin(x, y, z) {
+        if !self.has(x, y, z) {
             return;
         }
         let a = if d.x.abs() >= d.y.abs() && d.x.abs() >= d.z.abs() { 0 } else if d.y.abs() >= d.z.abs() { 1 } else { 2 };
@@ -221,7 +293,7 @@ impl GasGrid {
             1 => ny += s,
             _ => nz += s,
         }
-        if !gin(nx, ny, nz) {
+        if !self.has(nx, ny, nz) {
             return;
         }
         let (i, j) = (gidx(x, y, z), gidx(nx, ny, nz));
@@ -245,56 +317,11 @@ impl GasGrid {
     /// Volume fraction of species `s` at `p`.
     pub fn at(&self, p: V3, s: u8) -> f32 {
         let (x, y, z) = gcell(p);
-        if gin(x, y, z) { self.c[gidx(x, y, z)][s as usize] } else { 0.0 }
+        if self.has(x, y, z) { self.c[gidx(x, y, z)][s as usize] } else { 0.0 }
     }
-    /// Big worlds: the window moved by `d` voxels (multiples of `GC`); keep the gas that stays, return what left as
-    /// (gas cell in the old grid, litres per species). Openness is worked out again as the gas reaches cells.
-    pub fn shift(&mut self, d: (i32, i32, i32)) -> Vec<((i32, i32, i32), [f32; NGAS])> {
-        let mut out = Vec::new();
-        if !self.active {
-            return out;
-        }
-        let (dx, dy, dz) = (d.0 / GC, d.1 / GC, d.2 / GC);
-        let n = self.c.len();
-        let mut nc = vec![[0.0f32; NGAS]; n];
-        let mut nw = vec![0.0f32; n];
-        let (mut lo, mut hi) = ((GX, GY, GZ), (-1, -1, -1));
-        for y in self.lo.1..=self.hi.1 {
-            for z in self.lo.2..=self.hi.2 {
-                for x in self.lo.0..=self.hi.0 {
-                    let i = gidx(x, y, z);
-                    let c = self.c[i];
-                    if c.iter().sum::<f32>() <= 1e-6 {
-                        continue;
-                    }
-                    let (a, b, e) = (x - dx, y - dy, z - dz);
-                    if gin(a, b, e) {
-                        let j = gidx(a, b, e);
-                        nc[j] = c;
-                        nw[j] = self.warm[i];
-                        lo = (lo.0.min(a), lo.1.min(b), lo.2.min(e));
-                        hi = (hi.0.max(a), hi.1.max(b), hi.2.max(e));
-                    } else {
-                        let o = self.open[i];
-                        out.push(((x, y, z), c.map(|v| v * CELL_L * o)));
-                    }
-                }
-            }
-        }
-        self.c = nc;
-        self.warm = nw;
-        self.known = vec![false; n];
-        self.active = hi.0 >= 0;
-        if self.active {
-            self.lo = lo;
-            self.hi = hi;
-        }
-        out
-    }
-
     /// Add volume fraction `f` of species `s` to gas cell (x, y, z) (big worlds: far gas coming back in).
     pub fn add_frac(&mut self, x: i32, y: i32, z: i32, s: usize, f: f32) {
-        if !gin(x, y, z) || f <= 0.0 {
+        if !self.has(x, y, z) || f <= 0.0 {
             return;
         }
         self.grow(x, y, z);
@@ -303,10 +330,10 @@ impl GasGrid {
     }
 
     pub fn clear(&mut self) {
-        let n = self.c.len();
-        self.c.iter_mut().for_each(|c| *c = [0.0; NGAS]);
-        self.warm.iter_mut().for_each(|w| *w = 0.0);
-        self.known = vec![false; n];
+        self.c.clear();
+        self.warm.clear();
+        self.known.clear();
+        self.boxes.clear();
         self.active = false;
         self.total = [0.0; NGAS];
     }
@@ -384,7 +411,7 @@ impl Game {
             return;
         }
         let (x, y, z) = gcell(p);
-        if !gin(x, y, z) {
+        if !self.gas.has(x, y, z) {
             return;
         }
         let gr = &mut self.gas;
@@ -400,7 +427,7 @@ impl Game {
     /// Warm the air around `p` by `k` kelvin (a flame or hot surface heating the cell it is in).
     pub fn warm_air(&mut self, p: V3, k: f32) {
         let (x, y, z) = gcell(p);
-        if !gin(x, y, z) || k <= 0.0 {
+        if !self.gas.has(x, y, z) || k <= 0.0 {
             return;
         }
         let i = gidx(x, y, z);
@@ -412,7 +439,7 @@ impl Game {
     /// toxic ones counting many times over.
     pub fn breathable(&self, p: V3) -> f32 {
         let (x, y, z) = gcell(p);
-        if !gin(x, y, z) || !self.gas.active {
+        if !self.gas.has(x, y, z) || !self.gas.active {
             return 1.0;
         }
         let c = &self.gas.c[gidx(x, y, z)];
@@ -433,7 +460,7 @@ impl Game {
         for d in [v3(GSIZE, 0.0, 0.0), v3(-GSIZE, 0.0, 0.0), v3(0.0, 0.0, GSIZE), v3(0.0, 0.0, -GSIZE), v3(0.0, -GSIZE, 0.0)] {
             let q = p + d;
             let (x, y, z) = gcell(q);
-            if gin(x, y, z) && self.gas.open[gidx(x, y, z)] > 0.0 {
+            if self.gas.has(x, y, z) && self.gas.open[gidx(x, y, z)] > 0.0 {
                 best = best.max(self.breathable(q));
             }
         }
@@ -443,7 +470,7 @@ impl Game {
     /// Air temperature (°C) at `p`.
     pub fn air_temp(&self, p: V3) -> f32 {
         let (x, y, z) = gcell(p);
-        if !gin(x, y, z) || !self.gas.active {
+        if !self.gas.has(x, y, z) || !self.gas.active {
             return self.ambient;
         }
         self.ambient + self.gas.warm[gidx(x, y, z)]
@@ -457,24 +484,54 @@ impl Game {
         }
         let tick = GAS_TICK;
         self.gas.t = (self.gas.t - GAS_TICK).min(GAS_TICK);
+        self.gas.roll = self.gas.roll.wrapping_add(1);
         if !self.gas.active {
             return;
         }
+        self.gas.merge();
+        let boxes = std::mem::take(&mut self.gas.boxes);
+        let mut kept = Vec::with_capacity(boxes.len());
+        let mut total = [0.0f32; NGAS];
+        for bx in boxes {
+            if let Some(nb) = self.step_gas_box(bx, tick, &mut total) {
+                kept.push(nb);
+            }
+        }
+        // clouds that formed meanwhile (heat warming air) are kept too
+        kept.append(&mut self.gas.boxes);
+        self.gas.boxes = kept;
+        self.gas.total = total.map(|v| v * CELL_L);
+        self.gas.merge();
+        if self.gas.roll % 50 == 0 {
+            self.gas.c.prune();
+            self.gas.warm.prune();
+            // what is open is worked out again where gas goes next: drop it once it has spread over a big area
+            if self.gas.known.page_count() > 4096 {
+                self.gas.known.clear();
+                self.gas.open.clear();
+                self.gas.face.clear();
+            }
+        }
+    }
+
+    /// One gas tick over one cloud's box; returns the box it shrank or grew to (None when it is gone).
+    fn step_gas_box(&mut self, bx: GasBox, tick: f32, total_all: &mut [f32; NGAS]) -> Option<GasBox> {
+        let top = self.gas.top(bx.sky);
+        let bounded = self.gas.bounded;
         // grow the box by two cells for spreading
-        let (lo, hi) = (self.gas.lo, self.gas.hi);
-        let lo = ((lo.0 - 2).max(0), (lo.1 - 2).max(0), (lo.2 - 2).max(0));
-        let hi = ((hi.0 + 2).min(GX - 1), (hi.1 + 2).min(GY - 1), (hi.2 + 2).min(GZ - 1));
+        let (lo, hi) = (bx.lo, bx.hi);
+        let lo = if bounded { ((lo.0 - 2).max(0), (lo.1 - 2).max(0), (lo.2 - 2).max(0)) } else { (lo.0 - 2, (lo.1 - 2).max(0), lo.2 - 2) };
+        let hi = if bounded { ((hi.0 + 2).min(GX - 1), (hi.1 + 2).min(top), (hi.2 + 2).min(GZ - 1)) } else { (hi.0 + 2, (hi.1 + 2).min(top), hi.2 + 2) };
         // what is open: worked out once per cell as the gas reaches it, and again inside the box now and then (blasts
         // and melting change the world)
         // (rolling: one layer in ten each tick, so the box never pays for all of it in one frame)
-        self.gas.roll = self.gas.roll.wrapping_add(1);
         let roll = self.gas.roll;
         // the cells just outside the box are read for faces too
         let mut todo: Vec<(usize, i32, i32, i32)> = Vec::new();
         for y in (lo.1 - 1).max(0)..=hi.1 {
             let refresh = (y as u32 + roll) % 10 == 0;
-            for z in (lo.2 - 1).max(0)..=hi.2 {
-                for x in (lo.0 - 1).max(0)..=hi.0 {
+            for z in lo.2 - 1..=hi.2 {
+                for x in lo.0 - 1..=hi.0 {
                     let i = gidx(x, y, z);
                     let in_box = y >= lo.1 && z >= lo.2 && x >= lo.0;
                     if !self.gas.known[i] || (refresh && in_box) {
@@ -498,9 +555,6 @@ impl Game {
             self.gas.known[i] = true;
         }
         self.warm_from_heat(lo, hi);
-        if self.outskirts.is_none() || self.gas.vented.len() > 100_000 {
-            self.gas.vented.clear();
-        }
         let amb = self.ambient;
         let gr = &mut self.gas;
         let (nx, ny, nz) = ((hi.0 - lo.0 + 1) as usize, (hi.1 - lo.1 + 1) as usize, (hi.2 - lo.2 + 1) as usize);
@@ -529,7 +583,7 @@ impl Game {
                 // mixing with the six neighbours: out of the box counts as clean air (the world's edges vent)
                 for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)] {
                     let (ax, ay, az) = (x + dx, y + dy, z + dz);
-                    let inside = gin(ax, ay, az);
+                    let inside = gr.has(ax, ay, az) && ay <= top;
                     // the floor of the world is closed; its sides and top are open sky
                     if !inside && ay < 0 {
                         continue;
@@ -546,7 +600,7 @@ impl Game {
                         keep[s] += f;
                         if !inside {
                             out.lost[s] -= f;
-                            if ay < GY {
+                            if ay <= top {
                                 out.side[s] -= f;
                             }
                         }
@@ -562,7 +616,7 @@ impl Game {
                 if v != 0.0 {
                     let dy = if v > 0.0 { 1 } else { -1 };
                     let ay = y + dy;
-                    let to_open = if ay >= GY { o } else if ay < 0 { 0.0 } else { gr.pass(x, y, z, (0, dy, 0)) };
+                    let to_open = if ay > top { o } else if ay < 0 { 0.0 } else { gr.pass(x, y, z, (0, dy, 0)) };
                     let r = (v.abs() * tick / h).min(0.5) * to_open;
                     if r > 0.0 {
                         out.vdy = dy as i8;
@@ -604,10 +658,6 @@ impl Game {
                 nc[j][s] += out.keep[s];
                 lost[s] += out.lost[s];
             }
-            if out.side.iter().any(|&v| v > 1e-7) {
-                let o = gr.open[gidx(x, y, z)];
-                gr.vented.push(((x, y, z), out.side.map(|v| v.max(0.0) * CELL_L * o)));
-            }
             nw[j] += out.nw;
             if out.wup != 0.0 {
                 nw[li(x, y + 1, z)] += out.wup;
@@ -615,7 +665,7 @@ impl Game {
             if out.vdy != 0 {
                 let ay = y + out.vdy as i32;
                 for s in 0..NGAS {
-                    if ay >= GY {
+                    if ay > top {
                         lost[s] += out.vert[s];
                     } else if ay >= lo.1 && ay <= hi.1 {
                         nc[li(x, ay, z)][s] += out.vert[s];
@@ -674,7 +724,7 @@ impl Game {
         }
         // write back and find the new box
         let mut any = false;
-        let (mut blo, mut bhi) = ((GX, GY, GZ), (-1, -1, -1));
+        let (mut blo, mut bhi) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
         let mut total = [0.0f32; NGAS];
         for y in lo.1..=hi.1 {
             for z in lo.2..=hi.2 {
@@ -682,16 +732,22 @@ impl Game {
                     let i = gidx(x, y, z);
                     let j = li(x, y, z);
                     let mut sum = 0.0;
+                    // traces under 0.02 % are dropped, so a spread-out cloud's box shrinks back instead of keeping
+                    // the whole room stepping
+                    let v = nc[j].map(|v| if v < 2e-4 { 0.0 } else { v });
                     for s in 0..NGAS {
-                        // traces under 0.02 % are dropped, so a spread-out cloud's box shrinks back instead of
-                        // keeping the whole room stepping
-                        let v = if nc[j][s] < 2e-4 { 0.0 } else { nc[j][s] };
-                        gr.c[i][s] = v;
-                        total[s] += v;
-                        sum += v;
+                        total[s] += v[s];
+                        sum += v[s];
                     }
-                    gr.warm[i] = if nw[j] < 1.0 { 0.0 } else { nw[j].min(WARM_MAX) };
-                    if sum > 0.0 || gr.warm[i] > 0.0 {
+                    // empty cells make no pages
+                    if sum > 0.0 || gr.c.has(i) {
+                        gr.c[i] = v;
+                    }
+                    let wv = if nw[j] < 1.0 { 0.0 } else { nw[j].min(WARM_MAX) };
+                    if wv > 0.0 || gr.warm.has(i) {
+                        gr.warm[i] = wv;
+                    }
+                    if sum > 0.0 || wv > 0.0 {
                         any = true;
                         blo = (blo.0.min(x), blo.1.min(y), blo.2.min(z));
                         bhi = (bhi.0.max(x), bhi.1.max(y), bhi.2.max(z));
@@ -699,14 +755,10 @@ impl Game {
                 }
             }
         }
-        gr.total = total.map(|v| v * CELL_L);
-        let sum_all: f32 = total.iter().sum();
-        if !any || (sum_all < EMPTY && bhi.0 < 0) {
-            gr.active = false;
-        } else {
-            gr.lo = blo;
-            gr.hi = bhi;
+        for s in 0..NGAS {
+            total_all[s] += total[s];
         }
+        let sum_all: f32 = total.iter().sum();
         let _ = lost;
         // condensed steam wets what is in its cell
         for (x, y, z, kg) in condensed {
@@ -715,6 +767,11 @@ impl Game {
             }
         }
         self.burn_gas(lo, hi);
+        if !any || (sum_all < EMPTY && bhi.0 == i32::MIN) {
+            None
+        } else {
+            Some(GasBox { lo: blo, hi: bhi, sky: bx.sky })
+        }
     }
 
     /// Hot voxels with open faces and burning voxels warm the air of the cell they are in.
@@ -735,7 +792,7 @@ impl Game {
         let _ = (lo, hi);
         for (p, k) in add {
             let (x, y, z) = gcell(p);
-            if gin(x, y, z) {
+            if self.gas.has(x, y, z) {
                 let i = gidx(x, y, z);
                 self.gas.grow(x, y, z);
                 self.gas.warm[i] = (self.gas.warm[i] + k * 0.25).min(WARM_MAX);
@@ -849,7 +906,8 @@ fn sample(g: &Game, v: &View, out: &mut Vec<Mark>, f: impl Fn(usize) -> f32) {
     if !g.gas.active {
         return;
     }
-    let (lo, hi) = (g.gas.lo, g.gas.hi);
+    for b in &g.gas.boxes {
+    let (lo, hi) = (b.lo, b.hi);
     for y in lo.1..=hi.1 {
         for z in lo.2..=hi.2 {
             for x in lo.0..=hi.0 {
@@ -864,6 +922,7 @@ fn sample(g: &Game, v: &View, out: &mut Vec<Mark>, f: impl Fn(usize) -> f32) {
                 }
             }
         }
+    }
     }
 }
 
@@ -928,7 +987,9 @@ pub static DEBUG: SystemDebug = SystemDebug {
     shapes: &[],
     counters: &[
         CounterDef { name: "active", unit: "", get: |g| if g.gas.active { 1.0 } else { 0.0 } },
-        CounterDef { name: "box cells", unit: "", get: |g| if g.gas.active { ((g.gas.hi.0 - g.gas.lo.0 + 1) * (g.gas.hi.1 - g.gas.lo.1 + 1) * (g.gas.hi.2 - g.gas.lo.2 + 1)) as f32 } else { 0.0 } },
+        CounterDef { name: "box cells", unit: "", get: |g| g.gas.boxes.iter().map(|b| ((b.hi.0 - b.lo.0 + 1) * (b.hi.1 - b.lo.1 + 1) * (b.hi.2 - b.lo.2 + 1)) as f32).sum() },
+        CounterDef { name: "clouds", unit: "", get: |g| g.gas.boxes.len() as f32 },
+        CounterDef { name: "gas pages", unit: "", get: |g| g.gas.c.page_count() as f32 },
         CounterDef { name: "smoke", unit: "L", get: |g| g.gas.total[0] },
         CounterDef { name: "steam", unit: "L", get: |g| g.gas.total[1] },
         CounterDef { name: "carbon dioxide", unit: "L", get: |g| g.gas.total[2] },
