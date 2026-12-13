@@ -18,8 +18,9 @@ activity, never by a box.**
 ## Goals
 1. Nothing about the look depends on where a box is: same meshing, materials and lighting near and far; detail fades
    by screen size with no hard switch, and no light band anywhere.
-2. Any voxel anywhere can be edited and simulated at full 5 cm detail. What simulates is decided by **activity**
-   (fire, heat, fluid, loose structure, bodies, people), not by distance to the player.
+2. Any voxel anywhere can be edited and simulated. What simulates is decided by **activity** (fire, heat, fluid, loose
+   structure, bodies, people); *how finely* it simulates is decided by **attention and budget** (section 5): full 5 cm
+   detail where the player is and what they touch, the same rules at coarser sizes elsewhere. Never scripted.
 3. Cost scales with what is happening and what is on screen, not with world size; GTX 1060 / Steam Deck budget holds.
 4. Multiplayer-ready: no single "player box"; several players or cameras are just several interest points.
 
@@ -44,6 +45,10 @@ activity, never by a box.**
   (ground, rock, snow, debris smooth; masonry, wood, metal, glass sharp). Cells carry a fill amount so burning,
   corrosion, melting and freezing move surfaces gradually. Untouched content is a recipe (generator or prefab) with a
   cached mesh from the same mesher; touched chunks are voxelised, simulated, re-meshed and saved as edits.
+- **Fidelity levels (user, 2026-12-13, after the S1b/round-1 play-test: one RPG'd house = 8 fps):** full 5 cm detail
+  everywhere is right for sim tools, not for a game world. Detail follows attention; everything else runs the same
+  rules at coarser sizes, conserving what it carries, so results stay emergent (not scripted) and a nuke must keep the
+  game running. Design: section 5. Replaces S1b's "full sims run everywhere".
 - Open, being discussed before any work starts: voxels as the sim substrate only, with lazily voxelised content and
   smooth/sharp meshes as the look (see the chat of 2026-12-12; to be written up once decided).
 
@@ -86,6 +91,53 @@ activity, never by a box.**
   falls as a whole, wherever it is).
 - Gas/smoke: sparse 25 cm cells in active chunks, wind-driven outside; fluids: particles anywhere, store-backed when
   at rest. Bodies already work against the store.
+
+### 5. Fidelity levels: one rule set, several sizes (decided 2026-12-13)
+What the play-test showed: one house hit by four rockets gives ~160 debris pieces (bodies 14–16 ms, body re-mesh
+40 ms in a frame, ~2300 draws), ~40k hot cells, a gas cloud box of 640k cells; 250 m away nothing sleeps and it all
+still costs the same. A nuke is that ×1000. Fixing systems one by one only moves the bottleneck.
+
+**Rules.**
+1. **Same rules, coarser cells.** Each system has levels: **L0** detail (5 cm, today's sims), **L1** summary
+   (20–40 cm or per piece), **L2** coarse (~1–2 m zones), **L3** settled (written into the store, costs nothing).
+   Every level reads the same table columns (`MATERIALS`, `GASES`, `FLUIDS`…); a coarse cell carries totals (mass,
+   energy, fuel, litres per species, material mix), never a scripted outcome.
+2. **Conserve at every switch.** Demoting sums the fine cells into the coarse one; promoting spreads the totals back
+   over the real geometry (fuel only where there is wood, water only where there is room) with seeded detail. Nothing
+   is gained or lost by a level change, so a far fire burns exactly as long and a far flood fills the same crater.
+3. **Attention picks the level, per island, not per box.** An island (connected activity: one fire, one cloud, one
+   debris pile, one pool) gets a score from: distance to interest points (players, spotters, drones, cameras, targets),
+   on screen and projected size, player contact (touched, aimed at, carried, standing in it: always L0), how fast it
+   changes, and its size (a nuke-sized event starts coarse). Hysteresis and minimum dwell times stop flicker.
+4. **Budgets in work units, not milliseconds.** Each system gets a per-frame budget of cells/bodies/particles
+   (calibrated against ms on the target machines). Islands are served by score; what does not fit steps at a longer
+   dt or is demoted one level; nothing waits and the frame never stalls. Work units keep it deterministic (replays,
+   multiplayer); measured ms only re-tune the calibration between sessions.
+5. **Sleep is level L3's doorway.** Anything at rest (bodies still, water level, heat within `SETTLE_K`, gas below
+   trace) stops costing anything at once, at any distance, and wakes on contact or an event.
+6. **Big events resolve at their own size.** A blast is an energy field applied at the coarsest level covering it:
+   per coarse cell, energy falloff against material strength (the same columns an RPG uses) decides broken, rubble,
+   charred, burning; the result is written straight into the store as edits, debris spawns as L1/L2 within caps
+   (proportional to broken mass), fires and gas start as L2 zones. Then attention promotes what the player looks at.
+   A nuke and a grenade run the same code; only the starting level differs.
+
+**Per system.**
+| System | L0 detail | L1 summary | L2 coarse | L3 settled |
+|---|---|---|---|---|
+| Debris | voxel body: per-cell heat, fracture, own mesh | proxy: hull/box collider, one temperature, cached mesh, fractures only on a big hit | rubble particle: ballistic + ground, no body–body contact | baked into the store as rubble fill (save: source + transform); pieces under N voxels go straight to dust |
+| Fire | per-voxel burning | 40 cm zones | 1–2 m zones: fuel left, temperature, burning share; spread by neighbour fuel/ignite; char written in bulk | burnt out, char in the store |
+| Heat | per voxel near tools/fires | zone temperature | zone temperature | ambient, dropped |
+| Gas/smoke | 20 cm grid | 40 cm cells | 1–2 m cells, puffs | below trace, gone |
+| Water | particles | — | shallow-water columns (volume per cell) | fill cells, still surface |
+| Structure | dense solve near edits | — | support graph per building (walls, floors) | standing |
+| People/traffic | full characters | — | agents | — |
+
+Rendering follows: sleeping debris and rubble batch into chunk meshes (draw calls stay flat), L2 fire and smoke
+draw as emitters/sprites.
+
+**Acceptance test (S2e):** a nuke-sized blast (100 m) on the Outskirts village keeps ≥ 30 fps and no frame over
+50 ms at 2560×1369 on the RTX 4070, then stays in budget after flying away; Steam Deck profile set before S2 ends.
+F3 shows per system: budget, work done, islands per level, demotions/promotions.
 
 ## Plan (each phase ships, QA green, play-tested; perf checked against a Steam Deck–class budget profile)
 0. **P0 — Look test (one round, decision gate).** Prototype the per-material smooth/sharp mesher with fill amounts on
@@ -132,9 +184,11 @@ activity, never by a box.**
    The renderer keeps only a *view volume* (480×80×512 cells, follows the player with 3 chunks of slack) for GI,
    fog/lamp occupancy, reflections and the volumetric smoke grid; everything drawn and simulated is global. Smoke
    outside that grid draws as soft sprites. Left for later: recipes/prefabs as data, a memory cap on edited pages.
-4. **S2 — Activity and budgets.** Active set of chunks; budget scheduler with per-system ms and memory caps shared out
-   by priority; sim LOD in time (same rules, coarser steps far away); interest points (players, spotters, drones,
-   cameras, artillery targets); F3 shows budgets and throttling. Coarse layers become sim LOD or the overload fallback.
+4. **S2 — Fidelity levels and budgets** (section 5). In order, each shipped and play-tested:
+   **S2a** islands, attention score, work-unit budgets, sleep for every system, F3 budget panel;
+   **S2b** debris levels (the biggest cost today): caps, proxies, dust for tiny pieces, settle to rubble, batched meshes;
+   **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, shallow water; **S2e** big-event resolution and the nuke
+   acceptance test.
 5. **S3 — Whole-world systems.** Structure per building across chunks (today: per-edit dense box solve);
    resting water and ice as fill cells, converting to and from particles. Done in S1b: gas and smoke everywhere,
    window streaming / parking / converters deleted.
