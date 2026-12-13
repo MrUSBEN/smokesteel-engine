@@ -523,6 +523,39 @@ impl Ctx {
                     g.water.add_kind(v3(f(2)?, f(3)?, f(4)?) + o, v3(0.0, 0.0, 0.0), kind as u8, v3(0.0, 0.0, 0.0));
                 }
             }
+            "fillbox" | "gfillbox" => {
+                // fillbox NAME x0 y0 z0 x1 y1 z1: fill a box (window metres; gfillbox: global metres, big world) with
+                // the material whose name contains NAME
+                let name = parts.get(1).copied().unwrap_or("").to_lowercase();
+                let m = smokesteel_core::material::MATERIALS.iter().position(|d| d.name.to_lowercase().contains(&name)).ok_or("no such material")? as u8;
+                let vs = smokesteel_core::world::VS;
+                let off = if parts[0] == "gfillbox" { g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m() } else { v3(0.0, 0.0, 0.0) };
+                let (a, b) = (v3(f(2)?, f(3)?, f(4)?) - off, v3(f(5)?, f(6)?, f(7)?) - off);
+                for y in (a.y / vs) as i32..(b.y / vs) as i32 {
+                    for z in (a.z / vs) as i32..(b.z / vs) as i32 {
+                        for x in (a.x / vs) as i32..(b.x / vs) as i32 {
+                            if smokesteel_core::world::in_bounds(x, y, z) {
+                                g.world.set(x, y, z, m);
+                                g.world.mark_dirty(x, y, z);
+                                g.world.mark_stab(x, z);
+                            }
+                        }
+                    }
+                }
+            }
+            "gboom" => {
+                let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                g.explode(v3(f(1)?, f(2)?, f(3)?) - off, smokesteel_core::tools::BOMB, None)
+            }
+            "gacid" => {
+                // gacid x y z N: N acid particles at a global point (big world)
+                let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let p = v3(f(1)?, f(2)?, f(3)?) - off;
+                for i in 0..f(4)? as usize {
+                    let o = v3((i % 7) as f32 * 0.045 - 0.135, (i / 49) as f32 * 0.045, ((i / 7) % 7) as f32 * 0.045 - 0.135);
+                    g.water.add_kind(p + o, v3(0.0, 0.0, 0.0), smokesteel_core::fluids::fluid::ACID, v3(0.0, 0.0, 0.0));
+                }
+            }
             "boom" => g.explode(v3(f(1)?, f(2)?, f(3)?), smokesteel_core::tools::BOMB, None),
             "ap" => {
                 g.ap_owned = true;
@@ -580,6 +613,28 @@ impl Ctx {
             "shadows" => self.r.shadows = parts.get(1) != Some(&"off"),
             "exposure" => self.r.gi.auto_exposure = parts.get(1) != Some(&"off"),
             "reflections" => self.r.reflections = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(2),
+            // P0 look test: 0 cubes, 1 smooth surface, 2 flat facets (re-meshes everything)
+            "mstyle" => {
+                crate::pmesh::set_style(parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0));
+                self.r.load_world(&mut self.game);
+            }
+            // single-threaded meshing cost of the window's non-empty chunks in the current style
+            "mtime" => {
+                let big = self.game.outskirts.is_some();
+                let n = (smokesteel_core::world::CX * smokesteel_core::world::CY * smokesteel_core::world::CZ) as usize;
+                let (mut ms, mut cnt, mut tris) = (0.0f64, 0usize, 0usize);
+                for ci in 0..n {
+                    let t = std::time::Instant::now();
+                    let m = crate::mesh::mesh_chunk(&self.game.world, ci, big);
+                    let e = t.elapsed().as_secs_f64() * 1e3;
+                    if !m.opaque.idx.is_empty() {
+                        ms += e;
+                        cnt += 1;
+                        tris += m.opaque.idx.len() / 3;
+                    }
+                }
+                self.log.push(format!("mtime style {}: {cnt} chunks, {:.3} ms per chunk, {} tris per chunk", crate::pmesh::style(), ms / cnt.max(1) as f64, tris / cnt.max(1)));
+            }
             "lshadow" => self.r.lshadow.on = parts.get(1) != Some(&"off"),
             "fumes" => self.r.fumes = parts.get(1) != Some(&"off"),
             "meter" => self.r.postfx.settings.view_metering = parts.get(1) != Some(&"off"),

@@ -1879,6 +1879,26 @@ impl Renderer {
             self.stats.stream_parts = [(b - a).as_secs_f32() * 1e3, (c - b).as_secs_f32() * 1e3, c.elapsed().as_secs_f32() * 1e3];
         }
         tick(0, &mut sp);
+        // P0 look test: cells part-way through acid or melting get a fill below 1 (surface styles only)
+        if crate::pmesh::style() != 0 {
+            use smokesteel_core::material::material;
+            let mut f = std::collections::HashMap::new();
+            for (&(b, k), &(m, p)) in &game.reacting.map {
+                if b == 0 && game.world.mat[k] == m && p > 0.02 {
+                    f.insert(k, 1.0 - p);
+                }
+            }
+            for (&k, &e) in &game.heat {
+                let mt = material(game.world.mat[k]);
+                if mt.melts() && mt.hold_t <= 0.0 && mt.therm.lk() > 0.0 && e > mt.melt {
+                    f.insert(k, 1.0 - ((e - mt.melt) / mt.therm.lk()).clamp(0.0, 0.95));
+                }
+            }
+            for i in crate::pmesh::set_fill(f) {
+                let (x, y, z) = smokesteel_core::world::xyz(i);
+                game.world.mark_dirty(x, y, z);
+            }
+        }
         if !moved_now && game.world.has_dirty() {
             let list = game.world.take_dirty();
             if let (Some(g), Some(os)) = (self.ground.as_mut(), game.outskirts.as_ref()) {

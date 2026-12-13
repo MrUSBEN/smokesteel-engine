@@ -83,6 +83,58 @@ pub fn mesh_grid_ex(
     plain: bool,
     opaque_out: &mut MeshData,
     glass_out: &mut MeshData,
+    bed_out: Option<&mut MeshData>,
+) {
+    mesh_styled(get, no_ground, col, &|_, _, _, _| 1.0, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out)
+}
+
+/// `mesh_grid_ex` with each cell's fill (P0 look test, `pmesh.rs`): in a surface style the opaque cells are meshed as
+/// a surface through their fill; glass and bedrock stay cubes. Plain meshes (people) always stay cubes.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_styled(
+    get: &dyn Fn(i32, i32, i32) -> u8,
+    no_ground: bool,
+    col: &dyn Fn(i32, i32, i32, u8) -> [f32; 3],
+    fill: &dyn Fn(i32, i32, i32, u8) -> f32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    offset: [f32; 3],
+    plain: bool,
+    opaque_out: &mut MeshData,
+    glass_out: &mut MeshData,
+    bed_out: Option<&mut MeshData>,
+) {
+    if plain || crate::pmesh::style() == 0 {
+        return mesh_faces(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out);
+    }
+    // bedrock stays cubes (its own pass); everything else is a surface, glass and ice in their own transparent one
+    let (mut cubes, mut cglass) = (MeshData::default(), MeshData::default());
+    mesh_faces(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, &mut cubes, &mut cglass, bed_out);
+    crate::pmesh::nets_box(get, no_ground, col, fill, [x0, y0, z0], [x1, y1, z1], offset, false, opaque_out);
+    if !cglass.idx.is_empty() {
+        crate::pmesh::nets_box(get, no_ground, col, fill, [x0, y0, z0], [x1, y1, z1], offset, true, glass_out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_faces(
+    get: &dyn Fn(i32, i32, i32) -> u8,
+    no_ground: bool,
+    col: &dyn Fn(i32, i32, i32, u8) -> [f32; 3],
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    offset: [f32; 3],
+    plain: bool,
+    opaque_out: &mut MeshData,
+    glass_out: &mut MeshData,
     mut bed_out: Option<&mut MeshData>,
 ) {
     let occ = |x: i32, y: i32, z: i32| {
@@ -219,8 +271,20 @@ pub fn mesh_chunk(w: &World, ci: usize, no_ground: bool) -> ChunkMesh {
         // distance and level of detail), so its vertices carry the plain material colour
         color_of(m, if material(m).smooth { 128 } else { w.shade[i] }, w.crack[i], w.burn[i])
     };
+    // P0: wood thins as it chars; cells part-way through acid or melting carry their own fill
+    let fill = |x: i32, y: i32, z: i32, m: u8| {
+        if y < 0 || x < 0 || z < 0 || x >= NX || z >= NZ || y >= smokesteel_core::world::NY {
+            return 1.0;
+        }
+        let i = idx(x, y, z);
+        let mut f = crate::pmesh::fill_of(i).unwrap_or(1.0);
+        if material(m).ignite > 0.0 {
+            f = f.min(1.0 - 0.45 * w.burn[i] as f32 / 15.0);
+        }
+        f
+    };
     let y0 = if cy == 0 { -1 } else { cy * CS };
-    mesh_grid_ex(&get, no_ground, &col, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    mesh_styled(&get, no_ground, &col, &fill, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
     out
 }
 

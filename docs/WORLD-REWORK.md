@@ -91,6 +91,15 @@ activity, never by a box.**
 0. **P0 — Look test (one round, decision gate).** Prototype the per-material smooth/sharp mesher with fill amounts on
    one house: blast a hole, burn and corrode it, freeze and melt water. Headless shots beside today's look, re-mesh
    time per chunk. The user picks the look before R1 starts.
+   **Prototype done 2026-12-13** (`pmesh.rs`, console `mstyle 0|1|2`, headless `mstyle`/`mtime`/`gboom`/`gacid`/`gfillbox`):
+   surface nets through each cell's fill (1 = whole; wood thins as it chars; acid progress and melting latent heat
+   lower it), glass and ice in their own transparent surface pass, bedrock stays cubes. Style 1 = smooth normals
+   (wide stencil), style 2 = flat facets for non-ground materials. Findings: blast holes become clean rounded openings
+   instead of stairs; roof outlines are straight slopes (faint ribbing from 5 cm steps remains); box edges get a
+   one-voxel bevel. Cost per 16³ chunk, single thread: cubes 0.17 ms, smooth 0.41 ms, flat 0.26 ms, triangles −5 %.
+   Known prototype faults, all fixed by R1's one mesher: seams where the window meets the LOD clusters, a hairline
+   crack where a wall foot meets the ground tiles, thin glass panes look bevelled. Acid recession not seen in the shot
+   (the acid ran off before eating far). Waiting for the user's pick.
 1. **R1 — One mesher, continuous LOD, everywhere.** Store chunks meshed with the chosen mesher at every distance;
    level by projected size with cross-fade; mesh style column in `MATERIALS`; fill byte in cells. Window meshing
    becomes "chunk, level 0". Kills roof steps and detail pops.

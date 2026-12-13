@@ -20,3 +20,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-12 — qa quick: 24 passed, 1 failed, 0 notes (104 s)
   - view weather-storm: mean diff 5.46, changed 0.9 % (diff-weather-storm.png; `--qa accept` if intended)
 - 2026-12-12 — qa quick after play-test fixes: 24/25, weather-storm view changed on purpose (grey haze, wet sky reflections) → accepted.
+- 2026-12-13 — qa quick: 25 passed, 0 failed, 0 notes (107 s)

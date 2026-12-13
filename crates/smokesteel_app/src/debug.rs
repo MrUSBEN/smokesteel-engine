@@ -396,6 +396,7 @@ pub const HELP: &[&str] = &[
     "vsync on|off             swapchain vsync",
     "fpscap N|off             limit the frame rate",
     "timescale X              slow motion / fast forward (1 = normal)",
+    "mstyle [0|1|2]           look test: cubes / smooth surface / flat facets (no number: next)",
     "shadows on|off           sun shadows",
     "smokeres half|full       smoke raymarch resolution (half = default)",
     "weather [PRESET|KEY V] [now]  weather: presets clear/overcast/storm/foggy morning/blizzard/dusk; keys as in the panel",

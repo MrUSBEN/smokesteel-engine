@@ -25,6 +25,23 @@ const ISO: f32 = 0.5;
 /// down from every open edge of the result, hiding cracks where a tile meets one of another detail level.
 #[allow(clippy::too_many_arguments)]
 pub fn mesh(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usize; 3], mat: &dyn Fn([usize; 3], [f32; 3], [f32; 3]) -> (u8, [f32; 3]), skirt: f32, out: &mut MeshData) {
+    mesh_ex(g, s, origin, own_lo, own_hi, mat, skirt, out, &Opts::default());
+}
+
+/// Extra choices for `mesh_ex` (voxel objects, `pmesh.rs`).
+#[derive(Default)]
+pub struct Opts<'a> {
+    /// Keep the quad of the grid edge from solid corner `a` to air corner `b` (None: all).
+    pub keep: Option<&'a dyn Fn([usize; 3], [usize; 3]) -> bool>,
+    /// Normals from a wider stencil (central differences around the cell's corners): stair-stepped slopes of 5 cm
+    /// voxels shade as one plane instead of ripples.
+    pub wide_normals: bool,
+    /// Draw quads of these materials as flat facets (own vertices, face normal).
+    pub flat: Option<&'a dyn Fn(u8) -> bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_ex(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usize; 3], mat: &dyn Fn([usize; 3], [f32; 3], [f32; 3]) -> (u8, [f32; 3]), skirt: f32, out: &mut MeshData, o: &Opts) {
     let [nx, ny, nz] = g.n;
     if nx < 2 || ny < 2 || nz < 2 {
         return;
@@ -67,9 +84,23 @@ pub fn mesh(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usi
         }
         let f = if cnt > 0.0 { [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt] } else { [0.5; 3] };
         // normal: minus the density gradient across the cell
-        let gx = (dd[1] - dd[0]) + (dd[3] - dd[2]) + (dd[5] - dd[4]) + (dd[7] - dd[6]);
-        let gy = (dd[2] - dd[0]) + (dd[3] - dd[1]) + (dd[6] - dd[4]) + (dd[7] - dd[5]);
-        let gz = (dd[4] - dd[0]) + (dd[5] - dd[1]) + (dd[6] - dd[2]) + (dd[7] - dd[3]);
+        let (mut gx, mut gy, mut gz) = (
+            (dd[1] - dd[0]) + (dd[3] - dd[2]) + (dd[5] - dd[4]) + (dd[7] - dd[6]),
+            (dd[2] - dd[0]) + (dd[3] - dd[1]) + (dd[6] - dd[4]) + (dd[7] - dd[5]),
+            (dd[4] - dd[0]) + (dd[5] - dd[1]) + (dd[6] - dd[2]) + (dd[7] - dd[3]),
+        );
+        if o.wide_normals {
+            // central differences at the 8 corners, reaching one corner further out (clamped at the grid's edge)
+            let at = |x: isize, y: isize, z: isize| g.at(x.clamp(0, nx as isize - 1) as usize, y.clamp(0, ny as isize - 1) as usize, z.clamp(0, nz as isize - 1) as usize);
+            let (mut ax, mut ay, mut az) = (0.0, 0.0, 0.0);
+            for i in 0..8usize {
+                let (x, y, z) = ((c[0] + (i & 1)) as isize, (c[1] + ((i >> 1) & 1)) as isize, (c[2] + ((i >> 2) & 1)) as isize);
+                ax += at(x + 1, y, z) - at(x - 1, y, z);
+                ay += at(x, y + 1, z) - at(x, y - 1, z);
+                az += at(x, y, z + 1) - at(x, y, z - 1);
+            }
+            (gx, gy, gz) = (ax, ay, az);
+        }
         let l = (gx * gx + gy * gy + gz * gz).sqrt();
         let nrm = if l > 1e-6 { [-gx / l, -gy / l, -gz / l] } else { [0.0, 1.0, 0.0] };
         let pos = [origin[0] + (c[0] as f32 + f[0]) * s, origin[1] + (c[1] as f32 + f[1]) * s, origin[2] + (c[2] as f32 + f[2]) * s];
@@ -94,6 +125,12 @@ pub fn mesh(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usi
                     if (d0 >= ISO) == (d1 >= ISO) {
                         continue;
                     }
+                    if let Some(keep) = o.keep {
+                        let (sol, air) = if d0 >= ISO { ([x, y, z], q) } else { (q, [x, y, z]) };
+                        if !keep(sol, air) {
+                            continue;
+                        }
+                    }
                     // the four cells around the edge, counter-clockwise seen from +a (u x v = a)
                     let (u, v) = ((a + 1) % 3, (a + 2) % 3);
                     let p = [x, y, z];
@@ -117,6 +154,24 @@ pub fn mesh(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usi
         }
     }
     for q in &quads {
+        // flat facets: the quad gets its own four vertices with its face normal
+        if let Some(flat) = o.flat {
+            if flat(out.verts[q[0] as usize].surf as u8) {
+                let p = |i: u32| out.verts[i as usize].pos;
+                let (a, b) = (sub(p(q[2]), p(q[0])), sub(p(q[3]), p(q[1])));
+                let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                let n = [n[0] / l, n[1] / l, n[2] / l];
+                let i0 = out.verts.len() as u32;
+                for &k in q {
+                    let mut v = out.verts[k as usize];
+                    v.nrm = n;
+                    out.verts.push(v);
+                }
+                out.idx.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
+                continue;
+            }
+        }
         // split along the shorter diagonal
         let p = |i: u32| out.verts[i as usize].pos;
         let d2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
@@ -152,4 +207,8 @@ pub fn mesh(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [usi
         }
     }
     let _ = base;
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }

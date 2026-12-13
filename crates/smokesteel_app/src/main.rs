@@ -16,6 +16,7 @@ mod headless;
 mod hud;
 mod mesh;
 mod nets;
+mod pmesh;
 mod ground;
 mod post;
 mod qa;
@@ -285,6 +286,12 @@ impl State {
                 d.print(self.fps_cap.map_or("no frame cap".into(), |c| format!("capped at {c} fps")));
             }
             "timescale" => self.timescale = num(1).unwrap_or(1.0).clamp(0.05, 4.0),
+            // P0 look test (docs/WORLD-REWORK.md): 0 cubes, 1 smooth surface, 2 flat facets
+            "mstyle" => {
+                pmesh::set_style(num(1).map_or((pmesh::style() + 1) % 3, |v| v as u8));
+                self.renderer.load_world(g);
+                d.print(format!("mesh style {}", ["cubes", "smooth surface", "flat facets"][pmesh::style() as usize]));
+            }
             "shadows" => self.renderer.shadows = on(1).unwrap_or(!self.renderer.shadows),
             "smokeres" => {
                 self.renderer.smoke_half = match a.get(1).copied() {
