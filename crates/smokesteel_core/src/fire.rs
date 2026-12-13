@@ -33,6 +33,10 @@ pub const FIREBALL_R: f32 = 1.6;
 /// point so a flame lights its neighbours rather than vaporising them; softens nothing structural,
 /// never melts steel or fuses sand).
 pub const FLAME_T: f32 = 500.0;
+/// Burn mark of a loose piece's burnt-out cell (ash): it no longer catches and drops off with its batch.
+pub const ASH: u8 = 15;
+/// Longest a burnt-out cell waits on a loose piece before its batch drops (s).
+pub const ASH_S: f32 = 1.0;
 /// Heat per second flames give a person standing in them, and the most they can reach.
 pub const FLAME_CHAR: f32 = 3.0;
 pub const FLAME_CHAR_MAX: f32 = 4.0;
@@ -248,6 +252,7 @@ impl Game {
 
     /// Step burning cells of loose bodies (same rule, in the body's own grid; flames also heat the world).
     fn burn_bodies(&mut self, tick: f32, flames: &mut Vec<V3>) {
+        let now = self.now;
         let mut split: Vec<u32> = Vec::new();
         let mut world_heat: Vec<V3> = Vec::new();
         for bi in 0..self.bodies.len() {
@@ -310,20 +315,38 @@ impl Game {
                     b.rev = b.rev.wrapping_add(1);
                 }
                 if left <= 0.0 {
+                    // burnt out: ash, dropped with the rest of the batch below
                     b.fire.remove(&k);
-                    b.gm[k] = 0;
-                    b.heat.remove(&k);
-                    b.rev = b.rev.wrapping_add(1);
-                    gone = true;
+                    if b.gb[k] != ASH {
+                        b.gb[k] = ASH;
+                        b.rev = b.rev.wrapping_add(1);
+                    }
+                    if b.ash.is_empty() {
+                        b.ash_t = now;
+                    }
+                    b.ash.push(k);
                 } else {
                     b.fire.insert(k, left);
                 }
             }
+            // ash drops off in batches: a twelfth of the piece, or a second after the first cell burnt out
+            let b = &mut self.bodies[bi];
+            if !b.ash.is_empty() && (b.ash.len() as f32 * 12.0 >= b.m || now - b.ash_t >= ASH_S) {
+                for k in std::mem::take(&mut b.ash) {
+                    b.gm[k] = 0;
+                    b.heat.remove(&k);
+                    b.fire.remove(&k);
+                }
+                b.rev = b.rev.wrapping_add(1);
+                gone = true;
+            }
             for (j, ha) in heat {
-                gone |= self.flame_body(bi, j, FLAME_T, ha, tick) == Heated::Changed;
+                if self.bodies[bi].gb[j] != ASH {
+                    gone |= self.flame_body(bi, j, FLAME_T, ha, tick) == Heated::Changed;
+                }
             }
             if gone {
-                self.bodies[bi].wake();
+                // (no wake: a piece at rest losing ash stays put; the split makes any parts that come apart, awake)
                 split.push(self.bodies[bi].id);
             }
         }
@@ -512,11 +535,11 @@ impl Game {
                 }
             }
         }
-        for bi in 0..self.bodies.len() {
+        // by id: a body splitting (or burning away) changes the list under us
+        let near: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) <= r + b.rad).map(|b| b.id).collect();
+        for id in near {
+            let Some(bi) = self.bodies.iter().position(|b| b.id == id) else { continue };
             let b = &self.bodies[bi];
-            if b.pos.dist(c) > r + b.rad {
-                continue;
-            }
             let cand: Vec<(usize, f32)> = (0..b.gm.len())
                 .filter(|&k| b.gm[k] != 0)
                 .filter(|&k| {
@@ -534,7 +557,6 @@ impl Game {
                 changed |= self.flame_body(bi, k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S) == Heated::Changed;
             }
             if changed {
-                let id = self.bodies[bi].id;
                 self.split_body(id);
             }
         }

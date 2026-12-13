@@ -122,6 +122,9 @@ Lance is heavy: while firing, move speed ×0.4 and aim speed ×0.33, plus a spoo
 Engine (2026-12-13): `thermal_world` works out each listed cell's exchange, new energy and settle test (`settle`: fire,
 `hold_t`, melt, ±`SETTLE_K`) on the pool; the serial part is one walk of the list plus the sorted neighbour hand-outs.
 A burning house lists ~40k cells: 4 ms a tick (was 8).
+Loose pieces burn out as **ash** (`fire::ASH`, burn mark 15, never catches again) and shed it in batches: a twelfth of
+the piece or `ASH_S` = 1 s after the first cell, with one split check and no wake (a piece at rest stays asleep). The
+app re-meshes a piece whose mass did not change (only burn/crack marks) at most every 8 frames (`MARK_FRAMES`).
 
 ## [bodies] Loose rigid bodies (Built in prototype)
 Unsupported components become **persistent rigid voxel bodies**: own small grid, position + quaternion, velocity, angular velocity,
@@ -1134,7 +1137,7 @@ settings [off], preset 0-3, lamp KIND X Y Z DX DY DZ, perf, console, say, dump, 
 gaim X Y Z (global m), structs N, rockets, winfo, winhold [off], winmove DX DY DZ, `wield 14` (RPG), `key n 0.02` (flight),
 `wheel K`. `bench` renders frames (LOD/uploads advance), `wait` only steps the game; `bench N [key]` holds a key and reports
 the worst frame split into step/sync/render, and the average of each sim system (`step systems avg`). `heathist` bins the
-listed hot cells by |T − ambient|; `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
+listed hot cells by |T − ambient|; `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
 `--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
 Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke

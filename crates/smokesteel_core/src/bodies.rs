@@ -67,6 +67,10 @@ pub struct Body {
     pub heat: crate::thermal::CellMap<f32>,
     /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
     pub fire: HashMap<usize, f32>,
+    /// Cells burnt out (fully charred, no fuel left) waiting to drop off together, and when the first of them burnt
+    /// out: a burning piece sheds its ash in batches, so it is not re-split and woken for every cell (`burn_bodies`).
+    pub ash: Vec<usize>,
+    pub ash_t: f32,
     /// Bumped whenever the voxels change, so the app knows to remesh.
     pub rev: u32,
     pub hits: i32,
@@ -298,6 +302,8 @@ impl Game {
             samp: Vec::new(),
             heat: Default::default(),
             fire: HashMap::new(),
+            ash: Vec::new(),
+            ash_t: 0.0,
             rev: 0,
             hits: 0,
             e: 0.2,

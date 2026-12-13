@@ -965,7 +965,7 @@ impl Game {
         for (bi, k) in lit_b {
             let Some(b) = self.bodies.get_mut(bi) else { continue };
             let mt = material(b.gm[k]);
-            if mt.ignite > 0.0 && !b.fire.contains_key(&k) {
+            if mt.ignite > 0.0 && !b.fire.contains_key(&k) && b.gb[k] != crate::fire::ASH {
                 b.fire.insert(k, mt.fuel);
                 let e = b.heat.get(&k).copied().unwrap_or(amb).max(mt.ignite);
                 b.heat.insert(k, e);

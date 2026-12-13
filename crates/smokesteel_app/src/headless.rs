@@ -727,6 +727,23 @@ impl Ctx {
                 self.log.push(format!("events: {} total", self.game.events.total));
                 self.log.extend(lines);
             }
+            "bodystats" => {
+                // loose bodies: how many, awake, sizes (cells), contact samples, hot and burning cells
+                let (mut awake, mut samp, mut cells, mut heat, mut fire) = (0, 0, 0, 0, 0);
+                let mut sizes = [0usize; 6];
+                for b in &g.bodies {
+                    let n = b.gm.iter().filter(|&&m| m != 0).count();
+                    cells += n;
+                    heat += b.heat.len();
+                    fire += b.fire.len();
+                    if !b.sleep {
+                        awake += 1;
+                        samp += b.samp.len();
+                    }
+                    sizes[[8usize, 64, 512, 4096, 32768].iter().position(|&e| n < e).unwrap_or(5)] += 1;
+                }
+                self.log.push(format!("bodies {} awake {} (samples {}) · cells {} · hot cells {} burning {} · sizes <8 {} · <64 {} · <512 {} · <4k {} · <32k {} · more {}", g.bodies.len(), awake, samp, cells, heat, fire, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5]));
+            }
             "heathist" => {
                 // how far from ambient the listed hot/cold world cells are (K bins), and how many sit in a fire
                 let amb = g.ambient;

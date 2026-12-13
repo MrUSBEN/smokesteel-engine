@@ -50,6 +50,8 @@ struct Globals {
 
 /// Far shadow cascade map size and the half width it covers (m).
 const SHADOW2_SIZE: u32 = 2048;
+/// A loose piece whose shape did not change (only burn or crack marks) is re-meshed at most this often (frames).
+const MARK_FRAMES: u64 = 8;
 const SHADOW2_HALF: f32 = 800.0;
 
 #[repr(C)]
@@ -96,6 +98,10 @@ struct GpuChunk {
 
 struct GpuBody {
     rev: u32,
+    /// Mass (voxels) and frame when meshed: a piece whose shape is the same (only burn or crack marks changed) is
+    /// re-meshed at most every `MARK_FRAMES` frames, so a burning pile does not re-mesh every piece every frame.
+    m: f32,
+    at: u64,
     opaque: Option<GpuMesh>,
     glass: Option<GpuMesh>,
 }
@@ -833,6 +839,8 @@ pub struct Renderer {
     /// NZ` cells from there. The test room's is (0, 0, 0); a big world's follows the player (`view_target`). Per
     /// chunk, how far (cells) its mesh must be moved to sit where it now is (test room: always 0).
     win_origin: Option<(i32, i32, i32)>,
+    /// Frames synced so far (paces body re-meshing, `GpuBody::at`).
+    frame_no: u64,
     chunk_off: Vec<[i32; 3]>,
     /// Big-world streaming (ENGINE-SPEC `[bigworld]`): chunks still to mesh after a move (nearest first, a time
     /// budget per frame), which window chunks are meshed (bits, for the shader: the far terrain hides there), the
@@ -1429,6 +1437,7 @@ impl Renderer {
             chunks: (0..(CX * CY * CZ) as usize).map(|_| GpuChunk::default()).collect(),
             far: None,
             win_origin: None,
+            frame_no: 0,
             chunk_off: vec![[0; 3]; (CX * CY * CZ) as usize],
             pending: Vec::new(),
             ready: vec![0; READY_WORDS],
@@ -2008,6 +2017,7 @@ impl Renderer {
     /// Re-mesh changed chunks and bodies.
     pub fn sync(&mut self, game: &mut Game) {
         let t0 = std::time::Instant::now();
+        self.frame_no += 1;
         self.stats.chunks_remeshed = 0;
         self.stats.bodies_remeshed = 0;
         // big world: the window moved (meshes, GI, occupancy, far terrain follow without waiting). Nothing else
@@ -2115,10 +2125,11 @@ impl Renderer {
         let mut seen = std::collections::HashSet::new();
         for b in game.bodies.iter() {
             seen.insert(b.id);
-            let stale = self.bodies.get(&b.id).map_or(true, |g| g.rev != b.rev);
+            let frame = self.frame_no;
+            let stale = self.bodies.get(&b.id).map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + MARK_FRAMES));
             if stale {
                 let (o, gl) = mesh::mesh_body(b);
-                let gb = GpuBody { rev: b.rev, opaque: self.upload(&o), glass: self.upload(&gl) };
+                let gb = GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl) };
                 self.bodies.insert(b.id, gb);
                 self.stats.bodies_remeshed += 1;
             }
@@ -2134,7 +2145,7 @@ impl Renderer {
                 let stale = self.parts.get(&(c.id, i)).map_or(true, |g| g.rev != p.rev);
                 if stale {
                     let o = mesh::mesh_part(p);
-                    self.parts.insert((c.id, i), GpuBody { rev: p.rev, opaque: self.upload(&o), glass: None });
+                    self.parts.insert((c.id, i), GpuBody { rev: p.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: None });
                     self.stats.bodies_remeshed += 1;
                 }
             }
@@ -2143,7 +2154,7 @@ impl Renderer {
         for (k, h) in game.hinges.iter().enumerate() {
             if h.moving && self.hinges.get(&k).map_or(true, |g| g.rev != h.rev) {
                 let (o, gl) = mesh::mesh_hinge(h);
-                self.hinges.insert(k, GpuBody { rev: h.rev, opaque: self.upload(&o), glass: self.upload(&gl) });
+                self.hinges.insert(k, GpuBody { rev: h.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: self.upload(&gl) });
                 self.stats.bodies_remeshed += 1;
             }
         }

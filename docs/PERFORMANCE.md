@@ -193,3 +193,11 @@ Re-mesh "churn" far away was the view-volume backlog after a 300 m jump (all new
 0 chunks a frame. Still open: gas tick ~30–47 ms in one frame (spread it over frames: S2 budgets); stability 3–13 ms
 avg while breaking (async, item 3); render CPU near the fire: smoke volume ~9 ms and record ~15 ms at 2.4 M tris;
 stream window step ~3.5 ms a frame near a burning house; condensing steam ~6 ms a gas tick (64 world reads a cell).
+
+### Round 2 (near field, debris) — 2026-12-13
+The user's play-test (156–186 pieces: bodies 14–16 ms, piece re-mesh 40 ms in a frame, ~2300 draws) traced to
+burning pieces: every burnt-out cell woke the piece, re-split it and bumped its mesh, so 51 of 56 pieces never slept.
+Ash batches (see ENGINE-SPEC `[heat]`) + mark-only re-mesh every 8 frames: awake 51/56 → 24/44, bodies 3.9 → 2.2 ms
+in the headless 13-rocket repro. Left: body–body contacts are per voxel sample (1.3–1.9 ms at ~45 pieces, grows with
+pairs): simple-shape contacts are the "cheap pieces" step of S2b. Fixed a crash in `blast_ignite` (index into the body
+list after a split removed one).

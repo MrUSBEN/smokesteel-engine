@@ -318,7 +318,7 @@ impl Game {
             b.rev = b.rev.wrapping_add(1);
         }
         let mut out = Heated::Nothing;
-        if mt.ignite > 0.0 && t >= mt.ignite && !b.fire.contains_key(&k) {
+        if mt.ignite > 0.0 && t >= mt.ignite && !b.fire.contains_key(&k) && b.gb[k] != crate::fire::ASH {
             b.fire.insert(k, mt.fuel);
             let (x, y, z) = b.cell_of(k);
             let p = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));

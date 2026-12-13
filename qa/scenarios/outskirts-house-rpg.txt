@@ -1,4 +1,4 @@
-# RPG rockets into a house: it breaks and burns; heat, gas (stepped by occupied pages) and pieces stay sane.
+# RPG rockets into a house: it breaks and burns, and heat, gas and pieces stay sane (no NaN, pieces made).
 outskirts
 gpos 826 995
 gaim 826.5 33.0 1013.8

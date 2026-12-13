@@ -830,6 +830,34 @@ fn objects_catch_fire() {
     assert!(cells1 + 10 < cells0, "the crate burned: {cells0} -> {cells1}");
 }
 
+/// A burning piece sheds its burnt-out cells as ash in batches (about once a second), not one cell at a time, and
+/// ash never catches again.
+#[test]
+fn burning_pieces_drop_ash_in_batches() {
+    let mut g = game();
+    let o = &smokesteel_core::sandbox::OBJECTS[3];
+    let id = g.spawn_object(o, v3(15.0, 0.4, 2.5), 0.0, None).expect("crate");
+    run(&mut g, 2.0);
+    let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
+    let k = g.bodies[bi].gm.iter().position(|&m| m == WOOD).unwrap();
+    g.heat_body(bi, k, 1.0e6, 400.0);
+    let near = |g: &smokesteel_core::game::Game| -> usize { g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum() };
+    let (c0, mut last, mut drops) = (near(&g), near(&g), 0);
+    for _ in 0..250 {
+        run(&mut g, 0.1);
+        let c = near(&g);
+        if c < last {
+            drops += 1;
+        }
+        last = c;
+        for b in &g.bodies {
+            assert!(b.fire.keys().all(|&k| b.gb[k] != smokesteel_core::fire::ASH || b.fire[&k] > 0.0 && !b.ash.contains(&k)), "ash does not burn again");
+        }
+    }
+    assert!(last + 10 < c0, "the crate burned: {c0} -> {last}");
+    assert!(drops <= 40, "ash dropped in batches, not cell by cell: {drops} drops in 25 s");
+}
+
 /// Hot fluid is a heat source like any other, at its own temperature: lava (1200 °C) sets wood alight but cannot
 /// melt steel (1420 °C) however long it lies against it.
 #[test]

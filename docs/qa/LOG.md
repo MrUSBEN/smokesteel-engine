@@ -44,3 +44,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-13 — S1b (paged global world): quick runs fixed river/water scenarios (positions now global), village view re-accepted (house interiors drawn through glass); perf baselines kept (room/museum +2.8 ms from water lookups, logged in PERFORMANCE.md).
 - 2026-12-13 — S1b user play-test: look approved; perf items (breaking, water in craters, no sleep far away) logged in PERFORMANCE.md "S1b play-test".
 - 2026-12-13 — qa quick: 25 passed, 0 failed, 0 notes (191 s)
+- 2026-12-13 — qa quick: 25 passed, 1 failed, 0 notes (179 s)
+  - scenario outskirts-house-rpg: error: unknown command `heat,`
+- 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (180 s)
