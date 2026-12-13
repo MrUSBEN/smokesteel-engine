@@ -114,6 +114,13 @@ impl Ctx {
             "store_chunks" => os.map(|o| o.store.edited.len()).unwrap_or(0) as f64,
             "world_pages" => g.world.mat.page_count() as f64,
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
+            "mem_mb" => crate::devlog::process_mb() as f64,
+            "gov_spend" => g.gov.spend() as f64,
+            k if k.starts_with("gov_") => {
+                let id = &k[4..];
+                let i = smokesteel_core::governor::KNOBS.iter().position(|r| r.id == id)?;
+                g.gov.level[i] as f64
+            }
             _ => {
                 let (sys, cn) = name.split_once(':')?;
                 let norm = |s: &str| s.to_lowercase().replace(' ', "_");
@@ -221,6 +228,7 @@ impl Ctx {
             timescale: 1.0,
             gpu: self.r.adapter_name.clone(),
             window: crate::debug::window_line(&self.game, &self.r.stats),
+            gov: self.game.gov.clone(),
         }
     }
 
@@ -538,6 +546,50 @@ impl Ctx {
                     }
                 }
             }
+            // stress events in global metres (big world). `blasts N X Z R SEED [TOOL]`: N blasts (default the RPG
+            // warhead) at once on the top surface of random columns within R m of (X, Z).
+            "blasts" => {
+                let om = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let (n, x, z, r) = (f(1)? as usize, f(2)?, f(3)?, f(4)?);
+                let mut seed = f(5).unwrap_or(1.0) as u64 | 1;
+                let tool = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(smokesteel_core::tools::RPG);
+                let mut rnd = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+                };
+                for _ in 0..n {
+                    let (gx, gz) = (x + rnd() * r, z + rnd() * r);
+                    let top = g.top_of_column(v3(gx, 0.0, gz) - om);
+                    g.explode(top - v3(0.0, 0.1, 0.0), tool, None);
+                }
+            }
+            // `gpour NAME X Y Z N`: N fluid particles at a global point (a 7×7 column like `pour`)
+            "gpour" => {
+                let om = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let name = parts.get(1).copied().unwrap_or("water").to_lowercase();
+                let kind = smokesteel_core::fluids::FLUIDS.iter().position(|d| d.name.to_lowercase().contains(&name)).ok_or("no such fluid")?;
+                let c = v3(f(2)?, f(3)?, f(4)?) - om;
+                for i in 0..f(5)? as usize {
+                    let o = v3((i % 7) as f32 * 0.045 - 0.135, (i / 49) as f32 * 0.045, ((i / 7) % 7) as f32 * 0.045 - 0.135);
+                    g.water.add_kind(c + o, v3(0.0, 0.0, 0.0), kind as u8, v3(0.0, 0.0, 0.0));
+                }
+            }
+            // `gobjs ROW N X Z [SPACING]`: N objects of the object gun's row ROW on a grid centred on (X, Z), dropped
+            // from 2 m above the ground (a junkyard of resting things)
+            "gobjs" => {
+                let om = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let k = (f(1)? as usize).min(smokesteel_core::sandbox::OBJECTS.len() - 1);
+                let (n, x, z) = (f(2)? as usize, f(3)?, f(4)?);
+                let sp = f(5).unwrap_or(1.2);
+                let side = (n as f32).sqrt().ceil() as usize;
+                for i in 0..n {
+                    let (ix, iz) = ((i % side) as f32 - side as f32 * 0.5, (i / side) as f32 - side as f32 * 0.5);
+                    let top = self.game.top_of_column(v3(x + ix * sp, 0.0, z + iz * sp) - om);
+                    self.game.spawn_object(&smokesteel_core::sandbox::OBJECTS[k], top + v3(0.0, 2.0, 0.0), 0.0, None);
+                }
+            }
             "gboom" => {
                 let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
                 g.explode(v3(f(1)?, f(2)?, f(3)?) - off, smokesteel_core::tools::BOMB, None)
@@ -770,6 +822,37 @@ impl Ctx {
                     }
                 }
             }
+            // detail governor: `gov` report, `gov on|off`, `gov preset N`, `gov frame MS SECS` (feed a measured frame
+            // time for SECS of game time, stepping the game: tests the frame drive deterministically)
+            "gov" => {
+                match parts.get(1).copied() {
+                    Some("on") => self.game.gov.frame_on = true,
+                    Some("off") => {
+                        self.game.gov.frame_on = false;
+                        self.game.gov.reset_frame();
+                    }
+                    Some("preset") => self.game.gov.set_preset(f(2)? as usize),
+                    Some("frame") => {
+                        let (ms, secs) = (f(2)?, f(3).unwrap_or(1.0));
+                        self.game.gov.frame_on = true;
+                        for _ in 0..(secs / DT).round().max(1.0) as usize {
+                            self.game.step(DT);
+                            self.game.fx.sounds.clear();
+                            self.t += DT as f64;
+                            self.game.gov.frame(ms, DT);
+                        }
+                    }
+                    _ => {}
+                }
+                let rep = self.game.gov.report();
+                self.log.extend(rep);
+            }
+            // process memory and pool use
+            "mem" => {
+                let mb = crate::devlog::process_mb();
+                self.log.push(format!("METRIC mem_mb {mb:.1}"));
+                self.log.push(format!("mem: process {mb:.0} MB · {}", self.game.gov.report().last().cloned().unwrap_or_default().trim()));
+            }
             "tune" => {
                 let (n, bad) = smokesteel_core::live::apply(&parts[1..].join(" "));
                 self.log.push(format!("tune: {n} applied {bad:?}"));
@@ -790,7 +873,8 @@ impl Ctx {
                 let t0 = std::time::Instant::now();
                 let lsh0 = self.r.lshadow.traced_total;
                 let mut worst = 0f64;
-                let (mut gsum, mut gn) = ([0f32; 7], 0);
+                let (mut gsum, mut gbusy, mut gper, mut gworst, mut gn) = ([0f32; 6], 0f32, 0f32, 0f32, 0);
+                let (mut wall_sum, mut wall_worst, mut up_sum, mut up_worst) = (0f32, 0f32, 0f32, 0f32);
                 let mut worst_sync = ([0f32; 5], [0f32; 3], 0u32, 0u32);
                 let mut sys_sum: Vec<(&'static str, f32)> = Vec::new();
                 let mut sys_worst: Vec<(&'static str, f32)> = Vec::new();
@@ -820,6 +904,12 @@ impl Ctx {
                     self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
                     self.r.device.poll(wgpu::Maintain::Wait);
                     let el = ft.elapsed().as_secs_f64();
+                    // submit → GPU idle: the whole GPU frame, queue writes included (the GPU was idle before it)
+                    let wall = self.r.submit_t.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+                    wall_sum += wall;
+                    wall_worst = wall_worst.max(wall);
+                    up_sum += self.r.stats.upload_kb;
+                    up_worst = up_worst.max(self.r.stats.upload_kb);
                     parts_sum.0 += t_step;
                     parts_sum.1 += t_sync - t_step;
                     parts_sum.2 += el - t_sync;
@@ -837,7 +927,10 @@ impl Ctx {
                         slow += 1;
                     }
                     if let Some(gp) = self.r.stats.gpu {
-                        (0..7).for_each(|k| gsum[k] += gp[k]);
+                        (0..6).for_each(|k| gsum[k] += gp.seg[k]);
+                        gbusy += gp.busy;
+                        gper += gp.period;
+                        gworst = gworst.max(gp.busy);
                         gn += 1;
                     }
                     self.debug.push(crate::debug::FrameStat { dt: el as f32 * 1000.0, sim: self.game.prof, r: self.r.stats, work: el as f32 * 1000.0 });
@@ -845,13 +938,25 @@ impl Ctx {
                 let avg = t0.elapsed().as_secs_f64() / n.max(1) as f64;
                 let gpu = if gn > 0 {
                     let g: Vec<String> = crate::render::GPU_SEGMENTS.iter().enumerate().map(|(k, s)| format!("{s} {:.2}", gsum[k] / gn as f32)).collect();
-                    format!(" · GPU {:.2} ms ({})", gsum[6] / gn as f32, g.join(", "))
+                    self.log.push(format!("METRIC bench_gpu_ms {:.3}", gbusy / gn as f32));
+                    self.log.push(format!("METRIC bench_gpu_worst_ms {:.3}", gworst));
+                    format!(" · GPU {:.2} ms, worst {:.2}, frame to frame {:.2} ({})", gbusy / gn as f32, gworst, gper / gn as f32, g.join(", "))
                 } else {
                     String::new()
                 };
                 if let Some(k) = held {
                     self.game.key_up(k);
                 }
+                let kn = 1.0 / n.max(1) as f32;
+                self.log.push(format!("METRIC bench_gpu_wall_ms {:.3}", wall_sum * kn));
+                self.log.push(format!("METRIC bench_upload_kb {:.1}", up_sum * kn));
+                self.log.push(format!(
+                    "gpu wall (submit to idle, uploads included): avg {:.2} ms, worst {:.2} · queue writes avg {:.0} KB, worst {:.0} KB",
+                    wall_sum * kn,
+                    wall_worst,
+                    up_sum * kn,
+                    up_worst
+                ));
                 self.log.push(format!("METRIC bench_avg_ms {:.3}", avg * 1e3));
                 self.log.push(format!("METRIC bench_worst_ms {:.3}", worst * 1e3));
                 self.log.push(format!("METRIC bench_slow {slow}"));

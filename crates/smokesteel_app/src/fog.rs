@@ -239,7 +239,7 @@ impl Fog {
         w.mat.read_box([o.0, o.1, o.2], [NX, NY, NZ], &mut data);
         let lut = occ_lut();
         data.iter_mut().for_each(|v| *v = lut[*v as usize]);
-        queue.write_texture(
+        crate::render::wtex(queue, 
             wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &data,
             wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(NX as u32), rows_per_image: Some(NZ as u32) },
@@ -263,7 +263,7 @@ impl Fog {
             buf.iter_mut().for_each(|v| *v = lut[*v as usize]);
             let (lo, hi) = ([x0 as i32, y0 as i32, z0 as i32], [(x0 + n - 1) as i32, (y0 + n - 1) as i32, (z0 + n - 1) as i32]);
             self.stamp_into(&mut buf, lo, hi);
-            queue.write_texture(
+            crate::render::wtex(queue, 
                 wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: x0 as u32, y: z0 as u32, z: y0 as u32 }, aspect: wgpu::TextureAspect::All },
                 &buf,
                 wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(n as u32), rows_per_image: Some(n as u32) },
@@ -335,7 +335,7 @@ impl Fog {
             let lut = occ_lut();
             buf.iter_mut().for_each(|v| *v = lut[*v as usize]);
             self.stamp_into(&mut buf, lo, hi);
-            queue.write_texture(
+            crate::render::wtex(queue, 
                 wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 }, aspect: wgpu::TextureAspect::All },
                 &buf,
                 wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(sx as u32), rows_per_image: Some(sz as u32) },
@@ -372,7 +372,7 @@ impl Fog {
         // lasers draw even without fog (a faint line in clean air), so the screen pass runs for them too
         let any = nb > 0 || nl > 0;
         if any {
-            queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&p));
+            crate::render::wbuf(queue, &self.ubo, 0, bytemuck::bytes_of(&p));
         }
         any
     }

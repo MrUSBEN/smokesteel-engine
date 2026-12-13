@@ -156,10 +156,15 @@ impl Game {
     /// Add one puff at global `p` (skipped when the pool is full).
     pub fn add_puff(&mut self, kind: u8, p: V3, v: V3) {
         if self.puffs.len() >= MAX_PUFFS {
+            self.gov.pools[crate::governor::pool::PUFFS].dropped += 1;
+            return;
+        }
+        // effect: the governor's `smoke_puffs` level skips a share (own random stream, nothing simulated changes)
+        if self.fx.erng.f() > self.fx.puff_detail {
             return;
         }
         let k = &PUFFS[kind as usize];
-        let seed = self.fx.rng.f();
+        let seed = self.fx.erng.f();
         self.puffs.push(Puff { kind, p, v, r: k.r0 * (0.8 + 0.4 * seed), age: 0.0, seed });
     }
 

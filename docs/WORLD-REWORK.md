@@ -261,6 +261,10 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
 4. **S2 — Fidelity levels and budgets** (section 5). In order, each shipped and play-tested:
    **S2.0 first: measure.** Full GPU frame timing (the in-game overlay misses part of it), the stress suite in QA,
    the governor's frame (knobs, budget, F3 panel) with the effect knobs wired;
+   **S2.0 built 2026-12-13:** GPU frame period + queue-write KB in F3, `gpu wall` in benches; `qa/stress.txt` (7 of 11
+   scenarios, the rest need S2d/S2e or new commands); `governor.rs` with effect knobs live and work knobs computed
+   (ENGINE-SPEC `[governor]`). First numbers (PERFORMANCE.md `[stress]`): all CPU-bound; big events are smoke + gas +
+   heat; the street fire is burning pieces (639);
    **S2b** (near field, see "Near field" above; real vs effect and the piece cap go through the governor): brush operations (plane cut, shaped blast), material-sized
    fracture + dust + caps, `detail` column on tools, cheap pieces (proxy contacts, sleep, settle to rubble, batched
    meshes), heat/fire on 20 cm cells near;

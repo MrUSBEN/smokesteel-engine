@@ -348,7 +348,7 @@ impl PostFx {
         for (k, r) in self.haze.iter().take(n).enumerate() {
             tone[8 + k * 4..12 + k * 4].copy_from_slice(r);
         }
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&tone));
+        crate::render::wbuf(queue, &self.params, 0, bytemuck::cast_slice(&tone));
         let mut slots: Vec<[f32; 8]> = Vec::new();
         for k in 0..MIPS {
             let (sw, sh) = if k == 0 { (w0, h0) } else { (self.t.mips[k - 1].1, self.t.mips[k - 1].2) };
@@ -359,7 +359,7 @@ impl PostFx {
             slots.push([1.0, 0.0, 0.0, 0.0, 1.0 / sw as f32, 1.0 / sh as f32, 0.0, 0.0]);
         }
         for (k, row) in slots.iter().enumerate() {
-            queue.write_buffer(&self.params, (k + 1) as u64 * SLOT, bytemuck::cast_slice(row));
+            crate::render::wbuf(queue, &self.params, (k + 1) as u64 * SLOT, bytemuck::cast_slice(row));
         }
         // meter
         if s.view_metering {

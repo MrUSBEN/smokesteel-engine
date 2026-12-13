@@ -332,6 +332,8 @@ pub struct Game {
     /// Rockets in flight and smoke puffs (global metres: they live in the world, not the window; see `rocket`).
     pub rockets: Vec<crate::rocket::Rocket>,
     pub puffs: Vec<crate::rocket::Puff>,
+    /// Detail governor: quality knobs, budgets, pool ceilings (`governor`).
+    pub gov: crate::governor::Governor,
     /// Far blasts waiting for a window move to finish before they edit the store.
     pub far_blasts: Vec<(V3, usize)>,
     pub charges: Vec<Charge>,
@@ -552,6 +554,7 @@ impl Game {
             bombs: Vec::new(),
             rockets: Vec::new(),
             puffs: Vec::new(),
+            gov: Default::default(),
             far_blasts: Vec::new(),
             charges: Vec::new(),
             tracers: Vec::new(),
@@ -1212,7 +1215,29 @@ impl Game {
             p.t += raw;
         }
         self.pops.retain(|p| p.t < 1.3);
+        self.govern();
         self.prof.total = t_step.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Feed the governor this tick's work units and pool use; hand effect levels to the effect spawners.
+    fn govern(&mut self) {
+        use crate::governor::{knob, pool};
+        let awake = self.bodies.iter().filter(|b| !b.sleep).count() as f32;
+        let gas: f32 = self.gas.boxes.iter().map(|b| ((b.hi.0 - b.lo.0 + 1) * (b.hi.1 - b.lo.1 + 1) * (b.hi.2 - b.lo.2 + 1)) as f32).sum();
+        self.gov.work([awake, self.heat.len() as f32, self.fires.len() as f32, gas, self.water.n as f32]);
+        let g = &mut self.gov;
+        g.pools[pool::PUFFS].used = self.puffs.len();
+        g.pools[pool::PUFFS].cap = crate::rocket::MAX_PUFFS;
+        for (k, p) in [(pool::CHUNKS, &self.fx.chunks), (pool::GLOW, &self.fx.glow)] {
+            g.pools[k] = crate::governor::Pool { used: p.live, cap: p.max, dropped: p.overwritten };
+        }
+        g.pools[pool::WATER].used = self.water.n;
+        g.pools[pool::WATER].cap = crate::fluids::WMAX;
+        g.pools[pool::WORLD_PAGES].used = self.world.mat.page_count();
+        g.pools[pool::GAS_PAGES].used = self.gas.c.page_count();
+        g.pools[pool::BODIES].used = self.bodies.len();
+        self.fx.detail = g.get(knob::FX_PARTICLES);
+        self.fx.puff_detail = g.get(knob::SMOKE_PUFFS);
     }
 
     fn update_pose(&mut self, raw: f32) {

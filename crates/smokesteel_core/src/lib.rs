@@ -19,6 +19,7 @@ pub mod fire;
 pub mod fluids;
 pub mod fx;
 pub mod gore;
+pub mod governor;
 pub mod game;
 pub mod heat;
 pub mod input;

@@ -6,6 +6,10 @@
 //!   `qa/local/refs/` (mean channel difference and share of changed pixels); new or changed views are flagged.
 //! - **perf** `qa/perf.txt` (`name: script` with a `bench`): average and worst frame against `qa/local/baselines.txt`.
 //! - **soak** (full only) `qa/soak.txt` (`name: script` with `soak`): long seeded random input.
+//! - **stress** (full, or `--only stress`) `qa/stress.txt` (`name: script` ending in a `bench` and `mem`): the
+//!   any-scenario suite (WORLD-REWORK §5). Fails on a crash, a FAIL line, or a regression against
+//!   `qa/local/stress-baselines.txt`; being over the S2e target frame is a note until the phase that fixes it.
+//!   `--qa accept --only stress` stores its baselines.
 //! `accept` runs views and perf and stores the results as the new references and baselines (machine-specific, so
 //! `qa/local/` is git-ignored). One summary line per run is appended to `docs/qa/LOG.md`, details to
 //! `qa/local/report.txt`.
@@ -23,6 +27,9 @@ const AVG_FACTOR: f64 = 1.25;
 const AVG_SLACK: f64 = 0.5;
 const WORST_FACTOR: f64 = 1.6;
 const WORST_SLACK: f64 = 3.0;
+/// The S2e target every stress scenario should reach (ms, 1280×720 here): ≥ 30 fps, no frame over 50 ms.
+const STRESS_AVG: f64 = 33.3;
+const STRESS_WORST: f64 = 50.0;
 
 struct Run {
     lines: Vec<String>,
@@ -277,6 +284,45 @@ pub fn main(args: &[String]) {
             } else {
                 run.fail(format!("soak {name}: {}", why(&text)));
             }
+        }
+    }
+
+    // ---- stress ----
+    if (full || only.as_deref() == Some("stress")) && wanted("stress") {
+        let bpath = local.join("stress-baselines.txt");
+        let mut base = baselines(&bpath);
+        for (name, script) in named(&root.join("stress.txt")) {
+            let t = std::time::Instant::now();
+            let (ok, text) = child(&out.join(format!("stress-{name}.png")), "1280x720", &script);
+            let m = metrics(&text);
+            let (Some(&avg), Some(&worst)) = (m.get("bench_avg_ms"), m.get("bench_worst_ms")) else {
+                run.fail(format!("stress {name}: {}", if ok { "no bench result".into() } else { why(&text) }));
+                continue;
+            };
+            if !ok {
+                run.fail(format!("stress {name}: {}", why(&text)));
+                continue;
+            }
+            let gpu = m.get("bench_gpu_wall_ms").copied().unwrap_or(0.0);
+            let mem = m.get("mem_mb").copied().unwrap_or(0.0);
+            let over = if avg > STRESS_AVG || worst > STRESS_WORST { format!(" · over target {STRESS_AVG:.0}/{STRESS_WORST:.0}") } else { String::new() };
+            // where the time goes: the last bench's per-system averages
+            let systems = text.lines().filter(|l| l.starts_with("step systems avg:")).last().unwrap_or("").trim_start_matches("step systems avg: ").to_string();
+            let line = format!("stress {name}: avg {avg:.1} ms, worst {worst:.1} ms, gpu {gpu:.1} ms, mem {mem:.0} MB{over} ({:.0} s) · step {systems}", t.elapsed().as_secs_f32());
+            if accept {
+                base.insert(name.clone(), (avg, worst));
+                run.note(format!("{line} (baseline stored)"));
+                continue;
+            }
+            match base.get(&name) {
+                Some(&(ba, bw)) if avg > ba * AVG_FACTOR + AVG_SLACK || worst > bw * WORST_FACTOR + WORST_SLACK => run.fail(format!("{line} (baseline {ba:.1} / {bw:.1})")),
+                Some(&(ba, bw)) => run.ok(format!("{line} (baseline {ba:.1} / {bw:.1})")),
+                None => run.note(format!("{line} (no baseline yet: `--qa accept --only stress`)")),
+            }
+        }
+        if accept {
+            let text: String = base.iter().map(|(k, (a, w))| format!("{k} {a:.3} {w:.3}\n")).collect();
+            let _ = std::fs::write(&bpath, text);
         }
     }
 

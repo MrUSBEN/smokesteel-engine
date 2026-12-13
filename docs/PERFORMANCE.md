@@ -12,6 +12,11 @@ current budget, what was fixed and why, what other voxel engines do, and the ord
 - **Headless**: `smokesteel --shot out.png --size 2560x1369 --script "sandbox; ...; bench 300; dump; perf on; shot"`.
   `bench N` reports CPU avg/worst and GPU per pass; `dump` writes the same report as the console; `perf on` / `console on` draw them
   into the screenshot. Use a fixed scene script so numbers compare between builds (see [budget]).
+- **GPU, whole frame** (S2.0): F3 shows the passes (first to last stamp), the GPU frame-to-frame period (period − passes = GPU
+  idle or untimed work) and the KB of queue writes (`render::wbuf`/`wtex` count every `queue.write_*`; they run before the
+  first stamp). Headless `bench` also prints `gpu wall` = submit to GPU idle, uploads included (the GPU is idle before each
+  bench frame), METRICs `bench_gpu_ms`, `bench_gpu_wall_ms`, `bench_upload_kb`.
+- **Stress suite** `qa/stress.txt` (`sh tools/qa.sh full` or `smokesteel --qa full --only stress`): see [stress] below.
 
 ## [budget] Current budget (RTX 4070, 2560×1369, vsync off)
 Scene: `sandbox; pos 1.0 1.6; aim 4.4 1.4 2.6; boom 3.4 0.3 1.6; burn 3.4 0.2 1.6 30; burn 4.4 0.2 2.6 30; wait 2` + a water drum
@@ -215,3 +220,22 @@ stability, the blast and the store write-back:
 Result: hit frames 54–84 ms, burning house 23–30 ms avg (was 31–40). Left: render CPU 13–17 ms every frame, gas
 tick ~12–17 ms every 6th frame (page setup, mix, gather each 2–5 ms), support copy 8–25 ms for 2–5M-cell boxes, and
 carve still visits ~80k cells for an RPG (area weapons making chunks plus dust is the real fix).
+
+## [stress] Stress suite, first numbers (S2.0, 2026-12-13, headless 1280×720, RTX 4070, effects at full)
+S2e target: ≥ 30 fps avg (33.3 ms), no frame over 50 ms. Baselines in `qa/local/stress-baselines.txt`.
+| Scenario | Avg / worst ms | GPU wall | Mem | Biggest step costs (ms avg) |
+|---|---|---|---|---|
+| rpg-house (4 RPG hits) | 18.5 / 32.2 | 6.8 | 1.96 GB | smoke 1.6, gas 1.2, heat 0.8 |
+| street-fire (8 m ignite) | 179 / 342 | 57 | 2.19 GB | bodies 31.6, heat 26.3, therm 16.5, smoke 12.8, gas 10.8, fire 9.8 (639 pieces) |
+| junkyard (300 crates) | 12.1 / 25.8 | 5.1 | 1.85 GB | — (all asleep) |
+| flood-water (10k particles) | 29.4 / 40.3 | 9.4 | 1.95 GB | water 10.0 |
+| flood-lava (5k particles) | 38.6 / 63.8 | 12.0 | 1.99 GB | water 6.8 |
+| barrage (80 RPG blasts at once) | 359 / 692 | 91 | 1.63 GB | smoke 65, gas 59, heat 17.6, fx 6.1 |
+| meteors (100 bombs over 120 m) | 225 / 342 | 73 | 1.48 GB | smoke 20, fx 15.8, heat 8 |
+Findings: (1) GPU is not the wall: every scenario is CPU-bound (gpu wall ≤ ⅓ of the frame); queue writes are
+0.2–1.3 MB a frame. The play-test's "hidden GPU time" in the live game is the pipelined frame (F3 now shows the GPU period).
+(2) Big events are smoke + gas (S2d coarse cells) and heat (S2c zones); the street fire is pieces from burning
+(S2b cheap pieces / settle to rubble). (3) Effect pools saturate in fire/blast scenarios (28k chips overwritten in the
+street fire) and the effect update itself costs up to 16 ms (meteors): the governor's `fx_particles` now scales them in
+the live game; the pool update walks every slot and checks the world (next: walk live slots only).
+(4) Not scriptable yet: collapse without weapons, gas filling a building, tunnelling, buoyancy lake, nuke.

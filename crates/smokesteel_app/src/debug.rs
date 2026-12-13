@@ -40,6 +40,8 @@ pub struct Counts {
     pub gpu: String,
     /// Big world: one line on the streaming window (origin, moves, what the last move cost), or empty.
     pub window: String,
+    /// The detail governor's state (knobs, budgets, pools).
+    pub gov: smokesteel_core::governor::Governor,
 }
 
 const HIST: usize = 600;
@@ -199,6 +201,20 @@ impl Debug {
 
     fn overlay(&self, ctx: &egui::Context, c: &Counts) {
         let Some(last) = self.hist.back().copied() else { return };
+        // the governor gets its own column beside the perf one (the perf column already fills short screens)
+        egui::Area::new(egui::Id::new("governor"))
+            .anchor(Align2::LEFT_TOP, vec2(372.0, 64.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::none().fill(BG).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                    ui.set_width(330.0);
+                    ui.set_max_width(330.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    governor_panel(ui, &c.gov);
+                });
+            });
         let (fps, avg, mn, mx, low, spikes) = self.summary(1.0);
         let (_, _, _, mx5, low5, spikes5) = self.summary(5.0);
         egui::Area::new(egui::Id::new("perf"))
@@ -211,12 +227,6 @@ impl Debug {
                     ui.set_width(330.0);
                     ui.set_max_width(330.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let row = |ui: &mut egui::Ui, k: &str, v: String, col: Color32| {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([150.0, 14.0], egui::Label::new(RichText::new(k).font(mono(12.0)).color(DIM)).halign(egui::Align::LEFT));
-                            ui.add(egui::Label::new(RichText::new(v).font(mono(12.0)).color(col)).wrap());
-                        });
-                    };
                     ui.label(RichText::new(format!("{fps:.0} fps  {avg:.2} ms")).font(mono(20.0)).color(ms_col(avg)));
                     row(ui, "frame min / max", format!("{mn:.2} / {mx:.2} ms"), ms_col(mx));
                     row(ui, "1% low (1 s / 5 s)", format!("{low:.0} / {low5:.0} fps"), ms_col(1000.0 / low5.max(1.0)));
@@ -256,13 +266,14 @@ impl Debug {
                     row(ui, "people/blood inst", format!("{:.2}", r.chars_ms), INK);
                     row(ui, "render record", format!("{:.2}  ({} draws, {} inst, {} chunks culled)", r.record_ms, r.draws, r.instances, r.chunks_culled), INK);
                     row(ui, "hud", format!("{:.2}", r.hud_ms), INK);
+                    row(ui, "uploads", format!("{:.0} KB", r.upload_kb), if r.upload_kb > 4096.0 { WARN } else { DIM });
                     row(ui, "swapchain wait", format!("{:.2}", r.acquire_ms), if r.acquire_ms > 4.0 { WARN } else { INK });
                     row(ui, "submit+present", format!("{:.2}", r.present_ms), INK);
                     if let Some(g) = r.gpu {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(format!("GPU {:.2} ms", g[6])).font(mono(12.0)).color(ms_col(g[6])));
+                        ui.label(RichText::new(format!("GPU {:.2} ms (frame to frame {:.2}, idle {:.2})", g.busy, g.period, g.period - g.busy)).font(mono(12.0)).color(ms_col(g.busy)));
                         for (k, name) in GPU_SEGMENTS.iter().enumerate() {
-                            row(ui, &format!("  {name}"), format!("{:.2}", g[k]), DIM);
+                            row(ui, &format!("  {name}"), format!("{:.2}", g.seg[k]), DIM);
                         }
                     } else {
                         row(ui, "GPU", "no timestamp support".into(), DIM);
@@ -390,9 +401,48 @@ fn breakdown(f: &FrameStat) -> String {
     out
 }
 
+/// One label/value line of the F3 panel.
+fn row(ui: &mut egui::Ui, k: &str, v: String, col: Color32) {
+    ui.horizontal(|ui| {
+        ui.add_sized([150.0, 14.0], egui::Label::new(RichText::new(k).font(mono(12.0)).color(DIM)).halign(egui::Align::LEFT));
+        ui.add(egui::Label::new(RichText::new(v).font(mono(12.0)).color(col)).wrap());
+    });
+}
+
+/// F3: the detail governor — frame budget and spend, every knob's level, work units against budget, pool use.
+fn governor_panel(ui: &mut egui::Ui, g: &smokesteel_core::governor::Governor) {
+    use smokesteel_core::governor::{Drive, KNOBS, POOLS, WORK_NAMES};
+    let sp = g.spend();
+    let col = if !g.frame_on { DIM } else if sp > 1.0 { WARN } else { INK };
+    ui.label(RichText::new(format!("governor · preset {} · frame {:.1}/{:.1} ms ({:.0} %){}", g.preset, g.frame_ms, g.budget_ms, sp * 100.0, if g.frame_on { "" } else { " · frame drive off" })).font(mono(12.0)).color(col));
+    for (k, r) in KNOBS.iter().enumerate() {
+        let l = g.level[k];
+        let tag = match (r.drive, r.wired) {
+            (_, false) => "  (not wired)",
+            (Drive::Frame, _) => "  frame",
+            (Drive::Work, _) => "  work",
+        };
+        row(ui, &format!("  {} {}", r.tier, r.id), format!("{l:.2}{tag}"), if l < 0.999 { WARN } else { DIM });
+    }
+    for i in 0..WORK_NAMES.len() {
+        let (w, b) = (g.work[i], g.work_budget[i]);
+        if w > 0.0 {
+            row(ui, &format!("  {}", WORK_NAMES[i]), format!("{w:.0} / {b:.0}"), if w > b { WARN } else { DIM });
+        }
+    }
+    for (i, p) in g.pools.iter().enumerate() {
+        if p.used > 0 || p.dropped > 0 {
+            let cap = if p.cap > 0 { format!(" / {}", p.cap) } else { String::new() };
+            let drop = if p.dropped > 0 { format!(" · {} dropped", p.dropped) } else { String::new() };
+            row(ui, &format!("  {}", POOLS[i]), format!("{}{cap}{drop}", p.used), if p.cap > 0 && p.used * 10 >= p.cap * 9 { WARN } else { DIM });
+        }
+    }
+}
+
 pub const HELP: &[&str] = &[
     "F3 perf overlay · ` or F1 console · Esc closes the console",
     "perf [on|off|dump]       overlay / print a report",
+    "gov [on|off|preset N]    detail governor: report, frame drive, budgets",
     "vsync on|off             swapchain vsync",
     "fpscap N|off             limit the frame rate",
     "timescale X              slow motion / fast forward (1 = normal)",

@@ -141,6 +141,10 @@ impl Settings {
 
     /// Push every setting to where it acts.
     pub fn apply(&self, r: &mut Renderer, audio: Option<&Audio>, game: &mut Game) {
+        // detail governor: the preset sets its frame and work budgets; the frame drive runs only in the real app
+        // (headless runs pass no audio and keep effects at full, so views stay deterministic)
+        game.gov.set_preset(self.preset);
+        game.gov.frame_on = audio.is_some();
         r.shadows = self.shadows;
         r.lshadow.on = self.light_shadows;
         r.set_shadow_res(self.shadow_res);

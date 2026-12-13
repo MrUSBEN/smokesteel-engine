@@ -187,7 +187,7 @@ impl Frames {
         let ls = *self.last_sample.get_or_insert(now);
         if now.duration_since(ls).as_secs_f32() >= 1.0 {
             let avg = self.acc_ms / self.acc_n.max(1) as f32;
-            let mut s = format!("{:.0} fps · avg {avg:.1} ms · worst {:.1} · {} over 16.7 · {} · tris {}k · gpu {:.2} ms", 1000.0 / avg.max(0.01), self.worst, self.slow, mem_line(), tris / 1000, r.gpu.map_or(0.0, |v| v.iter().sum::<f32>()));
+            let mut s = format!("{:.0} fps · avg {avg:.1} ms · worst {:.1} · {} over 16.7 · {} · tris {}k · gpu {:.2} ms", 1000.0 / avg.max(0.01), self.worst, self.slow, mem_line(), tris / 1000, r.gpu.map_or(0.0, |v| v.busy));
             s += &format!(" · bodies {} people {} water {} smoke {}", g.bodies.len(), g.chars.len(), g.water.n, g.smoke.live());
             if let Some(os) = g.outskirts.as_ref() {
                 let gp = os.to_global(g.pl.p);
@@ -230,6 +230,11 @@ impl Frames {
 }
 
 /// Process memory (Windows): working set, its peak, and private bytes.
+/// Process private memory (MB), 0 when unknown.
+pub fn process_mb() -> f32 {
+    mem().map_or(0.0, |(_, _, private)| private as f32 / 1048576.0)
+}
+
 pub fn mem_line() -> String {
     match mem() {
         Some((ws, peak, private)) => format!("mem {} MB (peak {} MB, private {} MB)", ws >> 20, peak >> 20, private >> 20),

@@ -1,0 +1,13 @@
+# name: script — stress suite (WORLD-REWORK §5 "any scenario"). Runs in full QA and with `--only stress`, 1280x720.
+# Each ends in `bench 30; bench N` (the first warms up), `mem` and a sanity check. Fails on a crash, a FAIL line or a
+# regression against qa/local/stress-baselines.txt (`--qa accept --only stress` stores them). Over the S2e target
+# (avg 33.3 ms, worst 50 ms) is reported as a note until the phase that fixes it.
+# Not scriptable yet: building collapse without weapons (needs a support-removal command), gas or steam filling a
+# closed building, digging a tunnel, buoyancy lake (S2d height field), 100 m nuke (S2e).
+rpg-house: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; wield 14; fire 0.1; wait 1.2; fire 0.1; wait 1.2; gaim 824 32 1012; fire 0.1; wait 1.2; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
+street-fire: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; ignite 826.5 33 1013.8 8; wait 3; bench 30; bench 120; mem; expect nonfinite == 0
+junkyard: outskirts; gpos 826 980; gaim 840 31 995; gobjs 3 300 840 995 1.0; wait 6; bench 30; bench 180; mem; expect nonfinite == 0
+flood-water: outskirts; gpos 826 995; gaim 826 31 1005; gpour water 826 40 1005 10000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+flood-lava: outskirts; gpos 826 995; gaim 826 31 1005; gpour lava 826 40 1005 5000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+barrage: outskirts; gpos 826 960; gaim 826 31 1005; blasts 80 826 1005 50 11; bench 30; bench 60; mem; expect nonfinite == 0
+meteors: outskirts; gpos 826 900; gaim 826 31 1005; blasts 100 826 1005 120 23 3; bench 30; bench 60; mem; expect nonfinite == 0

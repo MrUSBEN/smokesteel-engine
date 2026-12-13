@@ -84,3 +84,33 @@ fn commands_for_absent_players_are_dropped() {
     assert_eq!(g.foreign_cmds, 1);
     assert!((g.pl.p - p).len() < 0.01, "player 0 did not move on player 1's command");
 }
+
+/// The detail governor's effect knobs follow real frame time, so they must never change what is simulated: the same
+/// session with effects at full and at their floor ends in the same state, with fewer effect particles.
+#[test]
+fn effect_detail_never_changes_the_simulation() {
+    use smokesteel_core::governor::{Drive, KNOBS};
+    let run = |low: bool| {
+        let mut g = game();
+        let mut sparks = 0u64;
+        for _ in 0..240 {
+            if low {
+                for (k, r) in KNOBS.iter().enumerate() {
+                    if r.drive == Drive::Frame {
+                        g.gov.level[k] = r.min;
+                    }
+                }
+            }
+            let t = g.tick;
+            drive(&mut g, t);
+            g.step(DT);
+            sparks += g.fx.glow.live as u64 + g.fx.chunks.live as u64;
+        }
+        (g.state_hash(), sparks)
+    };
+    let (full, n_full) = run(false);
+    let (low, n_low) = run(true);
+    assert_eq!(full, low, "effect detail changed the simulated state");
+    // not lower: tools and rockets still spawn some particles straight into the pools, outside the recipes
+    assert!(n_low * 4 < n_full * 3, "effects were cut ({n_low} vs {n_full} particle-ticks)");
+}

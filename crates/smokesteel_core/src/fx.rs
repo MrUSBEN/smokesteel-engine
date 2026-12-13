@@ -26,6 +26,9 @@ pub struct Particles {
     pub bounce: Vec<bool>,
     /// sRGB colour.
     pub col: Vec<[f32; 3]>,
+    /// Live after the last update, and live ones overwritten by a spawn since start (the pool's ceiling).
+    pub live: usize,
+    pub overwritten: u64,
 }
 
 /// Optional spawn parameters (prototype `o`).
@@ -60,12 +63,17 @@ impl Particles {
             spin: vec![0.0; max],
             bounce: vec![true; max],
             col: vec![[1.0; 3]; max],
+            live: 0,
+            overwritten: 0,
         }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(&mut self, rng: &mut Rng, p: V3, v: V3, col: [f32; 3], s: f32, life: f32, o: POpt) {
         let i = self.head;
         self.head = (self.head + 1) % self.max;
+        if self.life[i] > 0.0 {
+            self.overwritten += 1;
+        }
         self.pos[i] = p;
         self.vel[i] = v;
         self.life[i] = life;
@@ -80,6 +88,7 @@ impl Particles {
         self.col[i] = col;
     }
     pub fn update(&mut self, dt: f32, w: &World) {
+        self.live = 0;
         for i in 0..self.max {
             if self.life[i] <= 0.0 {
                 continue;
@@ -88,6 +97,7 @@ impl Particles {
             if self.life[i] <= 0.0 {
                 continue;
             }
+            self.live += 1;
             self.vel[i].y -= self.grav[i] * dt;
             let f = (1.0 - self.drag[i] * dt).max(0.0);
             self.vel[i] *= f;
@@ -191,7 +201,14 @@ pub struct Fx {
     pub chunks: Particles,
     pub glow: Particles,
     pub sounds: Vec<Sound>,
+    /// Shared stream (sim code draws from it too: recoil, flicker, puff velocities).
     pub rng: Rng,
+    /// Effects only (the particle recipes, puff seeds and puff skipping): the detail governor may change how many
+    /// effects spawn without changing anything simulated.
+    pub erng: Rng,
+    /// Effect particles per event (governor knob `fx_particles`, 1 = full) and smoke puffs per event (`smoke_puffs`).
+    pub detail: f32,
+    pub puff_detail: f32,
 }
 
 impl Particles {
@@ -203,17 +220,27 @@ impl Particles {
 
 impl Fx {
     pub fn new(seed: u64) -> Self {
-        Fx { chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed) }
+        Fx { chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
     }
     pub fn update(&mut self, dt: f32, w: &World) {
         self.chunks.update(dt, w);
         self.glow.update(dt, w);
     }
 
-    // ---- particle recipes ----
+    /// `n` effects scaled by the governor's `fx_particles` level (a fraction becomes a chance).
+    fn scaled(&mut self, n: usize) -> usize {
+        let x = n as f32 * self.detail;
+        let b = x.floor();
+        b as usize + ((x - b) > self.erng.f()) as usize
+    }
+
+    // ---- particle recipes (effects: drawn only, own random stream, scaled by the governor) ----
     #[allow(clippy::too_many_arguments)]
     pub fn chunk(&mut self, p: V3, col: [f32; 3], dx: f32, dy: f32, dz: f32, sp: f32) {
-        let r = &mut self.rng;
+        if self.scaled(1) == 0 {
+            return;
+        }
+        let r = &mut self.erng;
         let v = V3 { x: dx * sp + r.r(0.8), y: dy * sp + 0.6 + r.f() * 1.2, z: dz * sp + r.r(0.8) };
         let s = 0.022 + r.f() * 0.03;
         let l = 1.6 + r.f() * 1.6;
@@ -222,8 +249,8 @@ impl Fx {
     pub fn dust(&mut self, p: V3, col: [f32; 3], n: usize, spread: f32, up: f32) {
         let c2 = lerp3(col, DUSTC, 0.55);
         let up = if up == 0.0 { 0.5 } else { up };
-        for _ in 0..n {
-            let r = &mut self.rng;
+        for _ in 0..self.scaled(n) {
+            let r = &mut self.erng;
             let q = V3 { x: p.x + r.r(spread), y: p.y + r.r(spread * 0.5), z: p.z + r.r(spread) };
             let v = V3 { x: r.r(0.9), y: r.f() * up, z: r.r(0.9) };
             let c = scale3(c2, 0.9 + r.f() * 0.2);
@@ -235,8 +262,8 @@ impl Fx {
     }
     pub fn sparks(&mut self, p: V3, n: usize, col: u32, sp: f32, nrm: V3) {
         let c = hex(col);
-        for _ in 0..n {
-            let r = &mut self.rng;
+        for _ in 0..self.scaled(n) {
+            let r = &mut self.erng;
             let v = V3 { x: r.r(sp) + nrm.x * sp * 0.6, y: r.f() * sp * 0.7 + nrm.y * sp * 0.6, z: r.r(sp) + nrm.z * sp * 0.6 };
             let s = 0.01 + r.f() * 0.012;
             let l = 0.12 + r.f() * 0.3;
@@ -244,8 +271,8 @@ impl Fx {
         }
     }
     pub fn fire(&mut self, p: V3, n: usize, sp: f32, big: bool) {
-        for _ in 0..n {
-            let r = &mut self.rng;
+        for _ in 0..self.scaled(n) {
+            let r = &mut self.erng;
             let q = V3 { x: p.x + r.r(0.1), y: p.y + r.r(0.1), z: p.z + r.r(0.1) };
             let v = V3 { x: r.r(sp), y: r.f() * sp * 0.8, z: r.r(sp) };
             let c = hsl(0.04 + r.f() * 0.08, 1.0, 0.5 + r.f() * 0.25);

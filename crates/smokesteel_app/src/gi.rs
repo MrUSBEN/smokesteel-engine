@@ -385,7 +385,7 @@ impl Gi {
                     size[a] = w;
                 }
                 let zeros = vec![0u8; (size[0] * size[1] * size[2] * 8) as usize];
-                queue.write_texture(
+                crate::render::wtex(queue, 
                     wgpu::ImageCopyTexture { texture: &self.tex[dst], mip_level: 0, origin: wgpu::Origin3d { x: org[0], y: org[1], z: org[2] }, aspect: wgpu::TextureAspect::All },
                     &zeros,
                     wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(size[0] * 8), rows_per_image: Some(size[1]) },
@@ -426,7 +426,7 @@ impl Gi {
                     }
                 }
             }
-            queue.write_texture(
+            crate::render::wtex(queue, 
                 wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: lo[0], y: lo[1], z: lo[2] }, aspect: wgpu::TextureAspect::All },
                 bytemuck::cast_slice(&buf),
                 wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(size[0] * 16), rows_per_image: Some(size[1]) },
@@ -568,7 +568,7 @@ impl Gi {
             p[0..12].copy_from_slice(bytemuck::cast_slice(&j.lo));
             p[16..28].copy_from_slice(bytemuck::cast_slice(&j.size));
             p[32..48].copy_from_slice(bytemuck::cast_slice(&[j.blend, (self.frame * 31 + k as u32) as f32, j.rays, j.accel]));
-            queue.write_buffer(&self.params, k as u64 * SLOT, &p);
+            crate::render::wbuf(queue, &self.params, k as u64 * SLOT, &p);
         }
         for (k, j) in jobs.iter().enumerate() {
             let (src, dst) = (self.cur, 1 - self.cur);

@@ -355,7 +355,7 @@ impl SmokeVol {
 /// Write `data` (one texel per voxel of box `r`) into 3D texture `tex`.
 fn upload(queue: &wgpu::Queue, tex: &wgpu::Texture, r: Box3, data: &[[u8; 4]]) {
     let [sx, sy, sz] = r.size();
-    queue.write_texture(
+    crate::render::wtex(queue, 
         wgpu::ImageCopyTexture {
             texture: tex,
             mip_level: 0,

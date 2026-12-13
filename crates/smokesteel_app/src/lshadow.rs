@@ -231,9 +231,9 @@ impl LShadow {
         self.traced = self.jobs.len() as u32;
         self.traced_total += self.traced as u64;
         if !self.jobs.is_empty() {
-            queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
+            crate::render::wbuf(queue, &self.params, 0, bytemuck::cast_slice(&params));
         }
-        queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&info));
+        crate::render::wbuf(queue, &self.info, 0, bytemuck::cast_slice(&info));
     }
 
     fn fill_info(&self, row: &mut [f32; 8], s: usize) {

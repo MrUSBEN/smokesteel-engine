@@ -614,14 +614,31 @@ impl Post {
 }
 
 /// GPU timestamps between the frame's passes, read back a few frames later (needs timestamp-query support).
+/// Stamps 0..=6 sit between the frame encoder's passes. Queue writes (`queue.write_*`) run before the first stamp
+/// and are not timed here: their bytes are counted (`RenderStats::upload_kb`), and headless benches time the whole
+/// submit to idle (`gpu_wall`).
 const TS_N: u32 = 7;
 pub const GPU_SEGMENTS: [&str; 6] = ["shadow", "gi", "opaque", "water", "main+smoke", "hud"];
 struct GpuTimer {
     qs: wgpu::QuerySet,
     resolve: wgpu::Buffer,
-    read: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
+    /// Readback slots: buffer, state, and the frame number resolved into it.
+    read: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicU8>, std::cell::Cell<u64>)>,
     ring: usize,
     period_ns: f32,
+    /// Last read frame: number and end stamp, for the frame-to-frame GPU period.
+    last_end: Option<(u64, u64)>,
+}
+
+/// The GPU side of a frame, from timestamps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuTime {
+    /// ms per `GPU_SEGMENTS` entry.
+    pub seg: [f32; 6],
+    /// The frame's passes on the GPU (ms), first stamp to last.
+    pub busy: f32,
+    /// End of one frame to the end of the next on the GPU (ms); `period - busy` is GPU idle (or untimed work).
+    pub period: f32,
 }
 /// Readback slot states.
 const RB_FREE: u8 = 0;
@@ -649,13 +666,31 @@ impl GpuTimer {
                             mapped_at_creation: false,
                         }),
                         std::sync::Arc::new(std::sync::atomic::AtomicU8::new(RB_FREE)),
+                        std::cell::Cell::new(0),
                     )
                 })
                 .collect(),
             ring: 0,
             period_ns: queue.get_timestamp_period(),
+            last_end: None,
         }
     }
+}
+
+/// Bytes sent with queue writes since the last `take_uploads` (they run on the GPU before the frame's passes).
+static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `queue.write_buffer`, counted.
+pub fn wbuf(queue: &wgpu::Queue, buf: &wgpu::Buffer, off: u64, data: &[u8]) {
+    UPLOAD_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    queue.write_buffer(buf, off, data);
+}
+/// `queue.write_texture`, counted.
+pub fn wtex(queue: &wgpu::Queue, tex: wgpu::ImageCopyTexture, data: &[u8], layout: wgpu::ImageDataLayout, size: wgpu::Extent3d) {
+    UPLOAD_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    queue.write_texture(tex, data, layout, size);
+}
+fn take_uploads() -> u64 {
+    UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What the last frame cost on the render side, for the performance overlay.
@@ -692,8 +727,10 @@ pub struct RenderStats {
     /// Non-empty chunks skipped by camera frustum culling this frame.
     pub chunks_culled: u32,
     pub instances: u32,
-    /// GPU ms per segment (GPU_SEGMENTS) and total, from a few frames ago; None if unsupported.
-    pub gpu: Option<[f32; 7]>,
+    /// Queue writes this frame (KB): textures and buffers copied before the frame's passes.
+    pub upload_kb: f32,
+    /// GPU time from a few frames ago; None if unsupported.
+    pub gpu: Option<GpuTime>,
     /// Dynamic lights sent to the GPU this frame.
     pub lights: u32,
     /// GI probes re-traced this frame.
@@ -904,6 +941,8 @@ pub struct Renderer {
     pub vsync: bool,
     pub stats: RenderStats,
     gpu_timer: Option<GpuTimer>,
+    /// When the last frame was submitted (headless benches time submit → GPU idle).
+    pub submit_t: Option<std::time::Instant>,
     // scratch
     tmp_mats: Vec<([[f32; 4]; 4], [f32; 3])>,
     tmp_sprites: Vec<(V3, f32, [f32; 4])>,
@@ -1532,6 +1571,7 @@ impl Renderer {
             vsync: true,
             stats: RenderStats::default(),
             gpu_timer: None,
+            submit_t: None,
             tmp_mats: Vec::new(),
             tmp_sprites: Vec::new(),
             tmp_props: Vec::new(),
@@ -2254,7 +2294,7 @@ impl Renderer {
             })
             .collect();
         if !rows.is_empty() {
-            self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&rows));
+            crate::render::wbuf(&self.queue, &self.lights_buf, 0, bytemuck::cast_slice(&rows));
         }
         self.stats.lights = rows.len() as u32;
         self.lshadow.update(&self.queue, &rows);
@@ -2286,13 +2326,13 @@ impl Renderer {
             fogq: { let s = &game.weather.now; [s.banks, if big { s.haze } else { 1.0 }, game.wind.x, game.wind.z] },
             under: game.open_water_level(game.cam_pos).filter(|l| game.cam_pos.y < *l).map_or([0.0; 4], |l| [1.0, l, 0.0, 0.0]),
         };
-        self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        crate::render::wbuf(&self.queue, &self.globals, 0, bytemuck::bytes_of(&g));
         if big {
             let g2 = Globals { sun_vp: sun_vp2.to_cols_array_2d(), ..g };
-            self.queue.write_buffer(&self.globals2, 0, bytemuck::bytes_of(&g2));
+            crate::render::wbuf(&self.queue, &self.globals2, 0, bytemuck::bytes_of(&g2));
         }
         if self.ready_dirty {
-            self.queue.write_buffer(&self.mb.ready_buf, 0, bytemuck::cast_slice(&self.ready));
+            crate::render::wbuf(&self.queue, &self.mb.ready_buf, 0, bytemuck::cast_slice(&self.ready));
             self.ready_dirty = false;
         }
 
@@ -2795,12 +2835,21 @@ impl Renderer {
                     Some((lp.dist_sq(cam), SpriteInst { center: [lp.x, lp.y, lp.z, p.r * 2.0], col: c }))
                 })
                 .collect();
-            // smoke past the volumetric grid (a big world's far fires): the same puffs as soft sprites
-            for &(p, s, c) in &self.smoke_vol.outside {
-                if c[3] >= 0.01 {
-                    ps.push((p.dist_sq(cam), SpriteInst { center: [p.x, p.y, p.z, s], col: [c[0], c[1], c[2], c[3].min(0.85)] }));
-                }
+            // smoke past the volumetric grid (a big world's far fires): the same puffs as soft sprites; the governor's
+            // `smoke_sprites` level keeps the nearest share (effects only)
+            let mut far: Vec<(f32, SpriteInst)> = self
+                .smoke_vol
+                .outside
+                .iter()
+                .filter(|o| o.2[3] >= 0.01)
+                .map(|&(p, s, c)| (p.dist_sq(cam), SpriteInst { center: [p.x, p.y, p.z, s], col: [c[0], c[1], c[2], c[3].min(0.85)] }))
+                .collect();
+            let keep = (far.len() as f32 * game.gov.get(smokesteel_core::governor::knob::SMOKE_SPRITES)).ceil() as usize;
+            if keep < far.len() {
+                far.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
+                far.truncate(keep);
             }
+            ps.extend(far);
             ps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let start = sprites.len() as u32;
             sprites.extend(ps.into_iter().map(|(_, s)| s));
@@ -3002,7 +3051,7 @@ impl Renderer {
                 mapped_at_creation: false,
             });
         }
-        self.queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(&insts));
+        crate::render::wbuf(&self.queue, &self.inst_buf, 0, bytemuck::cast_slice(&insts));
         if sprites.len() > self.sprite_cap {
             self.sprite_cap = sprites.len().next_power_of_two();
             self.sprite_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3013,7 +3062,7 @@ impl Renderer {
             });
         }
         if !sprites.is_empty() {
-            self.queue.write_buffer(&self.sprite_buf, 0, bytemuck::cast_slice(&sprites));
+            crate::render::wbuf(&self.queue, &self.sprite_buf, 0, bytemuck::cast_slice(&sprites));
         }
 
         // ---------- target ----------
@@ -3044,13 +3093,13 @@ impl Renderer {
         let acquire_ms = t_acq.elapsed().as_secs_f32() * 1000.0;
         self.stats.acquire_ms = acquire_ms;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        self.fog.encode_shift(&mut enc);
         let ts = |enc: &mut wgpu::CommandEncoder, k: u32, gt: &Option<GpuTimer>| {
             if let Some(g) = gt {
                 enc.write_timestamp(&g.qs, k);
             }
         };
         ts(&mut enc, 0, &self.gpu_timer);
+        self.fog.encode_shift(&mut enc);
         if self.shadows {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
@@ -3303,11 +3352,14 @@ impl Renderer {
             if g.read[slot].1.load(std::sync::atomic::Ordering::Acquire) == RB_FREE {
                 enc.resolve_query_set(&g.qs, 0..TS_N, &g.resolve, 0);
                 enc.copy_buffer_to_buffer(&g.resolve, 0, &g.read[slot].0, 0, TS_N as u64 * 8);
+                g.read[slot].2.set(self.frame_no);
                 mapped_slot = Some(slot);
                 g.ring += 1;
             }
         }
         let t_pr = std::time::Instant::now();
+        self.submit_t = Some(t_pr);
+        self.stats.upload_kb = take_uploads() as f32 / 1024.0;
         self.queue.submit(Some(enc.finish()));
         self.gi.eye_after_submit();
         self.postfx.after_submit();
@@ -3329,23 +3381,31 @@ impl Renderer {
 
     /// Pick up finished GPU timestamp readbacks.
     fn poll_gpu_timer(&mut self) {
-        let Some(g) = &self.gpu_timer else {
+        let Some(g) = &mut self.gpu_timer else {
             self.stats.gpu = None;
             return;
         };
         self.device.poll(wgpu::Maintain::Poll);
-        for (buf, flag) in &g.read {
-            if flag.load(std::sync::atomic::Ordering::Acquire) != RB_READY {
-                continue;
-            }
+        // oldest ready slot first, so the frame-to-frame period runs forward
+        let mut ready: Vec<usize> = (0..g.read.len()).filter(|&i| g.read[i].1.load(std::sync::atomic::Ordering::Acquire) == RB_READY).collect();
+        ready.sort_by_key(|&i| g.read[i].2.get());
+        for i in ready {
+            let (buf, flag, frame) = &g.read[i];
             {
                 let data = buf.slice(..).get_mapped_range();
                 let t: &[u64] = bytemuck::cast_slice(&data);
                 let ms = |a: usize, b: usize| (t[b].wrapping_sub(t[a])) as f32 * g.period_ns / 1e6;
                 if t[6] > t[0] {
-                    let seg = [ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(0, 6)];
-                    if seg.iter().all(|v| v.is_finite() && *v < 1000.0) {
-                        self.stats.gpu = Some(seg);
+                    let seg = [ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6)];
+                    let busy = ms(0, 6);
+                    let f = frame.get();
+                    let period = match g.last_end {
+                        Some((lf, le)) if f > lf && t[6] > le => (t[6] - le) as f32 * g.period_ns / 1e6 / (f - lf) as f32,
+                        _ => busy,
+                    };
+                    g.last_end = Some((f, t[6]));
+                    if seg.iter().all(|v| v.is_finite() && *v < 1000.0) && busy < 1000.0 {
+                        self.stats.gpu = Some(GpuTime { seg, busy, period: period.max(busy) });
                     }
                 }
             }

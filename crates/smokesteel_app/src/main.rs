@@ -188,6 +188,7 @@ impl State {
             timescale: self.timescale,
             gpu: self.renderer.adapter_name.clone(),
             window: crate::debug::window_line(&self.game, &self.renderer.stats),
+            gov: self.game.gov.clone(),
         };
         let dbg = &mut self.debug;
         let dv = &mut self.dbg;
@@ -236,6 +237,9 @@ impl State {
             self.game.restore(s);
         }
         let work = now.elapsed().as_secs_f32() * 1000.0;
+        // effect knobs follow the real frame: CPU work or the GPU frame, whichever is longer
+        let gpu = self.renderer.stats.gpu.map_or(0.0, |g| g.busy);
+        self.game.gov.frame(work.max(gpu), real);
         self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work });
         {
             let dbg = &self.debug;
@@ -267,6 +271,19 @@ impl State {
         let d = &mut self.debug;
         match a[0] {
             "help" => debug::HELP.iter().for_each(|l| d.print(*l)),
+            // detail governor: `gov` report, `gov on|off` (frame drive), `gov preset N`
+            "gov" => {
+                match a.get(1).copied() {
+                    Some("on") => g.gov.frame_on = true,
+                    Some("off") => {
+                        g.gov.frame_on = false;
+                        g.gov.reset_frame();
+                    }
+                    Some("preset") => g.gov.set_preset(a.get(2).and_then(|v| v.parse().ok()).unwrap_or(2)),
+                    _ => {}
+                }
+                g.gov.report().into_iter().for_each(|l| d.print(l));
+            }
             "clear" if a.len() == 1 => d.clear(),
             "clear" => match a[1] {
                 "water" => g.water.n = 0,

@@ -1144,7 +1144,10 @@ settings [off], preset 0-3, lamp KIND X Y Z DX DY DZ, perf, console, say, dump, 
 gaim X Y Z (global m), structs N, rockets, winfo, winhold [off], winmove DX DY DZ, `wield 14` (RPG), `key n 0.02` (flight),
 `wheel K`. `bench` renders frames (LOD/uploads advance), `wait` only steps the game; `bench N [key]` holds a key and reports
 the worst frame split into step/sync/render, and the average of each sim system (`step systems avg`). `heathist` bins the
-listed hot cells by |T − ambient|; `bench` also prints the worst frame's step systems and sync split; `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
+listed hot cells by |T − ambient|; `bench` also prints the worst frame's step systems and sync split; `gov [on|off|preset N|frame MS SECS]` prints the detail governor (and drives its frame knobs with a given frame time);
+`mem` prints process memory and pool use (METRIC `mem_mb`); stress events in global metres: `blasts N X Z R SEED [TOOL]`
+(N blasts at once on top of random columns, default RPG), `gpour NAME X Y Z N`, `gobjs ROW N X Z [SPACING]`; metrics
+`mem_mb`, `gov_spend`, `gov_<knob id>`. `bench` also prints `gpu wall` (submit → idle) and queue-write KB. `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
 `--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
 Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke
@@ -1162,11 +1165,33 @@ which runs this exe headless in a child process per check (a crash fails one che
   Big-world views need `bench N` before the shot so streaming and LOD finish (`wait` only steps the game).
 - **Perf** `qa/perf.txt`: last `bench` of each script vs `qa/local/baselines.txt`; fail when avg > base×1.25+0.5 ms or
   worst > base×1.6+3 ms. Warm up with a short bench first (the first frames compile pipelines).
+- **Stress** `qa/stress.txt` (full, or `--only stress`; ~2.5 min): the any-scenario suite at 1280×720 (RPG house, street
+  fire, junkyard, water and lava floods, barrage, meteors). Prints avg/worst, GPU wall, memory and the top step systems;
+  fails on crash/FAIL/regression vs `qa/local/stress-baselines.txt` (`--qa accept --only stress`); over the S2e target
+  (33.3 / 50 ms) is a note. Numbers: PERFORMANCE.md `[stress]`.
 - **Soak** `qa/soak.txt` (full only): `soak SECONDS SEED` seeded random input (keys, look, tools, mouse, wheel), renders every
   20th frame, checks for non-finite positions every second. Same seed reruns the same way.
 - `accept` stores the current views and perf numbers as references (after an intended change, or on a new machine).
   `qa/local/` is git-ignored (references are per machine). Every quick/full run appends a line to `docs/qa/LOG.md`.
 - Times on the RTX 4070: core tests ~3.5 min (gameplay suite), QA quick ~1.5 min, full ~4 min more (soak).
+
+## [governor] Detail governor (Built 2026-12-13, S2.0 frame)
+Core `governor.rs`, `Game::gov`, design in WORLD-REWORK §5 "Any scenario". One table of quality knobs (`KNOBS`: id, tier
+1 effects / 2 far detail / 3 near detail, drive, floor, cost, wired) and two drives:
+- **Frame** knobs (effects only: `fx_particles`, `smoke_puffs`, `smoke_sprites`) follow the real frame (max of CPU work
+  and GPU passes, smoothed 0.25 s) against the preset budget (`PRESET_FPS` Low 30, else 60): over budget the lowest
+  tier steps down 0.15 every 0.15 s, under 80 % the last one given up steps back 0.05. They act through `Fx::detail`
+  (recipe counts), `Fx::puff_detail` (puff skipping) and the renderer (far smoke sprites, nearest share kept). Effects
+  draw from their own stream `Fx::erng`, so the state hash never depends on them (test `effect_detail_never_changes_the_simulation`).
+  Only the real app turns the frame drive on (`Settings::apply` with audio); headless runs keep effects full.
+- **Work** knobs (`far_levels`, `zone_size`, `live_pieces`, `merge_rest`, `near_radius`) follow work units per tick
+  (awake pieces, hot cells, fires, gas box cells, fluid particles) against `PRESET_WORK`; tier 2 absorbs first, tier 3
+  only past tier 2's floor. Deterministic. Computed and shown, not read by any system yet (S2a–S2e wire them).
+  `PRESET_WORK` numbers are first guesses (a 4 m house fire is already 42k fires / 90k hot cells): calibrate in S2a.
+- **Pools** (hard limits): puffs, effect chips/sparks, fluid particles, world pages, gas pages, pieces — use, ceiling and
+  drops (refused or overwritten at the ceiling) in F3 and `gov`/`mem`.
+F3 shows a governor column beside the perf one (budget, spend, each knob, work over budget in orange, pools near their ceiling); console
+`gov [on|off|preset N]`. Left: tools, rockets and fire spawn some particles straight into the pools (not scaled).
 
 ## [perf] Performance targets
 Details, budget, Teardown notes and the plan: `docs/PERFORMANCE.md`.
