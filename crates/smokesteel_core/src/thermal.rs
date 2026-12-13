@@ -87,7 +87,7 @@ enum Settle {
 /// Whether a listed world cell of material `m` with energy `e` stays on the heat list: burning cells hold at least
 /// their ignition energy, fed sources (`hold_t`) hold theirs, cells past melting melt, and the rest stay while they
 /// are more than `SETTLE_K` from the world temperature.
-fn settle(m: u8, k: usize, e: &mut f32, amb: f32, fires: &CellMap<f32>) -> Settle {
+fn settle(m: u8, k: usize, e: &mut f32, amb: f32, fires: &CellMap<f32>, floor: f32) -> Settle {
     let mt = material(m);
     if fires.contains_key(&k) {
         *e = e.max(mt.ignite);
@@ -101,7 +101,7 @@ fn settle(m: u8, k: usize, e: &mut f32, amb: f32, fires: &CellMap<f32>) -> Settl
     if mt.melts() && *e >= mt.melt + lk {
         return Settle::Melt;
     }
-    if (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K { Settle::Keep } else { Settle::Drop }
+    if (temp(*e, mt.melt, lk) - amb).abs() > floor { Settle::Keep } else { Settle::Drop }
 }
 
 /// Touching pieces (a crucible on forge coals, ore in the crucible, a casting on the floor) pass heat through their
@@ -220,6 +220,13 @@ impl Game {
         let b = &self.bodies[bi];
         let mt = material(b.gm[k]);
         temp(b.heat.get(&k).copied().unwrap_or(self.ambient), mt.melt, mt.therm.lk())
+    }
+
+    /// Smallest warmth (K off the world temperature) a world cell stays listed with: `SETTLE_K`, raised as the
+    /// `heat_floor` knob drops under load (a barrage warms millions of soil cells by a degree or two).
+    fn heat_floor(&self) -> f32 {
+        let l = self.gov.get(crate::governor::knob::HEAT_FLOOR).max(0.05);
+        (SETTLE_K / (l * l)).min(20.0)
     }
 
     pub(crate) fn update_thermal(&mut self, dt: f32) {
@@ -470,6 +477,7 @@ impl Game {
             return;
         }
         let amb = self.ambient;
+        let floor = self.heat_floor();
         let (w, heat, fires) = (&self.world, &self.heat, &self.fires);
         // each listed cell works out its own exchange with all six neighbours on the pool (a listed pair is seen
         // from both sides with the same conductance, so what one gains the other loses), its new energy and whether
@@ -511,7 +519,7 @@ impl Game {
                 }
             }
             r.e = e + q * dt / th.c().max(1.0);
-            r.state = settle(m, k, &mut r.e, amb, fires);
+            r.state = settle(m, k, &mut r.e, amb, fires, floor);
         });
         // the listed cells come back in the order they were read (the map has not changed since), so no lookups
         let mut gone: Vec<usize> = Vec::new();
@@ -551,9 +559,9 @@ impl Game {
             let dk = d / material(m).therm.c().max(1.0);
             // a neighbour warmed or chilled by a listed voxel joins the list once it is measurably off, and stays if
             // it passes the same settle test as the rest
-            if dk.abs() > 0.02 {
+            if dk.abs() > 0.02_f32.max(floor) {
                 let mut e = amb + dk;
-                match settle(m, k, &mut e, amb, &self.fires) {
+                match settle(m, k, &mut e, amb, &self.fires, floor) {
                     Settle::Drop => {}
                     s => {
                         self.heat.insert(k, e);

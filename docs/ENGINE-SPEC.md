@@ -300,8 +300,10 @@ its cone's box), slots in a 24-grid atlas (64×64×1536). `cs_lvis` marches the 
 atlas. `light_vis(i, p, n)` samples it trilinearly at `p + n · cell` (one cell off the surface, per axis, so the filter never reaches
 behind a wall); smoke samples with n = 0 and now also honours spot cones and area facing. Caching: a light matches the nearest grid
 of the same range (±30 %), cone and kind (direction only for spots/areas); re-traced when moved > 0.1 m or its range changed (≥ 2
-frames apart) or a voxel edit touched its box (≥ 10 frames apart); new lights first, ≤ 4 traces a frame of which ≤ 1 refresh;
-more lights than grids stay unshadowed rather than evicting each other. Setting "Lamp shadows" (off on Low). Fog keeps its own
+frames apart) or a voxel edit touched its box (≥ 10 frames apart); new lights first, ≤ 4 traces a frame: ≤ 2 new, ≤ 1 refresh
+(point lights refresh only every 4th frame). A light gets a grid only after lasting 8 frames (`SETTLE_FRAMES`): blast flashes
+stay unshadowed (a grid is ~30 ms of GPU on a big light; a barrage traced 5 a frame, 165 ms). More lights than grids stay
+unshadowed rather than evicting each other. Setting "Lamp shadows" (off on Low). Fog keeps its own
 per-cell DDA (sharper shafts).
 Every opaque material blocks lamp light; only `glass` rows pass it (×0.7). Loose bodies are stamped into the occupancy
 (`fog.sync_bodies`: cells by pose, re-stamped when a body moves or changes; the dirty boxes re-trace the grids they touch), so a
@@ -1184,10 +1186,14 @@ Core `governor.rs`, `Game::gov`, design in WORLD-REWORK §5 "Any scenario". One 
   (recipe counts), `Fx::puff_detail` (puff skipping) and the renderer (far smoke sprites, nearest share kept). Effects
   draw from their own stream `Fx::erng`, so the state hash never depends on them (test `effect_detail_never_changes_the_simulation`).
   Only the real app turns the frame drive on (`Settings::apply` with audio); headless runs keep effects full.
-- **Work** knobs (`far_levels`, `zone_size`, `live_pieces`, `merge_rest`, `near_radius`) follow work units per tick
-  (awake pieces, hot cells, fires, gas box cells, fluid particles) against `PRESET_WORK`; tier 2 absorbs first, tier 3
-  only past tier 2's floor. Deterministic. Computed and shown, not read by any system yet (S2a–S2e wire them).
-  `live_pieces` and `merge_rest` are wired (S2b settling rubble, see `[bodies]` note below).
+- **Work** knobs (`far_levels`, `zone_size`, `live_pieces`, `merge_rest`, `near_radius`, `heat_floor`) follow work units
+  per tick (awake pieces, hot cells, fires, gas cells stepped, fluid particles) against `PRESET_WORK`: each its own unit
+  (`KnobRow::unit`; none = the worst), level = budget / work, floored. Deterministic.
+  Wired: `live_pieces`, `merge_rest` (settling rubble, below) and `heat_floor` (hot cells): world cells within
+  0.5 K / level² of the world temperature leave the heat list (at most 20 K), and a blast's fireball flashes ground that
+  cannot burn only within level × its radius (a barrage listed 500k warm soil cells; now ~140k). `gas_floor` (gas cells):
+  traces under 0.02 % / level² are dropped (at most 0.5 %), and smoke vents into open sky lower over its source
+  (40 m × level, at least 12 m; gas left above is cleared once). Barrage M aftermath: 3.7M gas cells → 1.0M.
   `PRESET_WORK` numbers are first guesses (a 4 m house fire is already 42k fires / 90k hot cells): calibrate in S2a.
 - **Pools** (hard limits): puffs, effect chips/sparks, fluid particles, world pages, gas pages, pieces — use, ceiling and
   drops (refused or overwritten at the ceiling) in F3 and `gov`/`mem`.

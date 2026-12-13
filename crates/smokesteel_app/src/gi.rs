@@ -73,6 +73,9 @@ pub struct Gi {
     pub views: [wgpu::TextureView; 2],
     /// Which of `tex` holds the latest result.
     pub cur: usize,
+    /// Where the spare texture differs from `tex[cur]` (lo, size in GI cells; None = nowhere): the next job copies
+    /// only that box across instead of the whole grid (a blast's 8 hot boxes copied 8 full grids a frame).
+    stale: Option<([u32; 3], [u32; 3])>,
     pub pipe: Option<wgpu::ComputePipeline>,
     pub bgl: wgpu::BindGroupLayout,
     /// `out[i]` writes into `tex[i]`.
@@ -251,6 +254,7 @@ impl Gi {
             tex,
             views,
             cur: 0,
+            stale: Some(([0; 3], [GX, GY, GZ])),
             pipe: None,
             bgl,
             out,
@@ -395,6 +399,7 @@ impl Gi {
         }
         Self::copy_shifted(enc, &self.tex[src], &self.tex[dst], dg, 7);
         self.cur = dst;
+        self.stale = Some(([0; 3], [GX, GY, GZ]));
     }
 
     /// Spread the pending bake over frames, `n` passes each (a big world's window moved: no one-frame stall).
@@ -572,11 +577,19 @@ impl Gi {
         }
         for (k, j) in jobs.iter().enumerate() {
             let (src, dst) = (self.cur, 1 - self.cur);
-            enc.copy_texture_to_texture(
-                wgpu::ImageCopyTexture { texture: &self.tex[src], mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                wgpu::ImageCopyTexture { texture: &self.tex[dst], mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                wgpu::Extent3d { width: GX, height: GY * 7, depth_or_array_layers: GZ },
-            );
+            // bring the spare up to date where it lags (the last job's box, or all of it after a shift)
+            if let Some((lo, size)) = self.stale.take() {
+                let whole = size == [GX, GY, GZ];
+                let slices: Vec<(u32, u32)> = if whole { vec![(0, GY * 7)] } else { (0..7).map(|k| (k * GY + lo[1], size[1])).collect() };
+                for (y0, h) in slices {
+                    let o = wgpu::Origin3d { x: lo[0], y: y0, z: lo[2] };
+                    enc.copy_texture_to_texture(
+                        wgpu::ImageCopyTexture { texture: &self.tex[src], mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
+                        wgpu::ImageCopyTexture { texture: &self.tex[dst], mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
+                        wgpu::Extent3d { width: size[0], height: h, depth_or_array_layers: size[2] },
+                    );
+                }
+            }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gi"), timestamp_writes: None });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &main[src], &[]);
@@ -584,6 +597,7 @@ impl Gi {
             pass.dispatch_workgroups(j.size[0].div_ceil(8), j.size[1].div_ceil(4), j.size[2].div_ceil(2));
             drop(pass);
             self.cur = dst;
+            self.stale = Some((j.lo, [j.size[0].min(GX - j.lo[0]), j.size[1].min(GY - j.lo[1]), j.size[2].min(GZ - j.lo[2])]));
             self.probes += j.size[0] * j.size[1] * j.size[2];
         }
         self.frame = self.frame.wrapping_add(1);

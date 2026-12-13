@@ -515,6 +515,9 @@ impl Game {
         }
         let rr = (r / VS).ceil() as i32;
         let (cx, cy, cz) = c.cell();
+        // under load (`heat_floor` knob) the flash on what cannot burn only reaches the inner part of the ball: a
+        // barrage would otherwise list hundreds of thousands of warm soil cells; what burns is still lit all the way
+        let bare_r = r * self.gov.get(crate::governor::knob::HEAT_FLOOR);
         // the ball's box (and a one-cell border) read once: the surface test looks at neighbours there
         let lo = [cx - rr - 1, cy - rr - 1, cz - rr - 1];
         let n = 2 * rr + 3;
@@ -532,6 +535,9 @@ impl Game {
                     let (x, y, z) = (lo[0] + lx, lo[1] + ly, lo[2] + lz);
                     let d = center(x, y, z).dist(c);
                     if d > r || !in_bounds(x, y, z) {
+                        continue;
+                    }
+                    if d > bare_r && crate::material::material(mat[i]).ignite <= 0.0 {
                         continue;
                     }
                     // the fireball plays on surfaces: a cell buried in the wall (no open face) is not touched by it

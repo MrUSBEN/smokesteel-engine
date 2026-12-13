@@ -39,8 +39,8 @@ pub struct CallKind {
 pub static CALLS: [CallKind; 6] = [
     CallKind { name: "Artillery barrage", desc: "10 guns × 8 shells over 10 s, anywhere in the ring", effect: Effect::Shells(crate::rocket::SHELL), r: 30.0, n: 80, secs: 10.0, col: 0xff3b2f, point: false },
     CallKind { name: "Meteor shower", desc: "100 meteors over 12 s across the ring", effect: Effect::Shells(crate::rocket::METEOR), r: 60.0, n: 100, secs: 12.0, col: 0xff8a1e, point: false },
-    CallKind { name: "Water flood", desc: "9000 litres-worth of water particles poured at the entry point over 13 s", effect: Effect::Pour("water"), r: 1.5, n: 9000, secs: 13.0, col: 0x3aa0ff, point: true },
-    CallKind { name: "Lava flood", desc: "4500 lava particles poured at the entry point over 13 s", effect: Effect::Pour("lava"), r: 1.5, n: 4500, secs: 13.0, col: 0xff4a10, point: true },
+    CallKind { name: "Water flood", desc: "9000 water particles (~1.1 m³, the pool's limit until coarse water, S2d) dumped at the entry point over 4 s", effect: Effect::Pour("water"), r: 1.5, n: 9000, secs: 4.0, col: 0x3aa0ff, point: true },
+    CallKind { name: "Lava flood", desc: "4500 lava particles (~0.6 m³) dumped at the entry point over 4 s", effect: Effect::Pour("lava"), r: 1.5, n: 4500, secs: 4.0, col: 0xff4a10, point: true },
     CallKind { name: "Firestorm", desc: "60 fires started on whatever burns across the ring over 3 s", effect: Effect::Fire, r: 8.0, n: 60, secs: 3.0, col: 0xffc030, point: false },
     CallKind { name: "Junk drop", desc: "120 crates dropped over 4 s across the ring", effect: Effect::Drop(3), r: 8.0, n: 120, secs: 4.0, col: 0xb8bcc4, point: false },
 ];
@@ -160,8 +160,9 @@ impl Game {
             Effect::Pour(name) => {
                 let kind = crate::fluids::FLUIDS.iter().position(|d| d.name.to_lowercase().contains(name)).unwrap_or(0) as u8;
                 let (dx, dz) = disc(&mut c.rng, c.r * 0.5);
-                let p = c.at - om + v3(dx, 1.2 + c.rng.f() * 0.6, dz);
-                let v = v3(c.rng.r(0.6), -1.5, c.rng.r(0.6));
+                // a surge out of a breach: a fat column falling fast, so it lands as a mass and runs out
+                let p = c.at - om + v3(dx, 1.0 + c.rng.f() * 1.5, dz);
+                let v = v3(c.rng.r(1.2), -3.0, c.rng.r(1.2));
                 self.water.add_kind(p, v, kind, V3::ZERO);
             }
             Effect::Fire => {

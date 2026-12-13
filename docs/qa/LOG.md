@@ -50,3 +50,5 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (162 s)
 - 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (172 s)
 - 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (175 s)
+- 2026-12-13 — qa quick: 27 passed, 1 failed, 0 notes (211 s)
+  - view fog-shed: mean diff 4.11, changed 4.3 % (diff-fog-shed.png; `--qa accept` if intended)

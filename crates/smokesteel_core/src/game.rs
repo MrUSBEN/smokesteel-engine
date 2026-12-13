@@ -1245,7 +1245,7 @@ impl Game {
     fn govern(&mut self) {
         use crate::governor::{knob, pool};
         let awake = self.bodies.iter().filter(|b| !b.sleep).count() as f32;
-        let gas: f32 = self.gas.boxes.iter().map(|b| ((b.hi.0 - b.lo.0 + 1) * (b.hi.1 - b.lo.1 + 1) * (b.hi.2 - b.lo.2 + 1)) as f32).sum();
+        let gas = if self.gas.active { self.gas.stepped as f32 } else { 0.0 };
         self.gov.work([awake, self.heat.len() as f32, self.fires.len() as f32, gas, self.water.n as f32]);
         let g = &mut self.gov;
         g.pools[pool::PUFFS].used = self.puffs.len();

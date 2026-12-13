@@ -13,8 +13,14 @@ pub const LD: u32 = 64;
 pub const SLOTS: usize = 24;
 /// Grids re-traced per frame.
 pub const PER_FRAME: usize = 4;
-/// Of those, grids of lights already shadowed (moved or edited) a frame.
+/// Of those, grids of lights already shadowed (moved or edited) a frame, and of new lights.
 const REFRESH: usize = 1;
+const NEW_PER_FRAME: usize = 2;
+/// Point lights (fires, glowing fluid) re-trace an old grid only on every this many frames.
+const POINT_REFRESH_EVERY: u64 = 4;
+/// Frames a light must last before it gets a grid: a blast's flash is gone before its grid (~30 ms of GPU each)
+/// would be traced, so brief lights stay unshadowed and a barrage no longer traces several grids a frame.
+const SETTLE_FRAMES: u64 = 8;
 /// Staging rows are padded to the copy alignment.
 const ROW: u64 = 256;
 
@@ -58,6 +64,8 @@ pub struct LShadow {
     pub traced: u32,
     /// Grids traced since start (bench reports).
     pub traced_total: u64,
+    /// Lights without a grid yet: (light, first frame seen, last frame seen).
+    young: Vec<(Key, u64, u64)>,
 }
 
 impl LShadow {
@@ -113,7 +121,7 @@ impl LShadow {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: stage.as_entire_binding() }],
         });
         let empty = Slot { key: None, lo: [0.0; 3], size: [1.0; 3], used: 0, traced_at: 0, stale: false };
-        LShadow { o: (0, 0, 0), tex, info, stage, params, bgl, bind, pipe: None, slots: vec![empty; SLOTS], jobs: Vec::new(), frame: 0, on: true, traced: 0, traced_total: 0 }
+        LShadow { o: (0, 0, 0), tex, info, stage, params, bgl, bind, pipe: None, slots: vec![empty; SLOTS], jobs: Vec::new(), frame: 0, on: true, traced: 0, traced_total: 0, young: Vec::new() }
     }
 
     pub fn bgl(&self) -> &wgpu::BindGroupLayout {
@@ -157,6 +165,9 @@ impl LShadow {
         self.jobs.clear();
         let mut info = vec![[0f32; 8]; rows.len().max(1)];
         let mut taken = [false; SLOTS];
+        // lights not shadowed yet, by how long they have lasted (dropped once unseen for a frame)
+        let frame = self.frame;
+        self.young.retain(|y| y.2 + 1 >= frame);
         let mut wanted: Vec<(usize, usize, Key, u8)> = Vec::new(); // (light, slot, key, priority: 0 new, 1 moved, 2 stale)
         for (i, r) in rows.iter().enumerate() {
             info[i][3] = -1.0;
@@ -192,6 +203,22 @@ impl LShadow {
                     self.fill_info(&mut info[i], s);
                 }
                 None => {
+                    // a light gets a grid only once it has lasted a few frames
+                    let yi = self.young.iter().position(|y| y.0.area == key.area && (y.0.range - key.range).abs() <= 0.3 * key.range && dist(y.0.pos, key.pos) < 1.0);
+                    let born = match yi {
+                        Some(j) => {
+                            self.young[j].0 = key;
+                            self.young[j].2 = self.frame;
+                            self.young[j].1
+                        }
+                        None => {
+                            self.young.push((key, self.frame, self.frame));
+                            self.frame
+                        }
+                    };
+                    if self.frame - born < SETTLE_FRAMES {
+                        continue;
+                    }
                     // a new light: the least recently used grid nobody used last frame (more lights than grids stay
                     // unshadowed rather than evicting each other every frame)
                     if let Some(s) = (0..SLOTS).filter(|&s| !taken[s] && self.slots[s].used + 1 < self.frame).min_by_key(|&s| self.slots[s].used) {
@@ -209,9 +236,14 @@ impl LShadow {
             if self.jobs.len() == PER_FRAME {
                 break;
             }
-            // new lights first; at most `REFRESH` old grids a frame
+            // new lights first (at most `NEW_PER_FRAME`); at most `REFRESH` old grids a frame
+            if pri == 0 && self.jobs.len() >= NEW_PER_FRAME {
+                continue;
+            }
             if pri > 0 {
-                if refresh == REFRESH {
+                // a fire's light wanders as cells catch and burn out: its grid follows every few frames (a grid is
+                // ~30 ms of GPU on a big fire), a held flashlight every frame it can
+                if refresh == REFRESH || (key.cone <= 0.0 && !key.area && self.frame % POINT_REFRESH_EVERY != 0) {
                     continue;
                 }
                 refresh += 1;

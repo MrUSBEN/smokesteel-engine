@@ -190,6 +190,8 @@ pub struct GasGrid {
     pub total: [f32; NGAS],
     /// Litres of each species burnt since start.
     pub burnt: [f32; NGAS],
+    /// Cells stepped in the last gas tick (the governor's work unit).
+    pub stepped: usize,
 }
 
 impl Default for GasGrid {
@@ -211,6 +213,7 @@ impl Default for GasGrid {
             ticked: false,
             total: [0.0; NGAS],
             burnt: [0.0; NGAS],
+            stepped: 0,
         }
     }
 }
@@ -556,6 +559,7 @@ impl Game {
         let boxes = std::mem::take(&mut self.gas.boxes);
         let mut kept = Vec::with_capacity(boxes.len());
         let mut total = [0.0f32; NGAS];
+        self.gas.stepped = 0;
         // hot voxels and fires warm the air and light gas: gathered once a tick for all clouds (a burning house lists
         // ~40k hot cells, so walking them per cloud was most of the gas cost, and warmed the air once per cloud)
         self.warm_from_heat();
@@ -587,8 +591,27 @@ impl Game {
 
     /// One gas tick over one cloud's box; returns the box it shrank or grew to (None when it is gone).
     fn step_gas_box(&mut self, bx: GasBox, tick: f32, total_all: &mut [f32; NGAS], hot: &CellMap<f32>) -> Option<GasBox> {
-        let top = self.gas.top(bx.sky);
+        // under load (`gas_floor` knob) smoke vents into the open sky lower over where it rose from (down to 12 m):
+        // a burning village's column otherwise steps millions of cells up to 40 m
+        let lvl = self.gov.get(crate::governor::knob::GAS_FLOOR);
+        let top = if self.gas.bounded || lvl >= 1.0 { self.gas.top(bx.sky) } else { self.gas.top(bx.sky - SKY + (SKY as f32 * lvl.max(0.3)) as i32) };
         let bounded = self.gas.bounded;
+        // what is above a lowered vent height has left into the sky (cleared once: the box then stays under it)
+        if bx.hi.1 > top {
+            for y in (top + 1).max(0)..=bx.hi.1 {
+                for z in bx.lo.2..=bx.hi.2 {
+                    for x in bx.lo.0..=bx.hi.0 {
+                        let i = gidx(x, y, z);
+                        if self.gas.c.has(i) {
+                            self.gas.c[i] = [0.0; NGAS];
+                        }
+                        if self.gas.warm.has(i) {
+                            self.gas.warm[i] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
         // grow the box by two cells for spreading
         let (lo, hi) = (bx.lo, bx.hi);
         let lo = if bounded { ((lo.0 - 2).max(0), (lo.1 - 2).max(0), (lo.2 - 2).max(0)) } else { (lo.0 - 2, (lo.1 - 2).max(0), lo.2 - 2) };
@@ -621,6 +644,7 @@ impl Game {
             }
         });
         let cells: Vec<(u32, i32, i32, i32)> = per.concat();
+        self.gas.stepped += cells.len();
         for &(j, ..) in &cells {
             stepped[j as usize] = true;
         }
@@ -655,6 +679,11 @@ impl Game {
         todo.dedup_by_key(|t| t.0);
         self.work_out_open(&todo);
         let amb = self.ambient;
+        // traces under the floor are dropped (0.02 %, raised by the `gas_floor` knob under load)
+        let trace = {
+            let l = self.gov.get(crate::governor::knob::GAS_FLOOR).max(0.05);
+            (2e-4 / (l * l)).min(5e-3)
+        };
         let gr = &mut self.gas;
         let mut lop = vec![0.0f32; n];
         let mut lf = vec![[0.0f32; 3]; n];
@@ -855,7 +884,7 @@ impl Game {
             let mut sum = 0.0;
             // traces under 0.02 % are dropped, so a spread-out cloud's box shrinks back instead of keeping the whole
             // room stepping
-            let v = nc[j].map(|v| if v < 2e-4 { 0.0 } else { v });
+            let v = nc[j].map(|v| if v < trace { 0.0 } else { v });
             for s in 0..NGAS {
                 total[s] += v[s];
                 sum += v[s];

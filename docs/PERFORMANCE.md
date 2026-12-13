@@ -1,7 +1,21 @@
 # Smokesteel performance
 
 Performance is a feature: the test room is tiny next to the levels it has to grow into. This file holds how to measure, the
-current budget, what was fixed and why, what other voxel engines do, and the ordered plan. Tags: grep `## [tag]`.
+current budget, what was fixed and why, what other voxel engines do, and the ordered plan. Tags: grep `[tag]`.
+
+## Barrage fixes (2026-12-13, after the S2b radio play-test)
+User play-test: barrage/meteors/firestorm fell to 1–3 fps and did not recover. Headless barrage S at 7 s, per frame:
+| | before | after |
+|---|---|---|
+| step | 65 ms (heat 35, therm 34, gas 27) | 23–37 ms |
+| GPU | 101 ms (lamp grids 165 ms in some frames) | 4–18 ms |
+| hot cells | 504k | 140k |
+Causes: every blast flash was a new light traced into a 64³ shadow grid (~30 ms GPU each, 4–5 a frame); each fireball
+flashed ~15k ground cells that then sat in the heat list; GI copied its whole texture once per job (now the stale box only).
+Gas counted box volume (5.8M) as work, so every knob crashed; it now counts stepped cells.
+Barrage M aftermath (burning village, 7–9k fires): gas 65 → 26 ms/frame (3.7M → 1.0M cells, `gas_floor`), ~9 fps headless.
+Still open: the burning village's smoke (coarse gas cells far off, S2d), big floods (water levels, S2d: the particle
+pool holds ~1.25 m³), draws/shadow of hundreds of rubble pieces (batched meshes, S2b). Stress suite not re-run yet.
 
 ## [measure] How to measure
 - **F3** in game: fps, frame min/max, 1% low, spike count (frames over max(2× median, median + 8 ms)), a 300-frame graph with 60/30 fps lines,

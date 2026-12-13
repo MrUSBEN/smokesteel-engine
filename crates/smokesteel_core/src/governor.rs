@@ -37,6 +37,8 @@ pub struct KnobRow {
     pub cost: &'static str,
     /// A system reads it today.
     pub wired: bool,
+    /// Work knobs: the work unit (`WORK_NAMES` index) it follows; None = the worst over budget.
+    pub unit: Option<usize>,
 }
 
 pub mod knob {
@@ -48,17 +50,22 @@ pub mod knob {
     pub const LIVE_PIECES: usize = 5;
     pub const MERGE_REST: usize = 6;
     pub const NEAR_RADIUS: usize = 7;
+    pub const HEAT_FLOOR: usize = 8;
+    pub const GAS_FLOOR: usize = 9;
 }
+pub const NK: usize = 10;
 
-pub const KNOBS: [KnobRow; 8] = [
-    KnobRow { id: "fx_particles", name: "effect particles per event", tier: 1, drive: Drive::Frame, min: 0.15, cost: "dust, sparks, flames, chips: CPU update + instances", wired: true },
-    KnobRow { id: "smoke_puffs", name: "smoke puffs per event", tier: 1, drive: Drive::Frame, min: 0.25, cost: "rocket trails, back-blast: sorted alpha sprites (fill rate)", wired: true },
-    KnobRow { id: "smoke_sprites", name: "far smoke sprites drawn", tier: 1, drive: Drive::Frame, min: 0.25, cost: "smoke outside the volume grid: sorted alpha sprites", wired: true },
-    KnobRow { id: "far_levels", name: "how far each level reaches", tier: 2, drive: Drive::Work, min: 0.25, cost: "far islands stay at finer levels (S2a)", wired: false },
-    KnobRow { id: "zone_size", name: "gas/fire/fluid cell size", tier: 2, drive: Drive::Work, min: 0.25, cost: "finer zones: more cells per step (S2c/S2d)", wired: false },
-    KnobRow { id: "live_pieces", name: "pieces kept real", tier: 3, drive: Drive::Work, min: 0.2, cost: "body contacts, re-mesh, draws: soft cap on loose pieces before resting rubble settles (S2b)", wired: true },
-    KnobRow { id: "merge_rest", name: "how long resting pieces stay loose", tier: 3, drive: Drive::Work, min: 0.2, cost: "seconds resting rubble stays loose before it settles into the world (S2b)", wired: true },
-    KnobRow { id: "near_radius", name: "5 cm detail radius", tier: 3, drive: Drive::Work, min: 0.3, cost: "per-voxel heat/fire near tools (S2b)", wired: false },
+pub const KNOBS: [KnobRow; NK] = [
+    KnobRow { id: "fx_particles", name: "effect particles per event", tier: 1, drive: Drive::Frame, min: 0.15, cost: "dust, sparks, flames, chips: CPU update + instances", wired: true, unit: None },
+    KnobRow { id: "smoke_puffs", name: "smoke puffs per event", tier: 1, drive: Drive::Frame, min: 0.25, cost: "rocket trails, back-blast: sorted alpha sprites (fill rate)", wired: true, unit: None },
+    KnobRow { id: "smoke_sprites", name: "far smoke sprites drawn", tier: 1, drive: Drive::Frame, min: 0.25, cost: "smoke outside the volume grid: sorted alpha sprites", wired: true, unit: None },
+    KnobRow { id: "far_levels", name: "how far each level reaches", tier: 2, drive: Drive::Work, min: 0.25, cost: "far islands stay at finer levels (S2a)", wired: false, unit: None },
+    KnobRow { id: "zone_size", name: "gas/fire/fluid cell size", tier: 2, drive: Drive::Work, min: 0.25, cost: "finer zones: more cells per step (S2c/S2d)", wired: false, unit: Some(3) },
+    KnobRow { id: "live_pieces", name: "pieces kept real", tier: 3, drive: Drive::Work, min: 0.2, cost: "body contacts, re-mesh, draws: soft cap on loose pieces before resting rubble settles (S2b)", wired: true, unit: Some(0) },
+    KnobRow { id: "merge_rest", name: "how long resting pieces stay loose", tier: 3, drive: Drive::Work, min: 0.2, cost: "seconds resting rubble stays loose before it settles into the world (S2b)", wired: true, unit: Some(0) },
+    KnobRow { id: "near_radius", name: "5 cm detail radius", tier: 3, drive: Drive::Work, min: 0.3, cost: "per-voxel heat/fire near tools (S2b)", wired: false, unit: Some(1) },
+    KnobRow { id: "heat_floor", name: "smallest warmth tracked", tier: 2, drive: Drive::Work, min: 0.2, cost: "hot cells: warmth under 0.5 K / level² is let go to the world temperature", wired: true, unit: Some(1) },
+    KnobRow { id: "gas_floor", name: "faintest gas tracked", tier: 2, drive: Drive::Work, min: 0.2, cost: "gas cells: traces under 0.02 % / level² are let go (a burning village's smoke spreads over millions of cells)", wired: true, unit: Some(3) },
 ];
 
 /// Work units per tick a preset allows (deterministic budget for Work knobs).
@@ -105,7 +112,7 @@ pub struct Pool {
 #[derive(Clone, Debug)]
 pub struct Governor {
     /// Level per `KNOBS` row: 1 = full quality, down to the row's `min`.
-    pub level: [f32; 8],
+    pub level: [f32; NK],
     /// Preset index (`PRESET_FPS`, `PRESET_WORK`).
     pub preset: usize,
     /// Frame drive on (the app turns it on; headless shots keep it off so views stay deterministic).
@@ -129,7 +136,7 @@ pub struct Governor {
 
 impl Default for Governor {
     fn default() -> Self {
-        let mut g = Governor { level: [1.0; 8], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], pieces_made: 0, pieces_baked: 0, steps: (0, 0), cool: 0.0 };
+        let mut g = Governor { level: [1.0; NK], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], pieces_made: 0, pieces_baked: 0, steps: (0, 0), cool: 0.0 };
         g.set_preset(2);
         g
     }
@@ -208,23 +215,19 @@ impl Governor {
         self.frame_ms = 0.0;
     }
 
-    /// Work units of this tick (deterministic): work knobs follow the worst over-budget ratio, tier 2 first, tier 3
-    /// only once tier 2 is at its floor.
+    /// Work units of this tick (deterministic): each work knob follows its own unit's over-budget ratio (or the
+    /// worst one), so a heavy gas cloud does not take away detail from pieces.
     pub fn work(&mut self, work: [f32; 5]) {
         self.work = work;
-        let over = (0..5).map(|i| work[i] / self.work_budget[i].max(1.0)).fold(0.0f32, f32::max);
-        let want = if over > 1.0 { 1.0 / over } else { 1.0 };
-        let tier2_floor = KNOBS.iter().filter(|r| r.drive == Drive::Work && r.tier == 2).map(|r| r.min).fold(0.0f32, f32::max);
+        let ratio = |i: usize| work[i] / self.work_budget[i].max(1.0);
+        let worst = (0..5).map(ratio).fold(0.0f32, f32::max);
         for k in 0..KNOBS.len() {
             let r = &KNOBS[k];
             if r.drive != Drive::Work {
                 continue;
             }
-            self.level[k] = match r.tier {
-                2 => want.max(r.min),
-                // what tier 2 could not absorb
-                _ => (want / tier2_floor.max(1e-3)).min(1.0).max(r.min),
-            };
+            let over = r.unit.map_or(worst, ratio);
+            self.level[k] = if over > 1.0 { (1.0 / over).max(r.min) } else { 1.0 };
         }
     }
 
@@ -284,14 +287,20 @@ mod tests {
     }
 
     #[test]
-    fn work_drive_is_deterministic_and_tiered() {
+    fn work_drive_follows_each_knobs_own_unit() {
         let mut g = Governor::default();
         let b = g.work_budget;
+        // twice the piece budget: piece knobs halve, heat and gas knobs keep full detail
         g.work([b[0] * 2.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!((g.level[knob::LIVE_PIECES] - 0.5).abs() < 1e-5);
+        assert_eq!(g.level[knob::HEAT_FLOOR], 1.0, "heavy pieces do not take heat detail");
+        assert_eq!(g.level[knob::ZONE_SIZE], 1.0);
+        // knobs without a unit follow the worst one
         assert!((g.level[knob::FAR_LEVELS] - 0.5).abs() < 1e-5);
-        assert_eq!(g.level[knob::LIVE_PIECES], 1.0, "near detail holds while far detail can absorb it");
-        g.work([b[0] * 10.0, 0.0, 0.0, 0.0, 0.0]);
-        assert!(g.level[knob::LIVE_PIECES] < 1.0, "near detail gives way once far detail is at its floor");
+        // ten times the hot-cell budget: the heat floor goes to its floor
+        g.work([0.0, b[1] * 10.0, 0.0, 0.0, 0.0]);
+        assert_eq!(g.level[knob::HEAT_FLOOR], KNOBS[knob::HEAT_FLOOR].min);
+        assert_eq!(g.level[knob::LIVE_PIECES], 1.0);
         // effects untouched by work
         assert_eq!(g.level[knob::FX_PARTICLES], 1.0);
     }
