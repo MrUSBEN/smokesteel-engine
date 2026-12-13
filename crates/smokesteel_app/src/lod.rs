@@ -62,6 +62,9 @@ pub struct Built {
     pub mesh: MeshData,
 }
 
+/// Worker timing of the last batch (ms): chunk reduction, fine grids, meshing; clusters built.
+pub static LAST: std::sync::Mutex<([f32; 3], usize)> = std::sync::Mutex::new(([0.0; 3], 0));
+
 /// Main-thread side: what is built at which level, and the worker's channels.
 pub struct Lod {
     tx: mpsc::Sender<Req>,
@@ -122,6 +125,10 @@ impl Lod {
             self.busy = false;
             out.extend(v);
         }
+        // note what arrived before choosing the next batch (else the same clusters were asked for twice)
+        for b in &out {
+            self.level.insert(b.key, b.level);
+        }
         if !self.busy {
             // nearest clusters whose level is wrong, or that changed
             let mut want: Vec<(f32, CKey, u8)> = Vec::new();
@@ -142,9 +149,10 @@ impl Lod {
                 let mut edited = HashMap::new();
                 for &(_, c, _) in &want {
                     self.stale.remove(&c);
-                    for y in 0..CL {
-                        for z in 0..CL {
-                            for x in 0..CL {
+                    // the cluster, its ring and the sky rays' reach
+                    for y in -2..CL + 2 {
+                        for z in -2..CL + 2 {
+                            for x in -2..CL + 2 {
                                 let k = (c.0 * CL + x, c.1 * CL + y, c.2 * CL + z);
                                 if let Some(ch) = store.edited.get(&k) {
                                     edited.insert(k, ch.clone());
@@ -158,9 +166,6 @@ impl Lod {
                     self.busy = true;
                 }
             }
-        }
-        for b in &out {
-            self.level.insert(b.key, b.level);
         }
         out
     }
@@ -186,6 +191,8 @@ type Grid = Option<Box<[u8]>>;
 
 fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<Built>>) {
     let mut cache: HashMap<Key, Grid> = HashMap::new();
+    // occupancy for the baked sky light (its own cache: this thread's store view holds only nearby edits)
+    let occ = crate::occ::Occ::default();
     // full 5 cm cells above the natural ground, for clusters built at level 0
     let mut fine: HashMap<Key, Grid> = HashMap::new();
     let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(2, 4);
@@ -194,6 +201,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
             cache.remove(k);
             fine.remove(k);
         }
+        occ.forget(&req.forget);
         // the fine cache only needs what is near: drop it all when it grows big (it is rebuilt from the store)
         if fine.values().filter(|g| g.is_some()).count() > 2000 || fine.len() > 30000 {
             fine.clear();
@@ -202,10 +210,12 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         // reduce the chunks not cached yet, in parallel
         let mut need: Vec<Key> = Vec::new();
         let mut need_fine: Vec<Key> = Vec::new();
+        // a cluster's own chunks and the ring around it (its mesh reads a margin past its edge, so neighbouring
+        // clusters and the voxel window join without a seam)
         for &(c, l) in &req.builds {
-            for y in 0..CL {
-                for z in 0..CL {
-                    for x in 0..CL {
+            for y in -1..=CL {
+                for z in -1..=CL {
+                    for x in -1..=CL {
                         let k = (c.0 * CL + x, c.1 * CL + y, c.2 * CL + z);
                         if l == 0 {
                             if !fine.contains_key(&k) && !need_fine.contains(&k) {
@@ -218,16 +228,25 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
                 }
             }
         }
+        let t0 = std::time::Instant::now();
         let grids = par_map(threads, &need, |&k| reduce(&view, k));
         for (k, g) in need.into_iter().zip(grids) {
             cache.insert(k, g);
         }
+        let t1 = std::time::Instant::now();
         let grids = par_map(threads, &need_fine, |&k| fine_grid(&view, k));
         for (k, g) in need_fine.into_iter().zip(grids) {
             fine.insert(k, g);
         }
+        let t2 = std::time::Instant::now();
         let (cache_ref, fine_ref) = (&cache, &fine);
-        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: if l == 0 { mesh_fine(fine_ref, c) } else { mesh_cluster(cache_ref, c, l) } });
+        let src = crate::occ::Src { store: &view, occ: &occ, win: None };
+        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: if l == 0 { mesh_fine(fine_ref, c, &src) } else { mesh_cluster(cache_ref, c, l, &src) } });
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
+        *LAST.lock().unwrap() = ([ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now())], built.len());
+        if std::env::var("LODLOG").is_ok() {
+            eprintln!("LODBATCH {:?} level0 {} verts {}", *LAST.lock().unwrap(), req.builds.iter().filter(|b| b.1 == 0).count(), built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
+        }
         if tx.send(built).is_err() {
             return;
         }
@@ -326,7 +345,9 @@ fn fine_grid(view: &Store, k: Key) -> Grid {
     for z in 0..SC {
         for x in 0..SC {
             let h = t.height((x0 + x) as f32 * VS + VS * 0.5, (z0 + z) as f32 * VS + VS * 0.5);
-            let ystart = (((h / VS) as i32) - y0 + 1).clamp(0, SC);
+            // from a few cells under the ground line: walls carry on into the ground (as in the window), so their
+            // foot never shows a gap against the ground tiles
+            let ystart = (((h / VS) as i32) - y0 - 3).clamp(0, SC);
             for y in ystart..SC {
                 let m = ch.get(x, y, z);
                 if m != 0 {
@@ -339,64 +360,42 @@ fn fine_grid(view: &Store, k: Key) -> Grid {
     any.then_some(v)
 }
 
-/// Mesh cluster `c` from full 5 cm cells, chunk by chunk (only chunks holding something), coloured like the window.
-fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey) -> MeshData {
-    let n = CLC;
-    let nu = n as usize;
-    let mut g = vec![0u8; nu * nu * nu];
-    let mut full: Vec<(i32, i32, i32)> = Vec::new();
-    for cy in 0..CL {
-        for cz in 0..CL {
-            for cx in 0..CL {
-                let Some(Some(grid)) = fine.get(&(c.0 * CL + cx, c.1 * CL + cy, c.2 * CL + cz)) else { continue };
-                full.push((cx, cy, cz));
-                for y in 0..SC {
-                    for z in 0..SC {
-                        let src = (SC * (z + SC * y)) as usize;
-                        let dst = ((cx * SC) + n * ((cz * SC + z) + n * (cy * SC + y))) as usize;
-                        g[dst..dst + SC as usize].copy_from_slice(&grid[src..src + SC as usize]);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = MeshData::default();
-    if full.is_empty() {
-        return out;
-    }
-    let get = |x: i32, y: i32, z: i32| if x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n { 0 } else { g[(x + n * (z + n * y)) as usize] };
-    let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
-    let col = |x: i32, y: i32, z: i32, m: u8| {
-        let smooth = smokesteel_core::material::material(m).smooth;
-        color_of(m, if smooth { 128 } else { smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z) }, 0, 0)
-    };
-    let mut glass = MeshData::default();
-    for (cx, cy, cz) in full {
-        crate::mesh::mesh_grid_ex(&get, true, &col, cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
-    }
-    let b = out.verts.len() as u32;
-    out.verts.extend(glass.verts);
-    out.idx.extend(glass.idx.iter().map(|i| i + b));
-    out
-}
+/// Margin (cells of the mesh's own size) read past a cluster's edge.
+const PAD: i32 = 2;
 
-/// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner.
-fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8) -> MeshData {
-    let s = 1i32 << (l - 1);
-    let n = CL * N0 / s;
-    let nu = n as usize;
-    let mut g = vec![0u8; nu * nu * nu];
-    for cy in 0..CL {
-        for cz in 0..CL {
-            for cx in 0..CL {
-                let Some(Some(grid)) = cache.get(&(c.0 * CL + cx, c.1 * CL + cy, c.2 * CL + cz)) else { continue };
-                for y in 0..N0 {
-                    for z in 0..N0 {
-                        for x in 0..N0 {
-                            let m = grid[(x + N0 * (z + N0 * y)) as usize];
+/// The grids of cluster `c`'s chunks and the ring around it in one padded grid of `n + 2 PAD` cells per edge
+/// (`n` = cluster cells at `s` source cells per cell); `per` = cells per chunk edge in the source grids. Also the
+/// cluster's own chunks that hold something.
+fn gather(grids: &HashMap<Key, Grid>, c: CKey, per: i32, s: i32) -> (Vec<u8>, i32, Vec<(i32, i32, i32)>) {
+    let n = CL * per / s;
+    let np = n + 2 * PAD;
+    let mut g = vec![0u8; (np * np * np) as usize];
+    let mut own = Vec::new();
+    for cy in -1..=CL {
+        for cz in -1..=CL {
+            for cx in -1..=CL {
+                let Some(Some(grid)) = grids.get(&(c.0 * CL + cx, c.1 * CL + cy, c.2 * CL + cz)) else { continue };
+                if (0..CL).contains(&cx) && (0..CL).contains(&cy) && (0..CL).contains(&cz) {
+                    own.push((cx, cy, cz));
+                }
+                for y in 0..per {
+                    let gy = (cy * per + y).div_euclid(s) + PAD;
+                    if gy < 0 || gy >= np {
+                        continue;
+                    }
+                    for z in 0..per {
+                        let gz = (cz * per + z).div_euclid(s) + PAD;
+                        if gz < 0 || gz >= np {
+                            continue;
+                        }
+                        for x in 0..per {
+                            let gx = (cx * per + x).div_euclid(s) + PAD;
+                            if gx < 0 || gx >= np {
+                                continue;
+                            }
+                            let m = grid[(x + per * (z + per * y)) as usize];
                             if m != 0 {
-                                let (gx, gy, gz) = ((cx * N0 + x) / s, (cy * N0 + y) / s, (cz * N0 + z) / s);
-                                g[(gx + n * (gz + n * gy)) as usize] = m;
+                                g[(gx + np * (gz + np * gy)) as usize] = m;
                             }
                         }
                     }
@@ -404,15 +403,71 @@ fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8) -> MeshData {
             }
         }
     }
-    let get = |x: i32, y: i32, z: i32| if x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n { 0 } else { g[(x + n * (z + n * y)) as usize] };
-    let col = |_: i32, _: i32, _: i32, m: u8| color_of(m, 128, 0, 0);
+    (g, n, own)
+}
+
+/// Mesh cluster `c` from full 5 cm cells, chunk by chunk (only chunks holding something), coloured like the window.
+fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey, src: &crate::occ::Src) -> MeshData {
+    let (g, n, own) = gather(fine, c, SC, 1);
     let mut out = MeshData::default();
+    if own.is_empty() {
+        return out;
+    }
+    let np = n + 2 * PAD;
+    let get = |x: i32, y: i32, z: i32| {
+        let (x, y, z) = (x + PAD, y + PAD, z + PAD);
+        if x < 0 || y < 0 || z < 0 || x >= np || y >= np || z >= np { 0 } else { g[(x + np * (z + np * y)) as usize] }
+    };
+    let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
+    let col = |x: i32, y: i32, z: i32, m: u8| {
+        let smooth = smokesteel_core::material::material(m).smooth;
+        color_of(m, if smooth { 128 } else { smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z) }, 0, 0)
+    };
+    let block = crate::occ::Block::around(src, [gx, gy, gz], [gx + CLC, gy + CLC, gz + CLC]);
+    let om = [gx as f32 * VS, gy as f32 * VS, gz as f32 * VS];
+    let sky = |p: [f32; 3], nr: [f32; 3]| block.vis([p[0] + om[0], p[1] + om[1], p[2] + om[2]], nr);
+    let fill = |_: i32, _: i32, _: i32, _: u8| 1.0;
     let mut glass = MeshData::default();
-    mesh_grid(&get, &col, 0, 0, 0, n, n, n, [0.0; 3], true, &mut out, &mut glass, None);
-    // glass is drawn opaque out here; merge it
+    for (cx, cy, cz) in own {
+        crate::mesh::mesh_styled(&get, true, &col, &fill, Some(&sky), cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
+    }
     let b = out.verts.len() as u32;
     out.verts.extend(glass.verts);
     out.idx.extend(glass.idx.iter().map(|i| i + b));
+    out
+}
+
+/// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner: the same surface as
+/// near (sloped roofs read as slopes, not stairs), glass drawn opaque.
+fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8, src: &crate::occ::Src) -> MeshData {
+    let s = 1i32 << (l - 1);
+    let (g, n, own) = gather(cache, c, N0, s);
+    let mut out = MeshData::default();
+    if own.is_empty() {
+        return out;
+    }
+    let np = n + 2 * PAD;
+    let get = |x: i32, y: i32, z: i32| {
+        let (x, y, z) = (x + PAD, y + PAD, z + PAD);
+        if x < 0 || y < 0 || z < 0 || x >= np || y >= np || z >= np { 0 } else { g[(x + np * (z + np * y)) as usize] }
+    };
+    let col = |_: i32, _: i32, _: i32, m: u8| color_of(m, 128, 0, 0);
+    let fill = |_: i32, _: i32, _: i32, _: u8| 1.0;
+    if crate::pmesh::style() == 0 {
+        let mut glass = MeshData::default();
+        mesh_grid(&get, &col, 0, 0, 0, n, n, n, [0.0; 3], true, &mut out, &mut glass, None);
+        let b = out.verts.len() as u32;
+        out.verts.extend(glass.verts);
+        out.idx.extend(glass.idx.iter().map(|i| i + b));
+    } else {
+        let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
+        let block = crate::occ::Block::around(src, [gx, gy, gz], [gx + CLC, gy + CLC, gz + CLC]);
+        let om = [gx as f32 * VS, gy as f32 * VS, gz as f32 * VS];
+        let k = (BASE * s) as f32;
+        let sky = |p: [f32; 3], nr: [f32; 3]| block.vis([p[0] * k + om[0], p[1] * k + om[1], p[2] * k + om[2]], nr);
+        crate::pmesh::nets_box(&get, false, &col, &fill, [0, 0, 0], [n, n, n], [0.0; 3], false, Some(&sky), &mut out);
+        crate::pmesh::nets_box(&get, false, &col, &fill, [0, 0, 0], [n, n, n], [0.0; 3], true, Some(&sky), &mut out);
+    }
     let k = (BASE * s) as f32;
     for v in &mut out.verts {
         v.pos = [v.pos[0] * k, v.pos[1] * k, v.pos[2] * k];

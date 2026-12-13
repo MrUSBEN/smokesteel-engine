@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use smokesteel_core::bodies::Body;
 use smokesteel_core::material::{color_of, material};
-use smokesteel_core::world::{chunk_index, idx, World, CS, CX, CY, CZ, NX, NZ, VS};
+use smokesteel_core::world::{chunk_index, idx, World, CS, CX, CY, CZ, NX, NY, NZ, VS};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -85,7 +85,7 @@ pub fn mesh_grid_ex(
     glass_out: &mut MeshData,
     bed_out: Option<&mut MeshData>,
 ) {
-    mesh_styled(get, no_ground, col, &|_, _, _, _| 1.0, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out)
+    mesh_styled(get, no_ground, col, &|_, _, _, _| 1.0, None, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out)
 }
 
 /// `mesh_grid_ex` with each cell's fill (P0 look test, `pmesh.rs`): in a surface style the opaque cells are meshed as
@@ -96,6 +96,7 @@ pub fn mesh_styled(
     no_ground: bool,
     col: &dyn Fn(i32, i32, i32, u8) -> [f32; 3],
     fill: &dyn Fn(i32, i32, i32, u8) -> f32,
+    sky: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>,
     x0: i32,
     y0: i32,
     z0: i32,
@@ -111,13 +112,10 @@ pub fn mesh_styled(
     if plain || crate::pmesh::style() == 0 {
         return mesh_faces(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out);
     }
-    // bedrock stays cubes (its own pass); everything else is a surface, glass and ice in their own transparent one
-    let (mut cubes, mut cglass) = (MeshData::default(), MeshData::default());
-    mesh_faces(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, &mut cubes, &mut cglass, bed_out);
-    crate::pmesh::nets_box(get, no_ground, col, fill, [x0, y0, z0], [x1, y1, z1], offset, false, opaque_out);
-    if !cglass.idx.is_empty() {
-        crate::pmesh::nets_box(get, no_ground, col, fill, [x0, y0, z0], [x1, y1, z1], offset, true, glass_out);
-    }
+    // glass (panes, ice) and bedrock stay cube faces; every other solid is a surface
+    let mut skip = MeshData::default();
+    mesh_faces_ex(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, true, &mut skip, glass_out, bed_out);
+    crate::pmesh::nets_box(get, no_ground, col, fill, [x0, y0, z0], [x1, y1, z1], offset, false, sky, opaque_out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,6 +131,28 @@ fn mesh_faces(
     z1: i32,
     offset: [f32; 3],
     plain: bool,
+    opaque_out: &mut MeshData,
+    glass_out: &mut MeshData,
+    bed_out: Option<&mut MeshData>,
+) {
+    mesh_faces_ex(get, no_ground, col, x0, y0, z0, x1, y1, z1, offset, plain, false, opaque_out, glass_out, bed_out)
+}
+
+/// `mesh_faces`; with `special_only` only glass and bedrock (the rest is meshed as a surface).
+#[allow(clippy::too_many_arguments)]
+fn mesh_faces_ex(
+    get: &dyn Fn(i32, i32, i32) -> u8,
+    no_ground: bool,
+    col: &dyn Fn(i32, i32, i32, u8) -> [f32; 3],
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    offset: [f32; 3],
+    plain: bool,
+    special_only: bool,
     opaque_out: &mut MeshData,
     glass_out: &mut MeshData,
     mut bed_out: Option<&mut MeshData>,
@@ -181,6 +201,9 @@ fn mesh_faces(
                 }
                 let glass = material(m).glass;
                 if no_ground && !glass && material(m).smooth {
+                    continue;
+                }
+                if special_only && !glass && !(m == smokesteel_core::material::id::BEDROCK && bed_out.is_some()) {
                     continue;
                 }
                 let smooth = !plain && material(m).smooth;
@@ -252,18 +275,85 @@ fn mesh_faces(
     }
 }
 
-pub fn mesh_chunk(w: &World, ci: usize, no_ground: bool) -> ChunkMesh {
+/// What lies outside the voxel window in a big world: the world store, and the window's origin (global cells).
+pub struct Outside<'a> {
+    pub store: &'a smokesteel_core::store::Store,
+    pub origin: (i32, i32, i32),
+    /// Occupancy for the baked sky light (`occ.rs`).
+    pub occ: &'a crate::occ::Occ,
+    pub win: &'a crate::occ::WinOcc,
+}
+
+/// Cells of margin read around a chunk (the surface mesher and its shading look this far past the chunk's edge).
+const PAD: i32 = 2;
+
+pub fn mesh_chunk(w: &World, ci: usize, big: Option<&Outside>) -> ChunkMesh {
+    let no_ground = big.is_some();
     let cx = ci as i32 % CX;
     let cz = (ci as i32 / CX) % CZ;
     let cy = ci as i32 / (CX * CZ);
     let mut out = ChunkMesh { chunk: chunk_index(cx, cy, cz), opaque: MeshData::default(), bed: MeshData::default(), glass: MeshData::default() };
+    let y0 = if cy == 0 { -1 } else { cy * CS };
+    let inside = |x: i32, y: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ && y >= 0 && y < NY;
     // the bottom row also meshes the layer just under the window (`World::floor`): dig down to the window floor and
-    // the hole shows the ground that continues below, never the sky
-    let under = |x: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ;
-    let get = |x: i32, y: i32, z: i32| if y == -1 && under(x, z) { w.floor[(x + NX * z) as usize] } else { w.get(x, y, z) };
+    // the hole shows the ground that continues below, never the sky. In a big world everything else past the
+    // window's edge comes from the store, so a surface carries on across the edge instead of closing there.
+    let raw = |x: i32, y: i32, z: i32| {
+        if inside(x, y, z) {
+            return w.mat[idx(x, y, z)];
+        }
+        if y == -1 && x >= 0 && z >= 0 && x < NX && z < NZ {
+            return w.floor[(x + NX * z) as usize];
+        }
+        match big {
+            Some(b) => b.store.cell(x + b.origin.0, y + b.origin.1, z + b.origin.2),
+            None => w.get(x, y, z),
+        }
+    };
+    // the chunk and its margin, read once; past the window, one terrain column per (x, z) (the terrain's noise is
+    // the costly part of a stored cell)
+    let lo = [cx * CS - PAD, y0 - PAD, cz * CS - PAD];
+    let n = [CS + 2 * PAD, (cy + 1) * CS - y0 + 2 * PAD, CS + 2 * PAD];
+    let mut cache = vec![0u8; (n[0] * n[1] * n[2]) as usize];
+    for z in 0..n[2] {
+        for x in 0..n[0] {
+            let (wx, wz) = (lo[0] + x, lo[2] + z);
+            let mut col_info: Option<smokesteel_core::terrain::Column> = None;
+            for y in 0..n[1] {
+                let wy = lo[1] + y;
+                let m = match big {
+                    Some(b) if !inside(wx, wy, wz) && !(wy == -1 && wx >= 0 && wz >= 0 && wx < NX && wz < NZ) => {
+                        let (gx, gy, gz) = (wx + b.origin.0, wy + b.origin.1, wz + b.origin.2);
+                        let k = smokesteel_core::store::Store::key_of(gx, gy, gz);
+                        if let Some(ch) = b.store.edited.get(&k) {
+                            let sc = smokesteel_core::store::SC;
+                            ch.get(gx - k.0 * sc, gy - k.1 * sc, gz - k.2 * sc)
+                        } else if let Some(m) = b.store.terrain.structures.cell(gx, gy, gz) {
+                            m
+                        } else {
+                            let t = &b.store.terrain;
+                            let (fx, fz) = ((gx as f32 + 0.5) * VS, (gz as f32 + 0.5) * VS);
+                            let c = col_info.get_or_insert_with(|| t.column(fx, fz));
+                            t.mat_below(c, fx, fz, c.h - (gy as f32 + 0.5) * VS)
+                        }
+                    }
+                    _ => raw(wx, wy, wz),
+                };
+                cache[(x + n[0] * (z + n[2] * y)) as usize] = m;
+            }
+        }
+    }
+    let get = |x: i32, y: i32, z: i32| {
+        let (a, b, c) = (x - lo[0], y - lo[1], z - lo[2]);
+        if a >= 0 && b >= 0 && c >= 0 && a < n[0] && b < n[1] && c < n[2] {
+            cache[(a + n[0] * (c + n[2] * b)) as usize]
+        } else {
+            raw(x, y, z)
+        }
+    };
     let col = |x: i32, y: i32, z: i32, m: u8| {
-        if y < 0 {
-            let o = w.shade_origin;
+        if !inside(x, y, z) {
+            let o = big.map_or(w.shade_origin, |b| b.origin);
             return color_of(m, if material(m).smooth { 128 } else { smokesteel_core::world::shade_for(m, x + o.0, y + o.1, z + o.2) }, 0, 0);
         }
         let i = idx(x, y, z);
@@ -271,9 +361,9 @@ pub fn mesh_chunk(w: &World, ci: usize, no_ground: bool) -> ChunkMesh {
         // distance and level of detail), so its vertices carry the plain material colour
         color_of(m, if material(m).smooth { 128 } else { w.shade[i] }, w.crack[i], w.burn[i])
     };
-    // P0: wood thins as it chars; cells part-way through acid or melting carry their own fill
+    // wood thins as it chars; cells part-way through acid or melting carry their own fill
     let fill = |x: i32, y: i32, z: i32, m: u8| {
-        if y < 0 || x < 0 || z < 0 || x >= NX || z >= NZ || y >= smokesteel_core::world::NY {
+        if !inside(x, y, z) {
             return 1.0;
         }
         let i = idx(x, y, z);
@@ -283,27 +373,38 @@ pub fn mesh_chunk(w: &World, ci: usize, no_ground: bool) -> ChunkMesh {
         }
         f
     };
-    let y0 = if cy == 0 { -1 } else { cy * CS };
-    mesh_styled(&get, no_ground, &col, &fill, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
+    // big world: sky light baked from world occupancy (the same rule as the far meshes, so no light band at the
+    // window's edge)
+    let block = big.map(|b| {
+        let src = crate::occ::Src { store: b.store, occ: b.occ, win: Some((b.win, b.origin)) };
+        let o = b.origin;
+        (crate::occ::Block::around(&src, [lo[0] + PAD + o.0, lo[1] + PAD + o.1, lo[2] + PAD + o.2], [(cx + 1) * CS + o.0, (cy + 1) * CS + o.1, (cz + 1) * CS + o.2]), [o.0 as f32 * VS, o.1 as f32 * VS, o.2 as f32 * VS])
+    });
+    let sky_fn = |p: [f32; 3], nr: [f32; 3]| {
+        let (b, om) = block.as_ref().unwrap();
+        b.vis([p[0] + om[0], p[1] + om[1], p[2] + om[2]], nr)
+    };
+    let sky: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32> = if block.is_some() { Some(&sky_fn) } else { None };
+    mesh_styled(&get, no_ground, &col, &fill, sky, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
     out
 }
 
 /// Mesh a list of chunks in parallel on all cores.
-pub fn mesh_chunks(w: &World, list: &[usize], no_ground: bool) -> Vec<ChunkMesh> {
+pub fn mesh_chunks(w: &World, list: &[usize], big: Option<&Outside>) -> Vec<ChunkMesh> {
     if list.len() <= 2 {
-        return list.iter().map(|&c| mesh_chunk(w, c, no_ground)).collect();
+        return list.iter().map(|&c| mesh_chunk(w, c, big)).collect();
     }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1);
     let per = list.len().div_ceil(threads);
     std::thread::scope(|s| {
-        let handles: Vec<_> = list.chunks(per).map(|part| s.spawn(move || part.iter().map(|&c| mesh_chunk(w, c, no_ground)).collect::<Vec<_>>())).collect();
+        let handles: Vec<_> = list.chunks(per).map(|part| s.spawn(move || part.iter().map(|&c| mesh_chunk(w, c, big)).collect::<Vec<_>>())).collect();
         handles.into_iter().flat_map(|h| h.join().expect("mesher thread panicked")).collect()
     })
 }
 
-pub fn mesh_all(w: &World, no_ground: bool) -> Vec<ChunkMesh> {
+pub fn mesh_all(w: &World, big: Option<&Outside>) -> Vec<ChunkMesh> {
     let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
-    mesh_chunks(w, &all, no_ground)
+    mesh_chunks(w, &all, big)
 }
 
 /// Mesh a hinged part (door, lid) in its own frame: cells at their closed-pose offsets from the pivot.

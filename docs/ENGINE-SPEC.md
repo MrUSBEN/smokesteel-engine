@@ -911,6 +911,23 @@ A new start-menu sandbox next to the current test room, built to exercise all of
   ring. Test with a forced Low preset and a capped resolution in headless benches.
 - **Test `.vox` models:** Claude generates its own (house, car, props) — no outside assets.
 
+### World rework R1 + R2 (Built 2026-12-13, `docs/WORLD-REWORK.md`)
+- **Look:** flat facets (user's P0 pick). Solids are surface nets through each cell's fill (`pmesh.rs` + `nets::mesh_ex`),
+  quads of non-ground materials drawn as flat facets; glass and ice stay cube faces (flat panes), bedrock its own pass.
+  Fill: wood thins as it chars, acid progress and melting latent heat lower it. Console/headless `mstyle 0|1|2`.
+- **No box seams:** a window chunk reads 2 cells past its edge (`mesh::Outside`: window, floor row, else the store, one
+  terrain column per x/z), far clusters read their neighbour chunks (`lod.rs` `gather`), so a surface carries on across
+  the window's and clusters' edges instead of closing there. Walls carry on below the ground line (natural ground counts
+  as air for them) so no crack shows at their foot. Far meshes hide 6 mm inside drawn window chunks (overlap, no
+  hairline gap).
+- **Far levels** (20/40/80 cm) are the same surface (slopes, not stairs) with the near materials; a cluster's new mesh
+  cross-fades with the old over 0.35 s (dithered, complementary pixels; fade in `emis.x` of the far instance).
+- **Light without the box** (`occ.rs`): 20 cm occupancy of the whole world (store chunks cached; ground by column
+  height, structures sampled 2³ per cell; the live window where read). Each vertex casts 10 rays (0.25–2.4 m), the
+  result multiplies its AO; window chunks (`WORLD` instance flag), far clusters and ground tiles take open-sky ambient
+  times that, never the window's GI probes. Edits re-mesh the 26 chunks around soon after. GI still runs for loose
+  bodies, people, glass and eye adaptation. Small levels (no store) keep GI as before.
+
 ## [netplan] Multiplayer (Locked 2026-12-05: multiplayer-ready now, host-authoritative co-op later)
 User wants the option for some games, knows multiplayer is hard. Decision: build every system multiplayer-ready from M4b on
 (the "ready now" list below is a rule for new code); real networking is its own milestone after the first single-player game.

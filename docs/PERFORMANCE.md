@@ -133,3 +133,11 @@ tiles under it on the main thread. `Ground::window_changed` now hashes each chun
 ground did not change: ground 9.1 → 0.9 ms, frame 34.7 → 18.8 ms (same view, RTX 4070, 720p). Left: window streaming
 ~2.9 ms and LOD ~2.9 ms that are there without the fire too.
 
+## World rework R1 + R2 (2026-12-13)
+Window chunk meshing (flat facets + baked sky light): 0.17 ms per 16³ chunk (cubes) → ~0.46 ms; sky light shared per
+10 cm lattice point (per vertex it cost 3×). Far LOD first batch after a jump: ~0.9 s meshing + 0.45 s fine grids on the
+worker (level-0 clusters within 40 m hold ~7.5 M vertices: flat facets repeat vertices per quad, as cubes did). Fixed: the
+LOD asked for the same clusters twice (levels noted after choosing the next batch). Edge chunks read terrain once per
+column (per cell it cost 3 ms worst frame). QA quick: walk 8.1 / 18.0 ms, fly 12.7 / 19.1 ms (baseline 7.3/15.5,
+11.4/17.7). Next levers: merge coplanar flat facets (vertex count), lower GI work in big worlds (only bodies + eye use it).
+

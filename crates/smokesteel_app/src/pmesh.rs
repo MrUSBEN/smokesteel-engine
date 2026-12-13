@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::RwLock;
 
-static STYLE: AtomicU8 = AtomicU8::new(0);
+static STYLE: AtomicU8 = AtomicU8::new(2);
 /// Window cell → fill (0..1) for cells part-way through a change (acid, melting); read by the chunk mesher.
 static FILL: RwLock<Option<HashMap<usize, f32>>> = RwLock::new(None);
 
@@ -48,6 +48,7 @@ pub fn nets_box(
     hi: [i32; 3],
     offset: [f32; 3],
     glass: bool,
+    sky: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>,
     out: &mut MeshData,
 ) {
     let st = style();
@@ -63,7 +64,9 @@ pub fn nets_box(
                 let m = get(cx, cy, cz);
                 let k = x + n[0] * (z + n[2] * y);
                 mats[k] = m;
-                if m != 0 && material(m).glass == glass {
+                // natural ground (drawn by the ground tiles) counts as air here: a wall's surface carries on down past
+                // the ground line instead of ending on it, so no crack shows where the two meshes meet
+                if m != 0 && material(m).glass == glass && !(no_ground && material(m).smooth) {
                     d[k] = fill(cx, cy, cz, m).clamp(0.0, 1.0);
                     any |= x > 0 && y > 0 && z > 0;
                 }
@@ -86,6 +89,9 @@ pub fn nets_box(
             let k = ki(q);
             let m = mats[k];
             if m == 0 || material(m).glass != glass {
+                continue;
+            }
+            if !own(m) && no_ground {
                 continue;
             }
             let score = g.d[k] + if own(m) { 2.0 } else { 0.0 };
@@ -128,5 +134,22 @@ pub fn nets_box(
             cnt += solid(b[0] + (i & 1), b[1] + ((i >> 1) & 1), b[2] + ((i >> 2) & 1)) as i32;
         }
         v.col[3] = (1.0 - 0.1 * cnt as f32).clamp(0.52, 1.0);
+    }
+    // baked sky visibility (`occ.rs`): it varies over metres, so it is taken once per 10 cm lattice point and
+    // rough normal (flat facets repeat vertices, and neighbours share), at that point
+    if let Some(sky) = sky {
+        const Q: f32 = 0.1;
+        let mut memo: HashMap<[i32; 6], f32> = HashMap::new();
+        for v in &mut out.verts[first..] {
+            let q = |a: f32, k: f32| (a * k).round() as i32;
+            let key = [q(v.pos[0], 1.0 / Q), q(v.pos[1], 1.0 / Q), q(v.pos[2], 1.0 / Q), q(v.nrm[0], 2.0), q(v.nrm[1], 2.0), q(v.nrm[2], 2.0)];
+            let s = *memo.entry(key).or_insert_with(|| {
+                let n = [key[3] as f32, key[4] as f32, key[5] as f32];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let n = if l > 0.0 { [n[0] / l, n[1] / l, n[2] / l] } else { v.nrm };
+                sky([key[0] as f32 * Q, key[1] as f32 * Q, key[2] as f32 * Q], n)
+            });
+            v.col[3] *= s;
+        }
     }
 }

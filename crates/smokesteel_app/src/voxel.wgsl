@@ -68,8 +68,12 @@ struct LShInfo {
 const FAR_FLAG: f32 = 0.05;
 const FAR_LAND: f32 = 0.09;
 
-// Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels?
+// Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels? Within a few
+// mm of a drawn chunk's edge it still shows, so the far mesh and the voxels overlap there (no hairline gap).
 fn far_hidden(p: vec3<f32>) -> bool {
+    return far_hidden_at(p + vec3<f32>(0.006)) && far_hidden_at(p - vec3<f32>(0.006));
+}
+fn far_hidden_at(p: vec3<f32>) -> bool {
     let c = vec3<i32>(floor(p / 0.05));
     if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= 480 || c.y >= 80 || c.z >= 512) {
         return false;
@@ -110,6 +114,11 @@ fn gi_slab(p: vec3<f32>, slab: f32) -> vec4<f32> {
 /// Set by `fs_main` for far terrain / far LOD fragments: they take open-sky light, never the window's probes (inside
 /// the window those probes may still be empty right after a move: black flashes).
 var<private> far_frag: bool = false;
+/// Set for world meshes whose ambient is baked (big world: window chunks and far LOD carry sky visibility in their
+/// AO): they take open-sky light times that, never the window's probes, so light does not depend on the window.
+var<private> baked_frag: bool = false;
+// instance flag of the window's chunks in a big world
+const WORLD_FLAG: f32 = 0.02;
 
 /// Light arriving at `p` from around normal `n` (sky, bounce and glow), from the irradiance volume.
 fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -122,7 +131,7 @@ fn gi_irr(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let e3 = max(-p, p - GI_DIM * GI_CELL);
     // and over the top 40 cm, where the far ground overlaps the voxels (one light for both: no band)
     let k_out = select(0.0, max(clamp(max(e3.x, e3.z) + 1.0, 0.0, 1.0), clamp(e3.y / 0.4 + 1.0, 0.0, 1.0)), g.fog_far.w > 100.0);
-    if (k_out >= 1.0 || far_frag) {
+    if (k_out >= 1.0 || far_frag || baked_frag) {
         return hemi;
     }
     let q = p + n * 0.1;
@@ -781,6 +790,10 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     // mirror image; the split goes by roughness, the strength by Fresnel (metals reflect in their own colour)
     let env_rough = gi_irr(wpos, normalize(mix(r, n, rough * rough)));
     var env = env_rough;
+    if (baked_frag) {
+        // the open-sky light, shut out as much as the baked sky visibility says
+        env = env * ao;
+    }
     // wet open ground mirrors the sky (blurred), not the GI probes: their cell edges showed as dark blocks at
     // grazing angles, worst on fresh probes after a window move
     let wet_k = clamp((rough_trace - rough) / 0.5, 0.0, 1.0);
@@ -824,14 +837,28 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         }
         far_frag = true;
     }
+    var em = i.emis.rgb;
+    if (abs(i.emis.w - WORLD_FLAG) < 0.009 && g.fog_far.w > 100.0) {
+        baked_frag = true;
+    }
     if (abs(i.emis.w - FAR_FLAG) < 0.02) {
+        baked_frag = true;
         if (far_hidden(i.wpos)) {
             discard;
         }
         far_frag = true;
+        // level cross-fade: emis.x = t fading in, -t fading out; both halves of one dither pattern
+        let f = em.x;
+        em = vec3<f32>(0.0);
+        if (f != 0.0) {
+            let h = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
+            if ((f > 0.0 && h >= f) || (f < 0.0 && h < -f)) {
+                discard;
+            }
+        }
     }
     let n = normalize(i.nrm);
-    let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + i.emis.rgb;
+    let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + em;
     return vec4<f32>(fog_mix(c, i.wpos), 1.0);
 }
 

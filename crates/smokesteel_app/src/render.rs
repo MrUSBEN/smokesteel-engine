@@ -70,6 +70,8 @@ struct SpriteInst {
 /// Instance flags in emis.w.
 const RECV: f32 = 0.0;
 const NO_RECV: f32 = 0.25;
+/// Instance flag of the window's chunks in a big world (receives shadows; ambient from the baked sky light).
+const WORLD: f32 = 0.02;
 const VIEW_MODEL: f32 = 1.0;
 
 pub const SKY: u32 = 0xa9c3d6;
@@ -126,6 +128,8 @@ enum MeshRef {
     Far,
     /// A far LOD cluster (`lod.rs`).
     Lod(crate::lod::CKey),
+    /// A far LOD cluster's previous mesh, fading out under its new one.
+    LodOld(crate::lod::CKey),
     /// A natural ground tile (`ground.rs`).
     Ground(crate::ground::TKey),
 
@@ -446,6 +450,8 @@ const MAX_LIGHTS: usize = 64;
 const READY_WORDS: usize = ((CX * CY * CZ) as usize).div_ceil(32);
 /// Instance flag of the far terrain (the shader hides it where voxels are drawn).
 const FAR_FLAG: f32 = 0.05;
+/// Seconds a far LOD cluster takes to cross-fade to a new mesh.
+const LOD_FADE: f32 = 0.35;
 /// Instance flag of the far heightfield: like `FAR_FLAG`, and its land is left out once the ground tiles cover it.
 const FAR_LAND: f32 = 0.09;
 
@@ -836,6 +842,12 @@ pub struct Renderer {
     /// to upload.
     lod: Option<crate::lod::Lod>,
     lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
+    /// World occupancy for the sky light baked into chunk meshes (`occ.rs`): the store's, and the window's own.
+    occ: crate::occ::Occ,
+    win_occ: crate::occ::WinOcc,
+    /// When each cluster's current mesh arrived (it fades in over `LOD_FADE`), and meshes it replaced (fading out).
+    lod_born: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
+    lod_old: std::collections::HashMap<crate::lod::CKey, (GpuMesh, std::time::Instant)>,
     lod_todo: Vec<crate::lod::Built>,
     /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
     /// range), finished meshes still to upload.
@@ -1414,6 +1426,10 @@ impl Renderer {
             far_done: None,
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
+            occ: Default::default(),
+            win_occ: Default::default(),
+            lod_born: std::collections::HashMap::new(),
+            lod_old: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
             ground: None,
             ground_mesh: std::collections::HashMap::new(),
@@ -1576,6 +1592,7 @@ impl Renderer {
             [i % CX, i / (CX * CZ), (i / CX) % CZ]
         };
         let inside = |c: [i32; 3]| (0..3).all(|a| c[a] >= 0 && c[a] < dims[a]);
+        self.win_occ.shift(dc);
         let old_ready = std::mem::replace(&mut self.ready, vec![0; READY_WORDS]);
         self.ready_dirty = true;
         let mut old: Vec<GpuChunk> = std::mem::take(&mut self.chunks);
@@ -1664,7 +1681,8 @@ impl Renderer {
             while !self.pending.is_empty() && t.elapsed().as_secs_f32() * 1e3 < BUDGET_MS {
                 let k = BATCH.min(self.pending.len());
                 let batch: Vec<usize> = self.pending.drain(..k).collect();
-                let meshes = mesh::mesh_chunks(&game.world, &batch, game.outskirts.is_some());
+                self.win_occ.update(&game.world, &batch);
+                let meshes = mesh::mesh_chunks(&game.world, &batch, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
                 self.set_chunks(&meshes);
                 self.gi.chunks_changed(&self.queue, &game.world, &batch);
                 self.fog.chunks_changed(&self.queue, &game.world, &batch);
@@ -1687,6 +1705,11 @@ impl Renderer {
     /// Far LOD clusters drawn, and finished meshes waiting to upload.
     pub fn lod_counts(&self) -> (usize, usize) {
         (self.lod_mesh.len(), self.lod_todo.len())
+    }
+    /// Far LOD clusters still fading in, and old meshes fading out.
+    pub fn lod_fading(&self) -> (usize, usize) {
+        let now = std::time::Instant::now();
+        (self.lod_born.values().filter(|t| (now - **t).as_secs_f32() < LOD_FADE).count(), self.lod_old.len())
     }
 
     /// Ground tiles: feed the quadtree, upload finished tiles within a small budget, free dropped ones.
@@ -1730,6 +1753,8 @@ impl Renderer {
         let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
         let om = os.origin_m();
         let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+        // edited store chunks: their occupancy is stale
+        self.occ.forget(&os.store.saved);
         // edited store columns: rescan their ground surface for the far terrain (a little each frame)
         for k in &os.store.saved {
             if !self.tops_todo.contains(&(k.0, k.2)) {
@@ -1753,13 +1778,17 @@ impl Renderer {
         self.lod_todo.extend(done);
         let t = std::time::Instant::now();
         while let Some(b) = self.lod_todo.pop() {
-            match self.upload(&b.mesh) {
-                Some(m) => {
-                    self.lod_mesh.insert(b.key, m);
-                }
-                None => {
-                    self.lod_mesh.remove(&b.key);
-                }
+            // a new level or edit cross-fades with what was there (dithered, both drawn) instead of popping
+            let now = std::time::Instant::now();
+            let new = self.upload(&b.mesh);
+            if let Some(old) = self.lod_mesh.remove(&b.key) {
+                self.lod_old.insert(b.key, (old, now));
+            }
+            if let Some(m) = new {
+                self.lod_mesh.insert(b.key, m);
+                self.lod_born.insert(b.key, now);
+            } else {
+                self.lod_born.remove(&b.key);
             }
             if t.elapsed().as_secs_f32() * 1e3 > 1.5 {
                 break;
@@ -1771,7 +1800,13 @@ impl Renderer {
     pub fn load_world(&mut self, game: &mut Game) {
         let t = std::time::Instant::now();
         self.ready.iter_mut().for_each(|w| *w = 0);
-        let meshes = mesh::mesh_all(&game.world, game.outskirts.is_some());
+        self.occ.clear();
+        self.win_occ.reset();
+        if game.outskirts.is_some() {
+            let all: Vec<usize> = (0..(CX * CY * CZ) as usize).collect();
+            self.win_occ.update(&game.world, &all);
+        }
+        let meshes = mesh::mesh_all(&game.world, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
         self.set_chunks(&meshes);
         game.world.take_dirty();
         let t_mesh = t.elapsed();
@@ -1801,6 +1836,8 @@ impl Renderer {
         self.far_done = None;
         self.lod = None;
         self.lod_mesh.clear();
+        self.lod_born.clear();
+        self.lod_old.clear();
         self.lod_todo.clear();
         self.ground = None;
         self.ground_mesh.clear();
@@ -1909,7 +1946,27 @@ impl Renderer {
             self.fog.chunks_changed(&self.queue, &game.world, &list);
             self.lshadow.chunks_changed(&list);
             tick(2, &mut sp);
-            let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.is_some());
+            self.win_occ.update(&game.world, &list);
+            // big world: the chunks around an edit re-mesh soon after (their baked sky light changed)
+            if game.outskirts.is_some() {
+                for &ci in &list {
+                    let (cx, cz, cy) = (ci as i32 % CX, (ci as i32 / CX) % CZ, ci as i32 / (CX * CZ));
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                let (x, y, z) = (cx + dx, cy + dy, cz + dz);
+                                if (0..CX).contains(&x) && (0..CY).contains(&y) && (0..CZ).contains(&z) {
+                                    let ni = smokesteel_core::world::chunk_index(x, y, z);
+                                    if !list.contains(&ni) && !self.pending.contains(&ni) {
+                                        self.pending.push(ni);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
             self.stats.chunks_remeshed = meshes.len() as u32;
             self.set_chunks(&meshes);
             tick(1, &mut sp);
@@ -1974,6 +2031,7 @@ impl Renderer {
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
             MeshRef::Lod(k) => self.lod_mesh.get(&k),
+            MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
             MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
 
             MeshRef::Quad => Some(&self.quad),
@@ -2092,7 +2150,9 @@ impl Renderer {
         }
 
         // ---------- build instances and draws ----------
-        let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV)];
+        // instance 1 draws the window's chunks: in a big world flagged so their ambient is the baked sky light
+        let world_flag = if game.outskirts.is_some() { WORLD } else { RECV };
+        let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV), inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], world_flag)];
         let mut draws: Vec<Draw> = Vec::new();
         let mut shadow_draws: Vec<Draw> = Vec::new();
         // far cascade casters (far terrain, LOD clusters)
@@ -2112,7 +2172,7 @@ impl Renderer {
         let mut culled = 0u32;
         // chunks carried over a window move keep their mesh and draw through an instance that moves it into place
         // (one instance per distinct offset; usually one or two)
-        let mut chunk_inst = vec![0u32; self.chunks.len()];
+        let mut chunk_inst = vec![1u32; self.chunks.len()];
         let mut off_inst: Vec<([i32; 3], u32)> = Vec::new();
         for i in 0..self.chunks.len() {
             let c = &self.chunks[i];
@@ -2127,7 +2187,7 @@ impl Renderer {
                     None => {
                         let f = insts.len() as u32;
                         let t = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
-                        insts.push(inst(Mat4::from_translation(t), [1.0; 3], 1.0, [0.0; 3], RECV));
+                        insts.push(inst(Mat4::from_translation(t), [1.0; 3], 1.0, [0.0; 3], world_flag));
                         off_inst.push((o, f));
                         f
                     }
@@ -2174,10 +2234,10 @@ impl Renderer {
                 let sun_sees = k.0 <= 3 && fr_sun.sees(lo, hi);
                 if !cam_sees && !sun_sees && k.0 > 3 {
                     shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
-                    insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                    insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], WORLD));
                     continue;
                 }
-                insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], WORLD));
                 if cam_sees {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
                 }
@@ -2190,16 +2250,32 @@ impl Renderer {
         // far LOD clusters, moved into the window's frame
         if let Some(os) = game.outskirts.as_ref() {
             let cs = crate::lod::CLC;
-            for &k in self.lod_mesh.keys() {
+            // fade (emis.x of a far instance): 0 drawn whole, t in (0, 1) fading in, -t fading out (the two cover
+            // complementary pixels of one dither pattern)
+            let now = std::time::Instant::now();
+            let age = |t: Option<&std::time::Instant>| t.map_or(1.0, |t| (now - *t).as_secs_f32() / LOD_FADE);
+            self.lod_old.retain(|_, o| (now - o.1).as_secs_f32() < LOD_FADE);
+            let keys: Vec<_> = self.lod_mesh.keys().map(|k| (*k, false)).chain(self.lod_old.keys().map(|k| (*k, true))).collect();
+            for (k, old) in keys {
                 let o = [k.0 * cs - os.origin.0, k.1 * cs - os.origin.1, k.2 * cs - os.origin.2];
                 let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
                 if !fr_cam.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
                     continue;
                 }
+                let fade = if old {
+                    -age(self.lod_old.get(&k).map(|o| &o.1)).clamp(0.001, 0.999)
+                } else {
+                    let a = age(self.lod_born.get(&k));
+                    if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) }
+                };
                 let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0; 3], FAR_FLAG));
-                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
-                shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], FAR_FLAG));
+                if old {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::LodOld(k), first, count: 1 });
+                } else {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                }
             }
         }
         // loose bodies

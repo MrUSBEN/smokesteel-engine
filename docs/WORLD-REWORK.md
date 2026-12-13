@@ -105,8 +105,15 @@ activity, never by a box.**
 1. **R1 — One mesher, continuous LOD, everywhere.** Store chunks meshed with the chosen mesher at every distance;
    level by projected size with cross-fade; mesh style column in `MATERIALS`; fill byte in cells. Window meshing
    becomes "chunk, level 0". Kills roof steps and detail pops.
+   **Built 2026-12-13 (first cut):** flat facets everywhere, margins across window and cluster edges, surface far levels,
+   dithered cross-fade on level changes (ENGINE-SPEC `[bigworld]` "World rework R1 + R2"). Not yet: meshing store chunks
+   directly at every distance (the window and the clusters are still two paths that now meet without seams), a fill
+   byte in cells, a mesh-style column in `MATERIALS`, level by projected size.
 2. **R2 — Box-free lighting.** Sky visibility and AO baked into meshes from the store; camera-centred clipmap GI and
    reflections with blended cascades; window GI retired. Kills the light band and light pops when moving fast.
+   **Built 2026-12-13 (first cut):** baked sky visibility from world occupancy for window chunks, far clusters and ground
+   (`occ.rs`); the light band at window height is gone. Not yet: the clipmap bounce light (coloured bounce and glow
+   are absent outdoors; lamps and fires still light through dynamic lights), reflections still trace the window.
 3. **S1 — World storage.** 64-bit global cell coordinates; chunked `World` API; recipes (generators, prefabs) with
    voxelisation on touch; decoded-chunk cache with a memory cap. Port the core systems off window indices one by one,
    tests green after each.
