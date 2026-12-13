@@ -271,6 +271,26 @@ impl State {
         let d = &mut self.debug;
         match a[0] {
             "help" => debug::HELP.iter().for_each(|l| d.print(*l)),
+            // Field radio calls at the aimed point: `call barrage|meteor|water|lava|fire|junk [S|M|L]`, `call list`,
+            // `call clear`
+            "call" => match a.get(1).copied() {
+                None | Some("list") => {
+                    for (i, c) in smokesteel_core::calls::CALLS.iter().enumerate() {
+                        d.print(format!("{i} {} — {}", c.name, c.desc));
+                    }
+                    d.print(format!("{} running · aim and `call NAME [S|M|L]`, or use the Field radio (tool 15)", g.calls.len()));
+                }
+                Some("clear") => g.calls.clear(),
+                Some(w) => match (smokesteel_core::calls::find(w), g.call_aim()) {
+                    (Some(k), Some((at, _))) => {
+                        let size = a.get(2).and_then(|s| smokesteel_core::calls::size_of(s)).unwrap_or(g.call_size);
+                        g.call_in(k, at, size);
+                        d.print(format!("{} called in", smokesteel_core::calls::CALLS[k].name));
+                    }
+                    (None, _) => d.error("call barrage|meteor|water|lava|fire|junk [S|M|L]"),
+                    (_, None) => d.error("aim at something (up to 2 km)"),
+                },
+            },
             // detail governor: `gov` report, `gov on|off` (frame drive), `gov preset N`
             "gov" => {
                 match a.get(1).copied() {

@@ -795,7 +795,13 @@ impl Game {
 
     /// Detonate tool `t` (pipe bomb or charge) at `p`.
     pub fn explode(&mut self, p: V3, t: usize, primary: Option<Hit>) {
-        let tl = TOOLS[t];
+        self.explode_r(p, t, TOOLS[t].r, primary);
+    }
+
+    /// A blast of tool `t`'s kind (power tier, fireball) with radius `r` m (artillery shells, meteors).
+    pub fn explode_r(&mut self, p: V3, t: usize, r: f32, primary: Option<Hit>) {
+        let mut tl = TOOLS[t];
+        tl.r = r;
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
         let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false };
         self.blast_softs(p, tl.r * 3.0, 18.0);

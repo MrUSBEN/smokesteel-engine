@@ -101,12 +101,28 @@ pub struct RocketKind {
     /// Its trail puff kind and the spacing between puffs (m).
     pub trail: u8,
     pub spacing: f32,
-    /// The tool whose blast it carries (radius, power tier, fireball).
+    /// The tool whose blast it carries (power tier, fireball), and the blast radius (m; 0 = the tool's).
     pub tool: usize,
+    pub blast_r: f32,
+    /// Called in from the sky (`calls`): how far back along its path it starts (m) and how much it slants (sideways
+    /// per metre down).
+    pub drop_from: f32,
+    pub slant: f32,
+    /// Drawn: body length (m, the RPG rocket is 0.7), body colour, glow colour (sRGB hex).
+    pub size: f32,
+    pub col: u32,
+    pub glow: u32,
 }
 
-pub static ROCKETS: [RocketKind; 1] =
-    [RocketKind { name: "RPG rocket", launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool: crate::tools::RPG }];
+pub const RPG_ROCKET: usize = 0;
+pub const SHELL: usize = 1;
+pub const METEOR: usize = 2;
+
+pub static ROCKETS: [RocketKind; 3] = [
+    RocketKind { name: "RPG rocket", launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool: crate::tools::RPG, blast_r: 0.0, drop_from: 0.0, slant: 0.0, size: 0.7, col: 0x4b5a32, glow: 0xffbf66 },
+    RocketKind { name: "Artillery shell", launch: 260.0, thrust: 0.0, top: 300.0, burn: 6.0, life: 6.0, sag: 9.8, trail: puff::BACKBLAST, spacing: 10.0, tool: crate::tools::RPG, blast_r: 2.2, drop_from: 320.0, slant: 0.35, size: 0.9, col: 0x3d4130, glow: 0xfff0c0 },
+    RocketKind { name: "Meteor", launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, life: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 8.0, tool: crate::tools::CHARGE, blast_r: 3.2, drop_from: 520.0, slant: 0.6, size: 1.4, col: 0x2a2420, glow: 0xff7a20 },
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rocket {
@@ -223,13 +239,13 @@ impl Game {
             if let Some((t, n)) = hit {
                 let at = r.p + d * t;
                 self.rockets.swap_remove(i);
-                self.rocket_blast(at - d * 0.05, n, k.tool);
+                self.rocket_blast(at - d * 0.05, n, r.kind);
                 continue;
             }
             r.p += step;
             if r.age > k.life {
                 self.rockets.swap_remove(i);
-                self.rocket_blast(r.p, v3(0.0, 1.0, 0.0), k.tool);
+                self.rocket_blast(r.p, v3(0.0, 1.0, 0.0), r.kind);
                 continue;
             }
             if r.p.y < -500.0 {
@@ -259,8 +275,10 @@ impl Game {
     }
 
     /// A rocket goes off at `gp` (surface normal `n`): the full blast wherever it is (the world has no window).
-    pub fn rocket_blast(&mut self, gp: V3, n: V3, t: usize) {
+    pub fn rocket_blast(&mut self, gp: V3, n: V3, kind: usize) {
         let _ = n;
-        self.explode(gp, t, None);
+        let k = &ROCKETS[kind];
+        let r = if k.blast_r > 0.0 { k.blast_r } else { crate::tools::TOOLS[k.tool].r };
+        self.explode_r(gp, k.tool, r, None);
     }
 }

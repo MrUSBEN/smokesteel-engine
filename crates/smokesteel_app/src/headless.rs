@@ -113,6 +113,9 @@ impl Ctx {
             "moves" => self.r.stats.view_moves as f64,
             "store_chunks" => os.map(|o| o.store.edited.len()).unwrap_or(0) as f64,
             "world_pages" => g.world.mat.page_count() as f64,
+            "calls" => g.calls.len() as f64,
+            "rockets" => g.rockets.len() as f64,
+            "pieces_settled" => g.gov.pieces_baked as f64,
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             "mem_mb" => crate::devlog::process_mb() as f64,
             "gov_spend" => g.gov.spend() as f64,
@@ -846,6 +849,20 @@ impl Ctx {
                 }
                 let rep = self.game.gov.report();
                 self.log.extend(rep);
+            }
+            // `call NAME [S|M|L] [X Z]`: a Field radio call at the aimed point, or on the ground at global X Z
+            "call" => {
+                let k = smokesteel_core::calls::find(parts.get(1).copied().unwrap_or("")).ok_or("call barrage|meteor|water|lava|fire|junk")?;
+                let size = parts.get(2).and_then(|s| smokesteel_core::calls::size_of(s)).unwrap_or(1);
+                let at = match (f(3), f(4)) {
+                    (Ok(x), Ok(z)) => {
+                        let om = self.game.world_origin();
+                        self.game.top_of_column(v3(x, 0.0, z) - om) + om
+                    }
+                    _ => self.game.call_aim().ok_or("nothing aimed at")?.0,
+                };
+                self.game.call_in(k, at, size);
+                self.log.push(format!("call {} at {:.1} {:.1} {:.1}", smokesteel_core::calls::CALLS[k].name, at.x, at.y, at.z));
             }
             // process memory and pool use
             "mem" => {

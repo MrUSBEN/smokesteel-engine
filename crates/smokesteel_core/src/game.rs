@@ -334,6 +334,11 @@ pub struct Game {
     pub puffs: Vec<crate::rocket::Puff>,
     /// Detail governor: quality knobs, budgets, pool ceilings (`governor`).
     pub gov: crate::governor::Governor,
+    /// Field radio calls running (`calls`), and the size step the radio is set to.
+    pub calls: Vec<crate::calls::Call>,
+    pub call_size: usize,
+    /// Pieces broken off the world in the current burst: (start time, count) — `bodies::PIECES_PER_EVENT`.
+    pub piece_burst: (f32, u32),
     /// Far blasts waiting for a window move to finish before they edit the store.
     pub far_blasts: Vec<(V3, usize)>,
     pub charges: Vec<Charge>,
@@ -555,6 +560,9 @@ impl Game {
             rockets: Vec::new(),
             puffs: Vec::new(),
             gov: Default::default(),
+            piece_burst: (-1.0, 0),
+            calls: Vec::new(),
+            call_size: 1,
             far_blasts: Vec::new(),
             charges: Vec::new(),
             tracers: Vec::new(),
@@ -745,6 +753,7 @@ impl Game {
                 h.r_moved = 0.0;
             }
             Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
+            Key::R if self.cur == crate::tools::RADIO => self.call_size = (self.call_size + 1) % crate::calls::SIZES.len(),
             Key::R if self.cur == crate::tools::PGUN => self.cycle_flow(),
             Key::R if self.cur == crate::tools::RIFLE => {
                 if self.ap_owned {
@@ -1012,6 +1021,18 @@ impl Game {
                             self.cd = t.cd;
                         }
                     }
+                    Kind::Call => {
+                        if self.cd <= 0.0 {
+                            if let Some((at, _)) = self.call_aim() {
+                                self.call_in(self.opt[crate::tools::RADIO], at, self.call_size);
+                            } else {
+                                self.fx.deny();
+                            }
+                            self.cd = t.cd;
+                        }
+                        // one call per click
+                        self.firing = false;
+                    }
                     Kind::Launcher => {
                         if self.cd <= 0.0 {
                             self.fire_rocket();
@@ -1056,6 +1077,7 @@ impl Game {
         }
         self.prof.tools = lap(&mut t);
         self.update_explosives(dt);
+        self.update_calls(dt);
         self.update_rockets(dt);
         self.update_puffs(dt);
         self.prof.explosives = lap(&mut t);

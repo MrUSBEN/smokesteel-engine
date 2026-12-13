@@ -272,6 +272,14 @@ fn view_models() -> Vec<Vec<Part>> {
             bx(0.035, 0.1, 0.045, 0x2a2e33, 0, [0.0, -0.04, -0.4], 0.25),
             bx(0.02, 0.05, 0.08, 0x111111, 0, [0.03, 0.1, -0.3], 0.0),
         ],
+        // Field radio: an olive handset with a dark screen, a lit call button and a whip antenna
+        vec![
+            bx(0.11, 0.2, 0.07, 0x4a5236, 0, [0.0, -0.02, -0.32], 0.0),
+            bx(0.08, 0.06, 0.012, 0x1c2024, 0x1f3a24, [0.0, 0.03, -0.284], 0.0),
+            bx(0.03, 0.02, 0.012, 0x501010, 0xff3b2f, [0.0, -0.05, -0.284], 0.0),
+            bx(0.012, 0.3, 0.012, 0x2a2e33, 0, [0.035, 0.2, -0.33], 0.0),
+            bx(0.05, 0.06, 0.08, 0x30363c, 0, [0.0, -0.13, -0.31], 0.0),
+        ],
     ]
 }
 
@@ -2711,14 +2719,23 @@ impl Renderer {
         // rockets in flight (global metres: drawn wherever they are)
         let om = game.world_origin();
         for r in &game.rockets {
+            let k = &smokesteel_core::rocket::ROCKETS[r.kind];
             let p = gv(r.p - om);
             let d = gv(r.v).normalize_or_zero();
             let q = y_to(d);
+            let s = k.size / 0.7;
+            if r.kind == smokesteel_core::rocket::METEOR {
+                // a dark, glowing-hot rock
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(k.size * 0.5), q, p), hex(k.col), 1.0, hex(k.glow).map(|v| v * 0.6), NO_RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Sph86), first, count: 1 });
+                continue;
+            }
             let first = insts.len() as u32;
-            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.045, 0.7, 0.045), q, p - d * 0.2), hex(0x4b5a32), 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.045 * s, k.size, 0.045 * s), q, p - d * 0.2 * s), hex(k.col), 1.0, [0.0; 3], NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
             let first = insts.len() as u32;
-            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.07, 0.22, 0.07), q, p + d * 0.24), hex(0x5f6b3a), 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.07 * s, 0.22 * s, 0.07 * s), q, p + d * 0.24 * s), hex(k.col).map(|v| v * 1.2), 1.0, [0.0; 3], NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cone), first, count: 1 });
         }
         // thrown pipe bombs
@@ -2883,13 +2900,15 @@ impl Renderer {
             let om = game.world_origin();
             let first = insts.len() as u32;
             for r in game.rockets.iter().filter(|r| r.burning()) {
+                let k = &smokesteel_core::rocket::ROCKETS[r.kind];
                 let p = gv(r.p - om);
                 let d = gv(r.v).normalize_or_zero();
                 let dist = (p - gv(game.cam_pos)).length();
-                let s = (dist * 0.006).max(0.16);
+                let s = (dist * 0.006).max(0.16) * k.size / 0.7;
                 let flick = 0.85 + 0.15 * ((game.now * 61.0 + r.age * 17.0).sin());
-                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(s * flick), GQuat::IDENTITY, p - d * (0.5 + s * 0.4)), [1.0, 0.75, 0.4], 1.6, [0.0; 3], 0.0));
-                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s * 0.6, s * 2.2, s * 0.6), y_to(-d), p - d * (0.5 + s * 1.4)), [1.0, 0.45, 0.12], 1.0, [0.0; 3], 0.0));
+                let g = hex(k.glow);
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(s * flick), GQuat::IDENTITY, p - d * (0.5 + s * 0.4)), g, 1.6, [0.0; 3], 0.0));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s * 0.6, s * 2.2, s * 0.6), y_to(-d), p - d * (0.5 + s * 1.4)), [g[0], g[1] * 0.6, g[2] * 0.3], 1.0, [0.0; 3], 0.0));
             }
             let n = insts.len() as u32 - first;
             if n > 0 {
@@ -2940,6 +2959,57 @@ impl Renderer {
                 let first = insts.len() as u32;
                 insts.push(inst(m, hex(if t.ap { 0x9fd8ff } else { 0xffd27a }), (t.t / 0.07).clamp(0.0, 1.0), [0.0; 3], 0.0));
                 draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: 1 });
+            }
+        }
+        // Field radio: where a call would land (an area ring, or a column at a flood's entry point), drawn through
+        // walls; running calls keep their ring, fading as they finish
+        {
+            use smokesteel_core::calls::{scaled, CALLS};
+            let om = gv(game.world_origin());
+            let mut rings: Vec<(Vec3, f32, u32, bool, f32)> = Vec::new();
+            if game.cur == smokesteel_core::tools::RADIO && game.armed && !game.holstered {
+                if let Some((at, _)) = game.call_aim() {
+                    let kind = game.opt[smokesteel_core::tools::RADIO].min(CALLS.len() - 1);
+                    let (r, _) = scaled(kind, game.call_size);
+                    rings.push((gv(at) - om, r, CALLS[kind].col, CALLS[kind].point, 0.9));
+                }
+            }
+            for c in &game.calls {
+                let left = 1.0 - c.done as f32 / c.n.max(1) as f32;
+                rings.push((gv(c.at) - om, c.r, CALLS[c.kind].col, CALLS[c.kind].point, 0.35 + 0.45 * left));
+            }
+            let first = insts.len() as u32;
+            for (at, r, col, point, a) in rings {
+                let at = at + Vec3::Y * 0.15;
+                let col = hex(col);
+                const SEG: usize = 72;
+                let ring = |k: usize, rr: f32| at + Vec3::new((k as f32 / SEG as f32 * std::f32::consts::TAU).cos() * rr, 0.0, (k as f32 / SEG as f32 * std::f32::consts::TAU).sin() * rr);
+                for k in 0..SEG {
+                    if let Some(m) = line(ring(k, r), ring(k + 1, r), 3.0) {
+                        insts.push(inst(m, col, a, [0.0; 3], 0.0));
+                    }
+                    // a dashed inner ring for areas
+                    if !point && k % 2 == 0 {
+                        if let Some(m) = line(ring(k, r * 0.5), ring(k + 1, r * 0.5), 1.5) {
+                            insts.push(inst(m, col, a * 0.6, [0.0; 3], 0.0));
+                        }
+                    }
+                }
+                // centre cross, and for floods a tall column of light at the entry point
+                let cr = if point { 0.6 } else { (r * 0.08).clamp(0.4, 4.0) };
+                for (u, v) in [(Vec3::X, -Vec3::X), (Vec3::Z, -Vec3::Z)] {
+                    if let Some(m) = line(at + u * cr, at + v * cr, 2.5) {
+                        insts.push(inst(m, col, a, [0.0; 3], 0.0));
+                    }
+                }
+                let h = if point { 8.0 } else { (r * 0.4).clamp(3.0, 25.0) };
+                if let Some(m) = line(at, at + Vec3::Y * h, if point { 6.0 } else { 2.0 }) {
+                    insts.push(inst(m, col, a * 0.8, [0.0; 3], 0.0));
+                }
+            }
+            let n = insts.len() as u32 - first;
+            if n > 0 {
+                draws.push(Draw { pipe: Pipe::Flat, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             }
         }
         // the particle gun's Lay spot: a soft ring of light on the surface where the drops go

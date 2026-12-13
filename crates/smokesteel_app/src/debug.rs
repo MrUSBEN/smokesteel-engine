@@ -443,6 +443,7 @@ pub const HELP: &[&str] = &[
     "F3 perf overlay · ` or F1 console · Esc closes the console",
     "perf [on|off|dump]       overlay / print a report",
     "gov [on|off|preset N]    detail governor: report, frame drive, budgets",
+    "call NAME [S|M|L]        call in at the aim: barrage, meteor, water, lava, fire, junk",
     "vsync on|off             swapchain vsync",
     "fpscap N|off             limit the frame rate",
     "timescale X              slow motion / fast forward (1 = normal)",

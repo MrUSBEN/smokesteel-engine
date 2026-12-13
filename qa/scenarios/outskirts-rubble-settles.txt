@@ -1,0 +1,19 @@
+# Rubble from RPG hits settles back into the world once the player is away (S2b): loose pieces drop, none vanish.
+outskirts
+gpos 826 995
+gaim 826.5 33.0 1013.8
+wield 14
+fire 0.1
+wait 1.2
+fire 0.1
+wait 1.2
+gaim 824 32 1012
+fire 0.1
+wait 1.2
+fire 0.1
+wait 3
+expect bodies > 6
+winmove 400 0 0
+wait 12
+expect bodies < 6
+expect nonfinite == 0

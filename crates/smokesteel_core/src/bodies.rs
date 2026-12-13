@@ -79,6 +79,10 @@ pub struct Body {
     pub hits: i32,
     /// Restitution (mass-weighted from its materials' `bounce`).
     pub e: f32,
+    /// Broke off the world (rubble): may settle back into it (`settle_rubble`). Spawned objects and items never do.
+    pub debris: bool,
+    /// Seconds asleep without a wake.
+    pub still: f32,
 }
 
 impl Body {
@@ -134,6 +138,7 @@ impl Body {
     pub fn wake(&mut self) {
         self.sleep = false;
         self.rest = 0;
+        self.still = 0.0;
     }
     /// sRGB colour of a local cell.
     pub fn color(&self, k: usize) -> [f32; 3] {
@@ -310,6 +315,8 @@ impl Game {
             ash_t: 0.0,
             rev: 0,
             hits: 0,
+            debris: false,
+            still: 0.0,
             e: 0.2,
         };
         for c in cells {
@@ -332,7 +339,12 @@ impl Game {
         self.bodies.push(b);
         let idx = self.bodies.len() - 1;
         self.refresh_body(idx);
+        if self.bodies.len() > MAX_BODIES {
+            // full pool: resting rubble goes back into the world first (mass kept), farthest first
+            self.settle_rubble(true);
+        }
         while self.bodies.len() > MAX_BODIES {
+            self.gov.pools[crate::governor::pool::BODIES].dropped += 1;
             let held = self.held.as_ref().map(|h| h.body);
             let s = self.bodies.iter().filter(|o| o.sleep && Some(o.id) != held).min_by(|a, b| a.m.partial_cmp(&b.m).unwrap()).map(|b| b.id);
             match s {
@@ -469,9 +481,9 @@ impl Game {
         if comps.len() > 1 {
             let mut comps = comps;
             comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
-            let (f, bv, bw, bpos) = {
+            let (f, bv, bw, bpos, debris) = {
                 let b = &self.bodies[idx];
-                (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.pos)
+                (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.pos, b.debris)
             };
             for c in comps.iter().skip(1) {
                 // making a body may drop others (the body cap): find this one again each time
@@ -496,6 +508,7 @@ impl Game {
                     if let Some(nb) = self.body_mut(nid) {
                         let r = nb.pos - bpos;
                         nb.v += bw.cross(r);
+                        nb.debris = debris;
                     }
                 }
             }
@@ -868,6 +881,15 @@ impl Game {
         for id in gone {
             self.remove_body(id);
         }
+        for b in &mut self.bodies {
+            if b.sleep {
+                b.still += dt;
+            }
+        }
+        // twice a second: resting rubble settles back into the world
+        if self.tick % 30 == 0 {
+            self.settle_rubble(false);
+        }
     }
 
     /// Is a world point inside the world grid or any loose body?
@@ -908,11 +930,20 @@ impl Game {
         }
         let m0 = cells[0].m;
         let total = cells.len();
-        let pieces = fracture(cells, &mut self.fx.rng);
+        // pieces per event (WORLD-REWORK §5 near field): past the cap a component falls as one piece, not chunks
+        if self.now - self.piece_burst.0 > PIECE_BURST_S {
+            self.piece_burst = (self.now, 0);
+        }
+        let pieces = if self.piece_burst.1 >= PIECES_PER_EVENT { vec![cells] } else { fracture(cells, &mut self.fx.rng) };
+        self.piece_burst.1 += pieces.len() as u32;
         let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
         for piece in pieces {
             let (v, w) = self.blast_push(&piece);
             if let Some(id) = self.create_body(&piece, WORLD_FRAME, v, w) {
+                self.gov.pieces_made += 1;
+                if let Some(b) = self.body_mut(id) {
+                    b.debris = true;
+                }
                 let b = self.body(id).unwrap();
                 let (pos, rad, m) = (b.pos, b.rad, b.m);
                 self.wake_near(pos, rad + 0.2);
@@ -943,6 +974,139 @@ impl Game {
         }
         let r = &mut self.fx.rng;
         (Some(p.norm() * (5.5 * (1.0 - d / (br * 2.5)) / (n / 8.0).powf(0.18))), Some(v3(r.r(3.0), r.r(3.0), r.r(3.0))))
+    }
+}
+
+/// Pieces that may break off the world within `PIECE_BURST_S` seconds before further collapses fall unbroken.
+pub const PIECES_PER_EVENT: u32 = 32;
+pub const PIECE_BURST_S: f32 = 0.5;
+/// Settling rubble: seconds asleep before a piece bakes back into the world, far from the player (beyond
+/// `SETTLE_FAR_M`) and anywhere but right beside them (`SETTLE_NEAR_M`); scaled by the governor's `merge_rest`.
+pub const SETTLE_FAR_S: f32 = 6.0;
+pub const SETTLE_NEAR_S: f32 = 40.0;
+pub const SETTLE_FAR_M: f32 = 12.0;
+pub const SETTLE_NEAR_M: f32 = 3.0;
+/// Loose pieces kept before resting rubble is baked regardless of time (× the governor's `live_pieces`).
+pub const PIECE_SOFT_CAP: usize = 160;
+/// Most pieces baked per settle pass (each re-meshes a few world chunks).
+const SETTLE_PER_PASS: usize = 6;
+
+impl Game {
+    /// Resting rubble settles back into the world (level L3: costs nothing until it is hit again). A piece qualifies
+    /// when it is debris, asleep long enough (`SETTLE_*`), not burning or held, and rests on the world (some cell
+    /// lands right above a solid world cell). Over the soft cap (or `force`, the hard cap), the farthest resting
+    /// pieces go first whatever their time. Its cells are sampled at world cell centres (the rotated shape, voxelised)
+    /// and written with their material, shade, crack, burn and heat; cells that land in solid world are lost.
+    pub(crate) fn settle_rubble(&mut self, force: bool) {
+        use crate::governor::knob;
+        let k_rest = self.gov.get(knob::MERGE_REST);
+        let cap = (PIECE_SOFT_CAP as f32 * self.gov.get(knob::LIVE_PIECES)) as usize;
+        let over = force || self.bodies.len() > cap;
+        let held = self.held.as_ref().map(|h| h.body);
+        let me = self.pl.p;
+        let mut cand: Vec<(f32, u32)> = self
+            .bodies
+            .iter()
+            .filter(|b| b.debris && b.sleep && b.fire.is_empty() && Some(b.id) != held)
+            .filter_map(|b| {
+                let d = b.pos.dist(me);
+                if d < SETTLE_NEAR_M + b.rad {
+                    return None;
+                }
+                let need = if over { 1.0 } else if d > SETTLE_FAR_M { SETTLE_FAR_S * k_rest } else { SETTLE_NEAR_S * k_rest };
+                (b.still >= need).then_some((d, b.id))
+            })
+            .collect();
+        if cand.is_empty() {
+            return;
+        }
+        // farthest first (deterministic tie-break by id)
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut excess = self.bodies.len().saturating_sub(cap);
+        let mut done = 0;
+        for (_, id) in cand {
+            if done >= SETTLE_PER_PASS && !force {
+                break;
+            }
+            if force && self.bodies.len() <= MAX_BODIES {
+                break;
+            }
+            if self.bake_body(id) {
+                done += 1;
+                excess = excess.saturating_sub(1);
+            }
+            if over && !force && excess == 0 && done >= 1 {
+                // back under the cap: the rest wait for their time
+                break;
+            }
+        }
+    }
+
+    /// Write a resting piece into the world and remove it. False (and nothing changes) when it does not rest on the
+    /// world.
+    pub(crate) fn bake_body(&mut self, id: u32) -> bool {
+        let Some(b) = self.body(id) else { return false };
+        let (w, h, d) = (b.w, b.h, b.d);
+        let inv = b.q.conj();
+        // world box of the rotated grid
+        let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+        for k in 0..8 {
+            let l = v3(if k & 1 != 0 { w as f32 } else { 0.0 }, if k & 2 != 0 { h as f32 } else { 0.0 }, if k & 4 != 0 { d as f32 } else { 0.0 }) * VS;
+            let p = b.q.rot(l - b.c) + b.pos;
+            lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let (x0, y0, z0) = lo.cell();
+        let (x1, y1, z1) = hi.cell();
+        let mut out: Vec<(i32, i32, i32, usize)> = Vec::new();
+        for y in y0.max(0)..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                    let l = inv.rot(p - b.pos) + b.c;
+                    let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                    if lx < 0 || ly < 0 || lz < 0 || lx >= w || ly >= h || lz >= d {
+                        continue;
+                    }
+                    let k = b.idx(lx, ly, lz);
+                    if b.gm[k] != 0 {
+                        out.push((x, y, z, k));
+                    }
+                }
+            }
+        }
+        // rests on the world: some baked cell sits right above solid world that is not part of this piece
+        let set: std::collections::HashSet<(i32, i32, i32)> = out.iter().map(|c| (c.0, c.1, c.2)).collect();
+        let w_ = &self.world;
+        let rests = out.iter().any(|&(x, y, z, _)| !set.contains(&(x, y - 1, z)) && w_.solid(x, y - 1, z));
+        if !rests {
+            return false;
+        }
+        let cells: Vec<(usize, u8, u8, u8, u8, f32)> = out
+            .iter()
+            .map(|&(x, y, z, k)| (crate::world::idx(x, y, z), b.gm[k], b.gs[k], b.gc[k], b.gb[k], b.heat.get(&k).copied().unwrap_or(f32::NAN)))
+            .collect();
+        let mut n = 0;
+        for (i, m, sh, cr, bu, t) in cells {
+            if self.world.mat[i] != 0 {
+                continue;
+            }
+            self.world.mat[i] = m;
+            self.world.shade[i] = sh;
+            self.world.crack[i] = cr;
+            self.world.burn[i] = bu;
+            if !t.is_nan() {
+                self.heat.insert(i, t);
+            }
+            let (x, y, z) = xyz(i);
+            self.world.mark_dirty(x, y, z);
+            n += 1;
+        }
+        let at = self.body(id).map_or(V3::ZERO, |b| b.pos);
+        self.remove_body(id);
+        self.gov.pieces_baked += 1;
+        self.events.log(self.now, "Bodies", "settle", at, || format!("a resting piece settled into the world ({n} cells)"));
+        true
     }
 }
 

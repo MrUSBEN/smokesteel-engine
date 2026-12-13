@@ -1,0 +1,12 @@
+# Field radio: an artillery barrage M called in on the green flies in and blasts (calls run as sim, then finish).
+outskirts
+gpos 826 960
+wield 15
+gaim 826 31 1005
+fire 0.1
+wait 1
+expect calls == 1
+wait 11
+expect calls == 0
+expect world_pages > 50
+expect nonfinite == 0

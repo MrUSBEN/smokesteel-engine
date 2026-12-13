@@ -207,6 +207,7 @@ pub fn radial_options(t: usize) -> Vec<&'static str> {
         LIGHTER => LIGHT_KINDS.iter().map(|l| l.name).chain(std::iter::once("Fog volume")).collect(),
         REMOVER => REMOVE_MODES.to_vec(),
         GASGUN => std::iter::once("Wind").chain(crate::gas::GASES.iter().map(|g| g.name)).collect(),
+        crate::tools::RADIO => crate::calls::CALLS.iter().map(|c| c.name).collect(),
         _ => Vec::new(),
     }
 }
@@ -218,6 +219,7 @@ pub fn radial_colors(t: usize, light_col: usize) -> Vec<u32> {
         LIGHTER => LIGHT_KINDS.iter().map(|_| LIGHT_COLORS[light_col].1).chain(std::iter::once(0xc8ccd0)).collect(),
         REMOVER => vec![0xff6050, 0xff2a20],
         GASGUN => std::iter::once(0xdfe8f0).chain(crate::gas::GASES.iter().map(|g| g.color)).collect(),
+        crate::tools::RADIO => crate::calls::CALLS.iter().map(|c| c.col).collect(),
         _ => Vec::new(),
     }
 }
@@ -266,7 +268,9 @@ impl Game {
             return String::new();
         }
         let n = o[self.opt[t].min(o.len() - 1)];
-        if t == LIGHTER && self.opt[t] < FOG_OPTION {
+        if t == crate::tools::RADIO {
+            format!("{n} · size {} (R)", crate::calls::SIZE_NAMES[self.call_size.min(2)])
+        } else if t == LIGHTER && self.opt[t] < FOG_OPTION {
             format!("{n} · {}", LIGHT_COLORS[self.light_col].0)
         } else if t == PGUN {
             format!("{n} · {}", FLOWS[self.pg_flow].name)

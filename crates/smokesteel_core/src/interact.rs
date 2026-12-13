@@ -63,13 +63,14 @@ pub mod item {
     pub const GASGUN: u16 = 11;
     pub const PICKAXE: u16 = 12;
     pub const RPG: u16 = 13;
-    pub const GOLD_KEY: u16 = 14;
-    pub const MIXED_METAL: u16 = 15;
-    pub const COPPER_ORE: u16 = 16;
+    pub const RADIO: u16 = 14;
+    pub const GOLD_KEY: u16 = 15;
+    pub const MIXED_METAL: u16 = 16;
+    pub const COPPER_ORE: u16 = 17;
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 17] = [
+pub static ITEMS: [ItemDef; 18] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -214,6 +215,18 @@ pub static ITEMS: [ItemDef; 17] = [
             bx([0.42, -0.07, -0.07], [0.62, 0.07, 0.07], 0x5f6b3a),
             bx([-0.08, -0.16, -0.02], [-0.02, -0.045, 0.02], 0x2a2e33),
             bx([0.1, -0.14, -0.02], [0.16, -0.045, 0.02], 0x2a2e33),
+        ],
+    },
+    ItemDef {
+        name: "Field radio",
+        desc: "Calls in barrages, meteors, floods, fires and junk drops where you aim.",
+        use_: Use::Tool(14),
+        stack: 1,
+        model: &[
+            bx([-0.06, -0.12, -0.035], [0.06, 0.1, 0.035], 0x4a5236),
+            bx([-0.045, 0.03, 0.035], [0.045, 0.08, 0.04], 0x1c2024),
+            bx([0.03, 0.1, -0.008], [0.042, 0.32, 0.008], 0x2a2e33),
+            bx([-0.04, -0.08, 0.035], [0.04, -0.01, 0.042], 0x30363c),
         ],
     },
     ItemDef {

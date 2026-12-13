@@ -56,8 +56,8 @@ pub const KNOBS: [KnobRow; 8] = [
     KnobRow { id: "smoke_sprites", name: "far smoke sprites drawn", tier: 1, drive: Drive::Frame, min: 0.25, cost: "smoke outside the volume grid: sorted alpha sprites", wired: true },
     KnobRow { id: "far_levels", name: "how far each level reaches", tier: 2, drive: Drive::Work, min: 0.25, cost: "far islands stay at finer levels (S2a)", wired: false },
     KnobRow { id: "zone_size", name: "gas/fire/fluid cell size", tier: 2, drive: Drive::Work, min: 0.25, cost: "finer zones: more cells per step (S2c/S2d)", wired: false },
-    KnobRow { id: "live_pieces", name: "pieces kept real", tier: 3, drive: Drive::Work, min: 0.2, cost: "body contacts, re-mesh, draws (S2b)", wired: false },
-    KnobRow { id: "merge_rest", name: "how long resting pieces stay loose", tier: 3, drive: Drive::Work, min: 0.2, cost: "sleeping bodies kept vs baked into rubble (S2b)", wired: false },
+    KnobRow { id: "live_pieces", name: "pieces kept real", tier: 3, drive: Drive::Work, min: 0.2, cost: "body contacts, re-mesh, draws: soft cap on loose pieces before resting rubble settles (S2b)", wired: true },
+    KnobRow { id: "merge_rest", name: "how long resting pieces stay loose", tier: 3, drive: Drive::Work, min: 0.2, cost: "seconds resting rubble stays loose before it settles into the world (S2b)", wired: true },
     KnobRow { id: "near_radius", name: "5 cm detail radius", tier: 3, drive: Drive::Work, min: 0.3, cost: "per-voxel heat/fire near tools (S2b)", wired: false },
 ];
 
@@ -118,6 +118,9 @@ pub struct Governor {
     pub work_budget: [f32; 5],
     /// Hard-limit pools.
     pub pools: [Pool; 7],
+    /// Pieces broken off the world, and pieces settled back into it, since start.
+    pub pieces_made: u64,
+    pub pieces_baked: u64,
     /// Knob steps taken (down, up) since start.
     pub steps: (u32, u32),
     /// Seconds until the frame drive may step again.
@@ -126,7 +129,7 @@ pub struct Governor {
 
 impl Default for Governor {
     fn default() -> Self {
-        let mut g = Governor { level: [1.0; 8], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], steps: (0, 0), cool: 0.0 };
+        let mut g = Governor { level: [1.0; 8], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], pieces_made: 0, pieces_baked: 0, steps: (0, 0), cool: 0.0 };
         g.set_preset(2);
         g
     }
@@ -256,6 +259,7 @@ impl Governor {
             })
             .collect();
         out.push(format!("  pools: {}", p.join(", ")));
+        out.push(format!("  pieces: {} broke off, {} settled into the world", self.pieces_made, self.pieces_baked));
         out
     }
 }

@@ -1187,11 +1187,29 @@ Core `governor.rs`, `Game::gov`, design in WORLD-REWORK §5 "Any scenario". One 
 - **Work** knobs (`far_levels`, `zone_size`, `live_pieces`, `merge_rest`, `near_radius`) follow work units per tick
   (awake pieces, hot cells, fires, gas box cells, fluid particles) against `PRESET_WORK`; tier 2 absorbs first, tier 3
   only past tier 2's floor. Deterministic. Computed and shown, not read by any system yet (S2a–S2e wire them).
+  `live_pieces` and `merge_rest` are wired (S2b settling rubble, see `[bodies]` note below).
   `PRESET_WORK` numbers are first guesses (a 4 m house fire is already 42k fires / 90k hot cells): calibrate in S2a.
 - **Pools** (hard limits): puffs, effect chips/sparks, fluid particles, world pages, gas pages, pieces — use, ceiling and
   drops (refused or overwritten at the ceiling) in F3 and `gov`/`mem`.
+**Settling rubble (S2b):** pieces that broke off the world are `Body::debris`; asleep `SETTLE_FAR_S` (6 s) beyond 12 m
+or `SETTLE_NEAR_S` (40 s) beyond 3 m of the player (× `merge_rest`), not burning or held, and resting on the world, they
+bake back into it (`bake_body`: the rotated shape sampled at world cell centres, material/shade/crack/burn/heat kept)
+twice a second, at most 6 a pass, farthest first; over the soft cap (160 × `live_pieces`) any resting rubble goes after
+1 s, and at the hard cap (`MAX_BODIES` 250) rubble settles before anything is dissolved. A collapse burst makes at most
+`PIECES_PER_EVENT` (32) pieces in 0.5 s; later components fall unbroken. F3/`gov`: pieces broke off / settled.
 F3 shows a governor column beside the perf one (budget, spend, each knob, work over budget in orange, pools near their ceiling); console
 `gov [on|off|preset N]`. Left: tools, rockets and fire spawn some particles straight into the pools (not scaled).
+
+## [calls] Field radio and calls (Built 2026-12-13, S2b)
+Core `calls.rs` (`CALLS` table), tool 15 "Field radio" (`tools::RADIO`, Kind::Call, sandbox; in the backpack, Tab):
+click calls in the picked event where you aim (up to 2 km); Q wheel picks, R cycles size S/M/L (area ×0.5/1/2,
+count likewise). Calls: artillery barrage (80 shells / 10 s, 30 m ring), meteor shower (100 / 12 s, 60 m), water flood
+(9000 particles / 13 s at an entry point), lava flood (4500), firestorm (60 small ignitions on surfaces / 3 s, 8 m),
+junk drop (120 crates / 4 s). Shells and meteors are `rocket::ROCKETS` rows (`SHELL`, `METEOR`: from 320/520 m up along
+one bearing per call, blast radius 2.2/3.2 m via `explode_r`). Each call runs as ordinary simulation (in replays).
+Markers (renderer, drawn through walls): aim ring with a dashed inner ring, centre cross and a post (areas), or a
+small ring with a column of light (flood entry points); running calls keep a ring that fades as they finish. Console:
+`call [list|clear|NAME [S|M|L]]` at the aim; headless `call NAME [S|M|L] [X Z]`. Max 8 calls at once.
 
 ## [perf] Performance targets
 Details, budget, Teardown notes and the plan: `docs/PERFORMANCE.md`.

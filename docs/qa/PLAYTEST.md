@@ -19,3 +19,12 @@ Each item was checked headlessly (tests, QA scenarios, shots); these need eyes a
 8. **Acid fumes**: an acid pool behind a wall no longer shimmers through it.
 
 Known gaps: glass seen through glass, ragdolls in water, NPC cover/melee (ENGINE-SPEC `[gaps]`).
+
+## S2b stress by hand (2026-12-13)
+Outskirts, sandbox. Field radio = tool 15 (Tab, drag to the bar, or console `call`). Q picks the call, R the size,
+click calls it in where the ring is. F3 shows the governor column (pieces broke off / settled).
+- Artillery barrage M on the village, then L: frame recovers after the last shell? Rubble settles (pieces count falls)?
+- Meteor shower over the village from the hill.
+- Water flood at a street, lava flood beside a house: lava sets wood alight?
+- Firestorm M on a house row; junk drop L on the green: crates come to rest and stop costing (awake → 0).
+- RPG spam up close, walk 15 m away: pieces settle within ~10 s; walk back: nothing pops in your face.
