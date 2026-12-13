@@ -158,3 +158,21 @@ museum 14.4 vs 11.2 — water does ~2× its old time (each `fsolid` is two page-
 levers: a per-step dense snapshot of the water's box, or a page cache in the water grid. Stability: whole-structure
 checks 0.25–1.3 s (hall), a blast near a house ~46 ms; levers: async solve, parallel BFS, cached generated boxes.
 
+
+## S1b play-test (2026-12-13, user, 2560×1369, RTX 4070) — open items for the next round
+The look is right (user: "very nice"); perf is not. F3 readings from the user's shots:
+- **Building breaking up (RPG into a house):** 24 fps, sim 21 ms — heat 16.1 ms, bodies 4.9 ms (250 bodies), therm
+  11.3 in the worst frame (117 ms). Back to 109 fps (sim 0.3 ms) once pieces settle. Lever: heat/therm over many fresh
+  bodies and broken cells (why does heat cost 16 ms when nothing burns? likely every new body/cell seeded hot or
+  re-scanned), body contact cost per new piece.
+- **Water poured into a crater with debris:** 9 fps, sim 29 ms (water 7.3, smoke 3.9, heat 17.1), re-mesh 5.5 ms
+  (16 chunks), GPU 28 ms (opaque 13, water 5.1).
+- **It does not go away when flying far away** (now the sims are global, nothing ever leaves): 5 fps, sim 20 ms
+  (heat 15.9, water 4.2 for 2170 particles still awake), re-mesh 14.3 ms (80 chunks), view volume 4176 chunks to
+  refresh, GPU 41 ms (gi 15, opaque 16.6). Needs:
+  1. **Sleep / settle:** water that has come to rest, heat that has reached ambient and bodies at rest must cost
+     nothing (activity islands, `WORLD-REWORK` S2); find what keeps heat at ~16 ms with no fire.
+  2. **Budgets and sim LOD by distance** (S2): far activity steps less often, within a per-system ms cap.
+  3. **Re-mesh churn:** something re-meshes 80 chunks a frame far from the player (wet/settling cells marking dirty
+     every frame?); the view-volume refresh backlog (4176) suggests the volume keeps being moved or invalidated.
+  4. **GPU:** GI 15 ms and opaque 16.6 ms at 2560×1369 in the fly-away view (many near/LOD meshes drawn).
