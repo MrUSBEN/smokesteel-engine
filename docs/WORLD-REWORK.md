@@ -153,6 +153,62 @@ from four rockets cost 14 ms sim, 40 ms re-mesh in one frame and ~2300 draws. De
   per-cell heat on a cold piece; sleep at rest; settled pieces bake into rubble; meshes built once on a worker and
   drawn batched.
 
+**Any scenario, no tanking, no crash (decided 2026-12-13, third talk).** RPG spam is one stress test, not the
+target. The engine must hold up under whatever a player or a creation throws at it: a city flooded with water or
+lava, buoyancy of every material in a big lake, 10 artillery trucks firing 8 big missiles each into a city, 100
+meteors on a dense city. The player should never have to worry about breaking the game. Three parts:
+
+- **Real vs effect.** Everything an event makes is one of two kinds, chosen by table, not code:
+  - *Real* (simulated, in replays and saves): it changes play. It blocks sight or movement, carries heat or gas,
+    hurts, can be picked up, holds something up, floats or sinks. Big pieces, rubble you walk on, smoke density
+    where it chokes or hides, water that floods.
+  - *Effect* (drawn only, never in replays): fine dust, small fragments, sparks, puffs, spray, splash. Particles with
+    no physics state beyond a fall and a ground stop, cut freely.
+  A blast makes ~10–30 real pieces and thousands of effect particles: it looks bigger than today and costs less.
+  Tables say per material how it breaks (`chunk` size, dust amount, what counts as real) and per tool or cause how
+  much detail it gets (`detail` column).
+- **Detail governor.** One engine-wide controller over every system's quality knobs (effect particles per event,
+  smoke puffs, how many pieces stay real, how soon resting pieces merge, near-detail radius, gas/fire/fluid cell
+  size, how far each level reaches). Each knob states its cost. A frame budget (from the quality preset and target
+  fps) is shared; over budget it gives up quality in a fixed order:
+  1. effects (particle and puff counts, splash, debris particles);
+  2. far detail (regions drop to coarser levels sooner, wider zones);
+  3. near detail (fewer live pieces, quicker merging, coarser cells near);
+  4. never truth: mass, heat, water volume, collapses and damage always happen, at a coarser size if they must.
+  Sim knobs follow **work units** (cells, pieces, events handled), never measured time, so every machine and replay
+  makes the same choices; only effect knobs follow real frame time. Creations can mark what matters ("this bridge
+  collapse is the show") and the governor spends there first. F3 shows budget, spend and every knob's current level.
+- **Hard limits, graceful under any load.** Every pool has a ceiling and a plan for what happens at it, instead of
+  growing until the frame or memory dies:
+  - *Events coalesce and queue.* Many blasts in one place and time become one bigger blast field (100 meteors
+    overlap; 80 missiles hit one district); big events resolve over several ticks in a fixed order (deterministic),
+    nearest and most visible first.
+  - *Pieces*: past the cap, the oldest resting ones merge into rubble or the world; new breakage turns straight into
+    rubble and dust instead of new bodies.
+  - *Fluids at scale*: particles only near the player and where water splashes or falls; standing and flowing
+    volume as coarse fill cells (L1, 20 cm–1 m), lakes and floods as a water height field (L2), lava the same with
+    its heat. Volume is conserved across levels. A city flood is a height field rising through streets with
+    particles only at the fronts the player sees. Buoyancy reads whichever level is there: a body in a big lake
+    floats on the height field, no particles needed (today: 10k particles at most, `WMAX`).
+  - *Memory*: edited pages, bodies, particles and gas pages have caps; at the cap the oldest settled data demotes
+    to the store (L3) or merges. Never a crash: a full pool degrades, logs a note in F3, and carries on.
+
+**Stress suite** (in QA, each with a frame and memory budget, run headless; a change that helps one and hurts another
+is caught). Each prints per-system cost, governor levels and memory, and fails on non-finite values or a crash:
+| Scenario | What it loads |
+|---|---|
+| RPG spam on a house | debris, fire, gas, collapse up close |
+| Big building collapse, no weapons | stability, pieces, dust |
+| Street fire spreading | heat, fire, gas, smoke at scale |
+| Gas or steam filling a closed building | gas grid, condensing |
+| Digging a tunnel / mining | brush edits, re-mesh, store |
+| Warehouse or junkyard: hundreds of resting objects | sleep, merging, draw batching |
+| Flooding a city: water, then lava | fluid levels, volume, heat, ignition, buoyancy |
+| Buoyancy lake: every material dropped in | floating and sinking by density on the height field |
+| Artillery barrage: 10 trucks × 8 big missiles on a city | event queue and coalescing, piece caps |
+| 100 meteors on a dense city | big-event resolution, memory caps |
+| 100 m nuke on the village | the S2e acceptance test below |
+
 **Acceptance test (S2e):** a nuke-sized blast (100 m) on the Outskirts village keeps ≥ 30 fps and no frame over
 50 ms at 2560×1369 on the RTX 4070, then stays in budget after flying away; Steam Deck profile set before S2 ends.
 F3 shows per system: budget, work done, islands per level, demotions/promotions.
@@ -203,12 +259,15 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    fog/lamp occupancy, reflections and the volumetric smoke grid; everything drawn and simulated is global. Smoke
    outside that grid draws as soft sprites. Left for later: recipes/prefabs as data, a memory cap on edited pages.
 4. **S2 — Fidelity levels and budgets** (section 5). In order, each shipped and play-tested:
-   **S2b first** (near field, see "Near field" above): brush operations (plane cut, shaped blast), material-sized
+   **S2.0 first: measure.** Full GPU frame timing (the in-game overlay misses part of it), the stress suite in QA,
+   the governor's frame (knobs, budget, F3 panel) with the effect knobs wired;
+   **S2b** (near field, see "Near field" above; real vs effect and the piece cap go through the governor): brush operations (plane cut, shaped blast), material-sized
    fracture + dust + caps, `detail` column on tools, cheap pieces (proxy contacts, sleep, settle to rubble, batched
    meshes), heat/fire on 20 cm cells near;
    **S2a** islands, attention score, work-unit budgets, sleep for every system, F3 budget panel;
-   **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, shallow water; **S2e** big-event resolution and the nuke
-   acceptance test.
+   **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, fluid levels (fill cells, lake/flood height field,
+   lava, buoyancy on any level); **S2e** big-event resolution (event queue, coalescing, memory caps) and the nuke
+   acceptance test, plus the flood, barrage and meteor scenarios in budget.
 5. **S3 — Whole-world systems.** Structure per building across chunks (today: per-edit dense box solve);
    resting water and ice as fill cells, converting to and from particles. Done in S1b: gas and smoke everywhere,
    window streaming / parking / converters deleted.
