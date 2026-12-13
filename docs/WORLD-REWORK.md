@@ -135,6 +135,24 @@ still costs the same. A nuke is that ×1000. Fixing systems one by one only move
 Rendering follows: sleeping debris and rubble batch into chunk meshes (draw calls stay flat), L2 fire and smoke
 draw as emitters/sprites.
 
+**Near field (decided 2026-12-13, second talk).** What tanks near the player is debris, not voxel size: 156 pieces
+from four rockets cost 14 ms sim, 40 ms re-mesh in one frame and ~2300 draws. Decisions:
+- **Keep 5 cm for shape and edits**; heat, fire and gas run on 20 cm cells by default even near (L1 is the near
+  default), 5 cm only where a tool is in contact.
+- **Detail by intent, a `detail` column on tools and explosives.** Precision tools (torch, lance, laser, heavy cannon
+  round) work at 5 cm where they hit: exact cuts, fine cracks, melt. Area weapons (artillery, grenades, RPG, bombs)
+  break into material-sized chunks plus dust; the player enjoys them falling, nobody counts debris.
+- **Brush operations.** Edits are shapes applied in one pass: a cut is a plane slab through the connected piece
+  (classify cells by side, remove the kerf, find islands, make bodies; the cut face drawn flat through cell fill),
+  a blast is a sphere with noise, a drill a cylinder. Cost scales with the piece, not the beam's path; heat goes only
+  into the kerf. Saves already plan to store big events as brush operations.
+- **Fracture into material-sized chunks**: a `chunk` size column per material (brick ~25 cm, concrete ~40 cm, wood
+  splinters, glass shards); everything finer is dust/rubble particles; pieces per event capped (~20–40), extra broken
+  mass goes straight to rubble or dust.
+- **Cheap pieces**: body–body contact on simple shapes (box/hull), voxels only for drawing and the next hit; no
+  per-cell heat on a cold piece; sleep at rest; settled pieces bake into rubble; meshes built once on a worker and
+  drawn batched.
+
 **Acceptance test (S2e):** a nuke-sized blast (100 m) on the Outskirts village keeps ≥ 30 fps and no frame over
 50 ms at 2560×1369 on the RTX 4070, then stays in budget after flying away; Steam Deck profile set before S2 ends.
 F3 shows per system: budget, work done, islands per level, demotions/promotions.
@@ -185,8 +203,10 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    fog/lamp occupancy, reflections and the volumetric smoke grid; everything drawn and simulated is global. Smoke
    outside that grid draws as soft sprites. Left for later: recipes/prefabs as data, a memory cap on edited pages.
 4. **S2 — Fidelity levels and budgets** (section 5). In order, each shipped and play-tested:
+   **S2b first** (near field, see "Near field" above): brush operations (plane cut, shaped blast), material-sized
+   fracture + dust + caps, `detail` column on tools, cheap pieces (proxy contacts, sleep, settle to rubble, batched
+   meshes), heat/fire on 20 cm cells near;
    **S2a** islands, attention score, work-unit budgets, sleep for every system, F3 budget panel;
-   **S2b** debris levels (the biggest cost today): caps, proxies, dust for tiny pieces, settle to rubble, batched meshes;
    **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, shallow water; **S2e** big-event resolution and the nuke
    acceptance test.
 5. **S3 — Whole-world systems.** Structure per building across chunks (today: per-edit dense box solve);
