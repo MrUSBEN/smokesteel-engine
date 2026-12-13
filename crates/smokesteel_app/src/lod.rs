@@ -5,11 +5,9 @@
 //! The world is cut into clusters of 4³ store chunks (6.4 m). A cluster has content when a structure reaches into it
 //! or it holds an edited chunk. Each content chunk is reduced once to an 8³ grid of 20 cm cells (cached; only the
 //! parts above the natural ground count, so the heightfield is not drawn twice), and a cluster is meshed from those at
-//! 20, 40 or 80 cm by its distance from the camera. Near the window (level 0) a cluster is meshed from its full 5 cm
-//! voxels instead, shaded like the window, so a silo or house reaching above or beside the window keeps its detail
-//! and the window's edge does not show. All of it runs on a worker thread; the renderer uploads finished
-//! meshes and draws them moved into the window's frame, hidden per pixel where the voxel window has real chunks (the
-//! far terrain's flag), so walking up to a house swaps LOD for voxels without a seam.
+//! 20, 40 or 80 cm by its distance from the camera. Inside `FINE_REACH` the near mesher (`near.rs`) draws the store at
+//! full 5 cm detail instead; the far mesh of a cluster is still built there (at 20 cm) so it is ready when the camera
+//! walks away, and the renderer cross-fades between the two. All of it runs on a worker thread.
 
 use crate::mesh::{mesh_grid, MeshData};
 use smokesteel_core::material::color_of;
@@ -28,23 +26,23 @@ const N0: i32 = SC / BASE;
 
 pub type CKey = (i32, i32, i32);
 
-/// Distance (m) out to which clusters are meshed from full 5 cm voxels.
+/// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
 
-/// Detail level for a cluster `d` m from the camera: 0 = 5 cm (full voxels), 1 = 20 cm, 2 = 40 cm, 3 = 80 cm. `cur`
-/// adds hysteresis so a cluster on a boundary does not flip every frame.
+/// Far detail level for a cluster `d` m from the camera: 1 = 20 cm (also inside `FINE_REACH`, where the near mesher
+/// draws instead), 2 = 40 cm, 3 = 80 cm. `cur` adds hysteresis so a cluster on a boundary does not flip every frame.
 pub fn level_for(d: f32, cur: Option<u8>) -> u8 {
-    let edge = [FINE_REACH, 170.0f32, 520.0];
-    let mut l = 0u8;
+    let edge = [170.0f32, 520.0];
+    let mut l = 1u8;
     for (k, &e) in edge.iter().enumerate() {
-        let h = if k == 0 { 6.0 } else { 12.0 };
+        let h = 12.0;
         let slack = match cur {
-            Some(c) if c as usize > k => -h,
+            Some(c) if c as usize > k + 1 => -h,
             Some(_) => h,
             None => 0.0,
         };
         if d > e + slack {
-            l = k as u8 + 1;
+            l = k as u8 + 2;
         }
     }
     l
@@ -73,7 +71,7 @@ pub struct Lod {
     /// Level each cluster's uploaded mesh was built at.
     pub level: HashMap<CKey, u8>,
     /// Clusters that hold something to draw.
-    content: HashSet<CKey>,
+    pub content: HashSet<CKey>,
     /// Clusters whose chunks changed since they were built.
     stale: HashSet<CKey>,
     /// Chunks to drop from the worker's cache with the next request.
@@ -193,35 +191,23 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
     let mut cache: HashMap<Key, Grid> = HashMap::new();
     // occupancy for the baked sky light (its own cache: this thread's store view holds only nearby edits)
     let occ = crate::occ::Occ::default();
-    // full 5 cm cells above the natural ground, for clusters built at level 0
-    let mut fine: HashMap<Key, Grid> = HashMap::new();
     let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(2, 4);
     while let Ok(req) = rx.recv() {
         for k in &req.forget {
             cache.remove(k);
-            fine.remove(k);
         }
         occ.forget(&req.forget);
-        // the fine cache only needs what is near: drop it all when it grows big (it is rebuilt from the store)
-        if fine.values().filter(|g| g.is_some()).count() > 2000 || fine.len() > 30000 {
-            fine.clear();
-        }
-        let view = Store { terrain: terrain.clone(), edited: req.edited, saved: Vec::new() };
+        let view = Store { terrain: terrain.clone(), edited: req.edited, saved: Vec::new(), marks: Default::default() };
         // reduce the chunks not cached yet, in parallel
         let mut need: Vec<Key> = Vec::new();
-        let mut need_fine: Vec<Key> = Vec::new();
         // a cluster's own chunks and the ring around it (its mesh reads a margin past its edge, so neighbouring
         // clusters and the voxel window join without a seam)
-        for &(c, l) in &req.builds {
+        for &(c, _) in &req.builds {
             for y in -1..=CL {
                 for z in -1..=CL {
                     for x in -1..=CL {
                         let k = (c.0 * CL + x, c.1 * CL + y, c.2 * CL + z);
-                        if l == 0 {
-                            if !fine.contains_key(&k) && !need_fine.contains(&k) {
-                                need_fine.push(k);
-                            }
-                        } else if !cache.contains_key(&k) && !need.contains(&k) {
+                        if !cache.contains_key(&k) && !need.contains(&k) {
                             need.push(k);
                         }
                     }
@@ -234,18 +220,14 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
             cache.insert(k, g);
         }
         let t1 = std::time::Instant::now();
-        let grids = par_map(threads, &need_fine, |&k| fine_grid(&view, k));
-        for (k, g) in need_fine.into_iter().zip(grids) {
-            fine.insert(k, g);
-        }
-        let t2 = std::time::Instant::now();
-        let (cache_ref, fine_ref) = (&cache, &fine);
+        let t2 = t1;
+        let cache_ref = &cache;
         let src = crate::occ::Src { store: &view, occ: &occ, win: None };
-        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: if l == 0 { mesh_fine(fine_ref, c, &src) } else { mesh_cluster(cache_ref, c, l, &src) } });
+        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: mesh_cluster(cache_ref, c, l, &src) });
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
         *LAST.lock().unwrap() = ([ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now())], built.len());
         if std::env::var("LODLOG").is_ok() {
-            eprintln!("LODBATCH {:?} level0 {} verts {}", *LAST.lock().unwrap(), req.builds.iter().filter(|b| b.1 == 0).count(), built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
+            eprintln!("LODBATCH {:?} verts {}", *LAST.lock().unwrap(), built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
         }
         if tx.send(built).is_err() {
             return;
@@ -254,7 +236,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
 }
 
 /// `f` over `items` on `n` scoped threads, results in order.
-fn par_map<T: Sync, R: Send>(n: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(n: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -329,37 +311,6 @@ fn reduce(view: &Store, k: Key) -> Grid {
     g.iter().any(|&m| m != 0).then_some(g)
 }
 
-/// Chunk `k`'s full 5 cm cells above the natural ground (None when nothing stands there): structures and edits.
-fn fine_grid(view: &Store, k: Key) -> Grid {
-    let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
-    if !view.edited.contains_key(&k) && view.terrain.structures.overlapping([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]).is_empty() {
-        return None;
-    }
-    let ch = view.chunk(k);
-    if matches!(ch, Chunk::Uniform(0)) {
-        return None;
-    }
-    let mut v = vec![0u8; (SC * SC * SC) as usize].into_boxed_slice();
-    let mut any = false;
-    let t = &view.terrain;
-    for z in 0..SC {
-        for x in 0..SC {
-            let h = t.height((x0 + x) as f32 * VS + VS * 0.5, (z0 + z) as f32 * VS + VS * 0.5);
-            // from a few cells under the ground line: walls carry on into the ground (as in the window), so their
-            // foot never shows a gap against the ground tiles
-            let ystart = (((h / VS) as i32) - y0 - 3).clamp(0, SC);
-            for y in ystart..SC {
-                let m = ch.get(x, y, z);
-                if m != 0 {
-                    v[(x + SC * (z + SC * y)) as usize] = m;
-                    any = true;
-                }
-            }
-        }
-    }
-    any.then_some(v)
-}
-
 /// Margin (cells of the mesh's own size) read past a cluster's edge.
 const PAD: i32 = 2;
 
@@ -404,37 +355,6 @@ fn gather(grids: &HashMap<Key, Grid>, c: CKey, per: i32, s: i32) -> (Vec<u8>, i3
         }
     }
     (g, n, own)
-}
-
-/// Mesh cluster `c` from full 5 cm cells, chunk by chunk (only chunks holding something), coloured like the window.
-fn mesh_fine(fine: &HashMap<Key, Grid>, c: CKey, src: &crate::occ::Src) -> MeshData {
-    let (g, n, own) = gather(fine, c, SC, 1);
-    let mut out = MeshData::default();
-    if own.is_empty() {
-        return out;
-    }
-    let np = n + 2 * PAD;
-    let get = |x: i32, y: i32, z: i32| {
-        let (x, y, z) = (x + PAD, y + PAD, z + PAD);
-        if x < 0 || y < 0 || z < 0 || x >= np || y >= np || z >= np { 0 } else { g[(x + np * (z + np * y)) as usize] }
-    };
-    let (gx, gy, gz) = (c.0 * CLC, c.1 * CLC, c.2 * CLC);
-    let col = |x: i32, y: i32, z: i32, m: u8| {
-        let smooth = smokesteel_core::material::material(m).smooth;
-        color_of(m, if smooth { 128 } else { smokesteel_core::world::shade_for(m, gx + x, gy + y, gz + z) }, 0, 0)
-    };
-    let block = crate::occ::Block::around(src, [gx, gy, gz], [gx + CLC, gy + CLC, gz + CLC]);
-    let om = [gx as f32 * VS, gy as f32 * VS, gz as f32 * VS];
-    let sky = |p: [f32; 3], nr: [f32; 3]| block.vis([p[0] + om[0], p[1] + om[1], p[2] + om[2]], nr);
-    let fill = |_: i32, _: i32, _: i32, _: u8| 1.0;
-    let mut glass = MeshData::default();
-    for (cx, cy, cz) in own {
-        crate::mesh::mesh_styled(&get, true, &col, &fill, Some(&sky), cx * SC, cy * SC, cz * SC, (cx + 1) * SC, (cy + 1) * SC, (cz + 1) * SC, [0.0; 3], false, &mut out, &mut glass, None);
-    }
-    let b = out.verts.len() as u32;
-    out.verts.extend(glass.verts);
-    out.idx.extend(glass.idx.iter().map(|i| i + b));
-    out
 }
 
 /// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner: the same surface as

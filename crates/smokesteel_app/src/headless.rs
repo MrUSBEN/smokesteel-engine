@@ -301,7 +301,7 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?}", *crate::lod::LAST.lock().unwrap()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed) + &format!(" · far heat {} cells, gas {} cells, water {} columns, {:.2}/{:.2}/{:.2} ms · collapse checked {} falls {} ({} voxels, {} queued)", os.far.heat.cells.len(), os.far.gas.cells.len(), os.far.water.cells.len(), os.far.ms[0], os.far.ms[1], os.far.ms[2], os.collapse.checked, os.collapse.falls, os.collapse.fell, os.collapse.queued()) + &format!(" · worst coarse tick {:.1} ms, collapse step {:.1} ms", os.coarse.worst_ms, os.collapse.worst_ms);
+                    let line = format!("bodies {} local {:?} player local {:?} cam {:?} dir {:?} · ", g.bodies.len(), g.bodies.iter().map(|b| b.pos).collect::<Vec<_>>(), g.pl.p, g.cam_pos, g.cam_dir) + &format!("window origin {:?} · moves {} · last move {:.0} ms (core) · player global ({:.1}, {:.1}, {:.1}) · store {} chunks {} KB", os.origin, os.moves, os.move_ms, gp.x, gp.y, gp.z, os.store.edited.len(), os.store.edited_bytes() / 1024) + &format!(" · ready in {:.0} ms · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", os.prep_ms, self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?} · near pending {} chunks {} batch {:?}", *crate::lod::LAST.lock().unwrap(), self.r.near_pending(), self.r.near_count(), *crate::near::LAST.lock().unwrap()) + &format!(" · fires {} · coarse cells {} pre {} burnt out {} removed {}", g.fires.len(), os.coarse.cells.len(), os.coarse.pre.len(), os.coarse.burnt_out, os.coarse.removed) + &format!(" · far heat {} cells, gas {} cells, water {} columns, {:.2}/{:.2}/{:.2} ms · collapse checked {} falls {} ({} voxels, {} queued)", os.far.heat.cells.len(), os.far.gas.cells.len(), os.far.water.cells.len(), os.far.ms[0], os.far.ms[1], os.far.ms[2], os.collapse.checked, os.collapse.falls, os.collapse.fell, os.collapse.queued()) + &format!(" · worst coarse tick {:.1} ms, collapse step {:.1} ms", os.coarse.worst_ms, os.collapse.worst_ms);
                     self.log.push(line);
                 }
             }
@@ -626,6 +626,7 @@ impl Ctx {
                 let big = self.game.outskirts.as_ref().map(|os| crate::mesh::Outside { store: &os.store, origin: os.origin, occ: &occ, win: &win });
                 let n = (smokesteel_core::world::CX * smokesteel_core::world::CY * smokesteel_core::world::CZ) as usize;
                 let (mut ms, mut cnt, mut tris) = (0.0f64, 0usize, 0usize);
+                crate::mesh::MESH_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
                 for ci in 0..n {
                     let t = std::time::Instant::now();
                     let m = crate::mesh::mesh_chunk(&self.game.world, ci, big.as_ref());
@@ -636,6 +637,7 @@ impl Ctx {
                         tris += m.opaque.idx.len() / 3;
                     }
                 }
+                crate::mesh::MESH_WINDOW.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.log.push(format!("mtime style {}: {cnt} chunks, {:.3} ms per chunk, {} tris per chunk", crate::pmesh::style(), ms / cnt.max(1) as f64, tris / cnt.max(1)));
             }
             "lshadow" => self.r.lshadow.on = parts.get(1) != Some(&"off"),

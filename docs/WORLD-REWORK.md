@@ -114,7 +114,14 @@ activity, never by a box.**
    **Built 2026-12-13 (first cut):** baked sky visibility from world occupancy for window chunks, far clusters and ground
    (`occ.rs`); the light band at window height is gone. Not yet: the clipmap bounce light (coloured bounce and glow
    are absent outdoors; lamps and fires still light through dynamic lights), reflections still trace the window.
-3. **S1 — World storage.** 64-bit global cell coordinates; chunked `World` API; recipes (generators, prefabs) with
+3. **S1 — World storage.** *Step S1a (started 2026-12-13, user: "permanent fix, no quick fixes"): the store is the
+   world for everything drawn.* Store chunks are shared (`Arc`) and carry burn/crack marks beside the material; the
+   window writes its changed cells through to the store every frame (not only on moves); one world mesher draws store
+   chunks everywhere in a big world — 5 cm chunk meshes near (32³, an edit re-meshes its chunk at once, no fade),
+   surface clusters far (fade only on a level change) — and the window's own chunk meshes are no longer drawn there.
+   Glass is transparent at every near distance, every world mesh casts sun shadows, sky light reads the store only.
+   Result: nothing drawn depends on the window. The window stays as the simulation working set until S2/S3.
+   Then S1b..:  64-bit global cell coordinates; chunked `World` API; recipes (generators, prefabs) with
    voxelisation on touch; decoded-chunk cache with a memory cap. Port the core systems off window indices one by one,
    tests green after each.
 4. **S2 — Activity and budgets.** Active set of chunks; budget scheduler with per-system ms and memory caps shared out

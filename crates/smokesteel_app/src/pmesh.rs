@@ -31,6 +31,10 @@ pub fn set_fill(m: HashMap<usize, f32>) -> Vec<usize> {
     *g = Some(if changed.is_empty() { old } else { m });
     changed
 }
+/// All fill overrides (window cell index, fill).
+pub fn fill_snapshot() -> Vec<(usize, f32)> {
+    FILL.read().unwrap().as_ref().map_or(Vec::new(), |m| m.iter().map(|(k, v)| (*k, *v)).collect())
+}
 pub fn fill_of(i: usize) -> Option<f32> {
     FILL.read().unwrap().as_ref().and_then(|m| m.get(&i).copied())
 }

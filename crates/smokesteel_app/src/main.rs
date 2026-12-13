@@ -16,6 +16,7 @@ mod headless;
 mod hud;
 mod mesh;
 mod nets;
+mod near;
 mod occ;
 mod pmesh;
 mod ground;

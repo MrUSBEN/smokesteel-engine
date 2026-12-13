@@ -383,6 +383,7 @@ impl Game {
         }
         os.spare = Some((t.next, t.next_dist));
         os.origin = t.to;
+        os.store.apply_marks(&mut self.world, os.origin);
         os.moves += 1;
         let dm = v3(-d.0 as f32 * VS, -d.1 as f32 * VS, -d.2 as f32 * VS);
         let mut gone = self.shift(dm);

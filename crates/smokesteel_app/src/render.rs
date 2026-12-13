@@ -130,6 +130,9 @@ enum MeshRef {
     Lod(crate::lod::CKey),
     /// A far LOD cluster's previous mesh, fading out under its new one.
     LodOld(crate::lod::CKey),
+    /// A near store chunk (`near.rs`): opaque, glass.
+    Near(smokesteel_core::store::Key),
+    NearGlass(smokesteel_core::store::Key),
     /// A natural ground tile (`ground.rs`).
     Ground(crate::ground::TKey),
 
@@ -849,6 +852,16 @@ pub struct Renderer {
     lod_born: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     lod_old: std::collections::HashMap<crate::lod::CKey, (GpuMesh, std::time::Instant)>,
     lod_todo: Vec<crate::lod::Built>,
+    /// Level each uploaded far cluster mesh was built at (a rebuild at the same level replaces it without a fade).
+    lod_lv: std::collections::HashMap<crate::lod::CKey, u8>,
+    /// Big world: the near mesher (`near.rs`), its uploaded chunk meshes (opaque, glass), finished meshes still to
+    /// upload, store chunks the window changed this frame, and per cluster since when it is drawn near (fading in
+    /// over the far mesh) or since when it stopped (fading out).
+    near: Option<crate::near::Near>,
+    near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<GpuMesh>, Option<GpuMesh>)>,
+    near_todo: Vec<crate::near::NearMesh>,
+    near_on: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
+    near_off: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
     /// range), finished meshes still to upload.
     ground: Option<crate::ground::Ground>,
@@ -1431,6 +1444,12 @@ impl Renderer {
             lod_born: std::collections::HashMap::new(),
             lod_old: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
+            lod_lv: std::collections::HashMap::new(),
+            near: None,
+            near_mesh: std::collections::HashMap::new(),
+            near_todo: Vec::new(),
+            near_on: std::collections::HashMap::new(),
+            near_off: std::collections::HashMap::new(),
             ground: None,
             ground_mesh: std::collections::HashMap::new(),
             ground_todo: Vec::new(),
@@ -1774,19 +1793,33 @@ impl Renderer {
                 }
             }
         }
+        // the near mesher: what the store changed (edits far from the window too), then its own step
+        let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
+        near.changed(&os.store.saved, true);
+        let done = near.step(&os.store, cam, os.origin);
+        self.near_todo.extend(done);
+        for k in std::mem::take(&mut near.dropped) {
+            self.near_mesh.remove(&k);
+        }
         let done = lod.step(&mut os.store, cam);
         self.lod_todo.extend(done);
         let t = std::time::Instant::now();
         while let Some(b) = self.lod_todo.pop() {
-            // a new level or edit cross-fades with what was there (dithered, both drawn) instead of popping
+            // a new level cross-fades with what was there (dithered, both drawn) instead of popping; a rebuild after
+            // an edit at the same level just replaces it
             let now = std::time::Instant::now();
             let new = self.upload(&b.mesh);
+            let same = self.lod_lv.insert(b.key, b.level) == Some(b.level);
             if let Some(old) = self.lod_mesh.remove(&b.key) {
-                self.lod_old.insert(b.key, (old, now));
+                if !same {
+                    self.lod_old.insert(b.key, (old, now));
+                }
             }
             if let Some(m) = new {
                 self.lod_mesh.insert(b.key, m);
-                self.lod_born.insert(b.key, now);
+                if !same {
+                    self.lod_born.insert(b.key, now);
+                }
             } else {
                 self.lod_born.remove(&b.key);
             }
@@ -1794,6 +1827,55 @@ impl Renderer {
                 break;
             }
         }
+        // near chunk meshes: all of an edit's at once (no half-updated wall), the rest within a budget
+        let t = std::time::Instant::now();
+        while let Some(m) = self.near_todo.pop() {
+            let up = (self.upload(&m.opaque), self.upload(&m.glass));
+            if up.0.is_none() && up.1.is_none() {
+                self.near_mesh.remove(&m.key);
+            } else {
+                self.near_mesh.insert(m.key, up);
+            }
+            if t.elapsed().as_secs_f32() * 1e3 > 3.0 {
+                break;
+            }
+        }
+        self.near_handover();
+    }
+
+    /// Per cluster: drawn near once every chunk of it is meshed and it is inside the near reach; the far mesh fades
+    /// out under it (and back in when the camera leaves).
+    fn near_handover(&mut self) {
+        let Some(near) = self.near.as_ref() else { return };
+        let now = std::time::Instant::now();
+        let past = now - std::time::Duration::from_secs(1);
+        let cls: Vec<crate::lod::CKey> = near.clusters().collect();
+        for c in cls {
+            let on = near.shown(c);
+            if on && !self.near_on.contains_key(&c) {
+                let t = if self.lod_mesh.contains_key(&c) { now } else { past };
+                self.near_on.insert(c, t);
+                self.near_off.remove(&c);
+            } else if !on && self.near_on.remove(&c).is_some() {
+                let t = if self.lod_mesh.contains_key(&c) { now } else { past };
+                self.near_off.insert(c, t);
+            }
+        }
+        let gone: Vec<_> = self.near_on.keys().copied().filter(|c| !near.has(*c)).collect();
+        for c in gone {
+            self.near_on.remove(&c);
+        }
+        self.near_off.retain(|_, t| (now - *t).as_secs_f32() < LOD_FADE);
+    }
+
+    /// Near chunk meshes uploaded.
+    pub fn near_count(&self) -> usize {
+        self.near_mesh.len()
+    }
+
+    /// Near mesher work left (meshes queued or uploading).
+    pub fn near_pending(&self) -> usize {
+        self.near.as_ref().map_or(0, |n| n.pending()) + self.near_todo.len()
     }
 
     /// Mesh everything once (start-up).
@@ -1839,6 +1921,28 @@ impl Renderer {
         self.lod_born.clear();
         self.lod_old.clear();
         self.lod_todo.clear();
+        self.lod_lv.clear();
+        crate::lshadow::UNCLIPPED.store(game.outskirts.is_some(), std::sync::atomic::Ordering::Relaxed);
+        self.near = None;
+        self.near_mesh.clear();
+        self.near_todo.clear();
+        self.near_on.clear();
+        self.near_off.clear();
+        if let Some(os) = game.outskirts.as_ref() {
+            // everything near is meshed before the first frame
+            let om = os.origin_m();
+            let cam = [game.cam_pos.x + om.x, game.cam_pos.y + om.y, game.cam_pos.z + om.z];
+            let mut near = crate::near::Near::new(os.store.terrain.clone());
+            let ms = near.prime(&os.store, cam, os.origin);
+            for m in ms {
+                let up = (self.upload(&m.opaque), self.upload(&m.glass));
+                if up.0.is_some() || up.1.is_some() {
+                    self.near_mesh.insert(m.key, up);
+                }
+            }
+            self.near = Some(near);
+            self.near_handover();
+        }
         self.ground = None;
         self.ground_mesh.clear();
         self.ground_todo.clear();
@@ -1947,23 +2051,21 @@ impl Renderer {
             self.lshadow.chunks_changed(&list);
             tick(2, &mut sp);
             self.win_occ.update(&game.world, &list);
-            // big world: the chunks around an edit re-mesh soon after (their baked sky light changed)
-            if game.outskirts.is_some() {
-                for &ci in &list {
-                    let (cx, cz, cy) = (ci as i32 % CX, (ci as i32 / CX) % CZ, ci as i32 / (CX * CZ));
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            for dx in -1..=1 {
-                                let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-                                if (0..CX).contains(&x) && (0..CY).contains(&y) && (0..CZ).contains(&z) {
-                                    let ni = smokesteel_core::world::chunk_index(x, y, z);
-                                    if !list.contains(&ni) && !self.pending.contains(&ni) {
-                                        self.pending.push(ni);
-                                    }
-                                }
-                            }
+            // big world: the window's changes go to the store now, and the store chunks they touch re-mesh
+            if let Some(os) = game.outskirts.as_mut() {
+                let mat = os.store.write_through(&game.world, os.origin, &list);
+                if let Some(near) = self.near.as_mut() {
+                    let mut keys: Vec<smokesteel_core::store::Key> = Vec::new();
+                    for &ci in &list {
+                        let (cx, cz, cy) = (ci as i32 % CX, (ci as i32 / CX) % CZ, ci as i32 / (CX * CZ));
+                        let cs = smokesteel_core::world::CS;
+                        let k = smokesteel_core::store::Store::key_of(os.origin.0 + cx * cs, os.origin.1 + cy * cs, os.origin.2 + cz * cs);
+                        if !keys.contains(&k) {
+                            keys.push(k);
                         }
                     }
+                    near.changed(&keys, false);
+                    near.changed(&mat, true);
                 }
             }
             let meshes = mesh::mesh_chunks(&game.world, &list, game.outskirts.as_ref().map(|os| mesh::Outside { store: &os.store, origin: os.origin, occ: &self.occ, win: &self.win_occ }).as_ref());
@@ -2032,6 +2134,8 @@ impl Renderer {
             MeshRef::Far => self.far.as_ref(),
             MeshRef::Lod(k) => self.lod_mesh.get(&k),
             MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
+            MeshRef::Near(k) => self.near_mesh.get(&k).and_then(|m| m.0.as_ref()),
+            MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
             MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
 
             MeshRef::Quad => Some(&self.quad),
@@ -2247,6 +2351,44 @@ impl Renderer {
                 shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
             }
         }
+        // near store chunks (`near.rs`), moved into the window's frame; a cluster handed over to or from the far mesh
+        // fades (emis.x as for the far meshes)
+        let mut near_glass: Vec<Draw> = Vec::new();
+        if let Some(os) = game.outskirts.as_ref() {
+            let now = std::time::Instant::now();
+            let sc = smokesteel_core::store::SC;
+            for (&k, m) in &self.near_mesh {
+                let c = crate::lod::cluster_of(k);
+                let fade = if let Some(t) = self.near_on.get(&c) {
+                    let a = (now - *t).as_secs_f32() / LOD_FADE;
+                    if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) }
+                } else if let Some(t) = self.near_off.get(&c) {
+                    -((now - *t).as_secs_f32() / LOD_FADE).clamp(0.001, 0.999)
+                } else {
+                    continue;
+                };
+                let o = [k.0 * sc - os.origin.0, k.1 * sc - os.origin.1, k.2 * sc - os.origin.2];
+                let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
+                let hi = lo + Vec3::splat(sc as f32 * VS);
+                let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
+                if m.0.is_some() {
+                    if cam_sees {
+                        draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
+                    }
+                    if sun_sees && fade >= 0.0 {
+                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
+                    }
+                    if fade >= 0.0 {
+                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
+                    }
+                }
+                if m.1.is_some() && cam_sees && fade == 0.0 {
+                    near_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::NearGlass(k), first, count: 1 });
+                }
+            }
+        }
         // far LOD clusters, moved into the window's frame
         if let Some(os) = game.outskirts.as_ref() {
             let cs = crate::lod::CLC;
@@ -2262,7 +2404,24 @@ impl Renderer {
                 if !fr_cam.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
                     continue;
                 }
-                let fade = if old {
+                // drawn near: the far mesh only shows while it fades out under the near one, or back in after
+                let hand = if let Some(t) = self.near_on.get(&k) {
+                    let a = age(Some(t));
+                    if old || a >= 1.0 {
+                        continue;
+                    }
+                    Some(-a.clamp(0.001, 0.999))
+                } else if let Some(t) = self.near_off.get(&k) {
+                    if old {
+                        continue;
+                    }
+                    Some(age(Some(t)).clamp(0.001, 0.999))
+                } else {
+                    None
+                };
+                let fade = if let Some(h) = hand {
+                    h
+                } else if old {
                     -age(self.lod_old.get(&k).map(|o| &o.1)).clamp(0.001, 0.999)
                 } else {
                     let a = age(self.lod_born.get(&k));
@@ -2274,7 +2433,9 @@ impl Renderer {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::LodOld(k), first, count: 1 });
                 } else {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
-                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                    if hand.is_none() || fade > 0.0 {
+                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                    }
                 }
             }
         }
@@ -2635,6 +2796,7 @@ impl Renderer {
                 draws.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::ChunkGlass(i), first: chunk_inst[i], count: 1 });
             }
         }
+        draws.extend(near_glass);
         draws.extend(body_glass);
         // additive: hot voxels, sparks/fire, beam, tracers
         self.tmp_mats.clear();

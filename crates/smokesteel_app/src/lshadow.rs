@@ -273,8 +273,13 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Big world: light boxes are not clipped to the window (the near world drawn around it is lit too; past the window
+/// the trace sees no voxels, so there the light is unshadowed until lights trace the store).
+pub static UNCLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The box a light can reach, clipped to the world: its range around it, or for a spot the box around its cone.
 fn light_box(k: &Key) -> ([f32; 3], [f32; 3]) {
+    let clip = !UNCLIPPED.load(std::sync::atomic::Ordering::Relaxed);
     let world = [NX as f32 * VS, NY as f32 * VS, NZ as f32 * VS];
     let (mut lo, mut hi) = ([0f32; 3], [0f32; 3]);
     for a in 0..3 {
@@ -294,8 +299,11 @@ fn light_box(k: &Key) -> ([f32; 3], [f32; 3]) {
     }
     let mut size = [0f32; 3];
     for a in 0..3 {
-        lo[a] = lo[a].max(0.0);
-        hi[a] = hi[a].min(world[a]).max(lo[a] + 0.4);
+        if clip {
+            lo[a] = lo[a].max(0.0);
+            hi[a] = hi[a].min(world[a]);
+        }
+        hi[a] = hi[a].max(lo[a] + 0.4);
         size[a] = hi[a] - lo[a];
     }
     (lo, size)

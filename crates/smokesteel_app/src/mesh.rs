@@ -288,11 +288,26 @@ pub struct Outside<'a> {
 const PAD: i32 = 2;
 
 pub fn mesh_chunk(w: &World, ci: usize, big: Option<&Outside>) -> ChunkMesh {
-    let no_ground = big.is_some();
     let cx = ci as i32 % CX;
     let cz = (ci as i32 / CX) % CZ;
     let cy = ci as i32 / (CX * CZ);
     let mut out = ChunkMesh { chunk: chunk_index(cx, cy, cz), opaque: MeshData::default(), bed: MeshData::default(), glass: MeshData::default() };
+    // a big world draws its voxels from the store (`near.rs`), not from the window
+    if big.is_some() && !MESH_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+        return out;
+    }
+    mesh_chunk_into(w, ci, big, &mut out);
+    out
+}
+
+/// Mesh the window's own chunks in a big world too (`mtime` timing only).
+pub static MESH_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn mesh_chunk_into(w: &World, ci: usize, big: Option<&Outside>, out: &mut ChunkMesh) {
+    let no_ground = big.is_some();
+    let cx = ci as i32 % CX;
+    let cz = (ci as i32 / CX) % CZ;
+    let cy = ci as i32 / (CX * CZ);
     let y0 = if cy == 0 { -1 } else { cy * CS };
     let inside = |x: i32, y: i32, z: i32| x >= 0 && z >= 0 && x < NX && z < NZ && y >= 0 && y < NY;
     // the bottom row also meshes the layer just under the window (`World::floor`): dig down to the window floor and
@@ -386,7 +401,6 @@ pub fn mesh_chunk(w: &World, ci: usize, big: Option<&Outside>) -> ChunkMesh {
     };
     let sky: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32> = if block.is_some() { Some(&sky_fn) } else { None };
     mesh_styled(&get, no_ground, &col, &fill, sky, cx * CS, y0, cz * CS, (cx + 1) * CS, (cy + 1) * CS, (cz + 1) * CS, [0.0; 3], false, &mut out.opaque, &mut out.glass, Some(&mut out.bed));
-    out
 }
 
 /// Mesh a list of chunks in parallel on all cores.

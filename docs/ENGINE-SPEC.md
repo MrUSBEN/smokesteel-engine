@@ -928,6 +928,25 @@ A new start-menu sandbox next to the current test room, built to exercise all of
   times that, never the window's GI probes. Edits re-mesh the 26 chunks around soon after. GI still runs for loose
   bodies, people, glass and eye adaptation. Small levels (no store) keep GI as before.
 
+### World rework S1a: the store is what is drawn (Built 2026-12-13, `docs/WORLD-REWORK.md`)
+- **Write-through:** every frame the window's changed render chunks go into the store (`Store::write_through`):
+  material into the edited chunks, burn and crack into per-chunk `Marks` (only chunks that have any). Store chunks are
+  `Arc` shared, so a snapshot for a worker is a reference count. `apply_marks` puts marks back when the window loads
+  or moves. `save_window` on a move now writes nothing already written through.
+- **Near mesher** (`near.rs`): in a big world every store chunk within `FINE_REACH` (40 m) that a structure reaches
+  or an edit touched is meshed at 5 cm from the store (structures, then terrain, edited chunks as stored, marks for
+  char and cracks, the live fill of cells the simulation is thinning), with the baked sky light, on its own worker.
+  An edit re-meshes its chunk the next frame or two, no fade; a material change re-meshes the 26 around it 0.4 s later
+  for their sky light. The window's own chunk meshes are no longer drawn in a big world (`mesh::MESH_WINDOW` only for
+  `mtime`). The first frame after a load is meshed on all cores (`Near::prime`, ~0.3 s at the village).
+- **Far LOD** has no level 0 any more: it builds 20 cm meshes for the clusters inside 40 m too, so they are ready when
+  the camera walks away. Per cluster the renderer cross-fades near ↔ far (dithered, 0.35 s) once every chunk of it is
+  meshed; a far rebuild after an edit at the same level replaces the mesh without a fade.
+- Near chunks cast into both sun shadow cascades; near glass is drawn in the glass pass (transparent at every near
+  distance). Dynamic light boxes are not clipped to the window in a big world (past it they are unshadowed).
+- **Still in the window (S2/S3):** the simulations (fire spread and char only inside it, heat, gas, water, collapse),
+  GI probes, reflections, light shadow tracing, ground-tile craters.
+
 ## [netplan] Multiplayer (Locked 2026-12-05: multiplayer-ready now, host-authoritative co-op later)
 User wants the option for some games, knows multiplayer is hard. Decision: build every system multiplayer-ready from M4b on
 (the "ready now" list below is a rule for new code); real networking is its own milestone after the first single-player game.

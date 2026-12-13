@@ -141,3 +141,10 @@ LOD asked for the same clusters twice (levels noted after choosing the next batc
 column (per cell it cost 3 ms worst frame). QA quick: walk 8.1 / 18.0 ms, fly 12.7 / 19.1 ms (baseline 7.3/15.5,
 11.4/17.7). Next levers: merge coplanar flat facets (vertex count), lower GI work in big worlds (only bodies + eye use it).
 
+## World rework S1a (2026-12-13)
+Near mesher: a 32³ store chunk with sky light ~3–5 ms on its worker (4–6 threads); the village (1169 chunks within
+40 m) primes in ~0.3 s at load. Main thread: snapshot + uploads ~0.1 ms walking, ~1.4 ms with a burning house (fill
+snapshot and a few chunk uploads a frame). First cut re-scanned ~9000 clusters every frame (walk 14.6 ms); now only
+after the camera moves 1 m and content per cluster is cached: walk 7.5 / 16.4 ms (baseline 7.3/15.5), fly 12.3 / 16.6.
+Burning house (same view as 2026-12-12): 16.7 ms frame, was 18.8. Window chunks are no longer meshed in big worlds.
+

@@ -27,3 +27,8 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf outskirts-walk: avg 9.22 ms, worst 29.88 ms (baseline 7.33 / 15.51)
 - 2026-12-13 — qa quick: 24 passed, 1 failed, 0 notes (108 s)
   - view fog-shed: mean diff 6.49, changed 0.6 % (diff-fog-shed.png; `--qa accept` if intended)
+- 2026-12-13 — qa quick: 23 passed, 2 failed, 0 notes (133 s)
+  - perf outskirts-walk: avg 14.55 ms, worst 23.48 ms (baseline 7.33 / 15.51)
+  - perf outskirts-fly: avg 19.85 ms, worst 25.00 ms (baseline 11.43 / 17.74)
+- 2026-12-13 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
+- 2026-12-13 — S1a: first quick run failed big-world perf (walk 14.6 ms: cluster scan every frame); fixed, rerun 25 passed, walk 7.46/17.24, fly 12.30/16.64.

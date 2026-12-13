@@ -840,6 +840,15 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     var em = i.emis.rgb;
     if (abs(i.emis.w - WORLD_FLAG) < 0.009 && g.fog_far.w > 100.0) {
         baked_frag = true;
+        // near store chunks hand over to and from the far mesh with the same dither as the far levels
+        let f = em.x;
+        em = vec3<f32>(0.0);
+        if (f != 0.0) {
+            let h = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
+            if ((f > 0.0 && h >= f) || (f < 0.0 && h < -f)) {
+                discard;
+            }
+        }
     }
     if (abs(i.emis.w - FAR_FLAG) < 0.02) {
         baked_frag = true;

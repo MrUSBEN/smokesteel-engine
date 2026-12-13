@@ -104,6 +104,47 @@ fn window_round_trip_keeps_edits() {
 }
 
 #[test]
+fn edits_write_through_to_the_store_each_frame() {
+    // S1: the store holds what the window changed the moment it changed (material, burn, crack), so everything drawn
+    // from the store sees it without waiting for the window to move
+    let mut s = store();
+    let mut w = World::new();
+    let (ox, oz) = ((700.0 / VS) as i32, (900.0 / VS) as i32);
+    let gy = (s.terrain.height(700.0 + NX as f32 * VS * 0.5, 900.0 + NZ as f32 * VS * 0.5) / VS) as i32 - 40;
+    let o = (ox, gy, oz);
+    s.load_window(&mut w, o);
+    w.take_dirty();
+    let (x, z) = (NX / 2, NZ / 2);
+    let top = (0..NY).rev().find(|&y| w.mat[idx(x, y, z)] != 0).unwrap();
+    // a hole, and a charred cell next to it
+    w.set(x, top, z, 0);
+    w.mark_dirty(x, top, z);
+    let i = idx(x + 1, top, z);
+    w.burn[i] = 9;
+    w.crack[i] = 3;
+    w.mark_dirty(x + 1, top, z);
+    let list = w.take_dirty();
+    let mat = s.write_through(&w, o, &list);
+    assert_eq!(mat.len(), 1, "one store chunk changed material");
+    assert_eq!(s.cell(ox + x, gy + top, oz + z), AIR);
+    let (gx, gyy, gz) = (ox + x + 1, gy + top, oz + z);
+    let k = Store::key_of(gx, gyy, gz);
+    let m = s.marks.get(&k).expect("marks stored");
+    let li = (gx.rem_euclid(SC) + SC * (gz.rem_euclid(SC) + SC * gyy.rem_euclid(SC))) as usize;
+    assert_eq!((m.burn[li], m.crack[li]), (9, 3));
+    // nothing new: no change reported; the window's later save writes nothing twice
+    let mat2 = s.write_through(&w, o, &list);
+    assert!(mat2.is_empty());
+    s.saved.clear();
+    assert_eq!(s.save_window(&mut w, o), 0, "already written through");
+    // marks come back with the cells when the window loads there again
+    let mut w2 = World::new();
+    s.load_window(&mut w2, o);
+    s.apply_marks(&mut w2, o);
+    assert_eq!((w2.burn[i], w2.crack[i]), (9, 3));
+}
+
+#[test]
 fn restoring_terrain_drops_the_stored_copy() {
     let mut s = store();
     let mut w = World::new();

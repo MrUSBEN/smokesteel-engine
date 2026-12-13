@@ -106,7 +106,8 @@ pub enum Chunk {
     /// Every cell the same material.
     Uniform(u8),
     /// Materials, index `x + SC * (z + SC * y)`.
-    Dense(Box<[u8]>),
+    /// Shared: a snapshot for a mesher or worker is a reference count, not a copy.
+    Dense(Arc<[u8]>),
 }
 
 impl Chunk {
@@ -125,12 +126,19 @@ impl Chunk {
         }
     }
     /// Collapse to `Uniform` when every cell is the same.
+    /// The cells as an owned array to edit.
+    pub fn to_vec(&self) -> Box<[u8]> {
+        match self {
+            Chunk::Uniform(m) => vec![*m; SC3].into_boxed_slice(),
+            Chunk::Dense(v) => v.to_vec().into_boxed_slice(),
+        }
+    }
     fn compact(v: Box<[u8]>) -> Chunk {
         let m = v[0];
         if v.iter().all(|&c| c == m) {
             Chunk::Uniform(m)
         } else {
-            Chunk::Dense(v)
+            Chunk::Dense(Arc::from(v))
         }
     }
 }
@@ -144,11 +152,20 @@ pub struct Store {
     pub edited: HashMap<Key, Chunk>,
     /// Keys written by `save_window` since the far LOD last took them (it redraws those chunks).
     pub saved: Vec<Key>,
+    /// Burn and crack marks of chunks that have any (a chunk without an entry has none).
+    pub marks: HashMap<Key, Marks>,
+}
+
+/// Per-cell burn (char) and crack levels of one chunk, index as `Chunk`.
+#[derive(Clone)]
+pub struct Marks {
+    pub crack: Arc<[u8]>,
+    pub burn: Arc<[u8]>,
 }
 
 impl Store {
     pub fn new(terrain: Terrain) -> Self {
-        Store { terrain: Arc::new(terrain), edited: HashMap::new(), saved: Vec::new() }
+        Store { terrain: Arc::new(terrain), edited: HashMap::new(), saved: Vec::new(), marks: HashMap::new() }
     }
 
     /// Chunk key holding global cell (x, y, z).
@@ -166,10 +183,7 @@ impl Store {
             return self.generate_ground(k);
         }
         // the ground, then every structure that reaches into the chunk stamped over it
-        let mut v: Box<[u8]> = match self.generate_ground(k) {
-            Chunk::Uniform(m) => vec![m; SC3].into_boxed_slice(),
-            Chunk::Dense(v) => v,
-        };
+        let mut v: Box<[u8]> = self.generate_ground(k).to_vec();
         for s in structs {
             let (a, b) = ([0, 1, 2].map(|q| s.lo[q].max(lo[q]) - lo[q]), [0, 1, 2].map(|q| s.hi[q].min(hi[q]) - lo[q]));
             for y in a[1]..b[1] {
@@ -298,7 +312,7 @@ impl Store {
                 }
             }
         }
-        Store { terrain: self.terrain.clone(), edited, saved: Vec::new() }
+        Store { terrain: self.terrain.clone(), edited, saved: Vec::new(), marks: self.marks.clone() }
     }
 
     /// Plan the window move from origin `o` to `n` (or a whole load at `n` when `whole`, or when they do not
@@ -440,10 +454,8 @@ impl Store {
         let mut changed = 0;
         for k in keys {
             let base = self.chunk(k);
-            let mut v: Box<[u8]> = match base {
-                Chunk::Uniform(m) => vec![m; SC3].into_boxed_slice(),
-                Chunk::Dense(v) => v,
-            };
+            let mut v: Box<[u8]> = base.to_vec();
+            let base_copy = base;
             for ly in 0..SC {
                 let y = k.1 * SC + ly - o.1;
                 if y < 0 || y >= ny {
@@ -464,6 +476,15 @@ impl Store {
                 }
             }
             let c = Chunk::compact(v);
+            // written through already (`write_through`): nothing to do
+            let unchanged = match (&c, &base_copy) {
+                (Chunk::Uniform(a), Chunk::Uniform(b)) => a == b,
+                (Chunk::Dense(a), Chunk::Dense(b)) => a[..] == b[..],
+                _ => false,
+            };
+            if unchanged {
+                continue;
+            }
             // identical to what the terrain makes: drop the stored copy instead of keeping it
             let gen = self.generate(k);
             let same = match (&c, &gen) {
@@ -517,6 +538,109 @@ impl Store {
         }
     }
 
+    /// Write the window's render chunks `list` through to the store now (window cell (0,0,0) = global cell `o`):
+    /// material, burn and crack, so everything drawn from the store sees an edit the frame it happens. Returns the
+    /// store chunks whose material changed (also queued in `saved`, for the far LOD).
+    pub fn write_through(&mut self, w: &World, o: (i32, i32, i32), list: &[usize]) -> Vec<Key> {
+        use world::{idx, CS, CX, CZ};
+        let mut out: Vec<Key> = Vec::new();
+        for &ci in list {
+            let i = ci as i32;
+            let (cx, cz, cy) = (i % CX, (i / CX) % CZ, i / (CX * CZ));
+            let g0 = (o.0 + cx * CS, o.1 + cy * CS, o.2 + cz * CS);
+            let (a, b) = (Self::key_of(g0.0, g0.1, g0.2), Self::key_of(g0.0 + CS - 1, g0.1 + CS - 1, g0.2 + CS - 1));
+            // material can only differ where the edit log says the window changed it (else it is as loaded)
+            let mat_edit = w.is_edited(ci);
+            for ky in a.1..=b.1 {
+                for kz in a.2..=b.2 {
+                    for kx in a.0..=b.0 {
+                        let k = (kx, ky, kz);
+                        let ko = [kx * SC, ky * SC, kz * SC];
+                        // the part of this render chunk inside store chunk k, in global cells
+                        let lo = [g0.0.max(ko[0]), g0.1.max(ko[1]), g0.2.max(ko[2])];
+                        let hi = [(g0.0 + CS).min(ko[0] + SC), (g0.1 + CS).min(ko[1] + SC), (g0.2 + CS).min(ko[2] + SC)];
+                        let cur = if mat_edit { self.chunk(k) } else { Chunk::Uniform(0) };
+                        let mk = self.marks.get(&k);
+                        let mut diff_m = false;
+                        let mut diff_k = false;
+                        for y in lo[1]..hi[1] {
+                            for z in lo[2]..hi[2] {
+                                for x in lo[0]..hi[0] {
+                                    let wi = idx(x - o.0, y - o.1, z - o.2);
+                                    let li = ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
+                                    diff_m |= mat_edit && cur.get(x - ko[0], y - ko[1], z - ko[2]) != w.mat[wi];
+                                    let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[li], m.burn[li]));
+                                    diff_k |= c0 != w.crack[wi] || b0 != w.burn[wi];
+                                }
+                            }
+                        }
+                        if diff_m {
+                            let mut v = cur.to_vec();
+                            for y in lo[1]..hi[1] {
+                                for z in lo[2]..hi[2] {
+                                    for x in lo[0]..hi[0] {
+                                        v[((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize] = w.mat[idx(x - o.0, y - o.1, z - o.2)];
+                                    }
+                                }
+                            }
+                            self.edited.insert(k, Chunk::compact(v));
+                        }
+                        if diff_k {
+                            let (mut cr, mut bu) = match self.marks.get(&k) {
+                                Some(m) => (m.crack.to_vec(), m.burn.to_vec()),
+                                None => (vec![0u8; SC3], vec![0u8; SC3]),
+                            };
+                            for y in lo[1]..hi[1] {
+                                for z in lo[2]..hi[2] {
+                                    for x in lo[0]..hi[0] {
+                                        let wi = idx(x - o.0, y - o.1, z - o.2);
+                                        let li = ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
+                                        cr[li] = w.crack[wi];
+                                        bu[li] = w.burn[wi];
+                                    }
+                                }
+                            }
+                            if cr.iter().all(|&v| v == 0) && bu.iter().all(|&v| v == 0) {
+                                self.marks.remove(&k);
+                            } else {
+                                self.marks.insert(k, Marks { crack: Arc::from(cr), burn: Arc::from(bu) });
+                            }
+                        }
+                        if diff_m && !out.contains(&k) {
+                            out.push(k);
+                            if !self.saved.contains(&k) {
+                                self.saved.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Put the store's burn and crack marks back into the window (after it loaded or moved: its slabs carry
+    /// material only).
+    pub fn apply_marks(&self, w: &mut World, o: (i32, i32, i32)) {
+        use world::{idx, NX, NY, NZ};
+        for (k, m) in &self.marks {
+            let ko = [k.0 * SC - o.0, k.1 * SC - o.1, k.2 * SC - o.2];
+            if ko[0] >= NX || ko[1] >= NY || ko[2] >= NZ || ko[0] + SC <= 0 || ko[1] + SC <= 0 || ko[2] + SC <= 0 {
+                continue;
+            }
+            for y in ko[1].max(0)..(ko[1] + SC).min(NY) {
+                for z in ko[2].max(0)..(ko[2] + SC).min(NZ) {
+                    for x in ko[0].max(0)..(ko[0] + SC).min(NX) {
+                        let li = ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
+                        let wi = idx(x, y, z);
+                        w.crack[wi] = m.crack[li];
+                        w.burn[wi] = m.burn[li];
+                    }
+                }
+            }
+        }
+    }
+
     /// Edit stored cells directly, without the window (a far blast): `f(x, y, z, m)` returns each cell's new
     /// material over the global cell box `lo..hi`. Changed chunks are kept and
     /// queued in `saved`, so the far LOD and far terrain redraw them. Returns how many cells changed.
@@ -531,10 +655,7 @@ impl Store {
                 for kx in a.0..=b.0 {
                     let k = (kx, ky, kz);
                     let o = [kx * SC, ky * SC, kz * SC];
-                    let mut v: Box<[u8]> = match self.chunk(k) {
-                        Chunk::Uniform(m) => vec![m; SC3].into_boxed_slice(),
-                        Chunk::Dense(v) => v,
-                    };
+                    let mut v: Box<[u8]> = self.chunk(k).to_vec();
                     let mut changed = 0;
                     for y in lo[1].max(o[1])..hi[1].min(o[1] + SC) {
                         for z in lo[2].max(o[2])..hi[2].min(o[2] + SC) {
