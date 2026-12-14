@@ -28,6 +28,13 @@ struct St {
     dynamic: bool,
 }
 
+/// A limp body's density relative to water (with air in the lungs: it comes back up and floats with its back out).
+const PERSON_REL_DENSITY: f32 = 0.9;
+/// A body part's thickness for the share under water (m).
+const PART_THICK: f32 = 0.2;
+/// Water drag on a part (per second, on its share under).
+const WATER_DRAG: f32 = 3.0;
+
 impl Character {
     /// Inverse inertia of part `i` at orientation `q` applied to world vector `v`.
     fn iw_at(&self, i: usize, q: Quat, v: V3) -> V3 {
@@ -41,6 +48,13 @@ impl Character {
 
     /// Step every part that is not following the animation. Returns true while anything moved.
     pub fn simulate(&mut self, dt: f32, w: &World) -> bool {
+        self.simulate_wet(dt, w, &[])
+    }
+
+    /// `simulate` with the water surface over each part (`wet[i]`, none when dry or missing): a part under it is
+    /// lifted by the share of it that is under (`PERSON_REL_DENSITY`: a body comes back up and floats with its back
+    /// just out) and slowed by the water.
+    pub fn simulate_wet(&mut self, dt: f32, w: &World, wet: &[Option<f32>]) -> bool {
         let n = self.parts.len();
         let dyn_of = |c: &Character, i: usize| (c.ragdoll || c.parts[i].free) && c.parts[i].n > 0;
         if (0..n).all(|i| !dyn_of(self, i)) {
@@ -63,6 +77,15 @@ impl Character {
                 }
                 let p = &mut self.parts[i];
                 p.v.y -= 9.8 * h;
+                if let Some(l) = wet.get(i).copied().flatten() {
+                    // the share of a ~20 cm thick part under the surface
+                    let frac = ((l - s.x.y) / PART_THICK + 0.5).clamp(0.0, 1.0);
+                    if frac > 0.0 {
+                        p.v.y += 9.8 / PERSON_REL_DENSITY * frac * h;
+                        p.v *= (1.0 - WATER_DRAG * frac * h).max(0.0);
+                        p.av *= (1.0 - WATER_DRAG * frac * h).max(0.0);
+                    }
+                }
                 let sp = p.v.len();
                 if sp > 25.0 {
                     p.v *= 25.0 / sp;

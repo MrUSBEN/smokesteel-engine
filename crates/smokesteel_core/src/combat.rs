@@ -20,9 +20,21 @@ pub struct NpcWeapon {
     pub spread: f32,
     pub damage: f32,
     pub react: f32,
+    /// Close in (within `melee_reach` m) they strike with it instead: damage and seconds between blows.
+    pub melee_reach: f32,
+    pub melee: f32,
+    pub melee_interval: f32,
 }
 
-pub static PISTOL: NpcWeapon = NpcWeapon { name: "pistol", range: 30.0, interval: 0.8, spread: 0.035, damage: 14.0, react: 0.7 };
+pub static PISTOL: NpcWeapon = NpcWeapon { name: "pistol", range: 30.0, interval: 0.8, spread: 0.035, damage: 14.0, react: 0.7, melee_reach: 1.4, melee: 12.0, melee_interval: 1.1 };
+
+/// Looking for cover: spots tried (directions × distances, m), how often (s), and the heights (m over the ground)
+/// that must be hidden from the player's eye (kneeling) and may see it (standing, to fire over).
+const COVER_DIRS: usize = 16;
+const COVER_RADII: [f32; 4] = [2.0, 3.5, 5.0, 7.0];
+const COVER_EVERY: f32 = 1.5;
+const COVER_LOW: f32 = 0.9;
+const COVER_HIGH: f32 = 1.55;
 
 /// Player health: full, regeneration (per s) and the quiet time (s) before it starts, time down at zero.
 pub const PLAYER_HP: f32 = 100.0;
@@ -101,6 +113,22 @@ impl Game {
         let flat = v3(to.x, 0.0, to.z).norm();
         let c = &mut self.chars[ci];
         c.shot_t -= dt;
+        // the player within reach: a blow with the weapon instead of a shot
+        let reach = v3(self.pl.p.x - c.pos.x, 0.0, self.pl.p.z - c.pos.z).len();
+        if reach < wp.melee_reach && (self.pl.p.y - c.pos.y).abs() < 1.2 {
+            c.cover = None;
+            if c.shot_t <= 0.0 && facing.dot(flat) > 0.6 && self.pl_down <= 0.0 {
+                c.shot_t = wp.melee_interval;
+                self.npc_strikes += 1;
+                let from = c.pos + v3(0.0, 1.2, 0.0);
+                self.hurt_player(wp.melee, from);
+                // knocked back a step
+                let push = v3(flat.x, 0.0, flat.z) * 3.0;
+                self.pl.v += push + v3(0.0, 1.0, 0.0);
+                self.fx.noise(0.06, crate::fx::Filter::Low, 300.0, 0.5);
+            }
+            return;
+        }
         if c.shot_t > 0.0 || dist > wp.range || facing.dot(flat) < 0.85 {
             return;
         }
@@ -128,6 +156,72 @@ impl Game {
         } else if wall < 80.0 {
             self.fx.fire(end, 3, 1.0, false);
         }
+    }
+
+    /// Armed people caught in the open look for cover: the nearest spot within reach (a clear run there) that hides
+    /// them from the player's eye kneeling and, if one does, lets them fire over it standing.
+    pub(crate) fn npc_cover(&mut self, ci: usize, dt: f32) {
+        let c = &self.chars[ci];
+        if c.def().weapon.is_none() || !c.conscious || c.downed || c.threat <= 0.0 {
+            if c.cover.is_some() || c.threat <= 0.0 {
+                self.chars[ci].cover = None;
+            }
+            return;
+        }
+        let c = &mut self.chars[ci];
+        c.cover_t -= dt;
+        if c.cover_t > 0.0 {
+            return;
+        }
+        c.cover_t = COVER_EVERY;
+        let (pos, eye) = (c.pos, self.pl.p + v3(0.0, self.pl.h * 0.92, 0.0));
+        let hidden = |g: &Game, q: V3, h: f32| {
+            let t = q + v3(0.0, h, 0.0) - eye;
+            let d = t.len();
+            g.raycast(eye, t * (1.0 / d), d - 0.3, None).is_some()
+        };
+        // still hidden where they are (or where they are going): keep it
+        if let Some(cv) = self.chars[ci].cover {
+            if hidden(self, cv, COVER_LOW) {
+                return;
+            }
+        } else if hidden(self, pos, COVER_LOW) {
+            return;
+        }
+        let mut best: Option<(f32, V3)> = None;
+        for &r in &COVER_RADII {
+            for k in 0..COVER_DIRS {
+                let a = k as f32 / COVER_DIRS as f32 * std::f32::consts::TAU;
+                let q = pos + v3(a.sin() * r, 0.0, a.cos() * r);
+                let gy = self.ground_y(q + v3(0.0, 0.5, 0.0));
+                if (gy - pos.y).abs() > 0.5 {
+                    continue;
+                }
+                let q = v3(q.x, gy, q.z);
+                // a clear run there (at the knee and the chest) and standing room
+                let run = q - pos;
+                let rl = run.len();
+                let rd = run * (1.0 / rl);
+                if self.raycast(pos + v3(0.0, 0.5, 0.0), rd, rl, None).is_some() || self.raycast(pos + v3(0.0, 1.3, 0.0), rd, rl, None).is_some() {
+                    continue;
+                }
+                if self.world.solid((q.x / crate::world::VS).floor() as i32, ((q.y + 1.0) / crate::world::VS).floor() as i32, (q.z / crate::world::VS).floor() as i32) {
+                    continue;
+                }
+                if !hidden(self, q, COVER_LOW) {
+                    continue;
+                }
+                // a spot to fire over beats one that only hides
+                let score = r + if hidden(self, q, COVER_HIGH) { 4.0 } else { 0.0 };
+                if best.is_none_or(|b| score < b.0) {
+                    best = Some((score, q));
+                }
+            }
+            if best.is_some_and(|b| b.0 < 8.0) {
+                break;
+            }
+        }
+        self.chars[ci].cover = best.map(|b| b.1);
     }
 }
 

@@ -110,9 +110,20 @@ impl Game {
                 let before = self.chars[ci].pos;
                 self.chars[ci].think(dt, &ground);
                 self.nav_check(ci, before);
+                self.npc_cover(ci, dt);
                 self.npc_fire(ci, dt);
             }
-            self.chars[ci].simulate(dt, &self.world);
+            // the water surface over each part (ragdolls float: people are about as dense as water)
+            let wet: Vec<Option<f32>> = if self.chars[ci].asleep && !self.chars[ci].ragdoll {
+                Vec::new()
+            } else {
+                self.chars[ci].parts.iter().map(|p| self.water_level(p.x())).collect()
+            };
+            if wet.iter().flatten().next().is_some() && self.chars[ci].asleep {
+                // a body lying where water came: it moves again
+                self.chars[ci].wake();
+            }
+            self.chars[ci].simulate_wet(dt, &self.world, &wet);
             self.bleed(ci, dt);
             self.maybe_get_up(ci, dt);
             for p in &mut self.chars[ci].parts {

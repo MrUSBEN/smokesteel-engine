@@ -240,6 +240,8 @@ pub struct Game {
     pub god: bool,
     pub npc_shots: u32,
     pub npc_hits: u32,
+    /// Blows NPCs struck at the player (close in).
+    pub npc_strikes: u32,
     pub(crate) therm_t: f32,
     /// Thermal ticks run (far heat steps on some of them: `thermal::heat_stride`).
     pub(crate) therm_n: u32,
@@ -510,6 +512,7 @@ impl Game {
             god: false,
             npc_shots: 0,
             npc_hits: 0,
+            npc_strikes: 0,
             therm_t: 0.0,
             therm_n: 0,
             contact_due: false,

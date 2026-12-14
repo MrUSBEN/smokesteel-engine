@@ -535,6 +535,12 @@ pub struct PropDef {
     pub other: Option<(usize, [f32; 3])>,
 }
 
+/// Running for cover: how close counts as there (m), speed against the walk, and the kneel/stand cycle (s) behind it.
+const COVER_REACHED: f32 = 0.35;
+const COVER_RUN: f32 = 2.2;
+const PEEK_DOWN: f32 = 1.6;
+const PEEK_UP: f32 = 1.8;
+
 pub struct RoleDef {
     pub name: &'static str,
     pub look: Look,
@@ -1092,6 +1098,11 @@ pub struct Character {
     pub steer: Option<V3>,
     /// Seconds to the next shot (`combat.rs`).
     pub shot_t: f32,
+    /// Where an armed person runs to get out of the player's line of fire (`combat.rs` `npc_cover`), if anywhere;
+    /// time at it (they kneel behind it, then stand to fire over it) and until the next search.
+    pub cover: Option<V3>,
+    pub peek_t: f32,
+    pub cover_t: f32,
     /// Getting up: progress 0..1 of the blend from where the ragdoll left each part into the animation, and those
     /// part placements.
     pub rise: f32,
@@ -1184,6 +1195,9 @@ impl Character {
             nav_goal: usize::MAX,
             steer: None,
             shot_t: 0.7,
+            cover: None,
+            peek_t: 0.0,
+            cover_t: 0.0,
             rise: 1.0,
             rise_from: Vec::new(),
             cause: String::new(),
@@ -1321,8 +1335,28 @@ impl Character {
             }
         } else if self.threat > 0.0 {
             self.threat -= dt;
-            self.play(def.threat_clip);
-            self.face(self.threat_at, dt, 4.0);
+            match self.cover {
+                Some(c) if v3(c.x - self.pos.x, 0.0, c.z - self.pos.z).len() > COVER_REACHED => {
+                    // run for cover
+                    self.play(def.gait);
+                    let turn = self.face(c, dt, 5.0);
+                    speed = def.walk_speed * COVER_RUN * (1.0 - turn.abs().min(1.2) / 1.2 * 0.7);
+                    let fwd = v3(self.yaw.sin(), 0.0, self.yaw.cos());
+                    self.pos += fwd * (speed * dt);
+                    self.peek_t = 0.0;
+                }
+                Some(_) => {
+                    // behind cover: down, then up to fire over it
+                    self.peek_t += dt;
+                    let up = (self.peek_t % (PEEK_DOWN + PEEK_UP)) >= PEEK_DOWN;
+                    self.play(if up { def.threat_clip } else { clip::KNEEL_AIM });
+                    self.face(self.threat_at, dt, 4.0);
+                }
+                None => {
+                    self.play(def.threat_clip);
+                    self.face(self.threat_at, dt, 4.0);
+                }
+            }
         } else if self.hold > 0.0 {
             self.hold -= dt;
             if let Some(c) = self.hold_clip {

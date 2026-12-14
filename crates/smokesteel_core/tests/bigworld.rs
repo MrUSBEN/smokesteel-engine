@@ -422,3 +422,35 @@ fn a_nuke_is_a_scar_in_the_generator_not_billions_of_cells() {
     assert!(g.smoke.live() > 50, "the cloud shows: {} puffs", g.smoke.live());
     assert!(ms < 200.0, "applying it is cheap: {ms:.1} ms");
 }
+
+#[test]
+fn a_body_in_the_lake_floats() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    // a deep spot of the lake by the start
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let wy = t.d.water_y;
+    let (x, z) = [(760.0f32, 1180.0f32), (770.0, 1200.0), (750.0, 1210.0), (780.0, 1220.0)]
+        .into_iter()
+        .max_by(|a, b| t.height(b.0, b.1).total_cmp(&t.height(a.0, a.1)))
+        .unwrap();
+    let bed = t.height(x, z);
+    assert!(wy - bed > 1.5, "deep enough to float in: bed {bed:.1}, water {wy:.1}");
+    let n0 = g.chars.len();
+    g.spawn_person(0, v3(x, wy + 0.3, z), 0.0, Vec::new());
+    let ci = n0;
+    g.chars[ci].ragdoll = true;
+    g.chars[ci].conscious = false;
+    g.chars[ci].frozen = true;
+    let mut deepest = f32::MAX;
+    for _ in 0..(10.0 * 60.0) as i32 {
+        g.step(1.0 / 60.0);
+        deepest = deepest.min(g.chars[ci].center().y);
+    }
+    let c = g.chars[ci].center();
+    println!("water {wy:.2}, bed {bed:.2}, sank to {deepest:.2}, body centre {:.2}", c.y);
+    assert!(deepest > bed + 0.5, "never reached the bed: {deepest:.2}");
+    assert!(c.y > wy - 0.6, "floats near the surface, not on the bed: centre {:.2}, water {wy:.2}", c.y);
+    assert!(c.y < wy + 0.5, "not lifted out: {:.2}", c.y);
+}

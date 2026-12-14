@@ -1984,10 +1984,72 @@ fn guards_shoot_back_unless_behind_cover() {
         if cover {
             assert!(g.npc_shots == 0 && g.pl_hp >= 100.0, "no shots through a wall: {} shots, hp {:.0}", g.npc_shots, g.pl_hp);
         } else {
-            assert!(g.npc_shots >= 3, "the guard fired: {} shots", g.npc_shots);
+            // (they may run for cover first: the room walls past the cleared floor)
+            assert!(g.npc_shots >= 2, "the guard fired: {} shots", g.npc_shots);
             assert!(g.pl_hp < 100.0, "and hit at 5 m: {} hits, hp {:.0}", g.npc_hits, g.pl_hp);
         }
     }
+}
+
+/// An open floor for NPC fights: the test room cleared from 10 to 16.5 m across and 1 to 6 m deep.
+fn fight_floor(g: &mut Game) {
+    g.chars.clear();
+    for y in 4..60 {
+        for z in 20..120 {
+            for x in 200..330 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn guards_strike_the_player_close_in() {
+    let mut g = game();
+    fight_floor(&mut g);
+    g.spawn_person(0, v3(11.0, 0.2, 3.5), std::f32::consts::FRAC_PI_2, Vec::new());
+    g.pl.p = v3(12.0, 0.2, 3.5);
+    for _ in 0..(3.0 / DT) as usize {
+        let p = g.pl.p;
+        g.alert(p, 30.0);
+        // the player keeps stepping back in
+        g.pl.p = v3(12.0, g.pl.p.y, 3.5);
+        g.pl.v = V3::ZERO;
+        g.step(DT);
+    }
+    assert!(g.npc_strikes >= 2, "struck at arm's length: {} blows", g.npc_strikes);
+    assert!(g.npc_shots == 0, "no shots that close: {}", g.npc_shots);
+    assert!(g.pl_hp < 100.0, "hurt: hp {:.0}", g.pl_hp);
+}
+
+#[test]
+fn guards_run_for_cover_and_fire_over_it() {
+    let mut g = game();
+    fight_floor(&mut g);
+    // a waist-high wall (1.2 m) between the player and a spot two metres from the guard
+    for y in 4..28 {
+        for z in 50..90 {
+            for x in 252..256 {
+                g.world.set(x, y, z, BRICK);
+            }
+        }
+    }
+    g.spawn_person(0, v3(11.0, 0.2, 1.2), std::f32::consts::FRAC_PI_2, Vec::new());
+    g.pl.p = v3(16.0, 0.2, 3.5);
+    let gi = g.chars.len() - 1;
+    for _ in 0..(7.0 / DT) as usize {
+        let p = g.pl.p;
+        g.alert(p, 30.0);
+        g.pl.v = V3::ZERO;
+        g.step(DT);
+    }
+    let c = &g.chars[gi];
+    let cv = c.cover.expect("found cover");
+    assert!(v3(cv.x - c.pos.x, 0.0, cv.z - c.pos.z).len() < 0.5, "got there: at {:?}, cover {cv:?}", c.pos);
+    let eye = g.pl.p + v3(0.0, g.pl.h * 0.92, 0.0);
+    let low = c.pos + v3(0.0, 0.9, 0.0) - eye;
+    assert!(g.raycast(eye, low.norm(), low.len() - 0.3, None).is_some(), "hidden kneeling");
+    assert!(g.npc_shots >= 1, "fired over it standing: {} shots", g.npc_shots);
 }
 
 /// Someone knocked over but not hurt lies still for a moment, then gets back up where they fell.
