@@ -958,7 +958,7 @@ impl Ctx {
                         gworst = gworst.max(gp.busy);
                         gn += 1;
                     }
-                    self.debug.push(crate::debug::FrameStat { dt: el as f32 * 1000.0, sim: self.game.prof, r: self.r.stats, work: el as f32 * 1000.0 });
+                    self.debug.push(crate::debug::FrameStat { dt: el as f32 * 1000.0, sim: self.game.prof, r: self.r.stats, work: el as f32 * 1000.0, outside: 0.0, ticks: 1 });
                 }
                 let avg = t0.elapsed().as_secs_f64() / n.max(1) as f64;
                 let gpu = if gn > 0 {

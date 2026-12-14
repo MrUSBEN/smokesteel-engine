@@ -94,6 +94,10 @@ struct State {
     timescale: f32,
     /// Fixed-tick accumulator.
     clock: smokesteel_core::present::Clock,
+    /// Recent real cost of one sim tick (ms): caps catch-up ticks (`Clock::advance_costed`).
+    tick_ms: f32,
+    /// When the last frame's work ended: the gap to the next frame is time outside the frame.
+    work_end: Instant,
     quit: bool,
     fps_t: f32,
     fps_n: u32,
@@ -148,9 +152,15 @@ impl State {
         self.last = now;
         // fixed 60 Hz sim; frames between ticks draw a blend of the last two (`present.rs`)
         let mut alpha = 1.0;
+        let mut ticks = 0;
         if !self.dbg.paused {
-            for _ in 0..self.clock.advance(real * self.timescale) {
+            ticks = self.clock.advance_costed(real * self.timescale, self.tick_ms);
+            for _ in 0..ticks {
+                let t = Instant::now();
                 self.game.step(smokesteel_core::present::TICK);
+                // recent cost of a tick (slow to forget a spike, quick to notice one)
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                self.tick_ms = if ms > self.tick_ms { ms } else { self.tick_ms * 0.9 + ms * 0.1 };
             }
             alpha = self.clock.alpha();
         } else if self.dbg.step_req > 0 {
@@ -237,10 +247,13 @@ impl State {
             self.game.restore(s);
         }
         let work = now.elapsed().as_secs_f32() * 1000.0;
+        // outside the frame: from the end of the last frame's work to the start of this one
+        let outside = (now - self.work_end).as_secs_f32() * 1000.0;
+        self.work_end = Instant::now();
         // effect knobs follow the real frame: CPU work or the GPU frame, whichever is longer
         let gpu = self.renderer.stats.gpu.map_or(0.0, |g| g.busy);
         self.game.gov.frame(work.max(gpu), real);
-        self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work });
+        self.debug.push(debug::FrameStat { dt: real * 1000.0, sim: self.game.prof, r: self.renderer.stats, work, outside, ticks });
         {
             let dbg = &self.debug;
             let lod = self.renderer.lod_counts();
@@ -477,6 +490,8 @@ impl ApplicationHandler for App {
             fps_cap: None,
             timescale: 1.0,
             clock: Default::default(),
+            tick_ms: 0.0,
+            work_end: Instant::now(),
             quit: false,
             fps_t: 0.0,
             fps_n: 0,

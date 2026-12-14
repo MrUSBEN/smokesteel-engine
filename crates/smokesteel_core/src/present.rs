@@ -16,6 +16,9 @@ pub const TICK: f32 = 1.0 / 60.0;
 const SNAP_DIST: f32 = 2.0;
 /// At most this many ticks per drawn frame; a longer frame drops the rest (slow motion instead of a spiral).
 pub const MAX_TICKS: u32 = 4;
+/// Sim time (ms) a frame may spend catching up: ticks that cost more than this together are dropped (slow motion), so
+/// an expensive tick never snowballs into several a frame (5 fps instead of 15 in a barrage).
+pub const CATCHUP_MS: f32 = 30.0;
 
 #[derive(Clone, Default, Debug)]
 pub struct Snap {
@@ -42,11 +45,17 @@ pub struct Clock {
 impl Clock {
     /// Add `real` seconds (already scaled by any time scale); returns the ticks to run now.
     pub fn advance(&mut self, real: f32) -> u32 {
+        self.advance_costed(real, 0.0)
+    }
+    /// `advance` when a tick has lately cost `tick_ms` of real time: at most as many ticks as fit in `CATCHUP_MS`
+    /// (always one when one is due); the time of the rest is dropped.
+    pub fn advance_costed(&mut self, real: f32, tick_ms: f32) -> u32 {
+        let cap = if tick_ms > 0.0 { ((CATCHUP_MS / tick_ms).floor() as u32).clamp(1, MAX_TICKS) } else { MAX_TICKS };
         self.acc += real.clamp(0.0, 0.25);
         let n = (self.acc / TICK).floor() as u32;
-        if n > MAX_TICKS {
+        if n > cap {
             self.acc = self.acc.rem_euclid(TICK);
-            return MAX_TICKS;
+            return cap;
         }
         self.acc -= n as f32 * TICK;
         n
@@ -168,6 +177,10 @@ mod tests {
         let mut c = Clock::default();
         let n: u32 = (0..144).map(|_| c.advance(1.0 / 144.0)).sum();
         assert!((59..=61).contains(&n), "{n}");
+        // expensive ticks: one a frame, the rest dropped
+        let mut c = Clock::default();
+        assert_eq!(c.advance_costed(0.1, 20.0), 1);
+        assert_eq!(c.advance_costed(0.1, 5.0), MAX_TICKS);
     }
 
     #[test]

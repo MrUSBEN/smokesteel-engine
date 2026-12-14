@@ -19,6 +19,10 @@ pub struct FrameStat {
     pub r: RenderStats,
     /// Time from frame start to the end of present (ms): the work this frame actually did.
     pub work: f32,
+    /// Time between the last frame's work and this one's start (ms): event handling, OS, driver.
+    pub outside: f32,
+    /// Sim ticks this frame ran (the systems above are the last tick's).
+    pub ticks: u32,
 }
 
 /// Things to count, gathered by the app each frame.
@@ -394,9 +398,12 @@ fn breakdown(f: &FrameStat) -> String {
     if r.chunks_remeshed > 0 {
         out += &format!(" · {} chunks", r.chunks_remeshed);
     }
-    let other = f.dt - f.work;
-    if other > 2.0 {
-        out += &format!(" · outside frame {other:.1}");
+    out += &format!(" · work {:.1}", f.work);
+    if f.ticks > 1 {
+        out += &format!(" · {} ticks (sim is the last one)", f.ticks);
+    }
+    if f.outside > 2.0 {
+        out += &format!(" · outside frame {:.1}", f.outside);
     }
     out
 }
