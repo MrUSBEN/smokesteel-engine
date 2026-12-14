@@ -106,7 +106,8 @@ pub struct Ground {
     /// Tiles to draw: wanted and built, plus old ones still covering a spot whose replacement is not built yet.
     pub draw: Vec<TKey>,
     stale: HashSet<TKey>,
-    /// Level-0 tiles over window edits: rebuilt on the main thread at once.
+    /// Level-0 tiles over window edits: first in line for the worker (one built here cost 5–9 ms of the frame, and
+    /// flowing lava edits tiles every frame).
     urgent: HashSet<TKey>,
     in_flight: HashSet<TKey>,
     hc: HashMap<TKey, f32>,
@@ -223,7 +224,7 @@ impl Ground {
         out
     }
 
-    /// One frame: reselect when the camera or window moved, rebuild urgent tiles here, feed the worker, take back
+    /// One frame: reselect when the camera or window moved, feed the worker (edited tiles first), take back
     /// what it finished. Returns meshes to upload (an empty mesh means: nothing to draw there).
     pub fn step(&mut self, w: &World, edited: &HashMap<Key, Chunk>, o: (i32, i32, i32), cam: [f32; 3]) -> Vec<Built> {
         let moved = self.last.map_or(true, |(c, lo)| lo != o || (0..3).map(|k| (c[k] - cam[k]).powi(2)).sum::<f32>() > 0.25);
@@ -232,19 +233,6 @@ impl Ground {
             self.last = Some((cam, o));
         }
         let mut out = Vec::new();
-        // window edits: their level-0 tiles now (a few ms at most)
-        if !self.urgent.is_empty() {
-            let t = std::time::Instant::now();
-            let list: Vec<TKey> = self.urgent.iter().copied().collect();
-            for k in list {
-                self.urgent.remove(&k);
-                let win = patch_for(w, o, k);
-                out.push(build(&self.terrain, edited, win.as_ref(), k));
-                if t.elapsed().as_secs_f32() * 1e3 > 4.0 {
-                    break;
-                }
-            }
-        }
         while let Ok(v) = self.rx.try_recv() {
             self.busy = false;
             for b in &v {
@@ -256,13 +244,15 @@ impl Ground {
             let mut todo: Vec<(f32, TKey)> = self
                 .wanted
                 .iter()
-                .filter(|k| (!self.built.contains_key(k) || self.stale.contains(k)) && !self.in_flight.contains(k))
+                .filter(|k| (!self.built.contains_key(k) || self.stale.contains(k) || self.urgent.contains(k)) && !self.in_flight.contains(k))
                 .map(|&k| {
                     let f = foot(k);
                     let c = [(f[0] + f[2]) as f32 * 0.5 * VS, (f[1] + f[3]) as f32 * 0.5 * VS];
                     // nearest first, missing before stale
                     let mut d = (c[0] - cam[0]).hypot(c[1] - cam[2]);
-                    if self.built.contains_key(&k) {
+                    if self.urgent.contains(&k) {
+                        d -= 1e6;
+                    } else if self.built.contains_key(&k) {
                         d += 1e5;
                     }
                     (d, k)
@@ -274,6 +264,7 @@ impl Ground {
                 let mut req = Req { jobs: Vec::new(), edited: HashMap::new() };
                 for &(_, k) in &todo {
                     self.stale.remove(&k);
+                    self.urgent.remove(&k);
                     self.in_flight.insert(k);
                     let f = foot(k);
                     for (key, ch) in edited {

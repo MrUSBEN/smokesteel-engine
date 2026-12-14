@@ -730,7 +730,10 @@ impl World {
         }
         self.mark_dirty(x, y, z);
         let above = self.mat[idx(x, y + 1, z)];
-        if !was_grain || (above > 1 && crate::material::material(above).class & crate::material::class::GRAIN == 0) {
+        // natural ground with nothing built on it holds nothing up (`clear_many`): lava eating a field, a crater
+        let ground = |m: u8| m != 0 && crate::material::material(m).smooth;
+        let bare = ground(was) && (above == 0 || ground(above));
+        if !bare && (!was_grain || (above > 1 && crate::material::material(above).class & crate::material::class::GRAIN == 0)) {
             self.mark_stab(x, y, z);
         }
         // grains above or beside the hole may now fall into it
