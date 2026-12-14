@@ -636,6 +636,7 @@ impl Game {
                     cone: def.cone,
                     kind: if def.kind == LKind::Area { 1 } else { 0 },
                     size: def.size,
+                    steady: true,
                 }),
             }
         }

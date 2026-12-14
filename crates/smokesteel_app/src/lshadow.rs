@@ -19,7 +19,8 @@ const NEW_PER_FRAME: usize = 2;
 /// Point lights (fires, glowing fluid) re-trace an old grid only on every this many frames.
 const POINT_REFRESH_EVERY: u64 = 4;
 /// Frames a light must last before it gets a grid: a blast's flash is gone before its grid (~30 ms of GPU each)
-/// would be traced, so brief lights stay unshadowed and a barrage no longer traces several grids a frame.
+/// would be traced, so brief lights stay unshadowed and a barrage no longer traces several grids a frame. Steady
+/// lights (placed lamps, the flashlight) skip the wait.
 const SETTLE_FRAMES: u64 = 8;
 /// Staging rows are padded to the copy alignment.
 const ROW: u64 = 256;
@@ -160,7 +161,7 @@ impl LShadow {
 
     /// Match this frame's lights (renderer rows: pos, range, rgb, cone, dir, area size) to grids, queue the
     /// re-traces and write which grid each light reads.
-    pub fn update(&mut self, queue: &wgpu::Queue, rows: &[[f32; 12]]) {
+    pub fn update(&mut self, queue: &wgpu::Queue, rows: &[[f32; 12]], steady: &[bool]) {
         self.frame += 1;
         self.jobs.clear();
         let mut info = vec![[0f32; 8]; rows.len().max(1)];
@@ -216,7 +217,7 @@ impl LShadow {
                             self.frame
                         }
                     };
-                    if self.frame - born < SETTLE_FRAMES {
+                    if self.frame - born < SETTLE_FRAMES && !steady.get(i).copied().unwrap_or(false) {
                         continue;
                     }
                     // a new light: the least recently used grid nobody used last frame (more lights than grids stay

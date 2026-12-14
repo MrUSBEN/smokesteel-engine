@@ -136,6 +136,8 @@ pub struct Light {
     pub cone: f32,
     pub kind: u8,
     pub size: f32,
+    /// Lasts (a placed lamp, the flashlight): shadowed at once instead of after the settle wait for brief flashes.
+    pub steady: bool,
 }
 
 /// "+$120 gold" pop-ups.
@@ -928,7 +930,7 @@ impl Game {
         let mut v: Vec<Light> = [self.flash, self.torch, self.muzzle].into_iter().filter(|l| l.intensity > 0.001).collect();
         if self.flashlight {
             let d = self.cam_dir;
-            v.push(Light { pos: self.cam_to_world(v3(0.12, -0.12, 0.0)), color: [1.0, 0.96, 0.88], intensity: 1.0, range: 14.0, dir: d, cone: 0.88, ..Default::default() });
+            v.push(Light { pos: self.cam_to_world(v3(0.12, -0.12, 0.0)), color: [1.0, 0.96, 0.88], intensity: 1.0, range: 14.0, dir: d, cone: 0.88, steady: true, ..Default::default() });
         }
         for &(p, t) in &self.debug_fires {
             let f = 0.8 + 0.2 * ((self.now * 23.0 + p.x * 7.0).sin() * (self.now * 31.0).cos());

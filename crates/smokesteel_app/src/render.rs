@@ -2305,7 +2305,8 @@ impl Renderer {
             crate::render::wbuf(&self.queue, &self.lights_buf, 0, bytemuck::cast_slice(&rows));
         }
         self.stats.lights = rows.len() as u32;
-        self.lshadow.update(&self.queue, &rows);
+        let steady: Vec<bool> = ls.iter().map(|l| l.steady).collect();
+        self.lshadow.update(&self.queue, &rows, &steady);
         let has_fog = self.fog.update(&self.queue, game, rows.len());
         // ground tiles cover everything: the far heightfield only draws its water
         let ground_ready = self.ground.as_ref().is_some_and(|g| g.complete);
