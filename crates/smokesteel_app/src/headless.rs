@@ -122,8 +122,9 @@ impl Ctx {
             "resolved_heat" => g.resolved.heat as f64,
             "plumes" => g.plumes.len() as f64,
             "hidden_fires" => g.resolved.hidden_fires as f64,
-            // the highest an awake loose body hangs over what is under it (a chunk flying off is the bug)
-            "body_gap_max" => g.bodies.iter().filter(|b| !b.sleep).map(|b| body_gap(g, b)).fold(0.0f32, f32::max) as f64,
+            // awake loose bodies more than 2 m over what is under them and still rising (a chunk lifting itself off
+            // is the bug; one lodged in a tree crown rests on the next column's leaves, so height alone says nothing)
+            "bodies_rising" => g.bodies.iter().filter(|b| !b.sleep && b.v.y > 0.2 && body_gap(g, b) > 2.0).count() as f64,
             "shows" => g.shows.len() as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {

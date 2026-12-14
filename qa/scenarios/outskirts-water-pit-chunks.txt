@@ -10,5 +10,5 @@ gpour water 790 32 1060 5000
 wait 4
 blasts 2 790 1060 1.0 9
 wait 10
-expect body_gap_max < 2
+expect bodies_rising == 0
 expect nonfinite == 0
