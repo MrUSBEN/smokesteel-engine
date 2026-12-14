@@ -563,6 +563,9 @@ pub struct World {
     /// Chunks changed since the gas last took them (it works out what is open again there).
     gas_edits: Vec<usize>,
     gas_edits_set: HashSet<usize>,
+    /// Chunks changed since the water columns last took them (they find their beds and walls again there).
+    col_edits: Vec<usize>,
+    col_edits_set: HashSet<usize>,
     /// Boxes (x0, x1, z0, z1, y0, y1) whose support must be recomputed; edits close together share a box, scattered
     /// ones keep their own (one box around a whole blast spray would recompute the whole level).
     pub stab_boxes: Vec<[i32; 6]>,
@@ -605,6 +608,8 @@ impl World {
             edits_set: HashSet::new(),
             gas_edits: Vec::new(),
             gas_edits_set: HashSet::new(),
+            col_edits: Vec::new(),
+            col_edits_set: HashSet::new(),
             stab_boxes: Vec::new(),
             grain_wake: Vec::new(),
             bad_cell: None,
@@ -643,6 +648,9 @@ impl World {
                     }
                     if self.gas_edits_set.insert(ci) {
                         self.gas_edits.push(ci);
+                    }
+                    if self.col_edits_set.insert(ci) {
+                        self.col_edits.push(ci);
                     }
                 }
             }
@@ -724,6 +732,12 @@ impl World {
         self.gas_edits_set.clear();
         self.marked = [usize::MAX; 8];
         std::mem::take(&mut self.gas_edits)
+    }
+    /// Take the chunks changed since the water columns last asked (chunk ids).
+    pub fn take_col_edits(&mut self) -> Vec<usize> {
+        self.col_edits_set.clear();
+        self.marked = [usize::MAX; 8];
+        std::mem::take(&mut self.col_edits)
     }
     pub fn take_edits(&mut self) -> Vec<usize> {
         self.edits_set.clear();

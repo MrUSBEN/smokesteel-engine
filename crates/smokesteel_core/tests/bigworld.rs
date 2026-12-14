@@ -454,3 +454,89 @@ fn a_body_in_the_lake_floats() {
     assert!(c.y > wy - 0.6, "floats near the surface, not on the bed: centre {:.2}, water {wy:.2}", c.y);
     assert!(c.y < wy + 0.5, "not lifted out: {:.2}", c.y);
 }
+
+#[test]
+fn a_crater_away_from_the_lake_stays_dry_and_one_beside_it_fills() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let wy = t.d.water_y;
+    // away from the lake: the village (its crater floor goes far below the water line)
+    let (cx, cz) = (826.0f32, 1005.0f32);
+    g.big_event(0, v3(cx, 0.0, cz));
+    for _ in 0..120 {
+        g.step(1.0 / 60.0);
+    }
+    let floor = t.height(cx, cz);
+    assert!(floor < wy - 1.0, "the crater floor is below the water line: {floor:.1} / {wy:.1}");
+    assert!(g.open_water_level(v3(cx, floor + 0.2, cz)).is_none(), "no water appears in it");
+    assert!(g.cols.volume(None) < 1.0, "and none flows in: {:.1} m³", g.cols.volume(None));
+    // beside the lake: walk out from a lake point until the shore, and blast just past it
+    let (lx, lz) = (760.0f32, 1180.0f32);
+    assert!(t.lake(lx, lz), "a lake point to start from");
+    // the shore direction with the lowest land 25 m past the water's edge
+    let mut best = (f32::MAX, v3(0.0, 0.0, 0.0));
+    for k in 0..24 {
+        let a = k as f32 / 24.0 * std::f32::consts::TAU;
+        let (dx, dz) = (a.cos(), a.sin());
+        let mut r = 0.0;
+        while r < 400.0 && t.lake(lx + dx * r, lz + dz * r) {
+            r += 2.0;
+        }
+        let p = v3(lx + dx * (r + 25.0), 0.0, lz + dz * (r + 25.0));
+        let h = t.height(p.x, p.z);
+        // dry land there, low enough that a 14 m deep crater reaches well under the water line
+        let dry = (0..8).all(|q| !t.lake(p.x + (q as f32 * 0.8).cos() * 8.0, p.z + (q as f32 * 0.8).sin() * 8.0)) && !t.lake(p.x, p.z);
+        if r < 400.0 && dry && h < best.0 {
+            best = (h, p);
+        }
+    }
+    let (x, at) = (best.1.x, best.1);
+    assert!(!t.lake(at.x, at.z) && best.0 < wy + 8.0, "a dry, low shore: {:.1}", best.0);
+    let mut h = Game::new_outskirts(7);
+    h.start(true);
+    h.big_event(0, at);
+    let th = h.outskirts.as_ref().unwrap().store.terrain.clone();
+    let floor = th.height(at.x, at.z);
+    println!("shore at x {x:.0}, crater floor {floor:.1}, water {wy:.1}");
+    let t0 = std::time::Instant::now();
+    let mut worst = 0.0f32;
+    for _ in 0..(60.0 * 60.0) as i32 {
+        let s = std::time::Instant::now();
+        h.step(1.0 / 60.0);
+        let ms = s.elapsed().as_secs_f32() * 1e3;
+        if ms > 30.0 {
+            println!("slow step {ms:.1} ms: cols {:.1} (geom {:.1}), water {:.1}, pages {}", h.prof.cols, h.cols.stats.geom_ms, h.prof.water, h.cols.pages.len());
+        }
+        worst = worst.max(ms);
+    }
+    let lvl = h.open_water_level(v3(at.x, floor + 0.2, at.z));
+    assert!(floor < wy - 3.0, "the crater goes well under the water line: {floor:.1}");
+    println!("after 60 s: level {lvl:?}, {:.0} m³ in {} pages, cols {:.2} ms, worst step {worst:.1} ms, total {:.1} s", h.cols.volume(None), h.cols.pages.len(), h.cols.stats.ms, t0.elapsed().as_secs_f32());
+    assert!(lvl.is_some_and(|l| l > floor + 5.0), "the lake runs into the crater: {lvl:?}");
+    assert!(worst < 33.0, "no step over 33 ms: {worst:.1}");
+}
+
+#[test]
+fn a_flood_call_fills_columns_not_the_particle_pool() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    let at = g.pl.p + v3(12.0, 0.0, 0.0);
+    g.call_in(smokesteel_core::calls::find("water").unwrap(), at, 1);
+    for _ in 0..(10.0 * 60.0) as i32 {
+        g.step(1.0 / 60.0);
+    }
+    let v = g.cols.volume(None);
+    println!("flood: {v:.0} m³ in columns, {} particles, {} pages, cols {:.2} ms", g.water.n, g.cols.pages.len(), g.cols.stats.ms);
+    assert!(v > 400.0, "the flood is in the columns: {v:.0} m³");
+    assert!(g.water.n < 100, "and not in the particle pool: {}", g.water.n);
+    // a particle shot into the flood joins it
+    let (l, _, _, _) = g.cols.surface(at.x, at.z).expect("wet where it was poured");
+    g.water.add(v3(at.x, l - 0.05, at.z), v3(0.0, 0.0, 0.0));
+    for _ in 0..10 {
+        g.step(1.0 / 60.0);
+    }
+    assert_eq!(g.water.n, 0, "a particle in the flood joins it");
+}

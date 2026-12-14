@@ -176,6 +176,7 @@ impl Game {
         }
         self.world.mat.regen();
         self.world.shade.regen();
+        self.cols.scar(&self.world, lo, hi);
         // pages in memory: cut per column
         let cs = crate::world::CS;
         let ids: Vec<usize> = self.world.mat.page_ids().filter(|&c| {

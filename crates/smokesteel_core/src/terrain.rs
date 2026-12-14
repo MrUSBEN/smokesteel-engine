@@ -339,6 +339,17 @@ impl Terrain {
 
     /// Ground column at (x, z) metres.
     pub fn column(&self, x: f32, z: f32) -> Column {
+        self.column_with(x, z, true)
+    }
+
+    /// Is (x, z) under the generator's open water (river or lake: the ground as generated, before any big-event scar,
+    /// lies below the water line)? Water does not appear in a crater just because it is deep: only `columns` water
+    /// that flows there fills it.
+    pub fn lake(&self, x: f32, z: f32) -> bool {
+        self.column_with(x, z, false).h < self.d.water_y - 0.05
+    }
+
+    fn column_with(&self, x: f32, z: f32, scars: bool) -> Column {
         let (mut h, river, strip, lift) = self.natural_full(x, z);
         let mut top = if river && h < self.d.water_y { id::GRAVEL } else if h > lift.2 { id::SNOW } else { 0 };
         let mut top_d = 0.6;
@@ -359,7 +370,7 @@ impl Terrain {
                 }
             }
         }
-        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        if scars && self.scar_n.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             for sc in self.scars.read().unwrap().iter() {
                 let d = sc.dist(x, z);
                 if d < sc.r {

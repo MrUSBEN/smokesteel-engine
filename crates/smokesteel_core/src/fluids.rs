@@ -1176,6 +1176,11 @@ impl Water {
         self.sink_t[n] = 0.0;
         self.n += 1;
     }
+    /// `del` that also moves the last particle's previous position (outside the solver's step).
+    pub(crate) fn del_keep_prev(&mut self, i: usize) {
+        self.del(i);
+        self.pp[i] = self.pp[self.n];
+    }
     pub(crate) fn del(&mut self, i: usize) {
         self.n -= 1;
         let n = self.n;

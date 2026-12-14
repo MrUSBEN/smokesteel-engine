@@ -111,14 +111,9 @@ impl Buoy {
 }
 
 impl Game {
-    /// Open-water level (window-local m) at window point `p` in a big world: the river level where the terrain is
-    /// below it.
+    /// Liquid column or open water surface over `p` (`columns`; None under a column's bed).
     pub fn open_water_level(&self, p: V3) -> Option<f32> {
-        let os = self.outskirts.as_ref()?;
-        let o = os.origin_m();
-        let wy = os.store.terrain.d.water_y;
-        let (gx, gz) = (p.x + o.x, p.z + o.z);
-        (os.store.terrain.height(gx, gz) < wy - 0.05).then_some(wy - o.y)
+        self.col_level(p)
     }
 
     /// Water surface over `p` if `p` is under water (open water or poured fluid).
@@ -147,7 +142,7 @@ impl Game {
         if first {
             self.buoy.rebuild(&self.water.p, &self.water.kind, self.water.n);
         }
-        let big = self.outskirts.is_some();
+        let big = self.outskirts.is_some() || !self.cols.pages.is_empty();
         if !big && self.buoy.cells.is_empty() {
             return;
         }

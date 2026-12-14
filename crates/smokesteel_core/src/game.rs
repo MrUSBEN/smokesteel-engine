@@ -171,6 +171,8 @@ pub struct Prof {
     pub bodies: f32,
     pub heat: f32,
     pub water: f32,
+    /// Part of `water`: liquid columns (floods, lakes, lava flows).
+    pub cols: f32,
     pub smoke: f32,
     pub stability: f32,
     pub fx: f32,
@@ -195,6 +197,7 @@ impl Prof {
             ("bodies", self.bodies),
             ("heat", self.heat),
             ("water", self.water),
+            ("cols", self.cols),
             ("smoke", self.smoke),
             ("stability", self.stability),
             ("fx", self.fx),
@@ -263,6 +266,8 @@ pub struct Game {
     pub fx: Fx,
     pub smoke: Smoke,
     pub water: Water,
+    /// Big amounts of liquid as columns (`columns`): floods, lakes a crater opens, lava flows.
+    pub cols: crate::columns::Columns,
     /// Fluid sources (the fluid lab's taps); drains live on `water`.
     pub taps: Vec<crate::fluids::Tap>,
     /// People in the level, blood droplets and splats.
@@ -527,6 +532,7 @@ impl Game {
             fx: Fx::new(seed),
             smoke: Smoke::new(),
             water: Water::new(),
+            cols: crate::columns::Columns::new(),
             taps: Vec::new(),
             chars: Vec::new(),
             next_char: 1,
@@ -1138,6 +1144,11 @@ impl Game {
         if !self.is_frozen(sys::FLUIDS) {
             self.update_water(dt);
         }
+        let mut tc = std::time::Instant::now();
+        if !self.is_frozen(sys::FLUIDS) {
+            self.update_cols(dt);
+        }
+        self.prof.cols = lap(&mut tc);
         self.prof.water = lap(&mut t);
         if !self.is_frozen(sys::FLUIDS) {
             self.settle_fluids(dt);

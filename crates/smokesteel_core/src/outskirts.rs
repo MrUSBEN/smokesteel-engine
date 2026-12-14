@@ -54,6 +54,7 @@ impl Game {
         let gy = store.terrain.height(START.0, START.1);
         let feet = v3(START.0, gy, START.1);
         let mut g = Game::blank(seed, world, Sheets::default(), Vec::new(), Stability::new());
+        g.cols.terrain = Some(store.terrain.clone());
         g.outskirts = Some(Box::new(Outskirts { store, hold: false }));
         g.gas.bounded = false;
         g.pl.p = g.top_of_column(feet);
