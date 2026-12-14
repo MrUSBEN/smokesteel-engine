@@ -540,3 +540,21 @@ fn a_flood_call_fills_columns_not_the_particle_pool() {
     }
     assert_eq!(g.water.n, 0, "a particle in the flood joins it");
 }
+
+#[test]
+fn a_person_in_a_lava_flood_burns() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    let at = g.pl.p + v3(14.0, 0.0, 0.0);
+    g.call_in(smokesteel_core::calls::find("lava").unwrap(), at, 1);
+    let n0 = g.chars.len();
+    g.spawn_person(0, at + v3(0.0, 0.2, 0.0), 0.0, Vec::new());
+    for _ in 0..(5.0 * 60.0) as i32 {
+        g.step(1.0 / 60.0);
+    }
+    let c = &g.chars[n0];
+    let hot = c.heat.values().fold(0.0f32, |a, &b| a.max(b));
+    println!("lava under them: {:?}, hottest tissue {hot:.2}", g.cols.surface(at.x, at.z).map(|s| s.0));
+    assert!(hot > 1.0, "the lava burns them: {hot:.2}");
+}

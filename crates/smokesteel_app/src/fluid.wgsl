@@ -214,6 +214,83 @@ fn fs_blur_v(i: FOut) -> @location(0) vec4<f32> {
 }
 
 // ---------------- composite ----------------
+// ---------------- liquid surfaces (columns, open water) ----------------
+// A mesh of the surface in global metres (`crate::cols`): nrm carries foam, look code and depth to the bed. Waves
+// move the depth written (so the composite's normals show them) and never the mesh; thickness is the distance
+// through the liquid to the opaque scene behind it.
+struct CIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) dat: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(9) surf: f32,
+};
+struct CsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wp: vec3<f32>,
+    @location(1) foam: f32,
+    @location(2) code: f32,
+    @location(3) depth: f32,
+};
+
+@vertex
+fn vs_wsurf(v: CIn) -> CsOut {
+    var o: CsOut;
+    o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    o.wp = v.pos;
+    o.foam = v.dat.x;
+    o.code = v.dat.y;
+    o.depth = v.dat.z;
+    return o;
+}
+
+// Surface height offset (m) at global x, z: a few travelling swells plus noise chop, scaled by how deep and how fast
+// the liquid is (a puddle barely moves, a lake rolls, a torrent is choppy); thick fluids (look smoothing > 6 cm) calm.
+fn surf_wave(wp: vec3<f32>, depth: f32, foam: f32, calm: f32) -> f32 {
+    let t = g.wx.w;
+    let p = wp.xz;
+    var h = 0.5 * sin(dot(p, vec2<f32>(0.62, 0.35)) * 1.7 + t * 1.3);
+    h += 0.35 * sin(dot(p, vec2<f32>(-0.31, 0.83)) * 2.9 + t * 1.9);
+    h += 0.25 * sin(dot(p, vec2<f32>(0.9, -0.2)) * 5.3 + t * 2.7);
+    h += 0.6 * (vnoise3(vec3<f32>(p.x * 1.3, t * 0.6, p.y * 1.3)) - 0.5);
+    let amp = clamp(depth * 0.06, 0.0, 0.035) * (1.0 + foam * 2.0) * calm;
+    return h * amp;
+}
+
+fn surf_lin(i: CsOut) -> f32 {
+    let lk = looks[code_kind(i.code)];
+    let calm = clamp(1.0 - (lk.b.w - 0.03) * 25.0, 0.0, 1.0);
+    let rd = normalize(i.wp - g.cam_pos.xyz);
+    let lin = dot(i.wp - g.cam_pos.xyz, g.cam_fwd.xyz);
+    let h = surf_wave(i.wp, i.depth, i.foam, calm);
+    let ry = select(min(rd.y, -0.12), max(rd.y, 0.12), rd.y > 0.0);
+    return lin + h / ry * dot(rd, g.cam_fwd.xyz);
+}
+
+@fragment
+fn fs_wsdepth(i: CsOut) -> DOut {
+    let lin = surf_lin(i);
+    let scene = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r;
+    if (lin > scene || lin < NEAR) {
+        discard;
+    }
+    var o: DOut;
+    o.c = vec4<f32>(lin, i.code, 0.0, 0.0);
+    o.depth = ndc_depth(lin);
+    return o;
+}
+
+@fragment
+fn fs_wsthick(i: CsOut) -> @location(0) vec4<f32> {
+    let lin = surf_lin(i);
+    let scene = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r;
+    if (lin > scene || lin < NEAR) {
+        discard;
+    }
+    let rd = normalize(i.wp - g.cam_pos.xyz);
+    let t = (scene - lin) / max(dot(rd, g.cam_fwd.xyz), 0.2);
+    return vec4<f32>(t, i.foam * min(t, 0.15) * 6.0, 0.0, 0.0);
+}
+
 fn view_pos(p: vec2<f32>, d: f32, dim: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>((p.x + 0.5) / dim.x * 2.0 - 1.0, 1.0 - (p.y + 0.5) / dim.y * 2.0);
     return vec3<f32>(ndc.x * d / g.proj.x, ndc.y * d / g.proj.y, -d);
@@ -294,13 +371,21 @@ fn fs_wcomp(i: FOut) -> COut {
     var col = bg * absorb + scatter;
     // reflection of the room: dark walls low, sky above (open ceiling)
     let r = reflect(-v, n);
-    let env = mix(vec3<f32>(0.3, 0.31, 0.33), g.fog.rgb * 1.05, smoothstep(-0.05, 0.6, r.y));
+    var env = mix(vec3<f32>(0.3, 0.31, 0.33), g.fog.rgb * 1.05, smoothstep(-0.05, 0.6, r.y));
+    if (g.origin.w >= 1.0) {
+        // big world: open sky over the water (the far shore and hills reflect darker at the horizon)
+        env = mix(vec3<f32>(0.2, 0.23, 0.22) * sky_amb(), sky_haze(normalize(vec3<f32>(r.x, max(r.y, 0.02), r.z))), smoothstep(-0.02, 0.06, r.y));
+    }
     col = mix(col, env, fres * lk.p.w);
     let hv = normalize(g.sun_dir.xyz + v);
     col += vec3<f32>(1.0, 0.97, 0.9) * pow(max(dot(n, hv), 0.0), lk.p.x) * sh * lk.p.y * smoothstep(0.0, 0.03, thick);
     col = mix(col, vec3<f32>(0.9, 0.94, 0.97) * min(light, vec3<f32>(1.1)), foam * 0.85);
-    // incandescence: a hot crust cracks open to a bright core (glow^2 keeps cooling fluid dark at the edges)
-    col = col * (1.0 - 0.6 * glow) + lk.e.rgb * (glow * (0.35 + 0.65 * glow));
+    // incandescence: a hot crust cracks open to a bright core (glow^2 keeps cooling fluid dark at the edges); the
+    // crust is a world-pinned crack pattern: freshly hot all of it glows, cooling it closes to glowing seams
+    let seam = 1.0 - smoothstep(0.0, 0.07, abs(vnoise3(wpos * 1.3 + vec3<f32>(0.0, g.wx.w * 0.03, 0.0)) - 0.5));
+    let crust = mix(0.15 + 0.85 * seam, 1.0, smoothstep(0.75, 1.0, glow));
+    let gl = glow * crust;
+    col = col * (1.0 - 0.6 * glow) + lk.e.rgb * (gl * (0.35 + 0.65 * gl));
 
     var o: COut;
     let edge = smoothstep(0.0, 0.012, thick);

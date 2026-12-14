@@ -60,3 +60,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (177 s)
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (187 s)
 - 2026-12-14 — qa quick: 33 passed, 0 failed, 0 notes (204 s)
+- 2026-12-14 — qa quick: 33 passed, 0 failed, 0 notes (200 s)
+- 2026-12-14 — qa quick: 34 passed, 1 failed, 0 notes (207 s)
+  - scenario outskirts-lava-sets: error: unknown command `then`

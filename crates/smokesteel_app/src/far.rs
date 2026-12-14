@@ -102,14 +102,15 @@ pub fn column_tops(store: &smokesteel_core::store::Store, kx: i32, kz: i32) -> s
     out.into()
 }
 
-/// Build the far mesh around anchor `o` (global cells), in metres from there.
-pub fn build(os: &Outskirts, o: (i32, i32, i32), tops: &Tops) -> MeshData {
+/// Build the far mesh around anchor `o` (global cells), in metres from there, and the open-water surface (global
+/// metres) drawn by the water passes.
+pub fn build(os: &Outskirts, o: (i32, i32, i32), tops: &Tops) -> (MeshData, MeshData) {
     build_at(&os.store.terrain, o, true, tops)
 }
 
 /// Build the far mesh for a window at global cell origin `o`, in that window's local metres. `par` uses the shared
 /// pool (main thread only); a streaming worker builds it serially.
-pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> MeshData {
+pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (MeshData, MeshData) {
     use smokesteel_core::store::SC;
     // the ground as edited: heights and top materials from `tops` where the edits changed them
     let edited = |x: f32, z: f32| -> Option<(f32, u8)> {
@@ -189,21 +190,26 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> Mesh
         for i in 0..nx - 1 {
             let q = [i + nx * j, i + nx * (j + 1), i + 1 + nx * (j + 1), i + 1 + nx * j];
             let hmin = q.iter().map(|&k| h[k]).fold(f32::MAX, f32::min);
-            if hmin < water_y - 0.05 {
+            // open water only where the generator made it (a crater dug below the water line stays dry: the
+            // columns fill it if the lake reaches it)
+            if hmin < water_y - 0.05 && [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().any(|&(a, b)| t.lake(xs[a], zs[b])) {
                 water.push((i, j));
             }
             let q = q.map(|k| k as u32);
             m.idx.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
         }
     }
-    // river and lake surface: flat quads at the water line (terrain above it hides them)
+    // river and lake surface: flat quads at the water line in global metres, drawn by the screen-space water passes
+    // (`crate::cols` vertex data: foam 0, water's look code, depth to the bed under the quad)
+    let mut lake = MeshData::default();
     for (i, j) in water {
-        let b = m.verts.len() as u32;
-        for (x, z) in [(xs[i], zs[j]), (xs[i], zs[j + 1]), (xs[i + 1], zs[j + 1]), (xs[i + 1], zs[j])] {
-            m.verts.push(Vertex { pos: [x - om.x, water_y - om.y, z - om.z], nrm: [0.0, 1.0, 0.0], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
+        let b = lake.verts.len() as u32;
+        for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
+            let d = (water_y - h[ii + nx * jj]).max(0.0);
+            lake.verts.push(Vertex { pos: [xs[ii], water_y, zs[jj]], nrm: [0.0, 0.0, d], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
         }
-        m.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        lake.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
-    m
+    (m, lake)
 }
 

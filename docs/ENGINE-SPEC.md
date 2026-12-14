@@ -206,6 +206,26 @@ resolved opaque scene (glass included), Beer–Lambert absorption (red first), b
 shadowed sun specular, foam on fast water; writes its own depth. Lone droplets draw smaller.
 Water gun (tool 8, $250): ~450 particles/s at ~11 m/s from the nozzle plus the player's velocity, pushes light loose bodies, hiss sound.
 
+**Liquid columns** (`columns.rs`, Built 2026-12-14, S2 round 4 step 1). Big amounts of liquid (radio floods, lakes a
+crater opens, lava flows, particles that come to rest far away or join a column) are shallow-water columns (virtual
+pipes, Mei et al. 2007): 16 m pages of 1, 4 or 16 m columns by distance to the player (volume kept when a page changes
+level), each column one depth, heat content and kind, flowing to its 4 neighbours over sills (walls crossing the line
+between column centres; a door lets water through). Damping: quadratic bed friction, a settle term and overshoot
+damping on flow against the slope. Pages sleep when still and are dropped when dry; a generator lake is an endless
+reservoir at `water_y` until a page touches it (`Terrain::lake`). Page beds come from stored world pages or straight from
+the generator (`Probe`: no 5 cm page generated; making a page is ≤ 3 ms). Kinds mix by the `FLUIDS` rows (the smaller
+share boils, sets or joins the larger); columns cool by radiation and air; a cool enough column of a setting kind
+writes its `freeze` material into the world under the surface (`Page::corners`, 120k cells a step, no support check:
+it fills up from what it lies on). Hot edges ignite what they touch, hot columns burn people in them by the hot-particle
+rule, water on lava boils to steam, falls make spray or sparks near the player. Buoyancy, swimming and ragdolls read
+`col_level`. Floods: 600 × 1 m³ water / 240 × 0.5 m³ lava over 8 s, no particles. Cost: a settled flood 0.05–0.1 ms a
+step, a lake filling a crater ~0.01 ms. Look (`cols.rs` + `fluid.wgsl` `vs_wsurf`): each page a quad mesh at the
+corner heights (edges thin out on flat ground), drawn into the same water depth/thickness passes as particles; waves
+from world-pinned sines + noise scaled by depth and speed, foam where fast, sky reflection in big worlds; lava a
+world-pinned crust that closes to glowing seams as it cools. Far lakes are quads in the far mesh's lake mesh, drawn
+through the same passes. QA: `outskirts-flood-columns`, `outskirts-lava-sets`; stress `flood-call`, `lava-call`.
+Not yet: spans (a flooded basement under a dry floor), waterfalls as meshes, currents pushing bodies.
+
 ## [fluids] Fluid kinds (Built, Tested)
 All fluids are particles of the one PBF solver; each particle carries a `kind` (row of `FLUIDS`) and a material coordinate `tex`.
 | Stat | Meaning | Water | Honey | Tar | Ice cream |
@@ -1095,7 +1115,7 @@ needed layers, then edit, instead of building from scratch.
 ## [gaps] Engine tech gaps (2026-12-12, Phase A step 4; demo-only issues such as the knife casting are dropped)
 - **Buoyancy — Built** (`buoyancy.rs`): materials have a `density` column (by class: metal 7800, masonry 2300, grains
   1600, other 900, flammable 600, glass 2500, ice 917; `dens` overrides). Bodies keep their average (`Body::rho`).
-  Water: open water in big worlds (terrain below the river level, as the far terrain draws it) and poured fluid
+  Water: open water in big worlds (liquid columns and the generator's lakes, `Game::col_level`; see `[water]`) and poured fluid
   summarised into 20 cm **cells** (count, densest fluid, highest particle; a cell needs 10 particles and a wet
   neighbour above or below; the surface is the top of the wet cells straight above). Per column (lowest..highest
   particle) made water resting on a chunk count as water all the way down, so chunks lifted themselves (fixed

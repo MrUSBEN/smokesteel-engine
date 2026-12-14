@@ -1,0 +1,10 @@
+# Radio lava runs out glowing, crusts over and sets into basalt, and then its columns are gone.
+outskirts
+call lava M 722 912
+wait 12
+expect cols_lava > 60
+wait 150
+expect cols_lava < 1
+expect cols_pages == 0
+expect cols_set > 50
+expect nonfinite == 0

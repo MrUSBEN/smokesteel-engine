@@ -465,6 +465,10 @@ struct PostShared {
     looks: wgpu::Buffer,
 }
 
+/// Liquid column pages farther than this (m) are not drawn; pages meshed again per frame at most.
+const COL_DRAW_M: f32 = 900.0;
+const COL_MESHES_PER_FRAME: usize = 48;
+
 /// Fluid look rows for the GPU: 5 vec4s each, matching `Look` in fluid.wgsl.
 const MAX_LOOKS: usize = 16;
 /// Dynamic lights the shaders see (nearest first).
@@ -902,8 +906,14 @@ pub struct Renderer {
     ready: Vec<u32>,
     ready_dirty: bool,
     far_anchor: Option<(i32, i32, i32)>,
-    far_job: Option<((i32, i32, i32), std::sync::mpsc::Receiver<MeshData>)>,
-    far_done: Option<((i32, i32, i32), MeshData)>,
+    far_job: Option<((i32, i32, i32), std::sync::mpsc::Receiver<(MeshData, MeshData)>)>,
+    far_done: Option<((i32, i32, i32), (MeshData, MeshData))>,
+    /// Open water the generator made (river, lake), drawn by the water passes (from the far build).
+    lake: Option<GpuMesh>,
+    /// Liquid column pages (`crate::cols`): their version and mesh.
+    col_meshes: std::collections::HashMap<(i32, i32), (u32, Option<GpuMesh>)>,
+    p_csdepth: wgpu::RenderPipeline,
+    p_csthick: wgpu::RenderPipeline,
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
     /// to upload.
     lod: Option<crate::lod::Lod>,
@@ -1256,6 +1266,27 @@ impl Renderer {
         let p_zres = make_post("vs_full", "fs_zres", false, F::R32Float, None, None, 1);
         let p_wdepth = make_post("vs_wsphere", "fs_wdepth", true, F::Rg32Float, None, ds(true, Less), 1);
         let p_wthick = make_post("vs_wsphere", "fs_wthick", true, F::Rg16Float, Some(additive), None, 1);
+        // liquid surfaces (columns, open water) into the same two buffers as the particles
+        let make_surf = |fs: &str, fmt: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: Option<wgpu::DepthStencilState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&layout_post),
+                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_wsurf", compilation_options: Default::default(), buffers: &[vlayout.clone()] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: fs,
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: depth,
+                multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let p_csdepth = make_surf("fs_wsdepth", F::Rg32Float, None, ds(true, Less));
+        let p_csthick = make_surf("fs_wsthick", F::Rg16Float, Some(additive), None);
         let p_blur_h = make_post("vs_full", "fs_blur_h", false, F::Rgba32Float, None, None, 1);
         let p_blur_v = make_post("vs_full", "fs_blur_v", false, F::Rgba32Float, None, None, 1);
         // volumetric smoke
@@ -1501,6 +1532,10 @@ impl Renderer {
             ready_dirty: true,
             far_anchor: None,
             far_job: None,
+            lake: None,
+            col_meshes: std::collections::HashMap::new(),
+            p_csdepth,
+            p_csthick,
             far_done: None,
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
@@ -1817,9 +1852,10 @@ impl Renderer {
             self.stats.chunks_remeshed += done as u32;
             self.stats.load_ms[1] = t.elapsed().as_secs_f32() * 1e3;
         }
-        if let (Some((a, m)), Some(_)) = (self.far_done.take(), game.outskirts.as_ref()) {
+        if let (Some((a, (m, lake))), Some(_)) = (self.far_done.take(), game.outskirts.as_ref()) {
             let t = std::time::Instant::now();
             self.far = self.upload(&m);
+            self.lake = self.upload(&lake);
             self.far_anchor = Some(a);
             self.stats.load_ms[2] = t.elapsed().as_secs_f32() * 1e3;
         }
@@ -2034,7 +2070,10 @@ impl Renderer {
         }).unwrap_or_default();
         self.far_force = !self.tops_todo.is_empty();
         let tops = std::mem::take(&mut self.far_tops);
-        self.far = game.outskirts.as_ref().and_then(|os| self.upload(&crate::far::build(os, vo, &tops)));
+        let (far, lake) = game.outskirts.as_ref().map(|os| crate::far::build(os, vo, &tops)).unzip();
+        self.far = far.and_then(|m| self.upload(&m));
+        self.lake = lake.and_then(|m| self.upload(&m));
+        self.col_meshes.clear();
         self.far_tops = tops;
         self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
         self.pending.clear();
@@ -2881,6 +2920,32 @@ impl Renderer {
         }
         let _ = BOMB;
 
+        // liquid columns: a page's mesh is made again when its version changed, nearest first, a budget per frame
+        {
+            let cam = game.cam_pos;
+            let mut todo: Vec<(f32, usize)> = Vec::new();
+            let mut live = std::collections::HashSet::new();
+            for (i, pg) in game.cols.pages.iter().enumerate() {
+                live.insert(pg.key);
+                let (ox, oz) = pg.origin();
+                let d = (ox + 8.0 - cam.x).hypot(oz + 8.0 - cam.z);
+                if d > COL_DRAW_M {
+                    continue;
+                }
+                if self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != pg.ver) {
+                    todo.push((d, i));
+                }
+            }
+            self.col_meshes.retain(|k, _| live.contains(k));
+            todo.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, i) in todo.into_iter().take(COL_MESHES_PER_FRAME) {
+                let pg = &game.cols.pages[i];
+                let m = crate::cols::page_mesh(pg);
+                let gm = self.upload(&m);
+                self.col_meshes.insert(pg.key, (pg.ver, gm));
+            }
+        }
+        let surf_on = self.lake.is_some() || self.col_meshes.values().any(|e| e.1.is_some());
         // every fluid's particles (screen-space fluid passes; each pixel is shaded by its fluid's look row)
         self.tmp_sprites.clear();
         game.water.sprites(&mut self.tmp_sprites);
@@ -3341,7 +3406,7 @@ impl Renderer {
         }
         ts(&mut enc, 3, &self.gpu_timer);
         // 2. screen-space water
-        let has_water = water_range.1 > 0;
+        let has_water = water_range.1 > 0 || surf_on;
         let full = |enc: &mut wgpu::CommandEncoder, label: &str, target: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
@@ -3388,6 +3453,13 @@ impl Renderer {
                 pass.set_vertex_buffer(1, self.sprite_buf.slice(..));
                 pass.set_index_buffer(self.quad.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.quad.count, 0, water_range.0..water_range.0 + water_range.1);
+                // liquid surfaces: open water, then column pages
+                pass.set_pipeline(if k == 0 { &self.p_csdepth } else { &self.p_csthick });
+                for m in self.lake.iter().chain(self.col_meshes.values().filter_map(|e| e.1.as_ref())) {
+                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.count, 0, 0..1);
+                }
             }
             full(&mut enc, "blur h", &pp.fa, &self.p_blur_h, &pp.bg_bh);
             full(&mut enc, "blur v", &pp.fb, &self.p_blur_v, &pp.bg_bv);

@@ -42,8 +42,8 @@ pub struct CallKind {
 pub static CALLS: [CallKind; 8] = [
     CallKind { name: "Artillery barrage", desc: "10 guns × 8 shells over 10 s, anywhere in the ring", effect: Effect::Shells(crate::rocket::SHELL), r: 30.0, n: 80, secs: 10.0, col: 0xff3b2f, point: false },
     CallKind { name: "Meteor shower", desc: "100 meteors over 12 s across the ring", effect: Effect::Shells(crate::rocket::METEOR), r: 60.0, n: 100, secs: 12.0, col: 0xff8a1e, point: false },
-    CallKind { name: "Water flood", desc: "600 m³ of water (columns, not particles) surging out at the entry point over 6 s", effect: Effect::Pour("water"), r: 3.0, n: 600, secs: 6.0, col: 0x3aa0ff, point: true },
-    CallKind { name: "Lava flood", desc: "120 m³ of lava (columns) welling up at the entry point over 6 s", effect: Effect::Pour("lava"), r: 3.0, n: 240, secs: 6.0, col: 0xff4a10, point: true },
+    CallKind { name: "Water flood", desc: "600 m³ of water (columns, not particles) surging out around the entry point over 8 s", effect: Effect::Pour("water"), r: 6.0, n: 600, secs: 8.0, col: 0x3aa0ff, point: true },
+    CallKind { name: "Lava flood", desc: "120 m³ of lava (columns) welling up around the entry point over 8 s", effect: Effect::Pour("lava"), r: 4.0, n: 240, secs: 8.0, col: 0xff4a10, point: true },
     CallKind { name: "Firestorm", desc: "60 fires started on whatever burns across the ring over 3 s", effect: Effect::Fire, r: 8.0, n: 60, secs: 3.0, col: 0xffc030, point: false },
     CallKind { name: "Junk drop", desc: "120 crates dropped over 4 s across the ring", effect: Effect::Drop(3), r: 8.0, n: 120, secs: 4.0, col: 0xb8bcc4, point: false },
     CallKind { name: "Nuke", desc: "one 100 m blast: crater, everything levelled to 100 m, fires, mushroom cloud (call it far away)", effect: Effect::Big(0), r: 100.0, n: 1, secs: 0.0, col: 0xffffff, point: false },
@@ -167,7 +167,7 @@ impl Game {
             }
             Effect::Pour(name) => {
                 let kind = crate::fluids::FLUIDS.iter().position(|d| d.name.to_lowercase().contains(name)).unwrap_or(0) as u8;
-                let (dx, dz) = disc(&mut c.rng, c.r * 0.5);
+                let (dx, dz) = disc(&mut c.rng, c.r);
                 // a surge out of a breach: whole cubic metres into the columns where it lands (lava half as much a unit)
                 let p = c.at - om + v3(dx, 1.0, dz);
                 let unit = if FLUIDS_UNIT_HALF.contains(&name) { 0.5 } else { 1.0 };

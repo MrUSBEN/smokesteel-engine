@@ -334,6 +334,9 @@ and acid simmer for minutes.
    Lava on the same columns (thick, crusting, ignites). Buoyancy, swimming, ragdolls read columns. Look: surface mesh +
    shader waves, reflection, depth colour, foam where fast, waterfalls at edges, lava glow. Fix far meshes not rebuilt
    after a nuke. Retires `open_water_level`'s terrain shortcut.
+   **Built 2026-12-14** (ENGINE-SPEC `[water]` "Liquid columns"): columns, lakes as reservoirs, floods and lava in
+   columns, particles join them, lava crusts and sets, burns people, water boils on lava; far meshes do rebuild after
+   a nuke (checked from 275 m). Not yet: spans under floors, waterfall meshes.
 2. **Breaking by size and drawing.** Piece size grows with hit size and distance (big events: 1–10 m chunks with debris
    and dust effects; small near hits stay 5 cm). Resting pieces and rubble drawn as a few batched meshes. Support checks
    at piece scale (the 25–30 ms spikes). Loose-soil shading.

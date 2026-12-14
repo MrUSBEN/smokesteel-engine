@@ -126,6 +126,12 @@ impl Ctx {
             // is the bug; one lodged in a tree crown rests on the next column's leaves, so height alone says nothing)
             "bodies_rising" => g.bodies.iter().filter(|b| !b.sleep && b.v.y > 0.2 && body_gap(g, b) > 2.0).count() as f64,
             "shows" => g.shows.len() as f64,
+            "cols_volume" => g.cols.volume(None) as f64,
+            "cols_lava" => g.cols.volume(Some(smokesteel_core::fluids::fluid::LAVA)) as f64,
+            "cols_pages" => g.cols.pages.len() as f64,
+            "cols_awake" => g.cols.stats.awake as f64,
+            "cols_ms" => g.cols.stats.ms as f64,
+            "cols_set" => g.cols.stats.set as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {
                 let p = g.pl.p;
@@ -900,6 +906,19 @@ impl Ctx {
                 };
                 self.game.call_in(k, at, size);
                 self.log.push(format!("call {} at {:.1} {:.1} {:.1}", smokesteel_core::calls::CALLS[k].name, at.x, at.y, at.z));
+            }
+            // `cols [X Z]`: liquid columns (pages, awake, volume, step ms), and the surface over global X Z
+            "cols" => {
+                let c = &self.game.cols;
+                let st = c.stats;
+                let mut line = format!("cols pages {} awake {} columns {} volume {:.1} m³ (lava {:.1}) · step {:.2} ms geom {:.2} ms · made {} dropped {} · freeze queue {}", st.pages, st.awake, st.columns, c.volume(None), c.volume(Some(smokesteel_core::fluids::fluid::LAVA)), st.ms, st.geom_ms, st.made, st.dropped, c.freeze_q.len());
+                if let (Ok(x), Ok(z)) = (f(1), f(2)) {
+                    line += &format!(" · surface at ({x:.1}, {z:.1}): {:?}", c.surface(x, z).map(|s| (s.0, s.1, s.2)));
+                }
+                let v = c.volume(None);
+                self.log.push(line);
+                self.log.push(format!("METRIC cols_volume {v:.1}"));
+                self.log.push(format!("METRIC cols_ms {:.3}", st.ms));
             }
             // process memory and pool use
             "mem" => {

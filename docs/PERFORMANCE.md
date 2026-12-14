@@ -284,3 +284,11 @@ Findings: (1) GPU is not the wall: every scenario is CPU-bound (gpu wall ≤ ⅓
 street fire) and the effect update itself costs up to 16 ms (meteors): the governor's `fx_particles` now scales them in
 the live game; the pool update walks every slot and checks the world (next: walk live slots only).
 (4) Not scriptable yet: collapse without weapons, gas filling a building, tunnelling, buoyancy lake, nuke.
+
+**Round 4 step 1 (2026-12-14, liquid columns; headless 1280×720, RTX 4070):**
+| Scenario | Avg / worst ms | Note |
+|---|---|---|
+| flood-call (new, radio water L) | 14.2 / 26.0 | water 0.14, cols 0.13 ms a step; no particles |
+| lava-call (new, radio lava L) | 14.7 / 23.5 | was 15.3 / 64.6: setting lava ran a 31 ms support check; it fills up from its bed, so none |
+| lava setting (60 s on, 600 frames) | 12.0 / 21.5 | cols 1.3–2.9 ms a step while writing basalt (geometry refresh ~1.3 ms) |
+| flood-water / flood-lava (10k / 5k particles, unchanged) | 24.0 / 37.5, 27.1 / 70.2 | the particle path for small pours near the player; still over target |

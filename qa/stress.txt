@@ -9,6 +9,8 @@ street-fire: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; ignite 826.5 33 10
 junkyard: outskirts; gpos 826 980; gaim 840 31 995; gobjs 3 300 840 995 1.0; wait 6; bench 30; bench 180; mem; expect nonfinite == 0
 flood-water: outskirts; gpos 826 995; gaim 826 31 1005; gpour water 826 40 1005 10000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
 flood-lava: outskirts; gpos 826 995; gaim 826 31 1005; gpour lava 826 40 1005 5000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+flood-call: outskirts; gpos 826 990; gaim 826 31 1005; call water L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+lava-call: outskirts; gpos 826 990; gaim 826 31 1005; call lava L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
 barrage: outskirts; gpos 826 960; gaim 826 31 1005; blasts 80 826 1005 50 11; bench 30; bench 60; mem; expect nonfinite == 0
 meteors: outskirts; gpos 826 900; gaim 826 31 1005; blasts 100 826 1005 120 23 3; bench 30; bench 60; mem; expect nonfinite == 0
 nuke: outskirts; gpos 826 1150; gaim 826 40 1005; bench 30; call nuke M 826 1005; bench 30; bench 240; mem; expect nonfinite == 0

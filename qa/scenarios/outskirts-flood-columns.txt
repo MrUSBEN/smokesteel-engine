@@ -1,0 +1,14 @@
+# A radio flood runs out as columns (never the particle pool), goes still, and the particle gun still pours after it.
+outskirts
+call water M 725 912
+wait 12
+expect cols_volume > 500
+expect water < 50
+expect nonfinite == 0
+wait 30
+expect cols_ms < 2
+tool 8
+gaim 712 31 905
+fire 1
+expect water > 50
+expect nonfinite == 0

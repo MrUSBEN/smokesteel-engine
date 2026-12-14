@@ -54,8 +54,9 @@ const SETTLE: f32 = 0.2;
 /// Extra damping (1/s) on flow running against the surface slope (overshoot): sloshing dies within seconds while a
 /// steady flow down a slope or through a door is not held back.
 const OVERSHOOT: f32 = 4.0;
-/// Depth (m) past which a deeper column does not conduct faster (keeps the explicit step stable).
-const HC: f32 = 0.6;
+/// Depth (m) past which a deeper column does not conduct faster (keeps the explicit step stable: 4·g·HC·dt/s² < 1
+/// at 1 m and 60 Hz).
+const HC: f32 = 1.2;
 /// A page whose columns moved less than this (m) per step for `SLEEP_STEPS` steps sleeps.
 const SLEEP_EPS: f32 = 2.0e-5;
 const SLEEP_STEPS: u16 = 40;
@@ -205,19 +206,46 @@ impl Page {
     pub fn volume(&self) -> f32 {
         self.d.iter().sum::<f32>() * self.s * self.s
     }
+    /// Surface heights at the four corners of column `c` ((x0, z0), (x0, z1), (x1, z1), (x1, z0)): the mean level of
+    /// the wet columns sharing each corner, brought down to the ground of a dry column there (never above the
+    /// water), so an edge on flat ground thins to nothing instead of ending in a 1 m step. The renderer's surface and
+    /// liquid setting into voxels both use it.
+    pub fn corners(&self, c: usize) -> [f32; 4] {
+        let n = self.n;
+        let (i, j) = ((c % n) as i32, (c / n) as i32);
+        let own = self.level(c);
+        [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)].map(|(a, b)| {
+            let (mut sum, mut cnt, mut dry) = (0.0f32, 0.0f32, f32::MIN);
+            for (x, z) in [(a - 1, b - 1), (a, b - 1), (a - 1, b), (a, b)] {
+                if x < 0 || z < 0 || x >= n as i32 || z >= n as i32 {
+                    continue;
+                }
+                let k = x as usize + n * z as usize;
+                if self.d[k] > FILM {
+                    sum += self.level(k);
+                    cnt += 1.0;
+                } else if self.bed[k] < WALL {
+                    dry = dry.max(self.bed[k]);
+                }
+            }
+            let l = if cnt > 0.0 { sum / cnt } else { own };
+            if dry > f32::MIN { l.min(dry.max(self.bed[c])) } else { l }
+        })
+    }
     #[allow(dead_code)]
     fn wet(&self) -> bool {
         self.d.iter().any(|&d| d > FILM)
     }
 }
 
-/// Liquid that set: write `mat` into the air between the bed and `top` over the square at `(x0, z0)` side `s`.
+/// Liquid that set: write `mat` into the air under the surface over the square at `(x0, z0)` side `s`; the surface
+/// runs between the corner heights `top` ((x0, z0), (x0, z1), (x1, z1), (x1, z0): `Page::corners`).
 #[derive(Clone, Copy, Debug)]
 pub struct Freeze {
     pub x0: f32,
     pub z0: f32,
     pub s: f32,
-    pub top: f32,
+    pub top: [f32; 4],
     pub mat: u8,
 }
 
@@ -244,6 +272,9 @@ pub struct ColStats {
     pub volume: f32,
     pub ms: f32,
     pub geom_ms: f32,
+    /// Columns of liquid set into voxels so far, and the voxels written.
+    pub set: usize,
+    pub set_cells: usize,
 }
 
 /// Every liquid column in the world.
@@ -1225,7 +1256,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
             if fd.freeze != 0 && fd.melt.is_finite() && pg.e[c] <= fd.melt {
                 let (i, j) = (c % n, c / n);
                 let (ox, oz) = pg.origin();
-                ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.level(c), mat: fd.freeze });
+                ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.corners(c), mat: fd.freeze });
                 pg.d[c] = 0.0;
             } else if hot_sample && t > 400.0 && ev.hot_edges.len() < 6 {
                 // hot liquid against something: a dry neighbour or a face it cannot pass
@@ -1345,7 +1376,7 @@ fn receive(pg: &mut Page, c: usize, kind: u8, dd: f32, e: f32, ambient: f32, ev:
         ev.boiled.push((v3(x, pg.bed[c] + big_d, z), small_d * s * s, small_k));
     } else if small_f.freeze != 0 && small_f.melt.is_finite() && tm < small_f.melt {
         // the small share sets at the bottom
-        ev.freeze.push(Freeze { x0: pg.origin().0 + i as f32 * s, z0: pg.origin().1 + j as f32 * s, s, top: pg.bed[c] + small_d, mat: small_f.freeze });
+        ev.freeze.push(Freeze { x0: pg.origin().0 + i as f32 * s, z0: pg.origin().1 + j as f32 * s, s, top: [pg.bed[c] + small_d; 4], mat: small_f.freeze });
     } else {
         keep_d += small_d;
     }
@@ -1365,6 +1396,28 @@ const ABSORB_FAR_M: f32 = 15.0;
 impl crate::game::Game {
     /// Water and lava columns: take the world's edits, let particles join, step, then do what the step asked for
     /// (set liquid into voxels, light fires at hot edges, steam, falls).
+    /// People standing in hot liquid columns burn by the same rule as hot particles (`settle_fluids`): past 70 °C,
+    /// heat (t − 40)/125 a second into the tissue at the surface line, up to that much.
+    fn col_burns(&mut self, dt: f32) {
+        let mut burns: Vec<(usize, V3, f32, f32)> = Vec::new();
+        for (ci, c) in self.chars.iter().enumerate() {
+            let m = c.center();
+            let Some((level, bed, k, e)) = self.cols.surface(m.x, m.z) else { continue };
+            if bed == f32::MIN || m.y - 1.0 > level {
+                continue;
+            }
+            let t = col_temp(&FLUIDS[k as usize], e);
+            if t > 70.0 {
+                let hu = (t - 40.0) / 125.0;
+                let y = level.min(m.y + 0.8) - 0.05;
+                burns.push((ci, v3(m.x, y, m.z), hu * dt * 2.0, hu));
+            }
+        }
+        for (ci, p, add, max) in burns {
+            self.heat_char(ci, p, 0.25, add, max);
+        }
+    }
+
     pub(crate) fn update_cols(&mut self, dt: f32) {
         let edits = self.world.take_col_edits();
         self.cols.edits(&edits);
@@ -1386,6 +1439,7 @@ impl crate::game::Game {
             let n = ((vol * 40.0) as usize).clamp(1, 6);
             self.fx_smoke(p + v3(0.0, 0.1, 0.0), n, 0.4, crate::fluids::SmokeKind::Steam);
         }
+        self.col_burns(dt);
         let me = self.pl.p;
         for &(p, dir, q, k) in &ev.falls {
             if p.dist_sq(me) > 90.0 * 90.0 {
@@ -1454,28 +1508,31 @@ impl crate::game::Game {
             let Some(f) = self.cols.freeze_q.first().copied() else { break };
             let (x0, z0) = ((f.x0 / VS).round() as i32, (f.z0 / VS).round() as i32);
             let side = ((f.s / VS).round() as i32).max(1);
-            let ytop = (f.top / VS).floor() as i32;
-            let mut lo = [i32::MAX; 3];
-            let mut hi = [i32::MIN; 3];
             for z in z0..z0 + side {
                 for x in x0..x0 + side {
+                    // the surface over this cell, between the corner heights
+                    let (u, v) = (((x - x0) as f32 + 0.5) / side as f32, ((z - z0) as f32 + 0.5) / side as f32);
+                    let t = &f.top;
+                    let top = (t[0] * (1.0 - v) + t[1] * v) * (1.0 - u) + (t[3] * (1.0 - v) + t[2] * v) * u;
+                    let ytop = (top / VS).round() as i32;
                     // down from the surface to what it lies on (at most 3 m: a column's bed is its own)
                     let mut y = ytop;
                     while y > ytop - 60 && y >= 0 && !self.world.solid(x, y, z) {
                         y -= 1;
                     }
+                    if y < 0 || !self.world.solid(x, y, z) {
+                        continue;
+                    }
+                    // it fills up from what it lies on, so it is held up: no support check (the 31 ms spike)
                     for yy in y + 1..ytop.max(y + 1) {
                         self.world.set(x, yy, z, f.mat);
                         self.world.mark_dirty(x, yy, z);
-                        lo = [lo[0].min(x), lo[1].min(yy), lo[2].min(z)];
-                        hi = [hi[0].max(x), hi[1].max(yy), hi[2].max(z)];
                         budget = budget.saturating_sub(1);
+                        self.cols.stats.set_cells += 1;
                     }
                 }
             }
-            if lo[0] <= hi[0] {
-                self.world.mark_stab_box(lo, hi);
-            }
+            self.cols.stats.set += 1;
             self.cols.freeze_q.remove(0);
         }
     }

@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod cols;
 mod dbgview;
 mod debug;
 mod devlog;
