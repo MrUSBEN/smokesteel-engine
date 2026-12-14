@@ -346,6 +346,13 @@ and acid simmer for minutes.
 3. **Smoke, gas, clouds.** Cell size by event size and distance (20 cm leak near, 10–20 m nuke, one blob far), hard cell
    cap; drawn as a lit ray-marched volume with world-pinned noise, lit from inside by fire and blasts. Mushroom cloud
    rebuilt on it (fireball core, stem, rolling cap, skirt ring). Fixes the street fire's single-gas-box spike.
+   **Built 2026-12-14** (ENGINE-SPEC `[bigevents]` "Clouds"): big clouds (`Game::clouds`, ≤ 16) are analytic shapes
+   (mushroom: torus cap + dome, flared stem, ground ring, base surge, glowing core; plume: a column leaning downwind)
+   eroded by world-pinned noise that rises and rolls, marched in the half-res smoke pass behind the near smoke, lit by
+   sun (single + multiple scattering, forward phase), sky/ground ambient and the fireball's glow. Show puffs and far
+   plume puffs removed. A fire past 6000 burning cells sends its smoke to plume clouds per 6 m column instead of the gas
+   grid (street fire 60 → 30 ms avg). Not done: the 20 cm gas grid itself is not yet coarsened by distance (big fires
+   bypass it instead).
 4. **Fire, heat, speed-ups, sound.** Fire and heat promote by the same rules (a village burns as 1–4 m cells past what
    the player looks at). Lifetime per row for fire, acid and other spreading effects: they finish fast and coarse;
    aftermath heat cools in one coarse pass. Anything unseen fast-forwards; past a load threshold ("bulk switch")

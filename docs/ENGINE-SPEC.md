@@ -1322,8 +1322,14 @@ looks is a table-driven **spectacle** of scripted puffs.
   kills 130 m, burns 140 m, 80 ring fires) and Fuel depot (10 / 3 / 25 m). Bodies inside the ring are removed, the rest
   pushed; people killed or knocked over; ring fires outside the Far class.
 - **Spectacles** (`SHOWS`): mushroom cloud (flash, fireball, ground ring at 160 m/s, stem, a rolling cap rising to
-  420 m over 22 s; 900 puffs, 150 s) and fireball. Puffs are `fluids::Motion::Show` (no world collision; slots kept);
-  the boom arrives at distance / 343 m/s. Radio calls `Nuke` and `Fuel depot blast` (`Effect::Big`).
+  420 m over 22 s, 150 s) and fireball, drawn as clouds (below). The boom arrives at distance / 343 m/s.
+- **Clouds** (round 4 step 3): `Game::clouds()` lists up to 16 big clouds nearest the camera — shows (cap height and
+  radius, stem, fireball, ground ring, heat, fade), far fire plumes and a big near fire's smoke columns (`fire_cols`:
+  past `BIG_FIRE_ON` 6000 burning cells, back under 4000, smoke goes per `FIRE_COL_M` 6 m column to a plume, not the
+  gas grid). The app passes them as a uniform (`smoke.wgsl` `CloudU`) and `cloud_march` marches them in the smoke
+  pass (72 steps across the hit spheres, a third of that inside): shape × noise (lumps scale with the cloud, cap noise
+  rotates round the tube so it rolls), sun light from 3 shape samples (single + multiple scattering), ambient from sky
+  and ground, glow from fire colour × heat². Near smoke is composited over them. Radio calls `Nuke` and `Fuel depot blast` (`Effect::Big`).
 - Cost: the nuke applies in ~70 ms of core time in a test, a 27 ms frame in the game; stress `nuke` 6.3 / 12.6 ms.
   Test `a_nuke_is_a_scar_in_the_generator_not_billions_of_cells`; QA `outskirts-nuke`.
 

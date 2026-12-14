@@ -299,7 +299,7 @@ fn a_fire_far_from_the_player_is_resolved_with_a_plume() {
     let k = idx(x0, y0 + 29, z0);
     assert_eq!(g.world.burn[k], 15, "burning top charred black");
     assert!(g.gas.boxes.is_empty(), "no far cloud on the grid: {:?}", g.gas.boxes);
-    assert!(g.smoke.live() > 20, "smoke still shows: {} puffs", g.smoke.live());
+    assert!(g.clouds().iter().any(|c| c.kind == 1), "smoke still shows as a plume cloud");
 }
 
 #[test]
@@ -419,7 +419,7 @@ fn a_nuke_is_a_scar_in_the_generator_not_billions_of_cells() {
     for _ in 0..120 {
         g.step(1.0 / 60.0);
     }
-    assert!(g.smoke.live() > 50, "the cloud shows: {} puffs", g.smoke.live());
+    assert!(g.clouds().iter().any(|c| c.kind == 0), "the mushroom cloud shows");
     assert!(ms < 200.0, "applying it is cheap: {ms:.1} ms");
 }
 

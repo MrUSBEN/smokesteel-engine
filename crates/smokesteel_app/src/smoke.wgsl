@@ -8,6 +8,21 @@
 // albedo colour (rgb) per voxel: tinted gases keep their tint
 @group(2) @binding(2) var t_tint: texture_3d<f32>;
 
+// Big clouds (`Game::clouds`): analytic shapes eroded by world-pinned noise, marched after the near smoke.
+struct CloudU {
+    p: vec4<f32>,   // position, kind (0 show, 1 plume)
+    a: vec4<f32>,   // show: cap height, cap radius, stem radius, fireball radius; plume: height, radius, strength
+    b: vec4<f32>,   // show: heat, ground ring radius, ring strength, fade; plume: wind x, wind z, fade
+    c0: vec4<f32>,  // smoke colour, time since it started
+    c1: vec4<f32>,  // fire colour
+    c2: vec4<f32>,  // dust colour
+};
+struct CloudsU {
+    n: vec4<u32>,
+    c: array<CloudU, 16>,
+};
+@group(2) @binding(3) var<uniform> clouds: CloudsU;
+
 const SIGMA_MAX: f32 = 60.0;
 const ROOM: vec3<f32> = vec3<f32>(24.0, 16.0, 25.6);
 
@@ -118,10 +133,212 @@ fn smoke_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
     return vec4<f32>(acc, 1.0 - tr);
 }
 
+/// A cloud's bounding sphere (centre, radius).
+fn cloud_bound(c: CloudU) -> vec4<f32> {
+    if (c.p.w < 0.5) {
+        let h = c.a.x + c.a.y * 0.6;
+        let w = max(max(c.a.y * 1.25, c.b.y + c.a.z * 1.5), c.a.w * 1.2);
+        return vec4<f32>(c.p.xyz + vec3<f32>(0.0, h * 0.5, 0.0), length(vec2<f32>(h * 0.5, w)));
+    }
+    let h = c.a.x;
+    let lean = vec3<f32>(c.b.x, 0.0, c.b.y) * h * 0.15;
+    return vec4<f32>(c.p.xyz + vec3<f32>(0.0, h * 0.5, 0.0) + lean * 0.5, h * 0.5 + c.a.y * 2.0 + length(lean) * 0.5);
+}
+
+fn sdf_soft(d: f32, w: f32) -> f32 {
+    return clamp(0.5 - d / max(w, 1e-3), 0.0, 1.0);
+}
+
+/// Shape density (0..1, no noise) of cloud `c` at local point `p`: x smoke, y dust, z glowing core.
+fn cloud_shape(c: CloudU, p: vec3<f32>) -> vec3<f32> {
+    if (c.p.w < 0.5) {
+        let cap_y = c.a.x;
+        let cap_r = c.a.y;
+        let stem_r = c.a.z;
+        let ball_r = c.a.w;
+        let rxz = length(p.xz);
+        // cap: a fat torus rolling over the top, with a dome closing its middle
+        let minor = cap_r * 0.48;
+        let tq = vec2<f32>(rxz - cap_r * 0.55, p.y - cap_y);
+        let d_t = length(tq * vec2<f32>(1.0, 1.25)) - minor;
+        let e = vec3<f32>(rxz / (cap_r * 0.8), (p.y - cap_y - minor * 0.25) / (minor * 1.1), 0.0);
+        let d_d = (length(e.xy) - 1.0) * minor;
+        let cap = sdf_soft(min(d_t, d_d), minor * 0.6);
+        // stem: narrow under the cap, flaring at the foot
+        let ys = clamp(p.y / max(cap_y, 1.0), 0.0, 1.0);
+        let sr = stem_r * (0.8 + 0.5 * (1.0 - ys) * (1.0 - ys) * (1.0 - ys) + 0.3 * ys * ys);
+        let d_s = max(rxz - sr, max(-p.y, p.y - cap_y));
+        let stem = sdf_soft(d_s, sr * 0.7);
+        // dust: the ground ring racing out and the base surge
+        let rq = vec2<f32>(rxz - c.b.y, (p.y - stem_r * 0.4) * 1.8);
+        let ring = sdf_soft(length(rq) - stem_r * 1.1, stem_r * 0.9) * c.b.z;
+        let bq = vec2<f32>(rxz / (cap_r * 0.75), p.y / (stem_r * 1.6));
+        let base = sdf_soft((length(bq) - 1.0) * stem_r, stem_r * 0.8) * 0.8;
+        // fireball: glowing core in the cap (and on the ground early)
+        let core = sdf_soft(length(vec3<f32>(p.x, (p.y - cap_y) * 1.2, p.z)) - ball_r, ball_r * 0.8);
+        return vec3<f32>(max(cap, stem), max(ring, base), core) * c.b.w;
+    }
+    // plume: a column widening as it rises, leaning downwind
+    let h = c.a.x;
+    let r = c.a.y;
+    let y = p.y / max(h, 1.0);
+    let off = vec2<f32>(c.b.x, c.b.y) * p.y * 0.15;
+    let rr = r * (0.5 + 1.5 * y);
+    let d = length(p.xz - off) - rr;
+    let k = sdf_soft(d, rr * 0.8) * smoothstep(1.0, 0.55, y) * step(0.0, p.y);
+    return vec3<f32>(k * c.b.z * (0.5 + 0.5 * c.a.z), 0.0, smoothstep(0.12, 0.0, y) * k * c.b.z * c.a.z);
+}
+
+/// Noise (0..1) eroding a cloud: three octaves pinned to the world, rising and rolling with time.
+fn cloud_noise(c: CloudU, p: vec3<f32>, wp: vec3<f32>, time: f32) -> f32 {
+    var q = wp;
+    if (c.p.w < 0.5) {
+        // the cap rolls: up the middle, out over the top, down the outside (rotate around the torus tube)
+        let cap_r = c.a.y;
+        let rxz = max(length(p.xz), 1e-3);
+        let ctr = cap_r * 0.55;
+        let tq = vec2<f32>(rxz - ctr, p.y - c.a.x);
+        let ang = c.c0.w * 0.05;
+        let cs = cos(ang);
+        let sn = sin(ang);
+        let rq = vec2<f32>(tq.x * cs - tq.y * sn, tq.x * sn + tq.y * cs);
+        let inc = smoothstep(c.a.x * 0.6, c.a.x * 0.8, p.y);
+        let rolled = vec3<f32>(p.x / rxz * (ctr + rq.x), c.a.x + rq.y, p.z / rxz * (ctr + rq.x));
+        q = c.p.xyz + mix(p - vec3<f32>(0.0, c.c0.w * c.a.z * 0.15, 0.0), rolled, inc);
+    } else {
+        q = wp - vec3<f32>(c.b.x, 2.5, c.b.y) * time;
+    }
+    // billows a cap-tube across, then cauliflower lumps, then detail (bigger clouds, bigger billows)
+    let s = select(1.0 / max(c.a.z * 0.6, 2.5), 1.0 / max(c.a.y * 0.22, 3.0), c.p.w < 0.5);
+    let f = q * s;
+    let b = vnoise(f);
+    let l = 1.0 - abs(vnoise(f * 2.3 + 5.1) * 2.0 - 1.0);
+    return b * 0.55 + l * 0.35 + vnoise(f * 5.3 + 1.7) * 0.1;
+}
+
+/// March the big clouds along pixel `pc` up to the scene's linear depth `zs`; premultiplied.
+fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
+    let n = min(clouds.n.x, 16u);
+    if (n == 0u) {
+        return vec4<f32>(0.0);
+    }
+    let dim = vec2<f32>(textureDimensions(t_b));
+    let ndc = vec2<f32>(pc.x / dim.x * 2.0 - 1.0, 1.0 - pc.y / dim.y * 2.0);
+    let fwd = g.cam_fwd.xyz;
+    let dir = normalize(fwd + g.cam_right.xyz * (ndc.x / g.proj.x) + g.cam_up.xyz * (ndc.y / g.proj.y));
+    let ro = g.cam_pos.xyz;
+    let scene = zs / max(dot(dir, fwd), 1e-3);
+    var t0 = 1e9;
+    var t1 = 0.0;
+    var hit = 0u;
+    for (var i = 0u; i < n; i++) {
+        let b = cloud_bound(clouds.c[i]);
+        let oc = ro - b.xyz;
+        let bb = dot(oc, dir);
+        let cc = dot(oc, oc) - b.w * b.w;
+        let h = bb * bb - cc;
+        if (h > 0.0) {
+            let sq = sqrt(h);
+            let a0 = max(-bb - sq, 0.0);
+            let a1 = min(-bb + sq, scene);
+            if (a1 > a0) {
+                t0 = min(t0, a0);
+                t1 = max(t1, a1);
+                hit |= 1u << i;
+            }
+        }
+    }
+    if (hit == 0u) {
+        return vec4<f32>(0.0);
+    }
+    // big steps through air, a third of that inside the cloud (crisper edges up close for the same cost)
+    let big = (t1 - t0) / 72.0;
+    let time = g.smoke_max.w;
+    var t = t0 + big * hash13(vec3<f32>(floor(pc.x), floor(pc.y), fract(time) * 61.0));
+    var tr = 1.0;
+    var acc = vec3<f32>(0.0);
+    let sd = normalize(g.sun_dir.xyz);
+    let sun = sun_c() * 1.1;
+    for (var k = 0; k < 200; k++) {
+        if (t >= t1 || tr < 0.01) {
+            break;
+        }
+        let wp = ro + dir * t;
+        var any = false;
+        var sig = 0.0;
+        var alb = vec3<f32>(0.0);
+        var emit = vec3<f32>(0.0);
+        var tsun = 0.0;
+        var low = 0.0;
+        for (var i = 0u; i < n; i++) {
+            if ((hit & (1u << i)) == 0u) {
+                continue;
+            }
+            let c = clouds.c[i];
+            let p = wp - c.p.xyz;
+            let sh = cloud_shape(c, p);
+            let tot = sh.x + sh.y;
+            if (tot < 0.01) {
+                continue;
+            }
+            any = true;
+            let nz = cloud_noise(c, p, wp, time);
+            let dens = clamp((tot * 2.0 - (1.0 - nz) * 1.9) * 2.5, 0.0, 1.0);
+            if (dens <= 0.0) {
+                continue;
+            }
+            let s = dens * select(0.05, 0.035, c.p.w < 0.5);
+            sig += s;
+            alb += s * mix(c.c0.rgb, c.c2.rgb, sh.y / tot);
+            // light toward the sun: the shape (no noise) at three distances
+            let len = select(c.a.y * 0.5, c.a.x * 0.3, c.p.w < 0.5);
+            var od = 0.0;
+            for (var j = 1; j <= 3; j++) {
+                let q = p + sd * (len * f32(j) * f32(j) * 0.25);
+                let s2 = cloud_shape(c, q);
+                od += (s2.x + s2.y) * len * f32(2 * j - 1) * 0.25;
+            }
+            // single scattering plus a softer multiple-scattering term (light bouncing through the cloud)
+            tsun += s * (exp(-od * 0.035 * 1.2) + 0.35 * exp(-od * 0.035 * 0.25));
+            // the fireball glows (white-hot core, orange edge), the stem's foot glows over the ground fires
+            let hot = select(0.6 * c.b.z * smoothstep(0.15, 0.0, p.y / max(c.a.x, 1.0)), c.b.x * c.b.x, c.p.w < 0.5);
+            emit += s * c.c1.rgb * (sh.z * hot * mix(6.0, 30.0, sh.z * hot) + hot * 0.4 * sh.x / tot);
+            low += s * clamp(1.0 - p.y / max(c.a.x, 1.0), 0.0, 1.0);
+        }
+        if (sig > 0.0) {
+            let a = alb / sig;
+            let ts_ = tsun / sig;
+            let under = low / sig;
+            // sky from above, ground bounce from below, sun through the cloud; the dark underside of a big cloud
+            let amb = mix(ground_amb(), sky_amb() * 1.3, 0.55 + 0.35 * (1.0 - under)) * (0.6 + 0.4 * min(ts_, 1.0));
+            // forward scattering: brighter looking toward the sun through thin edges
+            let mu = dot(dir, sd);
+            let phase = 0.8 + 0.9 * pow(max(mu, 0.0), 6.0);
+            var light = (amb + sun * ts_ * phase) * a * 1.4 + emit / sig;
+            light *= g.misc.w;
+            let ext = exp(-sig * select(big, big / 3.0, any));
+            acc += tr * (1.0 - ext) * light;
+            tr *= ext;
+        }
+        t += select(big, big / 3.0, any);
+    }
+    return vec4<f32>(acc, 1.0 - tr);
+}
+
+/// Near smoke over the big clouds behind it.
+fn smoke_all(pc: vec2<f32>, zs: f32) -> vec4<f32> {
+    let c = smoke_march(pc, zs);
+    if (c.a > 0.99) {
+        return c;
+    }
+    let cl = cloud_march(pc, zs);
+    return c + (1.0 - c.a) * cl;
+}
+
 // Full resolution (reference path, `smokeres full`).
 @fragment
 fn fs_smoke_vol(i: FOut) -> @location(0) vec4<f32> {
-    let c = smoke_march(i.clip.xy, textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r);
+    let c = smoke_all(i.clip.xy, textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r);
     if (c.a < 0.002) {
         discard;
     }
@@ -144,7 +361,7 @@ fn fs_smoke_half(i: FOut) -> HalfOut {
     let z11 = textureLoad(t_b, min(b + vec2<i32>(1, 1), dim), 0).r;
     let z = max(max(z00, z10), max(z01, z11));
     var o: HalfOut;
-    o.col = smoke_march(vec2<f32>(b) + 1.0, z);
+    o.col = smoke_all(vec2<f32>(b) + 1.0, z);
     o.z = vec4<f32>(z, 0.0, 0.0, 0.0);
     return o;
 }

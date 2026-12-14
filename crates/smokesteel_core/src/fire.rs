@@ -65,6 +65,22 @@ pub fn oxygen_factor(b: f32) -> f32 {
 pub const SCORCH_LAYER: u8 = 9;
 /// Most burning voxels stepped per tick (the rest wait their turn).
 const BUDGET: usize = 4000;
+/// Burning cells past which a fire's smoke goes to plume clouds instead of the gas grid (and back under `OFF`).
+pub const BIG_FIRE_ON: usize = 6000;
+pub const BIG_FIRE_OFF: usize = 4000;
+/// Plume column size (m).
+pub const FIRE_COL_M: f32 = 6.0;
+
+/// A big fire's smoke column (`Game::clouds` draws it).
+#[derive(Clone, Debug)]
+pub struct FireCol {
+    pub key: (i32, i32),
+    pub at: V3,
+    pub top: f32,
+    /// Smoke per second (burning cells' worth), smoothed.
+    pub rate: f32,
+    pub seen: f32,
+}
 /// Burning cells of loose pieces stepped a fire tick before they take turns (`burn_bodies`).
 const BODY_BUDGET: usize = 3000;
 
@@ -256,9 +272,47 @@ impl Game {
         for (j, ha) in heat {
             self.flame_world(j, FLAME_T, ha, tick);
         }
-        for (p, s, l) in exhaust {
-            self.emit_gas(p, s, l, PLUME_K);
+        // a big fire's smoke rises as plume clouds per column (`Game::clouds`), not through the 20 cm gas grid:
+        // the grid is for leaks, rooms and small fires (round 4 step 3: cell size by the event's size)
+        let big = if self.fire_big { self.fires.len() > BIG_FIRE_OFF } else { self.fires.len() > BIG_FIRE_ON };
+        self.fire_big = big;
+        if big {
+            let mut cols: HashMap<(i32, i32), (V3, f32, f32)> = HashMap::new();
+            for (p, s, l) in exhaust {
+                if s == crate::gas::gas::SMOKE {
+                    let k = ((p.x / FIRE_COL_M).floor() as i32, (p.z / FIRE_COL_M).floor() as i32);
+                    let e = cols.entry(k).or_insert((V3::ZERO, 0.0, f32::MIN));
+                    e.0 += p * l;
+                    e.1 += l;
+                    e.2 = e.2.max(p.y);
+                }
+            }
+            for (k, (sum, l, top)) in cols {
+                let rate = l / tick.max(1e-4);
+                let at = sum * (1.0 / l.max(1e-6));
+                match self.fire_cols.iter_mut().find(|c| c.key == k) {
+                    Some(c) => {
+                        c.at = c.at + (at - c.at) * 0.2;
+                        c.top = c.top.max(top);
+                        c.rate += (rate - c.rate) * 0.3;
+                        c.seen = self.now;
+                    }
+                    None => self.fire_cols.push(FireCol { key: k, at, top, rate: rate * 0.3, seen: self.now }),
+                }
+            }
+        } else {
+            for (p, s, l) in exhaust {
+                self.emit_gas(p, s, l, PLUME_K);
+            }
         }
+        // columns that stopped smoking fade out
+        let now = self.now;
+        for c in &mut self.fire_cols {
+            if now - c.seen > 0.5 {
+                c.rate *= 0.97f32.powf(tick * 30.0);
+            }
+        }
+        self.fire_cols.retain(|c| c.rate > 5.0);
         for k in smothered {
             if self.fires.remove(&k).is_some() {
                 let mt = material(self.world.mat[k]);
@@ -309,8 +363,7 @@ impl Game {
         let mut ps = std::mem::take(&mut self.plumes);
         for q in &mut ps {
             q.t -= dt;
-            let fade = (q.t / PLUME_S).clamp(0.0, 1.0);
-            self.far_smoke(q.p + v3(0.0, 1.0, 0.0), 4000.0 * q.k * fade * dt * 10.0, 1.0 + q.k);
+            // drawn as a cloud (`Game::clouds`), no puffs
         }
         ps.retain(|q| q.t > 0.0);
         self.resolved.plumes = ps.len() as u32;

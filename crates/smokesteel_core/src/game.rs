@@ -328,6 +328,9 @@ pub struct Game {
     /// What the far queues finished (F3 budget panel) and the stand-in plumes of far fires.
     pub resolved: crate::attention::Resolved,
     pub plumes: Vec<crate::attention::Plume>,
+    /// Smoke columns of a big near fire (its smoke skips the gas grid), and whether the fire counts as big now.
+    pub fire_cols: Vec<crate::fire::FireCol>,
+    pub fire_big: bool,
     /// Spectacles running (`bigevent.rs`) and scar boxes (global cells) the renderer has not rebuilt yet.
     pub shows: Vec<crate::bigevent::Show>,
     pub scar_boxes: Vec<([i32; 3], [i32; 3])>,
@@ -575,6 +578,8 @@ impl Game {
             fire_class_n: 0,
             resolved: Default::default(),
             plumes: Vec::new(),
+            fire_cols: Vec::new(),
+            fire_big: false,
             shows: Vec::new(),
             scar_boxes: Vec::new(),
             fire_lights: Vec::new(),
@@ -1201,8 +1206,9 @@ impl Game {
             self.smoke.wind = self.wind;
             self.smoke.ear = self.cam_pos;
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
-
         }
+        // the puffs alone (gas, moisture and the rest have their own rows)
+        self.prof.smoke = lap(&mut t);
         let mut tg = std::time::Instant::now();
         self.gas.ticked = false;
         if !self.is_frozen(sys::GAS) {
@@ -1224,7 +1230,7 @@ impl Game {
             self.update_softs(dt);
         }
         self.prof.softs = lap(&mut tg);
-        self.prof.smoke = lap(&mut t);
+        t = tg;
         if self.playing && self.keys.contains(&Key::V) {
             let (p, d) = (self.cam_pos, self.cam_dir);
             for _ in 0..5 {

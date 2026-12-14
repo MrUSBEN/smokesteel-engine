@@ -10,5 +10,5 @@ wait 5
 expect fires == 0
 expect resolved_fires > 50
 expect plumes >= 1
-expect smoke > 0
+expect clouds > 0
 expect nonfinite == 0

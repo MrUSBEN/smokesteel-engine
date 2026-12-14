@@ -299,3 +299,11 @@ the live game; the pool update walks every slot and checks the world (next: walk
 | support check, main thread (RPG house / barrage / lava) | 31 / 16 / 31 ms → 1 / 2.3 / 0 ms | only stored pages copied; top search, generation and solve on the worker, landing later for a big box |
 | rpg-house | worst 30 → 24 ms | same |
 | barrage wreckage (80 blasts, then 30 m away) | 12.0 / 20.9 → 11.5 / 22.0 ms; near draws ~300 → ~90 | near chunks merged per 3.2 m group |
+
+**Round 4 step 3 (2026-12-14, clouds):**
+| Scenario | Before → after | What did it |
+|---|---|---|
+| street fire (8 m ignite, 9 s in) | 60 / 100 → 30 / 59 ms (gas 7.4 → 0, puffs 8.5 → 0.1) | past 6000 burning cells a fire's smoke rises as plume clouds per 6 m column, not through the 20 cm gas grid |
+| nuke mushroom, 1 km / under the cap | 900 puffs → 1 cloud; GPU 4.0–4.4 ms total, smoke pass 0.3–0.5 ms | analytic shape marched in the half-res smoke pass |
+The step profile's "smoke" row used to include gas, moisture, radiation, electric and softs; it is now the puffs alone.
+Still over: the street fire's heat + thermal (6.8 + 5.5 ms a step) — round 4 step 4.

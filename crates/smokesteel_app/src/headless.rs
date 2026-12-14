@@ -87,6 +87,7 @@ impl Ctx {
             "ragdolls" => g.chars.iter().filter(|c| c.ragdoll).count() as f64,
             "water" => g.water.n as f64,
             "smoke" => g.smoke.live() as f64,
+            "clouds" => g.clouds().len() as f64,
             "fires" => g.fires.len() as f64,
             "hot" => g.heat.len() as f64,
             "money" => g.money as f64,

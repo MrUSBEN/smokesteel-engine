@@ -124,6 +124,24 @@ enum Prim {
 }
 const PRIMS: [Prim; 7] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8];
 
+/// One big cloud for the smoke shader (`smoke.wgsl` `CloudU`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudU {
+    p: [f32; 4],
+    a: [f32; 4],
+    b: [f32; 4],
+    c0: [f32; 4],
+    c1: [f32; 4],
+    c2: [f32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudsU {
+    n: [u32; 4],
+    c: [CloudU; smokesteel_core::bigevent::CLOUDS_MAX],
+}
+
 #[derive(Clone, Copy)]
 enum MeshRef {
     ChunkOpaque(usize),
@@ -909,6 +927,8 @@ pub struct Renderer {
     pub smoke_half: bool,
     smoke_vol: crate::smoke_vol::SmokeVol,
     smoke_bind: wgpu::BindGroup,
+    /// Big ray-marched clouds this frame (`Game::clouds`: shows, far fire plumes).
+    cloud_buf: wgpu::Buffer,
     shadow: wgpu::RenderPipeline,
     chunks: Vec<GpuChunk>,
     /// Big world: the far terrain mesh and the window move it was built for (`Outskirts::moves`).
@@ -1333,6 +1353,12 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
@@ -1348,10 +1374,17 @@ impl Renderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let cloud_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("clouds"),
+            size: std::mem::size_of::<CloudsU>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let smoke_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smoke"),
             layout: &bgl_smoke,
             entries: &[
+                wgpu::BindGroupEntry { binding: 3, resource: cloud_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&smoke_vol.view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&smoke_smp) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&smoke_vol.tint_view) },
@@ -1644,6 +1677,7 @@ impl Renderer {
             smoke_half: true,
             smoke_vol,
             smoke_bind,
+            cloud_buf,
             shadow,
             inst_buf,
             inst_cap,
@@ -3586,7 +3620,24 @@ impl Renderer {
             pass.set_bind_group(1, bg, &[]);
             pass.draw(0..3, 0..1);
         };
-        let has_smoke = smoke_box.is_some();
+        // big clouds (shows, far plumes): marched in the same half-res pass as the near smoke
+        let clouds = game.clouds();
+        {
+            let mut cu: CloudsU = bytemuck::Zeroable::zeroed();
+            cu.n = [clouds.len() as u32, 0, 0, 0];
+            for (i, c) in clouds.iter().enumerate() {
+                cu.c[i] = CloudU {
+                    p: [c.at.x, c.at.y, c.at.z, c.kind as f32],
+                    a: c.a,
+                    b: c.b,
+                    c0: [c.smoke[0], c.smoke[1], c.smoke[2], c.t],
+                    c1: [c.fire[0], c.fire[1], c.fire[2], 0.0],
+                    c2: [c.dust[0], c.dust[1], c.dust[2], 0.0],
+                };
+            }
+            self.queue.write_buffer(&self.cloud_buf, 0, bytemuck::bytes_of(&cu));
+        }
+        let has_smoke = smoke_box.is_some() || !clouds.is_empty();
         let has_glass = draws[n_lit..].iter().any(|d| d.pipe == Pipe::Glass);
         if has_water || has_smoke || has_fog || has_glass {
             full(&mut enc, "zres", &pp.zbuf, &self.p_zres, &pp.bg_zres);

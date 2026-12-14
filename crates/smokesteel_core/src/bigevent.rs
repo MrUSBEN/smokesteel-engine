@@ -53,8 +53,7 @@ pub struct ShowRow {
     /// Ground ring of dust: speed and how far it runs.
     pub ring_v: f32,
     pub ring_r: f32,
-    /// Puffs over the whole show, and how long they hang.
-    pub puffs: u32,
+    /// How long the cloud hangs after it has risen (s).
     pub life: f32,
     pub fire: [f32; 3],
     pub smoke: [f32; 3],
@@ -62,8 +61,8 @@ pub struct ShowRow {
 }
 
 pub static SHOWS: [ShowRow; 2] = [
-    ShowRow { name: "mushroom cloud", flash: 60.0, reach: 120.0, ball_r: 45.0, ball_s: 4.0, cap_h: 420.0, cap_r: 150.0, rise_s: 22.0, stem_r: 28.0, ring_v: 160.0, ring_r: 380.0, puffs: 900, life: 150.0, fire: [1.0, 0.55, 0.2], smoke: [0.42, 0.36, 0.32], dust: [0.5, 0.45, 0.38] },
-    ShowRow { name: "fireball", flash: 20.0, reach: 40.0, ball_r: 14.0, ball_s: 2.5, cap_h: 90.0, cap_r: 30.0, rise_s: 10.0, stem_r: 6.0, ring_v: 60.0, ring_r: 70.0, puffs: 260, life: 60.0, fire: [1.0, 0.5, 0.15], smoke: [0.2, 0.18, 0.17], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "mushroom cloud", flash: 60.0, reach: 120.0, ball_r: 45.0, ball_s: 4.0, cap_h: 420.0, cap_r: 150.0, rise_s: 22.0, stem_r: 28.0, ring_v: 160.0, ring_r: 380.0, life: 150.0, fire: [1.0, 0.55, 0.2], smoke: [0.42, 0.36, 0.32], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "fireball", flash: 20.0, reach: 40.0, ball_r: 14.0, ball_s: 2.5, cap_h: 90.0, cap_r: 30.0, rise_s: 10.0, stem_r: 6.0, ring_v: 60.0, ring_r: 70.0, life: 60.0, fire: [1.0, 0.5, 0.15], smoke: [0.2, 0.18, 0.17], dust: [0.5, 0.45, 0.38] },
 ];
 
 /// A spectacle running.
@@ -73,16 +72,13 @@ pub struct Show {
     /// Ground zero (global metres).
     pub at: V3,
     pub t: f32,
-    /// Puffs owed so far (fractional carry).
-    owed: f32,
     boomed: bool,
-    rng: Rng,
 }
 
 impl Show {
     pub fn done(&self) -> bool {
         let r = &SHOWS[self.row];
-        self.t > r.rise_s * 1.4 + 2.0
+        self.t > r.rise_s + r.life
     }
     /// Cap height at time `t`.
     pub fn cap_y(&self) -> f32 {
@@ -149,7 +145,7 @@ impl Game {
             let top = self.top_of_column(p);
             self.ignite_area(top - v3(0.0, 0.1, 0.0), 1.0);
         }
-        self.shows.push(Show { row: k.show, at: g, t: 0.0, owed: 0.0, boomed: false, rng: Rng::new(self.tick ^ 0xb16_5_0000) });
+        self.shows.push(Show { row: k.show, at: g, t: 0.0, boomed: false });
         let s = &SHOWS[k.show];
         self.flash.pos = g + v3(0.0, s.ball_r, 0.0);
         self.flash.intensity = s.flash;
@@ -232,64 +228,86 @@ impl Game {
                 let near = (1.0 - self.cam_pos.dist(s.at) / (r.ring_r * 1.5)).max(0.0);
                 self.trauma = (self.trauma + 0.8 * near).min(1.0);
             }
-            // puffs owed: front-loaded over the rise (most while the cloud builds)
-            let total = r.puffs as f32;
-            let k = |t: f32| 1.0 - (-t * 2.5 / r.rise_s).exp();
-            s.owed += total * (k(s.t) - k(s.t - dt));
-            let lvl = self.gov.get(crate::governor::knob::SMOKE_PUFFS).max(0.4);
-            while s.owed >= 1.0 {
-                s.owed -= 1.0;
-                if s.rng.f() > lvl {
-                    continue;
-                }
-                show_puff(&mut self.smoke, s, r);
-            }
         }
         shows.retain(|s| !s.done());
         self.shows = shows;
     }
 }
 
-/// One puff of a show at its current time: fireball early, then stem, cap and ground ring.
-fn show_puff(sm: &mut crate::fluids::Smoke, s: &mut Show, r: &ShowRow) {
-    let t = s.t;
-    let cy = s.cap_y();
-    let rng = &mut s.rng;
-    let pick = rng.f();
-    let life = r.life * (0.7 + rng.f() * 0.3);
-    let mix = |a: [f32; 3], b: [f32; 3], k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-    if t < r.ball_s || pick < 0.12 && t < r.ball_s * 2.0 {
-        // fireball: a glowing ball growing over ground zero, lifting
-        let q = v3(rng.r(1.0), rng.f() * 0.8, rng.r(1.0)) * (r.ball_r * (0.3 + 0.7 * (t / r.ball_s).min(1.0)));
-        let c = mix(r.fire, r.smoke, (t / (r.ball_s * 2.0)).min(1.0));
-        sm.spawn_show(s.at + q + v3(0.0, cy * 0.5, 0.0), v3(0.0, r.cap_h / r.rise_s, 0.0), c, 0.95, r.ball_r * 0.35, r.ball_r * 0.7, life * 0.4, 0.3);
-    } else if t < r.ring_r / r.ring_v && pick < 0.45 {
-        // ground ring of dust racing out
-        let a = rng.f() * std::f32::consts::TAU;
-        let d = r.ring_v * t;
-        let dir = v3(a.cos(), 0.0, a.sin());
-        sm.spawn_show(s.at + dir * d + v3(0.0, 2.0 + rng.f() * 6.0, 0.0), dir * (r.ring_v * 0.25) + v3(0.0, 1.5, 0.0), r.dust, 0.7, r.stem_r * 0.4, r.stem_r * 1.2, life * 0.5, 0.5);
-    } else if pick < 0.5 {
-        // stem: from the ground up to the cap
-        let y = rng.f() * cy;
-        let w = r.stem_r * (0.6 + 0.4 * (y / cy.max(1.0)));
-        let q = v3(rng.r(w), y, rng.r(w));
-        let c = mix(r.fire, r.smoke, ((t - r.ball_s) / 6.0).clamp(0.0, 1.0));
-        sm.spawn_show(s.at + q, v3(rng.r(1.0), r.cap_h / r.rise_s * 0.6, rng.r(1.0)), c, 0.8, r.stem_r * 0.6, r.stem_r * 1.4, life, 0.2);
-    } else {
-        // cap: a torus rolling out over the top
-        let a = rng.f() * std::f32::consts::TAU;
-        let grow = (t / r.rise_s).min(1.0).sqrt();
-        let big = r.cap_r * grow;
-        let th = rng.f() * std::f32::consts::TAU;
-        let small = big * 0.4;
-        let dir = v3(a.cos(), 0.0, a.sin());
-        let q = dir * (big * 0.75 + small * th.cos()) + v3(0.0, cy + small * 0.55 * th.sin(), 0.0);
-        // rolling: up the middle, out over the top, down the outside
-        let roll = dir * (-th.sin()) + v3(0.0, th.cos(), 0.0);
-        let c = mix(r.fire, r.smoke, ((t - r.ball_s) / 4.0).clamp(0.0, 1.0));
-        // puffs sized by the final cap (a cap built from small puffs reads as scattered dots from afar)
-        sm.spawn_show(s.at + q, roll * (small / 14.0) + v3(0.0, r.cap_h / r.rise_s * 0.3, 0.0), c, 0.9, r.cap_r * 0.25, r.cap_r * 0.55, life, 0.3);
+/// A big smoke cloud the renderer ray-marches as a shape with world-pinned noise (no particles): a show at its time,
+/// or the stand-in plume of a far fire. Positions in game metres.
+#[derive(Clone, Copy, Debug)]
+pub struct Cloud {
+    /// 0 show (fireball, stem, rolling cap, skirt, ground ring), 1 plume (a leaning column).
+    pub kind: u32,
+    pub at: V3,
+    pub t: f32,
+    /// Show: cap height, cap radius, stem radius, fireball radius. Plume: height, radius, strength, 0.
+    pub a: [f32; 4],
+    /// Show: heat (fireball glow 0..1), ground ring radius, ring strength, overall fade. Plume: wind x, z, fade, 0.
+    pub b: [f32; 4],
+    pub smoke: [f32; 3],
+    pub fire: [f32; 3],
+    pub dust: [f32; 3],
+}
+
+/// Clouds drawn at most (nearest kept).
+pub const CLOUDS_MAX: usize = 16;
+
+impl Game {
+    /// The big clouds to draw this frame, nearest first, at most `CLOUDS_MAX`.
+    pub fn clouds(&self) -> Vec<Cloud> {
+        let mut out = Vec::new();
+        for s in &self.shows {
+            let r = &SHOWS[s.row];
+            let grow = (s.t / r.rise_s).min(1.0).sqrt();
+            let heat = (-s.t / (r.ball_s * 1.5)).exp();
+            let ring = (r.ring_v * s.t).min(r.ring_r);
+            let ring_k = (1.0 - s.t / (r.ring_r / r.ring_v * 3.0)).clamp(0.0, 1.0);
+            let fade = (1.0 - (s.t - r.rise_s) / r.life).clamp(0.0, 1.0);
+            let cap_r = r.cap_r * (0.25 + 0.75 * grow);
+            out.push(Cloud {
+                kind: 0,
+                at: s.at,
+                t: s.t,
+                a: [s.cap_y().max(r.ball_r * 0.8), cap_r, r.stem_r * (0.4 + 0.6 * grow), r.ball_r * (0.4 + 0.6 * (s.t / r.ball_s).min(1.0))],
+                b: [heat, ring, ring_k, fade],
+                smoke: r.smoke,
+                fire: r.fire,
+                dust: r.dust,
+            });
+        }
+        for q in &self.plumes {
+            let fade = (q.t / crate::attention::PLUME_S).clamp(0.0, 1.0);
+            let w = self.wind;
+            out.push(Cloud {
+                kind: 1,
+                at: q.p,
+                t: q.t,
+                a: [30.0 + 50.0 * q.k, 4.0 + 5.0 * q.k, q.k, 0.0],
+                b: [w.x, w.z, fade, 0.0],
+                smoke: [0.2, 0.19, 0.18],
+                fire: [1.0, 0.45, 0.15],
+                dust: [0.0; 3],
+            });
+        }
+        for c in &self.fire_cols {
+            let k = (c.rate / 2500.0).min(1.0);
+            out.push(Cloud {
+                kind: 1,
+                at: v3(c.at.x, c.at.y - 1.0, c.at.z),
+                t: 0.0,
+                a: [(c.top - c.at.y) + 20.0 + 45.0 * k, 2.5 + 4.0 * k, (0.35 + 0.65 * k), 0.0],
+                b: [self.wind.x, self.wind.z, (c.rate / 300.0).min(1.0), 0.0],
+                smoke: [0.16, 0.15, 0.145],
+                fire: [1.0, 0.45, 0.15],
+                dust: [0.0; 3],
+            });
+        }
+        let eye = self.cam_pos;
+        out.sort_by(|a, b| a.at.dist_sq(eye).total_cmp(&b.at.dist_sq(eye)));
+        out.truncate(CLOUDS_MAX);
+        out
     }
 }
 

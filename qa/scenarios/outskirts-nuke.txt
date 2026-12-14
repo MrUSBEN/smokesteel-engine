@@ -7,7 +7,7 @@ call nuke M 826 1005
 wait 2
 expect scars == 1
 expect shows == 1
-expect smoke > 100
+expect clouds > 0
 gpos 826 1005
 wait 0.5
 expect ground_y < 25
