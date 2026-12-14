@@ -623,6 +623,17 @@ impl World {
         }
         self.stab_boxes.push([x, x, z, z, y, y]);
     }
+    /// Grow the support box to cover cells `lo`..=`hi` (one call for a whole brush edit).
+    pub fn mark_stab_box(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        const JOIN: i32 = 16;
+        for b in &mut self.stab_boxes {
+            if lo[0] <= b[1] + JOIN && hi[0] >= b[0] - JOIN && lo[2] <= b[3] + JOIN && hi[2] >= b[2] - JOIN && lo[1] <= b[5] + JOIN && hi[1] >= b[4] - JOIN {
+                *b = [b[0].min(lo[0]), b[1].max(hi[0]), b[2].min(lo[2]), b[3].max(hi[2]), b[4].min(lo[1]), b[5].max(hi[1])];
+                return;
+            }
+        }
+        self.stab_boxes.push([lo[0], hi[0], lo[2], hi[2], lo[1], hi[1]]);
+    }
     /// Take the list of chunks to remesh (chunk ids).
     pub fn take_dirty(&mut self) -> Vec<usize> {
         self.dirty_set.clear();
@@ -732,6 +743,33 @@ impl World {
                     self.grain_wake.push(j);
                 }
             }
+        }
+    }
+    /// Remove many voxels at once (a brush edit): `clear_cell` for each, but one support box for all of them and no
+    /// grain check — the caller wakes the grains it saw around the hole.
+    pub fn clear_many(&mut self, cells: &[usize]) {
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for &i in cells {
+            let (x, y, z) = xyz(i);
+            if !in_bounds(x, y, z) {
+                continue;
+            }
+            self.mat[i] = 0;
+            if self.crack[i] != 0 {
+                self.crack[i] = 0;
+            }
+            if self.burn[i] != 0 {
+                self.burn[i] = 0;
+            }
+            if self.owner[i] != 0 {
+                self.owner[i] = 0;
+            }
+            self.mark_dirty(x, y, z);
+            lo = [lo[0].min(x), lo[1].min(y), lo[2].min(z)];
+            hi = [hi[0].max(x), hi[1].max(y), hi[2].max(z)];
+        }
+        if lo[0] <= hi[0] {
+            self.mark_stab_box(lo, hi);
         }
     }
     #[inline]

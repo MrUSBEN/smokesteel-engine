@@ -1,0 +1,11 @@
+# Area detail (S2b): one RPG hit on a house throws a few material-sized chunks out of the hole (real pieces, capped).
+outskirts
+gpos 826 995
+gaim 826.5 33.0 1013.8
+wield 14
+fire 0.1
+wait 1.5
+expect pieces_made >= 1
+expect pieces_made <= 32
+expect bodies >= 1
+expect nonfinite == 0

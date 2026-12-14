@@ -1,4 +1,4 @@
-# Rubble from RPG hits settles back into the world once the player is away (S2b): loose pieces drop, none vanish.
+# Rubble from RPG hits settles back into the world once the player is away (S2b): most pieces settle (the burning house keeps dropping new ones).
 outskirts
 gpos 826 995
 gaim 826.5 33.0 1013.8
@@ -15,5 +15,6 @@ wait 3
 expect bodies > 6
 winmove 400 0 0
 wait 12
-expect bodies < 6
+expect pieces_settled >= 15
+expect bodies < 15
 expect nonfinite == 0

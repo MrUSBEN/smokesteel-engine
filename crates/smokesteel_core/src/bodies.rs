@@ -81,7 +81,8 @@ pub struct Body {
     pub e: f32,
     /// Broke off the world (rubble): may settle back into it (`settle_rubble`). Spawned objects and items never do.
     pub debris: bool,
-    /// Seconds asleep without a wake.
+    /// Seconds asleep since it last moved (a wake that leaves it calm — an edit or fire beside it — keeps the count, so
+    /// rubble beside a burning house still settles).
     pub still: f32,
 }
 
@@ -138,7 +139,6 @@ impl Body {
     pub fn wake(&mut self) {
         self.sleep = false;
         self.rest = 0;
-        self.still = 0.0;
     }
     /// sRGB colour of a local cell.
     pub fn color(&self, k: usize) -> [f32; 3] {
@@ -871,6 +871,9 @@ impl Game {
                 b.rest += 1;
             } else {
                 b.rest = (b.rest - 2).max(0);
+            }
+            if !calm {
+                b.still = 0.0;
             }
             if b.rest > 24 {
                 b.sleep = true;

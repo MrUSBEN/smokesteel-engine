@@ -267,6 +267,8 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    heat; the street fire is burning pieces (639);
    **S2b started 2026-12-13:** resting rubble settles into the world (L3), pieces per burst capped, the hard body cap
    settles before it dissolves; Field radio tool (`[calls]`) to play every stress scenario by hand;
+   **S2b 2026-12-14:** `detail` column on tools, blast carve as one brush pass, area blasts roughen the hole and throw
+   capped rim chunks + dust, rest timers survive calm wakes;
    **S2b** (near field, see "Near field" above; real vs effect and the piece cap go through the governor): brush operations (plane cut, shaped blast), material-sized
    fracture + dust + caps, `detail` column on tools, cheap pieces (proxy contacts, sleep, settle to rubble, batched
    meshes), heat/fire on 20 cm cells near;

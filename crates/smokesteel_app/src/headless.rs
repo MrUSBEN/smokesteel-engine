@@ -116,6 +116,7 @@ impl Ctx {
             "calls" => g.calls.len() as f64,
             "rockets" => g.rockets.len() as f64,
             "pieces_settled" => g.gov.pieces_baked as f64,
+            "pieces_made" => g.gov.pieces_made as f64,
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             "mem_mb" => crate::devlog::process_mb() as f64,
             "gov_spend" => g.gov.spend() as f64,
@@ -798,6 +799,13 @@ impl Ctx {
                     sizes[[8usize, 64, 512, 4096, 32768].iter().position(|&e| n < e).unwrap_or(5)] += 1;
                 }
                 self.log.push(format!("bodies {} awake {} (samples {}) · cells {} · hot cells {} burning {} · sizes <8 {} · <64 {} · <512 {} · <4k {} · <32k {} · more {}", g.bodies.len(), awake, samp, cells, heat, fire, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5]));
+            }
+            "bodylist" => {
+                // every loose body: id, cells, debris/asleep, seconds still, burning cells, distance from the player
+                for b in &g.bodies {
+                    let n = b.gm.iter().filter(|&&m| m != 0).count();
+                    self.log.push(format!("body {} cells {} debris {} sleep {} still {:.1} fire {} dist {:.1} at {:.1} {:.1} {:.1}", b.id, n, b.debris, b.sleep, b.still, b.fire.len(), b.pos.dist(g.pl.p), b.pos.x, b.pos.y, b.pos.z));
+                }
             }
             "heathist" => {
                 // how far from ambient the listed hot/cold world cells are (K bins), and how many sit in a fire

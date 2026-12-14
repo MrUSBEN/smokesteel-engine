@@ -80,10 +80,13 @@ pub struct Tool {
     pub desc: &'static str,
     /// Sold in the shop (sandbox tools are only handed out in sandbox mode).
     pub shop: bool,
+    /// How finely it breaks what it hits (WORLD-REWORK §5 near field): 0 precise (5 cm: exact holes, fine cracks), 1 area
+    /// (blasts: a rough hole in 20 cm blocks, a few material-sized chunks thrown out, the rest dust).
+    pub detail: u8,
 }
 
 const fn t(name: &'static str, price: i64, kind: Kind) -> Tool {
-    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, exhaust: crate::gas::NO_GAS, exhaust_l: 0.0, fire_t: 0.0, fire_h: 0.0, tip: V3::ZERO, flame_len: 0.0, reach: 0.0, core_col: 0, sheath_col: 0, wind: 0.0, given: true, fuse: 0.0, desc: "", shop: true }
+    Tool { name, price, kind, range: 0.0, cd: 0.0, r: 0.0, p: 0, cap: 0.0, dr: 0.0, fat: 0.0, wear: 0.0, power: 0.0, flame_t: 0.0, flame_h: 0.0, jet: 0.0, spool: 0.0, exhaust: crate::gas::NO_GAS, exhaust_l: 0.0, fire_t: 0.0, fire_h: 0.0, tip: V3::ZERO, flame_len: 0.0, reach: 0.0, core_col: 0, sheath_col: 0, wind: 0.0, given: true, fuse: 0.0, desc: "", shop: true, detail: 0 }
 }
 
 pub const CROWBAR: usize = 0;
@@ -111,8 +114,8 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
     Tool { range: 2.8, r: 0.3, p: 2, cap: 6.0, dr: 9.0, fat: 0.16, wear: 3.0, desc: "Adds brick. Dents metal up to 30 cm. Keep hammering a dent and thin sheet eventually splits; plate and armor take far longer.", ..t("Sledgehammer", 150, Kind::Melee) },
     Tool { range: 2.0, cd: 0.05, r: 0.12, tip: v3(0.0, 0.03, -0.43), flame_len: 0.25, reach: 0.8, core_col: 0x9fd4ff, sheath_col: 0x3f6bff, power: 60000.0, flame_t: 1800.0, flame_h: 2000.0, jet: 3.0, exhaust: crate::gas::gas::CO2, exhaust_l: 2.4, desc: "Oxy-fuel torch: its flame (about 1800 °C where it spreads over the work) preheats iron and steel until they burn in its oxygen jet: sheet, mesh, rebar, bars, steel plate. Melts glass and brass, fuses sand, burns wood. Stainless armor and vault alloy don't burn and shed the flame's heat; masonry only glows. Copper conducts it all away.", ..t("Blowtorch", 400, Kind::Beam) },
-    Tool { cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, fire_t: 1400.0, fire_h: 4000.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
-    Tool { range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
+    Tool { detail: 1, cd: 0.9, fuse: 2.2, r: 0.85, p: 3, cap: 9.0, dr: 16.0, fire_t: 1400.0, fire_h: 4000.0, desc: "Thrown. Blows through brick and concrete. Bulges metal and rips thin sheet.", ..t("Pipe bomb", 900, Kind::Throw) },
+    Tool { detail: 1, range: 2.3, cd: 1.2, fuse: 3.0, r: 1.05, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Stick it to a wall. Blows reinforced concrete, rips steel plate open, only a small tear in armor.", ..t("Breaching charge", 1800, Kind::Place) },
     Tool { range: 2.5, cd: 0.05, r: 0.15, tip: v3(0.0, 0.0, -0.88), flame_len: 0.3, reach: 0.7, core_col: 0xfff6dc, sheath_col: 0xff6a10, power: 140000.0, flame_t: 4000.0, flame_h: 20000.0, jet: 6.0, spool: 0.6, exhaust: crate::gas::gas::SMOKE, exhaust_l: 3.0, desc: "Heavy and slow to spool up: a 4000 °C flame with over ten times the torch's power. Melts anything, including armor, vault steel and concrete. Thick steel takes time.", ..t("Thermal lance", 4000, Kind::Beam) },
     Tool { range: 60.0, cd: 0.16, desc: "Hold to fire. FMJ holes glass, wood, mesh and thin sheet. AP rounds pierce steel plate and dent armor; a burst on one spot breaks through armor. R switches ammo.", ..t("Rifle", 300, Kind::Gun) },
     Tool { range: 6.0, desc: "Hold to spray. Hold right mouse (or Q) for the emitter wheel: water, honey, tar, ice cream, lava, molten metal, radioactive goo, sand, smoke.", ..t("Particle gun", 250, Kind::Spray) },
@@ -121,7 +124,7 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
     Tool { range: 8.0, wind: 90.0, tip: v3(0.0, 0.0, -0.51), exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
     Tool { range: 2.4, r: 0.12, p: 3, cap: 2.0, dr: 3.0, fat: 0.04, wear: 1.0, desc: "Mines rock and ore: what it breaks off comes away as pieces to pick up (E). Chips brick and concrete.", shop: false, given: false, ..t("Pickaxe", 0, Kind::Melee) },
-    Tool { range: 1000.0, cd: 1.8, r: 1.3, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Click to launch a rocket. It flies on its own motor and keeps flying wherever it goes, near or far: a hit anywhere in the world blows a hole through reinforced concrete, rips steel plate. Its smoke trail hangs in the air, then thins out.", ..t("RPG", 2500, Kind::Launcher) },
+    Tool { detail: 1, range: 1000.0, cd: 1.8, r: 1.3, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Click to launch a rocket. It flies on its own motor and keeps flying wherever it goes, near or far: a hit anywhere in the world blows a hole through reinforced concrete, rips steel plate. Its smoke trail hangs in the air, then thins out.", ..t("RPG", 2500, Kind::Launcher) },
     Tool { range: 2000.0, cd: 0.6, desc: "Field radio: click to call in what you picked where you aim, up to 2 km away. Hold right mouse (or Q) to pick: artillery barrage, meteor shower, water or lava flood, firestorm, junk drop. R changes the size. The ring (or the column for floods) shows where it lands.", shop: false, ..t("Field radio", 0, Kind::Call) },
 ]);
 
@@ -197,7 +200,7 @@ mod tests {
 }
 
 /// Editable columns of `TOOLS` (see `live`).
-pub static KNOBS: [crate::live::Knob<Tool>; 14] = {
+pub static KNOBS: [crate::live::Knob<Tool>; 15] = {
     use crate::live::Knob;
     [
         Knob { name: "range", get: |t| t.range, set: |t, v| t.range = v },
@@ -214,5 +217,6 @@ pub static KNOBS: [crate::live::Knob<Tool>; 14] = {
         Knob { name: "spool", get: |t| t.spool, set: |t, v| t.spool = v },
         Knob { name: "fire_t", get: |t| t.fire_t, set: |t, v| t.fire_t = v },
         Knob { name: "fire_h", get: |t| t.fire_h, set: |t, v| t.fire_h = v },
+        Knob { name: "detail", get: |t| t.detail as f32, set: |t, v| t.detail = v.round().clamp(0.0, 1.0) as u8 },
     ]
 };

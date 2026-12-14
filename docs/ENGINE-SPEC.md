@@ -473,6 +473,14 @@ walls, 2–16 pieces), each cell to its nearest seed with a per-cell jitter (cra
 reinforced 9, marble 8, stone 7, tile 4, basalt 6, slag 4. Support boxes (`world.stab_boxes`) are kept per edit cluster (joined
 within 16 cells), and grains moving never mark support unless a non-grain rests on them. Cast cells still forming are skipped by
 the support rule (the cast rule lifts them out).
+**Area detail (S2b, 2026-12-14):** tool column `detail` (0 precise, 1 area; pipe bomb, charge, RPG and every shell or
+meteor that uses them are area; live knob `detail`). `carve_world` is one brush pass for every carve: the box's materials
+read at once (`read_box`), removed cells cleared together (`World::clear_many`: one support box, `mark_stab_box`), grains
+beside the hole woken from the pass; cracks and char only on shell cells that face air or the hole (buried ground stays
+as generated). Area carves (`CarveOpts::area`): each 20 cm block's edge sits at its own radius (±`AREA_JITTER` 0.08 × r,
+more left wall bits loose and doubled the pieces), up to `AREA_CHUNKS` (6 × `live_pieces`, within the burst cap)
+frag-sized chunks of removed rim cells fly out as debris pieces (≥ 20 cells), the rest goes as dust (`fx.dust`, 4–40 by
+mass). Bodies the blast carves are the ones there before it. RPG hit: carve 14 → ~10 ms, ~16 pieces a hit (was ~13).
 
 ## [fog] Fog volumes and light shafts (Built, headless shots)
 `fog.rs` + `fog_cs.wgsl` + `fog.wgsl`. Up to 4 boxes. Per box a 64×48×64 in-scatter grid (Rgba16Float, boxes stacked along z),
@@ -1149,7 +1157,7 @@ the worst frame split into step/sync/render, and the average of each sim system 
 listed hot cells by |T − ambient|; `bench` also prints the worst frame's step systems and sync split; `gov [on|off|preset N|frame MS SECS]` prints the detail governor (and drives its frame knobs with a given frame time);
 `mem` prints process memory and pool use (METRIC `mem_mb`); stress events in global metres: `blasts N X Z R SEED [TOOL]`
 (N blasts at once on top of random columns, default RPG), `gpour NAME X Y Z N`, `gobjs ROW N X Z [SPACING]`; metrics
-`mem_mb`, `gov_spend`, `gov_<knob id>`. `bench` also prints `gpu wall` (submit → idle) and queue-write KB. `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
+`mem_mb`, `gov_spend`, `gov_<knob id>`. `bench` also prints `gpu wall` (submit → idle) and queue-write KB. `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells), `bodylist` each one (debris, asleep, still, fire, distance); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
 `--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
 Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke
@@ -1202,7 +1210,8 @@ or `SETTLE_NEAR_S` (40 s) beyond 3 m of the player (× `merge_rest`), not burnin
 bake back into it (`bake_body`: the rotated shape sampled at world cell centres, material/shade/crack/burn/heat kept)
 twice a second, at most 6 a pass, farthest first; over the soft cap (160 × `live_pieces`) any resting rubble goes after
 1 s, and at the hard cap (`MAX_BODIES` 250) rubble settles before anything is dissolved. A collapse burst makes at most
-`PIECES_PER_EVENT` (32) pieces in 0.5 s; later components fall unbroken. F3/`gov`: pieces broke off / settled.
+`PIECES_PER_EVENT` (32) pieces in 0.5 s; later components fall unbroken. `still` (seconds at rest) survives a wake that
+leaves the piece calm (an edit or fire beside it) and resets only when it moves, so rubble beside a fire settles. F3/`gov`: pieces broke off / settled.
 F3 shows a governor column beside the perf one (budget, spend, each knob, work over budget in orange, pools near their ceiling); console
 `gov [on|off|preset N]`. Left: tools, rockets and fire spawn some particles straight into the pools (not scaled).
 

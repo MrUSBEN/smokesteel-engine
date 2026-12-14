@@ -2621,3 +2621,25 @@ fn diag_profile(g: &mut Game, secs: usize) {
         eprintln!("      worst step {:.1}: heat {:.1} (therm {:.1} fire {:.1}) smoke-bucket {:.1} (gas {:.1}) water {:.1} tools {:.1} expl {:.1} bodies {:.1} chars {:.1} stab {:.1} fx {:.1}", worst.total, worst.heat, worst.therm, worst.fire, worst.smoke, worst.gas, worst.water, worst.tools, worst.explosives, worst.bodies, worst.chars, worst.stability, worst.fx);
     }
 }
+
+/// Area detail (S2b): a charge on the bunker wall throws a few material-sized concrete chunks out of the hole's rim
+/// (real pieces, capped), the rest goes as dust; the same hole carved at precise detail makes no pieces.
+#[test]
+fn area_blast_throws_rim_chunks_precise_carve_does_not() {
+    use smokesteel_core::damage::{CarveOpts, AREA_CHUNKS};
+    let mut g = game();
+    let p = v3(8.4, 0.6, 7.3);
+    let (b0, c0) = (g.bodies.len(), count(&g, CONCRETE));
+    g.explode(p, CHARGE, None);
+    let made: Vec<_> = g.bodies[b0..].iter().filter(|b| b.debris).collect();
+    assert!(!made.is_empty() && made.len() <= AREA_CHUNKS, "rim chunks: {}", made.len());
+    let sizes: Vec<usize> = made.iter().map(|b| b.gm.iter().filter(|&&m| m != 0).count()).collect();
+    assert!(sizes.iter().all(|&n| n >= 20), "chunks are material-sized, not grit: {sizes:?}");
+    assert!(count(&g, CONCRETE) < c0 - 200, "the blast holes the wall");
+
+    let mut g = game();
+    let b0 = g.bodies.len();
+    let o = CarveOpts { expl: true, shell: 0.4, chunks: 0.22, ..Default::default() };
+    let r = g.carve_world(p, TOOLS[CHARGE].r, CHARGE, TOOLS[CHARGE].p, &o);
+    assert!(r.n > 200 && g.bodies.len() == b0, "precise: {} cells, {} new bodies", r.n, g.bodies.len() - b0);
+}

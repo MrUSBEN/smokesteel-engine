@@ -52,3 +52,8 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-13 — qa quick: 26 passed, 0 failed, 0 notes (175 s)
 - 2026-12-13 — qa quick: 27 passed, 1 failed, 0 notes (211 s)
   - view fog-shed: mean diff 4.11, changed 4.3 % (diff-fog-shed.png; `--qa accept` if intended)
+- 2026-12-14 — qa quick: 28 passed, 0 failed, 0 notes (197 s)
+- 2026-12-14 — qa quick: 27 passed, 2 failed, 0 notes (264 s)
+  - scenario outskirts-rpg-chunks: error: unknown command `the`
+  - scenario outskirts-rubble-settles: FAIL expect bodies < 6 (got 23)
+- 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (203 s)
