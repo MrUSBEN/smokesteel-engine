@@ -1158,7 +1158,9 @@ impl Game {
             self.smoke.open_sides = self.outskirts.is_some();
             self.smoke.origin = self.view_origin_m();
             self.smoke.wind = self.wind;
+            self.smoke.ear = self.cam_pos;
             self.smoke.update(dt, self.now, &self.world, &mut self.fx.rng);
+
         }
         let mut tg = std::time::Instant::now();
         self.gas.ticked = false;

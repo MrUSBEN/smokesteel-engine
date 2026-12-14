@@ -69,7 +69,13 @@ pub struct Smoke {
     /// Corner (m) of the smoke volume the renderer draws (`NX × NY × NZ` cells; in a big world it follows the
     /// player): puffs fade out at its edges.
     pub origin: V3,
+    /// The camera (big worlds): puffs beyond `PUFF_NEAR_M` are an effect — open air, nothing to bump into (a test
+    /// on a page not built yet runs the terrain generator for the cell: a far meteor shower cost 40 ms a frame).
+    pub ear: V3,
 }
+
+/// See `Smoke::ear`.
+pub const PUFF_NEAR_M: f32 = 40.0;
 
 impl Default for Smoke {
     fn default() -> Self {
@@ -116,6 +122,7 @@ impl Smoke {
             frame: 0,
             origin: V3::ZERO,
             wind: V3::ZERO,
+            ear: V3::ZERO,
         }
     }
     /// A drifting puff.
@@ -203,7 +210,8 @@ impl Smoke {
                 continue;
             }
             pl.age += dt;
-            let capped = solid(pl.p + v3(0.0, pl.r * 0.7, 0.0));
+            let far = self.open_sides && (pl.p - self.ear).len_sq() > PUFF_NEAR_M * PUFF_NEAR_M;
+            let capped = !far && solid(pl.p + v3(0.0, pl.r * 0.7, 0.0));
             let buoy = if capped { 0.0 } else { 3.2 * pl.heat };
             pl.v.y += (buoy - 1.3 * pl.v.y) * dt;
             if capped && pl.v.y > 0.0 {
@@ -220,7 +228,7 @@ impl Smoke {
             pl.p += pl.v * dt;
             // grows as it entrains air; spreads faster once it hits the ceiling
             // in open air over the window it keeps growing and thins out (faster dispersion up there is cheaper too)
-            let open = if self.open_sides { open_air(pl.p) } else { pl.p.y - self.origin.y > NY as f32 * VS };
+            let open = if self.open_sides { far || open_air(pl.p) } else { pl.p.y - self.origin.y > NY as f32 * VS };
             pl.r = (pl.r + dt * if capped { 0.55 } else if open { 0.5 } else { 0.22 }).min(if open { 5.0 } else { 2.4 });
             if open {
                 pl.age += dt * 0.5;
@@ -233,10 +241,14 @@ impl Smoke {
             if self.life[i] <= 0.0 {
                 continue;
             }
+            // far from the camera (big worlds): open air, and bumps tested on its turn only
+            let far = self.open_sides && (self.p[i] - self.ear).len_sq() > PUFF_NEAR_M * PUFF_NEAR_M;
             // in open air the puff disperses faster (the more, the older it is): a big world asks the world above it
             // now and then; the test room, its box top
             let above = if self.open_sides {
-                if (i as u32 + self.frame) % 8 == 0 {
+                if far {
+                    self.sky[i] = true;
+                } else if (i as u32 + self.frame) % 8 == 0 {
                     self.sky[i] = open_air(self.p[i]);
                 }
                 if self.sky[i] {
@@ -313,6 +325,10 @@ impl Smoke {
                 let r = (0.8 * dt).min(1.0);
                 v.x += (self.wind.x * k - v.x) * r;
                 v.z += (self.wind.z * k - v.z) * r;
+            }
+            if far {
+                self.p[i] += *v * dt;
+                continue;
             }
             if solid(self.p[i]) {
                 // spawned inside a wall or floor: float out instead of sticking
