@@ -292,6 +292,9 @@ fn a_fire_far_from_the_player_burns_with_the_full_sim() {
     let w1 = count_in(&g, lo, hi, |m| m == WOOD);
     println!("30 s of a fire 150 m away: {:.1} ms a step", t.elapsed().as_secs_f32() * 1000.0 / 1800.0);
     assert!(w0 - w1 > 400, "the pile burns where it is: {w0} → {w1}");
+    // far from the player (L2): its smoke rises as puffs, the 20 cm gas grid stays empty there
+    assert!(g.gas.boxes.is_empty(), "no far cloud on the grid: {:?}", g.gas.boxes);
+    assert!(g.smoke.live() > 20, "smoke still shows: {} puffs", g.smoke.live());
 }
 
 #[test]

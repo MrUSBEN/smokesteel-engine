@@ -217,6 +217,9 @@ pub struct Game {
     pub next_body: u32,
     /// Heat content of voxels away from the world temperature (see `thermal`).
     pub heat: crate::thermal::CellMap<f32>,
+    /// World cells part-way through melting (still solid, latent heat going in) and how far (0..1): kept by the
+    /// thermal step so the renderer does not walk the whole heat list for them.
+    pub melting: crate::thermal::CellMap<f32>,
     /// World temperature (°C): what everything not listed in `heat` is at, and what hot and cold things drift to.
     pub ambient: f32,
     /// Wind (m/s, world axes): far gas and smoke drift with it (`farsim.rs`); weather sets it each step.
@@ -238,6 +241,8 @@ pub struct Game {
     pub npc_shots: u32,
     pub npc_hits: u32,
     pub(crate) therm_t: f32,
+    /// Thermal ticks run (far heat steps on some of them: `thermal::heat_stride`).
+    pub(crate) therm_n: u32,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
     /// How many columns the last support check covered: see `STAB_GAP`.
@@ -479,6 +484,7 @@ impl Game {
             bodies: Vec::new(),
             next_body: 1,
             heat: Default::default(),
+            melting: Default::default(),
             ambient: 20.0,
             wind: v3(1.5, 0.0, 0.5),
             weather: Default::default(),
@@ -493,6 +499,7 @@ impl Game {
             npc_shots: 0,
             npc_hits: 0,
             therm_t: 0.0,
+            therm_n: 0,
             contact_due: false,
             stab_work: 0.0,
             stab_job: None,

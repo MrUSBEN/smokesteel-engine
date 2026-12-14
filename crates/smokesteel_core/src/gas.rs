@@ -34,6 +34,15 @@ pub const GZ: i32 = NZ / GC;
 pub const SKY: i32 = 200;
 /// Litres in one gas cell.
 pub const CELL_L: f32 = GSIZE * GSIZE * GSIZE * 1000.0;
+/// Big worlds (level L2 of WORLD-REWORK §5): gas is simulated on this grid within `GAS_NEAR_M` metres (sideways) of
+/// the player. Farther, smoke shows as column puffs (effect only) and the other species are not tracked: far smoke
+/// changes nothing you can play with, and a burning village's column was a million cells. A cloud whose box lies
+/// wholly beyond `GAS_KEEP_M` leaves the grid the same way.
+pub const GAS_NEAR_M: f32 = 48.0;
+pub const GAS_KEEP_M: f32 = 64.0;
+/// Litres of far smoke per puff, and most puffs a cloud leaving the grid turns into.
+const FAR_PUFF_L: f32 = 1500.0;
+const FAR_PUFFS_MAX: usize = 150;
 /// Seconds between gas steps.
 pub const GAS_TICK: f32 = 0.1;
 /// How fast warm gas rises (m/s per kelvin above the world temperature): a 250 K plume climbs about 1.5 m/s.
@@ -471,6 +480,12 @@ impl Game {
         if s as usize >= NGAS || litres <= 0.0 {
             return;
         }
+        if self.gas_far(p, GAS_NEAR_M) {
+            if s == gas::SMOKE {
+                self.far_smoke(p, litres, 1.0);
+            }
+            return;
+        }
         let (x, y, z) = gcell(p);
         if !self.gas.has(x, y, z) {
             return;
@@ -485,10 +500,37 @@ impl Game {
         gr.warm[i] = ((gr.warm[i] * old.max(0.05) + warm * f) / (old.max(0.05) + f)).min(WARM_MAX);
     }
 
+    /// Big worlds: is `p` more than `r` metres (sideways) from the player, where gas is not simulated?
+    pub fn gas_far(&self, p: V3, r: f32) -> bool {
+        if self.gas.bounded {
+            return false;
+        }
+        let (dx, dz) = (p.x - self.pl.p.x, p.z - self.pl.p.z);
+        dx * dx + dz * dz > r * r
+    }
+
+    /// Far smoke (`GAS_NEAR_M`): `litres` at `p` become rising column puffs, one per `FAR_PUFF_L` on average (`k`
+    /// scales their size). Effect only: drawn from the effect random stream.
+    pub(crate) fn far_smoke(&mut self, p: V3, litres: f32, k: f32) {
+        let mut chance = litres / FAR_PUFF_L;
+        while chance > 0.0 {
+            let r = &mut self.fx.erng;
+            if r.f() < chance.min(1.0) {
+                let c = 0.2 + r.f() * 0.08;
+                let q = v3(p.x + r.r(0.6), p.y + 0.3, p.z + r.r(0.6));
+                let v = v3(r.r(0.2), 0.4 + r.f() * 0.4, r.r(0.2));
+                let life = 6.0 + r.f() * 5.0;
+                let (s0, s1) = (0.5 * k, (2.0 + r.f() * 1.5) * k);
+                self.smoke.spawn_column(q, v, [c, c * 0.97, c * 0.95], 0.45, s0, s1, life, 0.6);
+            }
+            chance -= 1.0;
+        }
+    }
+
     /// Warm the air around `p` by `k` kelvin (a flame or hot surface heating the cell it is in).
     pub fn warm_air(&mut self, p: V3, k: f32) {
         let (x, y, z) = gcell(p);
-        if !self.gas.has(x, y, z) || k <= 0.0 {
+        if !self.gas.has(x, y, z) || k <= 0.0 || self.gas_far(p, GAS_NEAR_M) {
             return;
         }
         let i = gidx(x, y, z);
@@ -556,6 +598,7 @@ impl Game {
         }
         self.refresh_open(&edits);
         self.gas.merge();
+        self.release_far_clouds();
         let boxes = std::mem::take(&mut self.gas.boxes);
         let mut kept = Vec::with_capacity(boxes.len());
         let mut total = [0.0f32; NGAS];
@@ -585,6 +628,47 @@ impl Game {
                 self.gas.known.clear();
                 self.gas.open.clear();
                 self.gas.face.clear();
+            }
+        }
+    }
+
+    /// Big worlds: clouds whose box lies wholly beyond `GAS_KEEP_M` of the player leave the grid: their smoke turns
+    /// into column puffs where it was densest (at most `FAR_PUFFS_MAX` a cloud), the rest is dropped.
+    fn release_far_clouds(&mut self) {
+        if self.gas.bounded {
+            return;
+        }
+        let (px, pz) = (self.pl.p.x, self.pl.p.z);
+        let far = |b: &GasBox| {
+            let (x0, x1) = (b.lo.0 as f32 * GSIZE, (b.hi.0 + 1) as f32 * GSIZE);
+            let (z0, z1) = (b.lo.2 as f32 * GSIZE, (b.hi.2 + 1) as f32 * GSIZE);
+            let dx = (x0 - px).max(px - x1).max(0.0);
+            let dz = (z0 - pz).max(pz - z1).max(0.0);
+            dx * dx + dz * dz > GAS_KEEP_M * GAS_KEEP_M
+        };
+        let (gone, kept): (Vec<GasBox>, Vec<GasBox>) = self.gas.boxes.iter().partition(|b| far(b));
+        if gone.is_empty() {
+            return;
+        }
+        self.gas.boxes = kept;
+        self.gas.bound();
+        for b in gone {
+            // smoke per 2 m column (x, z) and its highest cell: puffs go where the column was densest
+            let mut cols: std::collections::BTreeMap<(i32, i32), (f32, i32)> = Default::default();
+            self.gas.c.drain_box(b.lo, b.hi, |(x, y, z), v| {
+                let e = cols.entry((x.div_euclid(10), z.div_euclid(10))).or_insert((0.0, y));
+                e.0 += v[gas::SMOKE as usize] * CELL_L;
+                e.1 = e.1.max(y);
+            });
+            self.gas.warm.drain_box(b.lo, b.hi, |_, _| {});
+            let total: f32 = cols.values().map(|c| c.0).sum();
+            if total <= 0.0 {
+                continue;
+            }
+            let per = (total / FAR_PUFFS_MAX as f32).max(FAR_PUFF_L);
+            for ((cx, cz), (l, top)) in cols {
+                let p = v3((cx as f32 + 0.5) * 10.0 * GSIZE, top as f32 * GSIZE * 0.5, (cz as f32 + 0.5) * 10.0 * GSIZE);
+                self.far_smoke(p, l * FAR_PUFF_L / per, 1.5);
             }
         }
     }

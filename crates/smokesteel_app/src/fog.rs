@@ -63,6 +63,12 @@ struct Stamp {
 /// closed instead of leaving pinholes between the sampled centres.
 fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
     let vs = VS;
+    // a piece wholly outside the view volume stamps nothing (far rubble burning out changes often)
+    let r = b.rad / vs + 1.0;
+    let c = [b.pos.x / vs - vo.0 as f32, b.pos.y / vs - vo.1 as f32, b.pos.z / vs - vo.2 as f32];
+    if (0..3).any(|a| c[a] + r < 0.0 || c[a] - r >= [NX, NY, NZ][a] as f32) {
+        return Stamp { pose: pose_of(b), rev: b.rev, lo: [i32::MAX; 3], hi: [i32::MIN; 3], cells: Vec::new() };
+    }
     let mut cells: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let turned = b.q.w.abs() < 0.9999;
     let offs: &[(f32, f32, f32)] = if turned {

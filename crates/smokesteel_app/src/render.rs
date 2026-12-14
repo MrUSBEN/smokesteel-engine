@@ -2112,17 +2112,16 @@ impl Renderer {
         tick(0, &mut sp);
         // P0 look test: cells part-way through acid or melting get a fill below 1 (surface styles only)
         if crate::pmesh::style() != 0 {
-            use smokesteel_core::material::material;
             let mut f = std::collections::HashMap::new();
             for (&(b, k), &(m, p)) in &game.reacting.map {
                 if b == 0 && game.world.mat[k] == m && p > 0.02 {
                     f.insert(k, 1.0 - p);
                 }
             }
-            for (&k, &e) in &game.heat {
-                let mt = material(game.world.mat[k]);
-                if mt.melts() && mt.hold_t <= 0.0 && mt.therm.lk() > 0.0 && e > mt.melt {
-                    f.insert(k, 1.0 - ((e - mt.melt) / mt.therm.lk()).clamp(0.0, 0.95));
+            // part-way melted cells: listed by the thermal step (`Game::melting`)
+            for (&k, &p) in &game.melting {
+                if game.heat.contains_key(&k) {
+                    f.insert(k, 1.0 - p.clamp(0.0, 0.95));
                 }
             }
             for i in crate::pmesh::set_fill(f) {

@@ -36,6 +36,37 @@ impl Hasher for CellHash {
         self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(26);
     }
 }
+/// Big worlds (WORLD-REWORK §5 L1/L2 by distance): world heat beyond `HEAT_NEAR_M` of the player steps on every
+/// `HEAT_MID_EVERY`th thermal tick with that much longer a step, beyond `HEAT_FAR_M` every `HEAT_FAR_EVERY`th; cells
+/// in one 1.6 m block share their turn (pairs inside a block stay exact), blocks are staggered so the work is even.
+/// Conductance is limited per step (`limit_g`), so the long step stays stable: far heat moves a little slower.
+pub const HEAT_NEAR_M: f32 = 48.0;
+pub const HEAT_FAR_M: f32 = 128.0;
+pub const HEAT_MID_EVERY: u32 = 4;
+pub const HEAT_FAR_EVERY: u32 = 16;
+
+/// How many thermal ticks world cell `k` waits between its steps (1 near the player, or in the test room), and
+/// whether tick `n` is its turn.
+#[inline]
+pub fn heat_stride(k: usize, me: (f32, f32), big: bool, n: u32) -> (u32, bool) {
+    if !big {
+        return (1, true);
+    }
+    let (x, _, z) = crate::world::xyz(k);
+    let (dx, dz) = ((x as f32 + 0.5) * VS - me.0, (z as f32 + 0.5) * VS - me.1);
+    let d2 = dx * dx + dz * dz;
+    let s = if d2 < HEAT_NEAR_M * HEAT_NEAR_M {
+        return (1, true);
+    } else if d2 < HEAT_FAR_M * HEAT_FAR_M {
+        HEAT_MID_EVERY
+    } else {
+        HEAT_FAR_EVERY
+    };
+    let (_, y, _) = crate::world::xyz(k);
+    let ph = (crate::world::hash(x >> 5, y >> 5, z >> 5) * s as f32) as u32;
+    (s, (n + ph) % s == 0)
+}
+
 /// A map keyed by voxel index.
 pub type CellMap<V> = HashMap<usize, V, BuildHasherDefault<CellHash>>;
 /// A set hashed the same way.
@@ -69,6 +100,8 @@ const SETTLE_K: f32 = 0.5;
 #[derive(Clone, Copy, Default)]
 struct WorldStep {
     e: f32,
+    /// How far through melting it is (0..1), or below 0 when not melting.
+    part: f32,
     state: Settle,
     out: [(u32, f32); 6],
     n: u8,
@@ -243,6 +276,7 @@ impl Game {
         // a whole tick, the rest carried over (so the periodic systems keep their staggered frames: see `TICK_PHASE`)
         let dt = THERM_TICK * THERM_SPEED;
         self.therm_t = (self.therm_t - THERM_TICK).min(THERM_TICK);
+        self.therm_n = self.therm_n.wrapping_add(1);
         self.thermal_world(dt);
         self.thermal_bodies(dt);
         self.contact_due = true;
@@ -483,10 +517,20 @@ impl Game {
         // from both sides with the same conductance, so what one gains the other loses), its new energy and whether
         // it stays listed; what it gives to unlisted neighbours is handed back to be added after. Doing the update
         // and the settle test here keeps the serial part to one walk of the list (a burning house lists ~40k cells)
-        let keys: Vec<(usize, f32)> = heat.iter().map(|(&k, &e)| (k, e)).collect();
+        // far cells only on their turn, with their longer step (`heat_stride`)
+        let (big, me, n) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n);
+        let all = heat.len();
+        let keys: Vec<(usize, f32, f32)> = heat
+            .iter()
+            .filter_map(|(&k, &e)| {
+                let (s, due) = heat_stride(k, me, big, n);
+                due.then_some((k, e, dt * s as f32))
+            })
+            .collect();
+        let whole = keys.len() == all;
         let mut res: Vec<WorldStep> = vec![WorldStep::default(); keys.len()];
         crate::pool::par_for(&mut res, |i, r| {
-            let (k, e) = keys[i];
+            let (k, e, dt) = keys[i];
             let m = w.mat[k];
             if m == 0 {
                 return;
@@ -520,18 +564,40 @@ impl Game {
             }
             r.e = e + q * dt / th.c().max(1.0);
             r.state = settle(m, k, &mut r.e, amb, fires, floor);
+            r.part = if r.state == Settle::Keep && mt.melts() && mt.hold_t <= 0.0 && th.lk() > 0.0 && r.e > mt.melt { (r.e - mt.melt) / th.lk() } else { -1.0 };
         });
-        // the listed cells come back in the order they were read (the map has not changed since), so no lookups
+        // the listed cells come back in the order they were read (the map has not changed since), so no lookups when
+        // every cell stepped; far cells skipping this tick leave gaps, so then each is looked up
         let mut gone: Vec<usize> = Vec::new();
         let mut melt: Vec<usize> = Vec::new();
-        for ((&k, e), r) in self.heat.iter_mut().zip(&res) {
-            match r.state {
-                Settle::Keep => *e = r.e,
-                Settle::Melt => {
-                    *e = r.e;
-                    melt.push(k);
+        let mut apply = |k: usize, e: &mut f32, r: &WorldStep| match r.state {
+            Settle::Keep => *e = r.e,
+            Settle::Melt => {
+                *e = r.e;
+                melt.push(k);
+            }
+            Settle::Drop => gone.push(k),
+        };
+        for (&(k, ..), r) in keys.iter().zip(&res) {
+            if r.part > 0.0 {
+                self.melting.insert(k, r.part);
+            } else if !self.melting.is_empty() {
+                self.melting.remove(&k);
+            }
+        }
+        if !self.melting.is_empty() {
+            let heat = &self.heat;
+            self.melting.retain(|k, _| heat.contains_key(k));
+        }
+        if whole {
+            for ((&k, e), r) in self.heat.iter_mut().zip(&res) {
+                apply(k, e, r);
+            }
+        } else {
+            for (&(k, ..), r) in keys.iter().zip(&res) {
+                if let Some(e) = self.heat.get_mut(&k) {
+                    apply(k, e, r);
                 }
-                Settle::Drop => gone.push(k),
             }
         }
         for k in &gone {
@@ -814,3 +880,26 @@ pub static DEBUG: SystemDebug = SystemDebug {
     ],
     inspect: dbg_inspect,
 };
+
+#[cfg(test)]
+mod stride_tests {
+    use super::*;
+
+    #[test]
+    fn far_heat_steps_on_its_turn_with_every_cell_of_a_block_together() {
+        let me = (0.0, 0.0);
+        let near = crate::world::idx(100, 10, 100);
+        assert_eq!(heat_stride(near, me, true, 7), (1, true));
+        // 80 m away: every 4th tick; 200 m: every 16th; each exactly once per stride
+        for (x, s) in [(1600, HEAT_MID_EVERY), (4000, HEAT_FAR_EVERY)] {
+            let k = crate::world::idx(x, 10, 100);
+            let due = (0..s).filter(|&n| heat_stride(k, me, true, n).1).count();
+            assert_eq!((heat_stride(k, me, true, 0).0, due), (s, 1));
+            // a neighbour in the same 1.6 m block steps on the same tick
+            let j = crate::world::idx(x + 1, 11, 101);
+            assert!((0..s).all(|n| heat_stride(k, me, true, n).1 == heat_stride(j, me, true, n).1));
+        }
+        // the test room steps everything every tick
+        assert_eq!(heat_stride(crate::world::idx(4000, 10, 100), me, false, 3), (1, true));
+    }
+}

@@ -113,6 +113,29 @@ impl<T: Copy + PartialEq> Paged<T> {
             self.rebuild(n);
         }
     }
+    /// Hand every non-default cell in the box `lo..=hi` (inclusive) to `f` and set it back to the default (pages
+    /// left empty go at the next `prune`).
+    pub fn drain_box(&mut self, lo: (i32, i32, i32), hi: (i32, i32, i32), mut f: impl FnMut((i32, i32, i32), T)) {
+        let (def, pe) = (self.def, PE as i32);
+        for s in 0..self.pages.len() {
+            let (px, py, pz) = xyz(self.page_keys[s] as usize);
+            if px + pe - 1 < lo.0 || px > hi.0 || py + pe - 1 < lo.1 || py > hi.1 || pz + pe - 1 < lo.2 || pz > hi.2 {
+                continue;
+            }
+            let p = &mut self.pages[s];
+            for y in py.max(lo.1)..=(py + pe - 1).min(hi.1) {
+                for z in pz.max(lo.2)..=(pz + pe - 1).min(hi.2) {
+                    for x in px.max(lo.0)..=(px + pe - 1).min(hi.0) {
+                        let o = off(crate::world::idx(x, y, z));
+                        if p[o] != def {
+                            f((x, y, z), p[o]);
+                            p[o] = def;
+                        }
+                    }
+                }
+            }
+        }
+    }
     /// First-cell coordinates of every page.
     pub fn page_origins(&self) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
         self.page_keys.iter().map(|k| xyz(*k as usize))

@@ -48,6 +48,9 @@ pub enum Heated {
 
 /// How brightly something glows at temperature `t` (°C): dull red from about 500 °C, white past 1500 °C, whatever
 /// it is made of.
+/// Hot cells farther than this from the camera draw no glow cube.
+const GLOW_FAR_M: f32 = 120.0;
+
 pub fn glow_of_temp(t: f32) -> f32 {
     ((t - 480.0) / 1000.0).clamp(0.0, 1.0)
 }
@@ -413,8 +416,18 @@ impl Game {
             let k = (t * 1.6).min(1.0);
             out.push((q.compose(p, sc), [c[0] * k, c[1] * k, c[2] * k]));
         };
+        // a cell glows from 600 °C (`glow_of_temp` 0.12) and its temperature is never above its heat content: the
+        // cooler ones (a barrage lists ~300k warm ground cells) and far ones (sub-pixel) are skipped before any lookup
+        let cam = self.cam_pos;
         for (&k, &v) in &self.heat {
+            if v < 600.0 {
+                continue;
+            }
             let (x, y, z) = xyz(k);
+            let (dx, dz) = ((x as f32 + 0.5) * VS - cam.x, (z as f32 + 0.5) * VS - cam.z);
+            if dx * dx + dz * dz > GLOW_FAR_M * GLOW_FAR_M {
+                continue;
+            }
             let m = self.world.mat[k];
             if m == 0 {
                 continue;
