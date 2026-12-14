@@ -40,11 +40,17 @@ pub const CELL_L: f32 = GSIZE * GSIZE * GSIZE * 1000.0;
 /// wholly beyond `GAS_KEEP_M` leaves the grid the same way.
 pub const GAS_NEAR_M: f32 = 32.0;
 pub const GAS_KEEP_M: f32 = 48.0;
+/// Gas pages held at most (memory cap, S2e): over it, clouds leave the grid as puffs from the farthest in, down to
+/// `GAS_NEAR_M` (a cloud right around the player always stays).
+pub const GAS_PAGE_CAP: usize = 6000;
 /// Litres of far smoke per puff, and most puffs a cloud leaving the grid turns into.
 const FAR_PUFF_L: f32 = 1500.0;
 const FAR_PUFFS_MAX: usize = 150;
 /// Seconds between gas steps.
 pub const GAS_TICK: f32 = 0.1;
+/// Cells stepped in a tick past which the grid steps every other tick with the double step (a burning street steps
+/// ~290k cells: 40 ms a tick).
+pub const GAS_HEAVY: usize = 150_000;
 /// How fast warm gas rises (m/s per kelvin above the world temperature): a 250 K plume climbs about 1.5 m/s.
 const BUOY: f32 = 0.006;
 /// Turbulent mixing in warm air (share exchanged per face per tick per kelvin): a flame's plume pulls fresh air in
@@ -195,6 +201,9 @@ pub struct GasGrid {
     roll: u32,
     /// The last game step ran a gas tick (heavy systems step aside for a frame: see `Game::step`).
     pub ticked: bool,
+    /// Hot cells and fires gathered half a tick ahead (`gather_heat` on its own frame, so the gas tick's frame only
+    /// steps the boxes: a burning street was one 60 ms frame).
+    hot_ahead: Option<CellMap<f32>>,
     /// Litres of each species in the grid (after the last step).
     pub total: [f32; NGAS],
     /// Litres of each species burnt since start.
@@ -220,6 +229,7 @@ impl Default for GasGrid {
             open_t: 0.0,
             roll: 0,
             ticked: false,
+            hot_ahead: None,
             total: [0.0; NGAS],
             burnt: [0.0; NGAS],
             stepped: 0,
@@ -583,12 +593,17 @@ impl Game {
         self.gas.t += dt;
         self.gas.open_t -= dt;
         self.gas.ticked = false;
-        if self.gas.t < GAS_TICK {
+        // under load (more than `GAS_HEAVY` cells stepped last tick) the grid steps half as often with twice the step
+        let every = if self.gas.stepped > GAS_HEAVY { GAS_TICK * 2.0 } else { GAS_TICK };
+        if self.gas.t < every {
+            if self.gas.active && self.gas.hot_ahead.is_none() && self.gas.t >= every * 0.5 {
+                self.gas.hot_ahead = Some(self.gather_heat());
+            }
             return;
         }
         self.gas.ticked = self.gas.active;
-        let tick = GAS_TICK;
-        self.gas.t = (self.gas.t - GAS_TICK).min(GAS_TICK);
+        let tick = every;
+        self.gas.t = (self.gas.t - every).min(GAS_TICK);
         self.gas.roll = self.gas.roll.wrapping_add(1);
         // what is open is worked out again where the world changed (blasts, melting, building), for the cells
         // worked out before; cells not reached yet are worked out when a cloud reaches them
@@ -605,7 +620,10 @@ impl Game {
         self.gas.stepped = 0;
         // hot voxels and fires warm the air and light gas: gathered once a tick for all clouds (a burning house lists
         // ~40k hot cells, so walking them per cloud was most of the gas cost, and warmed the air once per cloud)
-        let hot = self.gather_heat();
+        let hot = match self.gas.hot_ahead.take() {
+            Some(h) => h,
+            None => self.gather_heat(),
+        };
         for bx in boxes {
             if let Some(nb) = self.step_gas_box(bx, tick, &mut total, &hot) {
                 kept.push(nb);
@@ -638,12 +656,18 @@ impl Game {
             return;
         }
         let (px, pz) = (self.pl.p.x, self.pl.p.z);
+        // over the page cap the keep radius shrinks with it (to `GAS_NEAR_M`)
+        let over = self.gas.c.page_count() as f32 / GAS_PAGE_CAP as f32;
+        let keep = if over > 1.0 { (GAS_KEEP_M / over).max(GAS_NEAR_M) } else { GAS_KEEP_M };
+        if over > 1.0 {
+            self.gov.pools[crate::governor::pool::GAS_PAGES].dropped += 1;
+        }
         let far = |b: &GasBox| {
             let (x0, x1) = (b.lo.0 as f32 * GSIZE, (b.hi.0 + 1) as f32 * GSIZE);
             let (z0, z1) = (b.lo.2 as f32 * GSIZE, (b.hi.2 + 1) as f32 * GSIZE);
             let dx = (x0 - px).max(px - x1).max(0.0);
             let dz = (z0 - pz).max(pz - z1).max(0.0);
-            dx * dx + dz * dz > GAS_KEEP_M * GAS_KEEP_M
+            dx * dx + dz * dz > keep * keep
         };
         let (gone, kept): (Vec<GasBox>, Vec<GasBox>) = self.gas.boxes.iter().partition(|b| far(b));
         if gone.is_empty() {

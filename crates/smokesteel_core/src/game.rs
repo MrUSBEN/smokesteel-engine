@@ -1297,7 +1297,9 @@ impl Game {
         g.pools[pool::WATER].cap = crate::fluids::WMAX;
         g.pools[pool::WORLD_PAGES].used = self.world.mat.page_count();
         g.pools[pool::GAS_PAGES].used = self.gas.c.page_count();
+        g.pools[pool::GAS_PAGES].cap = crate::gas::GAS_PAGE_CAP;
         g.pools[pool::BODIES].used = self.bodies.len();
+        g.pools[pool::BODIES].cap = crate::bodies::MAX_BODIES;
         self.fx.detail = g.get(knob::FX_PARTICLES);
         self.fx.puff_detail = g.get(knob::SMOKE_PUFFS);
     }

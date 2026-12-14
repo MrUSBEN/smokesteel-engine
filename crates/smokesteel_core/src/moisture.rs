@@ -28,6 +28,9 @@ const EVAP: f32 = 2.0e-5;
 const WICK: f32 = 0.05;
 /// Below this a cell is dry.
 const DRY: f32 = 1e-5;
+/// Wet cells looked at in one tick at most: over it they take turns (each one every `stride` ticks with the step
+/// scaled to match), so a soaked street costs the same as a puddle.
+const MOIST_BUDGET: usize = 15_000;
 
 /// Wet cells.
 #[derive(Default)]
@@ -36,6 +39,8 @@ pub struct Moisture {
     pub t: f32,
     /// Water boiled off and evaporated (kg) since start.
     pub boiled: f32,
+    /// Whose turn it is when the wet cells take turns.
+    pub phase: usize,
 }
 
 impl Game {
@@ -131,7 +136,11 @@ impl Game {
         if self.moist.wet.is_empty() {
             return;
         }
-        let keys: Vec<usize> = self.moist.wet.keys().copied().collect();
+        let stride = self.moist.wet.len().div_ceil(MOIST_BUDGET).max(1);
+        self.moist.phase = (self.moist.phase + 1) % stride;
+        let ph = self.moist.phase;
+        let tick = tick * stride as f32;
+        let keys: Vec<usize> = self.moist.wet.keys().copied().filter(|&k| stride == 1 || k % stride == ph).collect();
         let mut gone: Vec<usize> = Vec::new();
         let mut wick: Vec<(usize, usize, f32)> = Vec::new();
         let mut steam: Vec<(usize, f32)> = Vec::new();
