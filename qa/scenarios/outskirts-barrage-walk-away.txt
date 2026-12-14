@@ -1,0 +1,15 @@
+# A barrage close by, then walking away (the user's play-test, 2026-12-14): beyond the bubble its fires, warm ground
+# and loose pieces are finished within seconds and the sim goes quiet (frame rate back to normal).
+outskirts
+gpos 826 960
+gaim 826 31 1005
+blasts 40 826 1005 45 11
+wait 3
+expect fires > 0
+gpos 826 1270
+gaim 826 31 1005
+wait 4
+expect fires == 0
+expect bodies:awake == 0
+expect hot < 2000
+expect nonfinite == 0

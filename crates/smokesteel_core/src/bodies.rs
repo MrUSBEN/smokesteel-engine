@@ -1111,39 +1111,95 @@ impl Game {
         }
     }
 
+    /// Far pieces (attention `Far`) are finished, not simulated: a burning one is put out (its burning cells charred
+    /// black), then it drops straight down onto what is below it and rubble settles into the world there; a spawned
+    /// object or item just comes to rest. Up to `FAR_PIECES_PER_TICK` a tick, farthest first. Hidden rubble that is
+    /// already resting settles at once (no timer).
+    pub(crate) fn resolve_far_pieces(&mut self) {
+        use crate::attention::{Att, FAR_PIECES_PER_TICK};
+        let eye = self.eye();
+        if !eye.big || self.bodies.is_empty() {
+            return;
+        }
+        let held = self.held.as_ref().map(|h| h.body);
+        let mut cand: Vec<(f32, u32)> = self
+            .bodies
+            .iter()
+            .filter(|b| Some(b.id) != held)
+            .filter_map(|b| match eye.class(b.pos) {
+                Att::Far if !b.sleep || !b.fire.is_empty() || b.debris && b.still > 2.0 => Some((eye.d2(b.pos), b.id)),
+                Att::Hidden if b.debris && b.sleep && b.fire.is_empty() && b.still > 0.5 => Some((eye.d2(b.pos), b.id)),
+                _ => None,
+            })
+            .collect();
+        if cand.is_empty() {
+            return;
+        }
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, id) in cand.iter().take(FAR_PIECES_PER_TICK) {
+            self.drop_and_settle(id);
+        }
+    }
+
+    /// Put a piece's fire out (charred), drop it straight down onto the world and settle it (rubble) or let it rest.
+    pub(crate) fn drop_and_settle(&mut self, id: u32) {
+        let Some(bi) = self.bodies.iter().position(|b| b.id == id) else { return };
+        {
+            let b = &mut self.bodies[bi];
+            if !b.fire.is_empty() {
+                for (&k, _) in &b.fire {
+                    if b.gm[k] != 0 {
+                        b.gb[k] = 15;
+                    }
+                }
+                b.fire.clear();
+                b.rev = b.rev.wrapping_add(1);
+            }
+            b.v = V3::ZERO;
+            b.wv = V3::ZERO;
+        }
+        // gap under the piece: the least over its lowest cell in each column (searched to `DROP_MAX` cells)
+        const DROP_MAX: i32 = 600;
+        let cells = body_cells(&self.bodies[bi]);
+        let mut low: HashMap<(i32, i32), i32> = HashMap::new();
+        for &(x, y, z, _) in &cells {
+            let e = low.entry((x, z)).or_insert(y);
+            *e = (*e).min(y);
+        }
+        let mut gap = DROP_MAX;
+        for (&(x, z), &y) in &low {
+            let mut g = 0;
+            while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
+                g += 1;
+            }
+            if y - 1 - g < 0 {
+                continue;
+            }
+            gap = gap.min(g);
+        }
+        if gap > 0 && gap < DROP_MAX {
+            self.bodies[bi].pos.y -= gap as f32 * VS;
+        }
+        let debris = self.bodies[bi].debris;
+        if debris && self.bake_body(id) {
+            self.resolved.pieces += 1;
+            return;
+        }
+        if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
+            b.sleep = true;
+            b.rest = b.rest.max(30);
+            if debris {
+                // nothing under it to settle on (a very long fall): try again next pass
+                b.still = 0.0;
+            }
+        }
+    }
+
     /// Write a resting piece into the world and remove it. False (and nothing changes) when it does not rest on the
     /// world.
     pub(crate) fn bake_body(&mut self, id: u32) -> bool {
         let Some(b) = self.body(id) else { return false };
-        let (w, h, d) = (b.w, b.h, b.d);
-        let inv = b.q.conj();
-        // world box of the rotated grid
-        let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
-        for k in 0..8 {
-            let l = v3(if k & 1 != 0 { w as f32 } else { 0.0 }, if k & 2 != 0 { h as f32 } else { 0.0 }, if k & 4 != 0 { d as f32 } else { 0.0 }) * VS;
-            let p = b.q.rot(l - b.c) + b.pos;
-            lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-            hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-        }
-        let (x0, y0, z0) = lo.cell();
-        let (x1, y1, z1) = hi.cell();
-        let mut out: Vec<(i32, i32, i32, usize)> = Vec::new();
-        for y in y0.max(0)..=y1 {
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
-                    let l = inv.rot(p - b.pos) + b.c;
-                    let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
-                    if lx < 0 || ly < 0 || lz < 0 || lx >= w || ly >= h || lz >= d {
-                        continue;
-                    }
-                    let k = b.idx(lx, ly, lz);
-                    if b.gm[k] != 0 {
-                        out.push((x, y, z, k));
-                    }
-                }
-            }
-        }
+        let out = body_cells(b);
         // rests on the world: some baked cell sits right above solid world that is not part of this piece
         let set: std::collections::HashSet<(i32, i32, i32)> = out.iter().map(|c| (c.0, c.1, c.2)).collect();
         let w_ = &self.world;
@@ -1177,6 +1233,41 @@ impl Game {
         self.events.log(self.now, "Bodies", "settle", at, || format!("a resting piece settled into the world ({n} cells)"));
         true
     }
+}
+
+/// A piece's cells as world cells: every world cell whose centre falls in one of its voxels (the rotated shape,
+/// voxelised), with the piece's local index.
+fn body_cells(b: &Body) -> Vec<(i32, i32, i32, usize)> {
+    let (w, h, d) = (b.w, b.h, b.d);
+    let inv = b.q.conj();
+    // world box of the rotated grid
+    let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+    for k in 0..8 {
+        let l = v3(if k & 1 != 0 { w as f32 } else { 0.0 }, if k & 2 != 0 { h as f32 } else { 0.0 }, if k & 4 != 0 { d as f32 } else { 0.0 }) * VS;
+        let p = b.q.rot(l - b.c) + b.pos;
+        lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let (x0, y0, z0) = lo.cell();
+    let (x1, y1, z1) = hi.cell();
+    let mut out: Vec<(i32, i32, i32, usize)> = Vec::new();
+    for y in y0.max(0)..=y1 {
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                let l = inv.rot(p - b.pos) + b.c;
+                let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                if lx < 0 || ly < 0 || lz < 0 || lx >= w || ly >= h || lz >= d {
+                    continue;
+                }
+                let k = b.idx(lx, ly, lz);
+                if b.gm[k] != 0 {
+                    out.push((x, y, z, k));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Most contact samples a piece tests against another piece (`Body::bsamp`).

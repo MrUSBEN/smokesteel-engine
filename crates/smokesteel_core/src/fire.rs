@@ -7,12 +7,16 @@
 
 use std::collections::HashMap;
 
+use crate::attention::{Att, Eye, Plume, FAR_FIRES_PER_TICK, PLUME_CELL_M, PLUME_S};
 use crate::game::{Game, Light};
 use crate::heat::Heated;
 use crate::material::material;
 use crate::math::{v3, V3};
 use crate::thermal::FACE;
 use crate::world::{idx, in_bounds, xyz, VS};
+
+/// Fire ticks between attention passes (which burning cells are far).
+pub const CLASS_EVERY: u32 = 5;
 
 /// Seconds between fire steps.
 pub const FIRE_TICK: f32 = 0.1;
@@ -119,7 +123,22 @@ impl Game {
         // part of a big fire draws the air down at once and most of it smothers). The order is sorted once a pass,
         // not every tick (a house fire lists 240k cells: that sort was most of the fire step); fires lit since wait
         // for the next pass.
-        let n = self.fires.len();
+        // attention: far cells go to the resolve queue (charred and put out, a few thousand a tick, with a stand-in
+        // plume), hidden ones burn fast-forwarded; only what is near and in view burns at its own pace
+        let eye = self.eye();
+        if eye.big {
+            self.fire_class_n += 1;
+            if self.fire_class_n >= CLASS_EVERY || self.fire_far.is_empty() && self.fire_class_n == 1 {
+                self.fire_class_n = 0;
+                self.fire_far = self.fires.keys().copied().filter(|&k| eye.class(cell_pos_of(k)) == Att::Far).collect();
+                self.fire_far.sort_unstable();
+            }
+            self.resolve_far_fires(&eye);
+        } else {
+            self.fire_far.clear();
+        }
+        self.resolved.fire_queue = self.fire_far.len() as u32;
+        let n = self.fires.len().saturating_sub(self.fire_far.len());
         let keys: Vec<usize> = if n > BUDGET {
             if self.fire_scan >= self.fire_order.len() {
                 self.fire_order = self.fires.keys().copied().collect();
@@ -135,7 +154,8 @@ impl Game {
             self.fire_scan = 0;
             self.fires.keys().copied().collect()
         };
-        let scale = (self.fires.len() as f32 / BUDGET as f32).max(1.0);
+        let base = (n as f32 / BUDGET as f32).max(1.0);
+        let mut hidden = 0u32;
         let mut out: Vec<usize> = Vec::new();
         let mut heat: Vec<(usize, f32)> = Vec::new();
         let mut scorch: Vec<(usize, u8)> = Vec::new();
@@ -149,6 +169,15 @@ impl Game {
                 continue;
             }
             let (x, y, z) = xyz(k);
+            let att = eye.class(center(x, y, z));
+            if att == Att::Far {
+                // waits in the resolve queue
+                continue;
+            }
+            if att == Att::Hidden {
+                hidden += 1;
+            }
+            let scale = base * Eye::rate(att);
             let mut air = None;
             let mut near: [(usize, f32); 6] = [(0, 0.0); 6];
             let mut nn = 0;
@@ -215,6 +244,7 @@ impl Game {
                 self.fires.insert(k, left);
             }
         }
+        self.resolved.hidden_fires = hidden;
         for k in out {
             self.fires.remove(&k);
         }
@@ -233,6 +263,56 @@ impl Game {
                 self.events.log(self.now, "Fire", "smothered", cell_pos_of(k), || format!("{} went out: not enough oxygen", mt.name));
             }
         }
+    }
+
+    /// Finish far fires (attention `Far`): up to `FAR_FIRES_PER_TICK` queued cells are charred black and put out, no
+    /// gas, heat or flames; each burnt spot keeps a stand-in plume smoking for `PLUME_S`. A cell that came back into
+    /// the bubble before its turn burns normally again (it is skipped here and picked up by the near step).
+    fn resolve_far_fires(&mut self, eye: &Eye) {
+        let take = self.fire_far.len().min(FAR_FIRES_PER_TICK);
+        if take == 0 {
+            return;
+        }
+        let batch: Vec<usize> = self.fire_far.drain(..take).collect();
+        for k in batch {
+            let Some(left) = self.fires.get(&k).copied() else { continue };
+            let p = cell_pos_of(k);
+            if eye.class(p) != Att::Far {
+                continue;
+            }
+            self.fires.remove(&k);
+            self.resolved.fires += 1;
+            if self.world.mat[k] != 0 && self.world.burn[k] < 15 {
+                self.world.burn[k] = 15;
+                let (x, y, z) = xyz(k);
+                self.world.mark_dirty(x, y, z);
+            }
+            let k_ = (left / 5.0).clamp(0.2, 1.0);
+            match self.plumes.iter_mut().find(|q| q.p.dist_sq(p) < PLUME_CELL_M * PLUME_CELL_M) {
+                Some(q) => {
+                    q.t = PLUME_S;
+                    q.k = (q.k + 0.002 * k_).min(1.0);
+                }
+                None => self.plumes.push(Plume { p, t: PLUME_S, k: 0.15 }),
+            }
+        }
+    }
+
+    /// Stand-in plumes of resolved far fires: column puffs (effects) thinning out over `PLUME_S`.
+    pub(crate) fn update_plumes(&mut self, dt: f32) {
+        if self.plumes.is_empty() {
+            self.resolved.plumes = 0;
+            return;
+        }
+        let mut ps = std::mem::take(&mut self.plumes);
+        for q in &mut ps {
+            q.t -= dt;
+            let fade = (q.t / PLUME_S).clamp(0.0, 1.0);
+            self.far_smoke(q.p + v3(0.0, 1.0, 0.0), 4000.0 * q.k * fade * dt * 10.0, 1.0 + q.k);
+        }
+        ps.retain(|q| q.t > 0.0);
+        self.resolved.plumes = ps.len() as u32;
+        self.plumes = ps;
     }
 
     /// Raise the char on world voxel `j` to `to` (never lowers it).

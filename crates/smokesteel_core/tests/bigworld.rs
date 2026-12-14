@@ -249,7 +249,7 @@ fn a_rocket_far_away_blows_a_real_hole_in_a_house() {
 }
 
 #[test]
-fn a_fire_far_from_the_player_burns_with_the_full_sim() {
+fn a_fire_far_from_the_player_is_resolved_with_a_plume() {
     use smokesteel_core::Game;
     let mut g = Game::new_outskirts(6);
     g.start(true);
@@ -291,14 +291,19 @@ fn a_fire_far_from_the_player_burns_with_the_full_sim() {
     }
     let w1 = count_in(&g, lo, hi, |m| m == WOOD);
     println!("30 s of a fire 150 m away: {:.1} ms a step", t.elapsed().as_secs_f32() * 1000.0 / 1800.0);
-    assert!(w0 - w1 > 400, "the pile burns where it is: {w0} → {w1}");
-    // far from the player (L2): its smoke rises as puffs, the 20 cm gas grid stays empty there
+    // far from the player (attention Far, S2a): the fire is finished, not simulated — charred black and out within
+    // a few fire ticks, the pile still there, a stand-in plume smoking over it
+    assert!(g.fires.is_empty(), "far fire resolved: {} still burning", g.fires.len());
+    assert!(g.resolved.fires >= 1500, "its cells went through the resolve queue: {}", g.resolved.fires);
+    assert!(w1 > w0 * 9 / 10, "resolved fire chars, it does not eat the pile: {w0} → {w1}");
+    let k = idx(x0, y0 + 29, z0);
+    assert_eq!(g.world.burn[k], 15, "burning top charred black");
     assert!(g.gas.boxes.is_empty(), "no far cloud on the grid: {:?}", g.gas.boxes);
     assert!(g.smoke.live() > 20, "smoke still shows: {} puffs", g.smoke.live());
 }
 
 #[test]
-fn a_cut_far_away_drops_what_it_held() {
+fn a_cut_far_away_drops_what_it_held_and_settles() {
     use smokesteel_core::Game;
     let mut g = Game::new_outskirts(3);
     g.start(true);
@@ -336,7 +341,14 @@ fn a_cut_far_away_drops_what_it_held() {
     }
     let left = count_in(&g, [x0 - 8, y0 + 30, z0 - 8], [x0 + 12, y0 + 31, z0 + 12], |m| m == CONCRETE);
     assert_eq!(left, 0, "slab came loose");
-    assert!(g.bodies.len() > n0, "it became a body");
+    // far (attention Far): the loose slab is not simulated falling — it drops straight onto what is below and
+    // settles into the world there
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.resolved.pieces > 0 && g.bodies.len() <= n0, "it dropped and settled: {} resolved, {} bodies (was {n0})", g.resolved.pieces, g.bodies.len());
+    let low = count_in(&g, [x0 - 8, y0 + 10, z0 - 8], [x0 + 12, y0 + 30, z0 + 12], |m| m == CONCRETE);
+    assert!(low > 300, "the slab lies lower down now: {low} cells");
 }
 
 #[test]

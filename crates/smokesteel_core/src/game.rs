@@ -311,6 +311,12 @@ pub struct Game {
     /// Over budget: the burning cells in cell order, taken `fire::BUDGET` at a time from `fire_scan` and sorted
     /// again once per pass (not every tick).
     pub fire_order: Vec<usize>,
+    /// Far burning cells waiting to be resolved (attention `Far`), rebuilt every `fire::CLASS_EVERY` fire ticks.
+    pub fire_far: Vec<usize>,
+    pub fire_class_n: u32,
+    /// What the far queues finished (F3 budget panel) and the stand-in plumes of far fires.
+    pub resolved: crate::attention::Resolved,
+    pub plumes: Vec<crate::attention::Plume>,
     pub fire_lights: Vec<(V3, f32)>,
     pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
@@ -549,6 +555,10 @@ impl Game {
             cast_t: 0.0,
             fire_scan: 0,
             fire_order: Vec::new(),
+            fire_far: Vec::new(),
+            fire_class_n: 0,
+            resolved: Default::default(),
+            plumes: Vec::new(),
             fire_lights: Vec::new(),
             crackle_t: 0.0,
             prof: Prof::default(),
@@ -1098,6 +1108,7 @@ impl Game {
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {
             self.update_bodies(dt);
+            self.resolve_far_pieces();
             self.carry_apply(dt);
         }
         self.prof.bodies = lap(&mut t);
@@ -1108,6 +1119,7 @@ impl Game {
         self.prof.therm = lap(&mut th);
         if !self.is_frozen(sys::FIRE) {
             self.update_fires(dt);
+            self.update_plumes(dt);
         }
         self.prof.fire = lap(&mut th);
         self.prof.heat = lap(&mut t);
@@ -1258,6 +1270,11 @@ impl Game {
     }
 
     /// Feed the governor this tick's work units and pool use; hand effect levels to the effect spawners.
+    /// The camera as the attention rules see it (`attention.rs`).
+    pub fn eye(&self) -> crate::attention::Eye {
+        crate::attention::Eye::new(self.cam_pos, self.cam_dir, self.outskirts.is_some())
+    }
+
     fn govern(&mut self) {
         use crate::governor::{knob, pool};
         let awake = self.bodies.iter().filter(|b| !b.sleep).count() as f32;

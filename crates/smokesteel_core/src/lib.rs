@@ -6,6 +6,7 @@
 //! Behaviour reference: `prototype/vault-toy.html`; numbers and rules: `docs/ENGINE-SPEC.md`.
 
 pub mod actions;
+pub mod attention;
 pub mod bodies;
 pub mod calls;
 pub mod buoyancy;

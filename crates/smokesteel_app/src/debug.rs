@@ -46,6 +46,8 @@ pub struct Counts {
     pub window: String,
     /// The detail governor's state (knobs, budgets, pools).
     pub gov: smokesteel_core::governor::Governor,
+    /// Attention: what the far queues finished and what is fast-forwarded.
+    pub att: smokesteel_core::attention::Resolved,
 }
 
 const HIST: usize = 600;
@@ -217,6 +219,7 @@ impl Debug {
                     ui.set_max_width(330.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     governor_panel(ui, &c.gov);
+                    attention_rows(ui, &c.att);
                 });
             });
         let (fps, avg, mn, mx, low, spikes) = self.summary(1.0);
@@ -264,7 +267,7 @@ impl Debug {
                     row(ui, "  explosives", format!("{:.2}", s.explosives), DIM);
                     row(ui, "  heat · fx", format!("{:.2} · {:.2}", s.heat, s.fx), DIM);
                     let r = last.r;
-                    row(ui, "re-mesh", format!("{:.2}  ({} chunks, {} bodies)", r.sync_ms, r.chunks_remeshed, r.bodies_remeshed), INK);
+                    row(ui, "re-mesh", format!("{:.2}  ({} chunks, {} bodies, {} wait)", r.sync_ms, r.chunks_remeshed, r.bodies_remeshed, r.bodies_waiting), INK);
                     row(ui, "smoke volume", format!("{:.2}", r.smoke_vol_ms), INK);
                     row(ui, "lights · GI probes · exposure", format!("{} · {} · {:.2}", r.lights, r.gi_probes, r.exposure), DIM);
                     row(ui, "people/blood inst", format!("{:.2}", r.chars_ms), INK);
@@ -444,6 +447,16 @@ fn governor_panel(ui: &mut egui::Ui, g: &smokesteel_core::governor::Governor) {
             row(ui, &format!("  {}", POOLS[i]), format!("{}{cap}{drop}", p.used), if p.cap > 0 && p.used * 10 >= p.cap * 9 { WARN } else { DIM });
         }
     }
+}
+
+/// F3: attention (near bubble, hidden fast-forward, far resolve) — queues and what they finished.
+fn attention_rows(ui: &mut egui::Ui, a: &smokesteel_core::attention::Resolved) {
+    use smokesteel_core::attention::{FF, NEAR_M};
+    ui.label(RichText::new(format!("attention · full sim within {NEAR_M:.0} m · hidden ×{FF:.0}")).font(mono(12.0)).color(INK));
+    row(ui, "  hidden fires", format!("{}", a.hidden_fires), DIM);
+    row(ui, "  far fire queue", format!("{}", a.fire_queue), if a.fire_queue > 0 { WARN } else { DIM });
+    row(ui, "  far plumes", format!("{}", a.plumes), DIM);
+    row(ui, "  resolved", format!("{} fires · {} pieces · {} warm", a.fires, a.pieces, a.heat), DIM);
 }
 
 pub const HELP: &[&str] = &[

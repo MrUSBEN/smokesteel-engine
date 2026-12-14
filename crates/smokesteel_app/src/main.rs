@@ -199,6 +199,7 @@ impl State {
             gpu: self.renderer.adapter_name.clone(),
             window: crate::debug::window_line(&self.game, &self.renderer.stats),
             gov: self.game.gov.clone(),
+            att: self.game.resolved,
         };
         let dbg = &mut self.debug;
         let dv = &mut self.dbg;

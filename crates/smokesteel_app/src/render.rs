@@ -52,6 +52,8 @@ struct Globals {
 const SHADOW2_SIZE: u32 = 2048;
 /// A loose piece whose shape did not change (only burn or crack marks) is re-meshed at most this often (frames).
 const MARK_FRAMES: u64 = 8;
+/// Time a frame may spend re-meshing loose pieces that already have a mesh (ms); new pieces always mesh.
+const BODY_MESH_MS: f32 = 2.0;
 const SHADOW2_HALF: f32 = 800.0;
 
 #[repr(C)]
@@ -716,6 +718,8 @@ pub struct RenderStats {
     pub load_ms: [f32; 3],
     pub chunks_remeshed: u32,
     pub bodies_remeshed: u32,
+    /// Stale pieces left on their old mesh this frame (over `BODY_MESH_MS`).
+    pub bodies_waiting: u32,
     /// Building the smoke volume (ms).
     pub smoke_vol_ms: f32,
     /// The view volume's corner (global cells) and how often it moved.
@@ -2068,6 +2072,7 @@ impl Renderer {
         self.frame_no += 1;
         self.stats.chunks_remeshed = 0;
         self.stats.bodies_remeshed = 0;
+        self.stats.bodies_waiting = 0;
         // big world: the window moved (meshes, GI, occupancy, far terrain follow without waiting). Nothing else
         // touches the GPU textures on that frame: the shift is copied on the GPU first thing in the frame, and an
         // upload now would land before it.
@@ -2170,16 +2175,30 @@ impl Renderer {
         }
         tick(3, &mut sp);
         let mut seen = std::collections::HashSet::new();
-        for b in game.bodies.iter() {
+        // stale pieces re-mesh within `BODY_MESH_MS` a frame: new pieces first (they have no mesh), then the nearest;
+        // the rest keep their old mesh a few frames (a burning pile in a barrage re-meshed 7–19 ms a frame)
+        let frame = self.frame_no;
+        let mut todo: Vec<(bool, f32, usize)> = Vec::new();
+        for (i, b) in game.bodies.iter().enumerate() {
             seen.insert(b.id);
-            let frame = self.frame_no;
-            let stale = self.bodies.get(&b.id).map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + MARK_FRAMES));
+            let have = self.bodies.get(&b.id);
+            let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + MARK_FRAMES));
             if stale {
-                let (o, gl) = mesh::mesh_body(b);
-                let gb = GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl) };
-                self.bodies.insert(b.id, gb);
-                self.stats.bodies_remeshed += 1;
+                todo.push((have.is_some(), b.pos.dist_sq(game.cam_pos), i));
             }
+        }
+        todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let tb = std::time::Instant::now();
+        for (had, _, i) in todo {
+            if had && tb.elapsed().as_secs_f32() * 1000.0 > BODY_MESH_MS {
+                self.stats.bodies_waiting += 1;
+                continue;
+            }
+            let b = &game.bodies[i];
+            let (o, gl) = mesh::mesh_body(b);
+            let gb = GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl) };
+            self.bodies.insert(b.id, gb);
+            self.stats.bodies_remeshed += 1;
         }
         self.bodies.retain(|id, _| seen.contains(id));
         let mut seen_p = std::collections::HashSet::new();

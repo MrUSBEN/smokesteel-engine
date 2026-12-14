@@ -117,6 +117,11 @@ impl Ctx {
             "rockets" => g.rockets.len() as f64,
             "pieces_settled" => g.gov.pieces_baked as f64,
             "pieces_made" => g.gov.pieces_made as f64,
+            "resolved_fires" => g.resolved.fires as f64,
+            "resolved_pieces" => g.resolved.pieces as f64,
+            "resolved_heat" => g.resolved.heat as f64,
+            "plumes" => g.plumes.len() as f64,
+            "hidden_fires" => g.resolved.hidden_fires as f64,
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             "mem_mb" => crate::devlog::process_mb() as f64,
             "gov_spend" => g.gov.spend() as f64,
@@ -233,6 +238,7 @@ impl Ctx {
             gpu: self.r.adapter_name.clone(),
             window: crate::debug::window_line(&self.game, &self.r.stats),
             gov: self.game.gov.clone(),
+            att: self.game.resolved,
         }
     }
 

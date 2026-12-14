@@ -1,10 +1,14 @@
-# A house fire left behind keeps burning with the full fire sim and eats the house.
+# A house fire left behind (beyond the 80 m bubble, attention Far) is finished, not simulated: its burning cells are
+# charred black and put out through the resolve queue, and a stand-in plume smokes over it.
 outskirts
 gpos 826 1004
 ignite 826.5 33.0 1013.8 3
 wait 5
 expect fires > 50
 winmove 3000 0 0
-wait 20
-expect fires > 50
+wait 5
+expect fires == 0
+expect resolved_fires > 50
+expect plumes >= 1
+expect smoke > 0
 expect nonfinite == 0

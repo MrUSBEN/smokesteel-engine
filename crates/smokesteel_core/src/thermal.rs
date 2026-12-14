@@ -44,6 +44,8 @@ pub const HEAT_NEAR_M: f32 = 16.0;
 pub const HEAT_FAR_M: f32 = 64.0;
 pub const HEAT_MID_EVERY: u32 = 4;
 pub const HEAT_FAR_EVERY: u32 = 16;
+/// Thermal ticks between passes letting far warm cells go (`resolve_far_heat`).
+pub const FAR_HEAT_EVERY: u32 = 8;
 
 /// How many thermal ticks world cell `k` waits between its steps (1 near the player, or in the test room), and
 /// whether tick `n` is its turn.
@@ -277,9 +279,47 @@ impl Game {
         let dt = THERM_TICK * THERM_SPEED;
         self.therm_t = (self.therm_t - THERM_TICK).min(THERM_TICK);
         self.therm_n = self.therm_n.wrapping_add(1);
+        if self.therm_n % FAR_HEAT_EVERY == 0 {
+            self.resolve_far_heat();
+        }
         self.thermal_world(dt);
         self.thermal_bodies(dt);
         self.contact_due = true;
+    }
+
+    /// Far warm cells (attention `Far`, not burning, not part-melted) are let go to the world temperature: up to
+    /// `FAR_HEAT_PER_TICK` every `FAR_HEAT_EVERY` thermal ticks. Heat far away only mattered to fire and glow, and far
+    /// fires are resolved.
+    fn resolve_far_heat(&mut self) {
+        let eye = self.eye();
+        if !eye.big || self.heat.is_empty() {
+            return;
+        }
+        let amb = self.ambient;
+        let (w, fires) = (&self.world, &self.fires);
+        let go: Vec<usize> = self
+            .heat
+            .iter()
+            .filter(|(&k, _)| {
+                let (x, y, z) = xyz(k);
+                eye.class(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)) == crate::attention::Att::Far
+            })
+            .filter(|(&k, &e)| {
+                let m = w.mat[k];
+                if m == 0 || fires.contains_key(&k) || material(m).hold_t > 0.0 {
+                    return false;
+                }
+                let mt = material(m);
+                let t = temp(e, mt.melt, mt.therm.lk());
+                mt.melt <= 0.0 || t < mt.melt - 20.0 || t < amb
+            })
+            .map(|(&k, _)| k)
+            .take(crate::attention::FAR_HEAT_PER_TICK)
+            .collect();
+        self.resolved.heat += go.len() as u64;
+        for k in go {
+            self.heat.remove(&k);
+        }
     }
 
     /// List the fed heat sources (`Material::hold_t`) so they start at their temperature.
