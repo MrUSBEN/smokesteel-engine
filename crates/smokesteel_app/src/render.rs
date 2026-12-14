@@ -476,6 +476,12 @@ struct Post {
     depth: wgpu::TextureView,
     /// Opaque scene, resolved (refracted through the water).
     scene: wgpu::TextureView,
+    /// Glass layers: depth and linear depth of the nearest glass, and the scene with the panes behind it resolved.
+    gz: wgpu::TextureView,
+    gzl: wgpu::TextureView,
+    scene_g: wgpu::TextureView,
+    bg_gback: wgpu::BindGroup,
+    bg_gfront: wgpu::BindGroup,
     /// Linear eye depth of the opaque scene.
     zbuf: wgpu::TextureView,
     /// Nearest fluid surface depth + look code, its depth buffer, thickness+foam, and two blur buffers.
@@ -625,6 +631,9 @@ impl Post {
         let msaa = tex2(device, w, h, MSAA, format, U::RENDER_ATTACHMENT);
         let depth = tex2(device, w, h, MSAA, DEPTH, rt);
         let scene = tex2(device, w, h, 1, format, rt);
+        let scene_g = tex2(device, w, h, 1, format, rt);
+        let gz = tex2(device, w, h, 1, DEPTH, U::RENDER_ATTACHMENT);
+        let gzl = tex2(device, w, h, 1, F::R32Float, rt);
         let zbuf = tex2(device, w, h, 1, F::R32Float, rt);
         let wd = tex2(device, w, h, 1, F::Rg32Float, rt);
         let wdd = tex2(device, w, h, 1, DEPTH, U::RENDER_ATTACHMENT);
@@ -656,6 +665,11 @@ impl Post {
             bg_bv: bg(df, &zbuf, &fa, &depth),
             bg_comp: bg(&scene, &zbuf, &fb, dm),
             bg_up: bg(&smk, &zbuf, &smkz, dm),
+            bg_gback: bg(&scene, &zbuf, &gzl, dm),
+            bg_gfront: bg(&scene_g, &zbuf, &gzl, dm),
+            gz,
+            gzl,
+            scene_g,
             smk,
             smkz,
             msaa,
@@ -909,6 +923,8 @@ pub struct Renderer {
     /// Draw the sky pass this frame (big worlds).
     big_sky: bool,
     glass: wgpu::RenderPipeline,
+    glass_z: wgpu::RenderPipeline,
+    glass_back: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     /// Soft smoke puffs (rocket trails, far blast clouds): alpha sprites, depth-tested.
     p_puff: wgpu::RenderPipeline,
@@ -1453,6 +1469,39 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+        // glass layers: the nearest glass's depth (no MSAA), and the panes behind it (MSAA, over the opaque scene)
+        let glass_z = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass z"),
+            layout: Some(&layout_post),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", compilation_options: Default::default(), buffers: &[vlayout.clone(), ilayout.clone()] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_glass_z",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: ds(true, Less),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let glass_back = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass back"),
+            layout: Some(&layout_post),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", compilation_options: Default::default(), buffers: &[vlayout.clone(), ilayout.clone()] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_glass_back",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(premul), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: ds(false, Less),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         let p_wcomp = make_post("vs_full", "fs_wcomp", false, format, alpha, ds(true, wgpu::CompareFunction::LessEqual), MSAA);
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
@@ -1663,6 +1712,8 @@ impl Renderer {
             sky,
             big_sky: false,
             glass,
+            glass_z,
+            glass_back,
             add,
             p_puff,
             flat,
@@ -3703,6 +3754,63 @@ impl Renderer {
             pass.set_bind_group(2, &self.smoke_bind, &[]);
             pass.draw(0..3, 0..1);
         }
+        // glass behind glass: the nearest layer's depth, then the panes behind it over the opaque scene, resolved
+        // again for the front layer to sample (`fluid.wgsl` glass layers)
+        if has_glass {
+            let glass: Vec<&Draw> = draws[n_lit..].iter().filter(|d| d.pipe == Pipe::Glass).collect();
+            let list = |pass: &mut wgpu::RenderPass| {
+                pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+                for d in &glass {
+                    if let Some(m) = self.mesh(d.mesh) {
+                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
+                    }
+                }
+            };
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("glass z"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pp.gzl,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1e9, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &pp.gz,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.glass_z);
+                pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
+                pass.set_bind_group(1, &pp.bg_w, &[]);
+                list(&mut pass);
+            }
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("glass back"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pp.msaa,
+                        resolve_target: Some(&pp.scene_g),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &pp.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.glass_back);
+                pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
+                pass.set_bind_group(1, &pp.bg_gback, &[]);
+                list(&mut pass);
+            }
+        }
         // 3. water surface, glow, smoke, overlays on top of the scene
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3727,7 +3835,9 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             let rest = &draws[n_lit..];
-            pass.set_bind_group(1, &pp.bg_comp, &[]);
+            // the front glass layer samples the scene with the panes behind it (only glass reads this group's
+            // extra textures among these draws)
+            pass.set_bind_group(1, if has_glass { &pp.bg_gfront } else { &pp.bg_comp }, &[]);
             let n_before_smoke = rest.iter().take_while(|d| d.pipe != Pipe::Flat).count();
             draw_list(&mut pass, &rest[..n_before_smoke]);
             if has_smoke && self.smoke_half {

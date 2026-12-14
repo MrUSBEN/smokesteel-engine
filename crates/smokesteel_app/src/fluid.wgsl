@@ -407,8 +407,44 @@ fn wave_h(q: vec3<f32>) -> f32 {
     return vnoise3(q) + 0.45 * vnoise3(q * 2.3 + vec3<f32>(5.1, 1.7, 3.3));
 }
 
+// Glass seen through glass (two layers, as Eevee and Unreal do it: a refracting surface samples what was drawn before
+// it). `fs_glass_z` writes the nearest glass in front of the opaque scene (linear depth, into `t_c` for the passes
+// after); `fs_glass_back` draws every pane behind that layer over the opaque copy, which is then resolved again; the
+// front layer (`fs_glass`) samples that copy, so it bends and blurs the panes behind it too.
+fn glass_lin(i: VOut) -> f32 {
+    return dot(i.wpos - g.cam_pos.xyz, g.cam_fwd.xyz);
+}
+fn glass_front(i: VOut) -> f32 {
+    return textureLoad(t_c, vec2<i32>(i.clip.xy), 0).r;
+}
+const GLASS_LAYER_M: f32 = 0.02;
+
+@fragment
+fn fs_glass_z(i: VOut) -> @location(0) vec4<f32> {
+    let z = glass_lin(i);
+    if (z > textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r + GLASS_LAYER_M) {
+        discard;
+    }
+    return vec4<f32>(z, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_glass_back(i: VOut) -> @location(0) vec4<f32> {
+    if (glass_lin(i) <= glass_front(i) + GLASS_LAYER_M) {
+        discard;
+    }
+    return glass_shade(i);
+}
+
 @fragment
 fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
+    if (glass_lin(i) > glass_front(i) + GLASS_LAYER_M) {
+        discard;
+    }
+    return glass_shade(i);
+}
+
+fn glass_shade(i: VOut) -> vec4<f32> {
     let s = mats[i.surf];
     let rough = s.a.x;
     let haze = s.d.x;

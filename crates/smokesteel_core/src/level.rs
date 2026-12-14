@@ -276,6 +276,9 @@ fn museum(w: &mut World, sh: &mut Sheets, exs: &mut Vec<Exhibit>) {
         w.fill(wx0, y0 + 14, z0 + 2, wx0 + 12, y0 + 40, z0 + 3, gm, None);
         exs.push(ex((wx0 + 6) as f32, z0 as f32, 2.4, material(gm).name, "Window"));
     }
+    // glass behind glass: a free-standing rolled pane inside, across half the frosted window and half the opal one
+    w.fill(430, y0 + 1, z0 + 20, 446, y0 + 40, z0 + 21, ROLLED_GLASS, None);
+    exs.push(ex(438.0, (z0 + 20) as f32, 2.4, "Glass behind glass", "A rolled pane in front of the frosted and opal windows: each layer bends what is behind it"));
     // entrance: clear the opening, hang an oak door on the outer half with a brass handle
     let [dx0, dx1, dtop] = DOOR;
     w.clear_box(dx0, y0, z0, dx1, dtop, z0 + 4);

@@ -344,8 +344,13 @@ GI occupancy/emission grids, composited by coverage, then sky. Hits are shaded w
 Rough surfaces blend toward the GI probe reflection (split-sum style), Fresnel × (1 − rough); glass (`fs_glass`) gets Fresnel
 reflection and a sun glint. Glass is drawn after the opaque resolve and samples the scene behind it: clear glass refracts slightly,
 frosted (`rough`) blurs it with a 12-tap disc, opal (`haze` 0.96) scatters light (lambert on both faces), rolled glass (`wave`)
-bends it by a noise normal with a depth guard (nothing in front is pulled in). Glass behind glass and water behind glass see the
-opaque scene only. Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
+bends it by a noise normal with a depth guard (nothing in front is pulled in). Glass behind glass (2026-12-14): two
+layers, the way Eevee and Unreal layer screen-space refraction (a refracting surface samples what was drawn before it):
+`fs_glass_z` writes the nearest glass in front of the opaque scene (linear depth, R32 + its own depth buffer), the
+panes behind that layer are drawn over the opaque scene (`fs_glass_back`) and resolved into a second copy, and the
+front layer (`fs_glass`) samples that copy, so it bends and blurs the panes behind it. A third layer shows through
+the second without being bent by it. Water behind glass still sees the opaque scene. Museum exhibit "Glass behind
+glass" (rolled pane in front of the frosted and opal windows). ~1.9 ms GPU at 1080p there (measured under load). Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
 
 ## [settings] Settings (Built)
 `settings.rs`, pause menu card in `hud.rs`. Presets Low/Medium/High/Ultra set shadows, shadow size (1–4K), GI (off/low/high:
@@ -1147,9 +1152,8 @@ needed layers, then edit, instead of building from scratch.
   ammo/reload, flanking, a strike animation.
 - **Acid shimmer through walls — Fixed** (`render.rs` `acid_fumes`): a fume pool is only drawn when a ray from the
   camera reaches it (middle or a corner); partly hidden pools still shimmer over the whole rectangle.
-- **Glass seen through glass — Not done** (time-boxed twice): the glass pass samples a copy of the opaque scene, so a
-  pane behind a pane vanishes. Plan: two-layer depth peeling — a glass depth-only pass for the front layer, the glass
-  pass drawn for fragments behind it (sampling the opaque copy), a copy, then the front layer sampling that copy.
+- **Glass seen through glass — Built 2026-12-14** (`[render]` glass): two layers as planned (nearest-glass depth,
+  panes behind it over the opaque copy, resolved again, front layer samples that).
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
