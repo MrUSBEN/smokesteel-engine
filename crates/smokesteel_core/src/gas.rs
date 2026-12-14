@@ -1053,29 +1053,46 @@ impl Game {
     fn gather_heat(&mut self) -> CellMap<f32> {
         let amb = self.ambient;
         let lowest = GASES.iter().filter(|g| g.burn_t > 0.0).map(|g| g.burn_t).fold(f32::INFINITY, f32::min);
-        let mut add: CellMap<f32> = CellMap::default();
-        let mut hot: CellMap<f32> = CellMap::default();
-        for (&k, &e) in self.heat.iter() {
-            let m = self.world.mat[k];
-            if m == 0 {
-                continue;
-            }
-            let mt = material(m);
-            let t = crate::thermal::temp(e, mt.melt, mt.therm.lk());
-            if t - amb < 60.0 && t < lowest {
-                continue;
-            }
-            let c = crate::probe::cell_pos(k);
-            if t - amb >= 60.0 {
-                let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
-                if self.gas.has(x, y, z) {
-                    *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02;
+        // the hot list split over the pool (each part sums into its own maps, merged after: same totals any split)
+        let cells: Vec<(usize, f32)> = self.heat.iter().map(|(&k, &e)| (k, e)).collect();
+        const PARTS: usize = 16;
+        let per = cells.len().div_ceil(PARTS).max(1);
+        let mut parts: Vec<(CellMap<f32>, CellMap<f32>)> = (0..PARTS).map(|_| Default::default()).collect();
+        let (world, grid) = (&self.world, &self.gas);
+        crate::pool::par_each(&mut parts, |p, (add, hot)| {
+            for &(k, e) in cells.iter().skip(p * per).take(per) {
+                let m = world.mat[k];
+                if m == 0 {
+                    continue;
+                }
+                let mt = material(m);
+                let t = crate::thermal::temp(e, mt.melt, mt.therm.lk());
+                if t - amb < 60.0 && t < lowest {
+                    continue;
+                }
+                let c = crate::probe::cell_pos(k);
+                if t - amb >= 60.0 {
+                    let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
+                    if grid.has(x, y, z) {
+                        *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02;
+                    }
+                }
+                if t >= lowest {
+                    let (x, y, z) = gcell(c);
+                    let h = hot.entry(gidx(x, y, z)).or_insert(t);
+                    *h = h.max(t);
                 }
             }
-            if t >= lowest {
-                let (x, y, z) = gcell(c);
-                let h = hot.entry(gidx(x, y, z)).or_insert(t);
-                *h = h.max(t);
+        });
+        let mut add: CellMap<f32> = CellMap::default();
+        let mut hot: CellMap<f32> = CellMap::default();
+        for (a, h) in parts {
+            for (i, v) in a {
+                *add.entry(i).or_insert(0.0) += v;
+            }
+            for (i, v) in h {
+                let e = hot.entry(i).or_insert(v);
+                *e = e.max(v);
             }
         }
         let pilot = lowest.is_finite();
