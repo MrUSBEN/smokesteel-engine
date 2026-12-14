@@ -67,3 +67,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - ? — qa quick: 33 passed, 2 failed, 0 notes (216 s)
   - scenario outskirts-fire-left-behind: FAIL expect smoke > 0 (got 0)
   - scenario outskirts-nuke: FAIL expect smoke > 100 (got 0)
+- ? — qa quick: 35 passed, 0 failed, 0 notes (215 s)

@@ -252,6 +252,13 @@ pub struct Game {
     pub(crate) therm_t: f32,
     /// Thermal ticks run (far heat steps on some of them: `thermal::heat_stride`).
     pub(crate) therm_n: u32,
+    /// Mid and far heat stride multiplier from the hot-cell budget (1 = no stretch).
+    pub therm_mul: u32,
+    /// The bulk switch (`attention::Eye::bulk`).
+    pub bulk: bool,
+    /// Fire sound level (smoothed, fades out when the fire does) and where it is heard from.
+    pub fire_loud: f32,
+    pub fire_ear: V3,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
     /// How many columns the last support check covered: see `STAB_GAP`.
@@ -527,6 +534,10 @@ impl Game {
             npc_strikes: 0,
             therm_t: 0.0,
             therm_n: 0,
+            therm_mul: 1,
+            bulk: false,
+            fire_loud: 0.0,
+            fire_ear: V3::ZERO,
             contact_due: false,
             stab_work: 0.0,
             stab_job: None,
@@ -1303,7 +1314,9 @@ impl Game {
     /// Feed the governor this tick's work units and pool use; hand effect levels to the effect spawners.
     /// The camera as the attention rules see it (`attention.rs`).
     pub fn eye(&self) -> crate::attention::Eye {
-        crate::attention::Eye::new(self.cam_pos, self.cam_dir, self.outskirts.is_some())
+        // `far_levels` under load shrinks the full-sim bubble to as little as half
+        let near = crate::attention::NEAR_M * (0.5 + 0.5 * self.gov.get(crate::governor::knob::FAR_LEVELS));
+        crate::attention::Eye::new(self.cam_pos, self.cam_dir, self.outskirts.is_some()).with(near, self.bulk)
     }
 
     fn govern(&mut self) {
@@ -1311,6 +1324,15 @@ impl Game {
         let awake = self.bodies.iter().filter(|b| !b.sleep).count() as f32;
         let gas = if self.gas.active { self.gas.stepped as f32 } else { 0.0 };
         self.gov.work([awake, self.heat.len() as f32, self.fires.len() as f32, gas, self.water.n as f32]);
+        {
+            use crate::attention::{BULK_OFF, BULK_ON};
+            let over = (self.fires.len() as f32 / self.gov.work_budget[2].max(1.0)).max(self.heat.len() as f32 / self.gov.work_budget[1].max(1.0) / 2.0);
+            let bulk = if self.bulk { over > BULK_OFF } else { over > BULK_ON };
+            if bulk != self.bulk {
+                self.bulk = bulk;
+                self.events.log(self.now, "Attention", if bulk { "bulk on" } else { "bulk off" }, self.cam_pos, || format!("load {over:.1}x budget"));
+            }
+        }
         let g = &mut self.gov;
         g.pools[pool::PUFFS].used = self.puffs.len();
         g.pools[pool::PUFFS].cap = crate::rocket::MAX_PUFFS;

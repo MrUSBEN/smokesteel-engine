@@ -44,6 +44,10 @@ pub const HEAT_NEAR_M: f32 = 16.0;
 pub const HEAT_FAR_M: f32 = 64.0;
 pub const HEAT_MID_EVERY: u32 = 4;
 pub const HEAT_FAR_EVERY: u32 = 16;
+/// Most the hot-cell budget stretches mid and far strides (`Game::therm_mul`).
+pub const THERM_MUL_MAX: u32 = 16;
+/// Lukewarm (K off the world temperature) for the aftermath pass in `resolve_far_heat`.
+pub const AFTER_K: f32 = 40.0;
 /// Thermal ticks between passes letting far warm cells go (`resolve_far_heat`).
 pub const FAR_HEAT_EVERY: u32 = 8;
 
@@ -57,6 +61,13 @@ pub fn heat_stride(k: usize, me: (f32, f32), big: bool, n: u32) -> (u32, bool) {
 /// `heat_stride` with the full-rate radius `near` (shrunk under load: `Game::heat_near_m`).
 #[inline]
 pub fn heat_stride_r(k: usize, me: (f32, f32), big: bool, n: u32, near: f32) -> (u32, bool) {
+    heat_stride_m(k, me, big, n, near, 1)
+}
+
+/// `heat_stride_r` with mid and far strides multiplied by `mul` (a power of two: the per-tick budget promoting a big
+/// hot list to coarser, longer steps instead of queueing it, `Game::therm_mul`).
+#[inline]
+pub fn heat_stride_m(k: usize, me: (f32, f32), big: bool, n: u32, near: f32, mul: u32) -> (u32, bool) {
     if !big {
         return (1, true);
     }
@@ -66,9 +77,9 @@ pub fn heat_stride_r(k: usize, me: (f32, f32), big: bool, n: u32, near: f32) -> 
     let s = if d2 < near * near {
         return (1, true);
     } else if d2 < HEAT_FAR_M * HEAT_FAR_M {
-        HEAT_MID_EVERY
+        HEAT_MID_EVERY * mul
     } else {
-        HEAT_FAR_EVERY
+        HEAT_FAR_EVERY * mul
     };
     let (_, y, _) = crate::world::xyz(k);
     let ph = (crate::world::hash(x >> 5, y >> 5, z >> 5) * s as f32) as u32;
@@ -310,12 +321,18 @@ impl Game {
         }
         let amb = self.ambient;
         let (w, fires) = (&self.world, &self.fires);
+        // aftermath: over the hot-cell budget, lukewarm cells (under `AFTER_K` off the world temperature, not burning)
+        // past `HIDE_M` are let go too, in the same coarse pass: what a burnt-out street leaves cools at once instead
+        // of stepping hundreds of thousands of barely warm cells
+        let after = self.heat.len() as f32 > self.gov.work_budget[1];
+        let hide2 = crate::attention::HIDE_M * crate::attention::HIDE_M;
         let go: Vec<usize> = self
             .heat
             .iter()
-            .filter(|(&k, _)| {
+            .filter(|(&k, &e)| {
                 let (x, y, z) = xyz(k);
-                eye.class(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)) == crate::attention::Att::Far
+                let p = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                eye.class(p) == crate::attention::Att::Far || after && eye.d2(p) > hide2 && (e - amb).abs() < AFTER_K
             })
             .filter(|(&k, &e)| {
                 let m = w.mat[k];
@@ -536,14 +553,21 @@ impl Game {
         // and the settle test here keeps the serial part to one walk of the list (a burning house lists ~40k cells)
         // far cells only on their turn, with their longer step (`heat_stride`)
         let (big, me, n, near) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n, self.heat_near_m());
+        let mul = self.therm_mul;
         let all = heat.len();
         let keys: Vec<(usize, f32, f32)> = heat
             .iter()
             .filter_map(|(&k, &e)| {
-                let (s, due) = heat_stride_r(k, me, big, n, near);
+                let (s, due) = heat_stride_m(k, me, big, n, near, mul);
                 due.then_some((k, e, dt * s as f32))
             })
             .collect();
+        // the budget promotes rather than queues: over it, mid and far cells take twice as long a step half as often
+        // (up to 16x); well under it, they come back
+        let budget = self.gov.work_budget[1].max(5_000.0);
+        let stepped = keys.len() as f32;
+        let next_mul = if stepped > budget { (mul * 2).min(THERM_MUL_MAX) } else if stepped < budget * 0.3 { (mul / 2).max(1) } else { mul };
+        self.therm_mul = next_mul;
         let whole = keys.len() == all;
         let mut res: Vec<WorldStep> = vec![WorldStep::default(); keys.len()];
         crate::pool::par_for(&mut res, |i, r| {
@@ -670,12 +694,24 @@ impl Game {
     fn thermal_bodies(&mut self, dt: f32) {
         let amb = self.ambient;
         let mut split: Vec<u32> = Vec::new();
-        let mut melted: Vec<(usize, usize)> = Vec::new();
         let gas = &self.gas;
+        // hot pieces step on the pool, one task each; far ones only on their turn with the longer step, like world
+        // heat (a burning street lists ~100 hot pieces: 13-16 ms a tick serially)
+        let (big, me, n, near, mul) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n, self.heat_near_m(), self.therm_mul);
+        let mut jobs: Vec<(usize, &mut crate::bodies::Body, f32, Vec<usize>)> = Vec::new();
         for (bi, b) in self.bodies.iter_mut().enumerate() {
             if b.heat.is_empty() {
                 continue;
             }
+            let (bx, by, bz) = b.pos.cell();
+            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_m(idx(bx, by, bz), me, big, n, near, mul) } else { (1, true) };
+            if due {
+                jobs.push((bi, b, dt * stride as f32, Vec::new()));
+            }
+        }
+        crate::pool::par_each(&mut jobs, |_, (_, b, dt, melted)| {
+            let dt = *dt;
+            let b: &mut crate::bodies::Body = b;
             let mut de: HashMap<usize, f32> = HashMap::with_capacity(b.heat.len() * 2);
             for (&k, &e) in b.heat.iter() {
                 let m = b.gm[k];
@@ -742,12 +778,13 @@ impl Game {
                 }
                 let lk = mt.therm.lk();
                 if mt.melts() && *e >= mt.melt + lk {
-                    melted.push((bi, k));
+                    melted.push(k);
                     return true;
                 }
                 (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K
             });
-        }
+        });
+        let melted: Vec<(usize, usize)> = jobs.into_iter().flat_map(|(bi, _, _, m)| m.into_iter().map(move |k| (bi, k))).collect();
         for (bi, k) in melted {
             if bi < self.bodies.len() && self.bodies[bi].gm[k] != 0 {
                 // already past its melting heat: any push melts it by the body rule

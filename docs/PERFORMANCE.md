@@ -307,3 +307,11 @@ the live game; the pool update walks every slot and checks the world (next: walk
 | nuke mushroom, 1 km / under the cap | 900 puffs → 1 cloud; GPU 4.0–4.4 ms total, smoke pass 0.3–0.5 ms | analytic shape marched in the half-res smoke pass |
 The step profile's "smoke" row used to include gas, moisture, radiation, electric and softs; it is now the puffs alone.
 Still over: the street fire's heat + thermal (6.8 + 5.5 ms a step) — round 4 step 4.
+
+**Round 4 step 4 (2026-12-14, heat budget, bulk, aftermath):**
+| Scenario | Before → after | What did it |
+|---|---|---|
+| street fire, thermal tick | world 5–8 + pieces 13–16 ms → world 4–7 + pieces 0.1–4.6 ms; step avg heat 6.8 → 3.8 ms | pieces on the pool with strides; budget stretches strides |
+| street fire, 33 s in | hot 250k → 10k cells; frame avg 13 ms | aftermath pass lets lukewarm cells go over budget |
+| street fire frame | 30 → 27 ms avg | sync stream ~6 ms (window 3.6, lod 2) and CPU render ~10 ms remain |
+Spike left: a burning house collapsing (stability apply 72 ms + piece mesh 84 ms in one frame).

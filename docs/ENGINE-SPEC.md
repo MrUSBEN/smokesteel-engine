@@ -1296,6 +1296,16 @@ events are **resolved** to their end result at once and free their resources; hi
 the player has **hard budgets**, and work over budget is finished in one step or turned into an effect, never queued.
 - **Classes** (core `attention.rs`, `Eye`): *View* (inside `NEAR_M` 80 m and in front, `VIEW_COS` −0.2), *Hidden* (behind
   the camera and past `HIDE_M` 18 m), *Far* (past 80 m). `Eye::rate`: Hidden runs ×`FF` 4.
+- **Round 4 step 4 (2026-12-14):** the governor's `far_levels` knob shrinks the bubble to as little as 40 m
+  (`Eye::near`). **Bulk switch** (`Game::bulk`): burning cells past `BULK_ON` 3× the fire budget (or hot cells 6× the
+  heat budget) fast-forward everything past `HIDE_M`, in view or not, until under `BULK_OFF` 1.5×. **Hot-cell
+  budget** (`Game::therm_mul`): when a thermal tick steps more cells than the heat budget, mid and far strides double
+  (up to ×16, longer steps, `limit_g` keeps them stable), and halve again under 30 %. Hot pieces step on the pool
+  with the same strides (`thermal_bodies`; a burning street's ~100 pieces cost 13–16 ms serially). **Aftermath**:
+  over the heat budget, lukewarm cells (under `AFTER_K` 40 K, not burning) past `HIDE_M` are let go in the far-heat
+  pass. **Fire sound**: only flames within `FIRE_HEAR_M` 60 m count; the level eases in, fades out after the fire,
+  crackles from the nearest flame and adds a low roar when loud. `zone_size` scales the big-fire threshold and plume
+  column size (`[bigevents]` Clouds).
 - **Far resolve** (`Resolved` counters, F3 attention rows): far fires are charred to burn 15 and put out through a queue
   (4000 a tick, re-sorted every 5 fire ticks) with a stand-in smoke **plume** per 12 m cell (`PLUME_S` 40 s); far
   pieces (awake, burning or restless debris) **drop and settle**: the gap below each column is found, the piece moves

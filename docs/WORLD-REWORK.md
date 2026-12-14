@@ -357,6 +357,12 @@ and acid simmer for minutes.
    the player looks at). Lifetime per row for fire, acid and other spreading effects: they finish fast and coarse;
    aftermath heat cools in one coarse pass. Anything unseen fast-forwards; past a load threshold ("bulk switch")
    everything does. Fire sound only from audible fires, fading. Wire `far_levels`, `zone_size`.
+   **Built 2026-12-14** (ENGINE-SPEC `[attention]` "Round 4 step 4"): bulk switch, hot-cell budget that stretches
+   strides (promotes, no queue), hot pieces on the pool with strides, aftermath cooling pass, fire sound by earshot
+   with fade and roar, `far_levels` → bubble radius, `zone_size` → big-fire threshold and column size. Street fire
+   step 30 → ~8 ms (frame 27 ms: the rest is sync stream ~6 ms and CPU render); a burning house collapsing still lands
+   a 72 ms stability apply + 84 ms piece mesh in one frame (step 5 stress row). Not done: fire as 1–4 m cells past
+   view (far fires resolve, near big fires stay 5 cm within budget); per-row lifetimes beyond fuel.
 5. **QA that chains actions.** Scenarios: flood → walk away → particle gun and other tools; nuke beside a lake; spam
    water and lava blocks; walk through barrage wreckage. Stress rows: village inferno started from the lance,
    skyscraper rocket hit, city flood, nuke, wreckage walk. Target 16.7 / 33.3 ms.

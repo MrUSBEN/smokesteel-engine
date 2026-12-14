@@ -70,6 +70,8 @@ pub const BIG_FIRE_ON: usize = 6000;
 pub const BIG_FIRE_OFF: usize = 4000;
 /// Plume column size (m).
 pub const FIRE_COL_M: f32 = 6.0;
+/// Flames farther than this (m) from the ear make no sound.
+pub const FIRE_HEAR_M: f32 = 60.0;
 
 /// A big fire's smoke column (`Game::clouds` draws it).
 #[derive(Clone, Debug)]
@@ -125,6 +127,7 @@ impl Game {
         self.fire_t = (self.fire_t - FIRE_TICK).min(FIRE_TICK);
         if !self.any_fire() {
             self.fire_lights.clear();
+            self.fire_fx(&[]);
             return;
         }
         // flame points (where a burning voxel meets air) heat what is around them
@@ -274,13 +277,16 @@ impl Game {
         }
         // a big fire's smoke rises as plume clouds per column (`Game::clouds`), not through the 20 cm gas grid:
         // the grid is for leaks, rooms and small fires (round 4 step 3: cell size by the event's size)
-        let big = if self.fire_big { self.fires.len() > BIG_FIRE_OFF } else { self.fires.len() > BIG_FIRE_ON };
+        // `zone_size` under load: smaller fires count as big, in coarser columns
+        let zl = self.gov.get(crate::governor::knob::ZONE_SIZE).max(0.25);
+        let (on, off, col) = (BIG_FIRE_ON as f32 * zl, BIG_FIRE_OFF as f32 * zl, FIRE_COL_M / zl);
+        let big = if self.fire_big { self.fires.len() as f32 > off } else { self.fires.len() as f32 > on };
         self.fire_big = big;
         if big {
             let mut cols: HashMap<(i32, i32), (V3, f32, f32)> = HashMap::new();
             for (p, s, l) in exhaust {
                 if s == crate::gas::gas::SMOKE {
-                    let k = ((p.x / FIRE_COL_M).floor() as i32, (p.z / FIRE_COL_M).floor() as i32);
+                    let k = ((p.x / col).floor() as i32, (p.z / col).floor() as i32);
                     let e = cols.entry(k).or_insert((V3::ZERO, 0.0, f32::MIN));
                     e.0 += p * l;
                     e.1 += l;
@@ -597,14 +603,32 @@ impl Game {
                 self.fx_smoke(p + v3(0.0, 0.06, 0.0), 1, 0.05, crate::fluids::SmokeKind::Soot);
             }
         }
-        if n > 0 && self.now - self.crackle_t > 0.18 {
+        // sound: only flames in earshot count, the level eases toward them and fades out after the fire; crackles
+        // from the nearest flame, and a low roar once a fire is big
+        let ear = self.fx.ear;
+        let mut heard = 0usize;
+        let mut best = (f32::MAX, self.fire_ear);
+        for &p in flames {
+            let d = p.dist_sq(ear);
+            if d < FIRE_HEAR_M * FIRE_HEAR_M {
+                heard += 1;
+            }
+            if d < best.0 {
+                best = (d, p);
+            }
+        }
+        self.fire_ear = best.1;
+        let want = if heard > 0 { (0.04 + heard as f32 * 0.002).min(0.22) } else { 0.0 };
+        self.fire_loud += (want - self.fire_loud) * if want > self.fire_loud { 0.5 } else { 0.15 };
+        if self.fire_loud > 0.01 && self.now - self.crackle_t > 0.18 {
             self.crackle_t = self.now;
-            let vol = (0.04 + n as f32 * 0.002).min(0.22);
+            let (vol, at) = (self.fire_loud, self.fire_ear);
             let f = 1800.0 + self.fx.rng.f() * 1400.0;
-            // heard from the nearest flame
-            let ear = self.fx.ear;
-            let near = flames.iter().copied().min_by(|a, b| a.dist_sq(ear).total_cmp(&b.dist_sq(ear))).unwrap_or(ear);
-            self.fx.at(near, |fx| fx.noise(vol, crate::fx::Filter::High, f, 0.05));
+            self.fx.at(at, |fx| fx.noise(vol, crate::fx::Filter::High, f, 0.05));
+            if vol > 0.12 {
+                let r = 90.0 + self.fx.rng.f() * 60.0;
+                self.fx.at(at, |fx| fx.noise(0.3, crate::fx::Filter::Low, r, (vol - 0.1) * 0.5));
+            }
         }
         // lights: 0.6 m bins, biggest first
         let mut bins: HashMap<(i32, i32, i32), (V3, f32)> = HashMap::new();

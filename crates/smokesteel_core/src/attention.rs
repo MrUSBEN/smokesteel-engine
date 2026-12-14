@@ -35,13 +35,24 @@ pub struct Eye {
     pub dir: (f32, f32),
     /// A big world (the test room runs everything fully).
     pub big: bool,
+    /// Full-sim bubble radius (m): `NEAR_M`, shrunk by the governor's `far_levels` under load.
+    pub near: f32,
+    /// The bulk switch (round 4 step 4): past a load threshold everything beyond `HIDE_M` fast-forwards, in view
+    /// or not.
+    pub bulk: bool,
 }
 
 impl Eye {
     pub fn new(p: V3, dir: V3, big: bool) -> Eye {
         let l = (dir.x * dir.x + dir.z * dir.z).sqrt();
         let dir = if l > 0.2 { (dir.x / l, dir.z / l) } else { (0.0, 0.0) };
-        Eye { p, dir, big }
+        Eye { p, dir, big, near: NEAR_M, bulk: false }
+    }
+    /// The same eye with a bubble radius and the bulk switch.
+    pub fn with(mut self, near: f32, bulk: bool) -> Eye {
+        self.near = near;
+        self.bulk = bulk;
+        self
     }
 
     /// Horizontal distance squared to `q`.
@@ -58,11 +69,14 @@ impl Eye {
         }
         let (dx, dz) = (q.x - self.p.x, q.z - self.p.z);
         let d2 = dx * dx + dz * dz;
-        if d2 > NEAR_M * NEAR_M {
+        if d2 > self.near * self.near {
             return Att::Far;
         }
         if d2 < HIDE_M * HIDE_M {
             return Att::View;
+        }
+        if self.bulk {
+            return Att::Hidden;
         }
         let d = d2.sqrt();
         if (dx * self.dir.0 + dz * self.dir.1) / d < VIEW_COS {
@@ -102,6 +116,11 @@ pub struct Resolved {
     pub scar_cells: u64,
 }
 
+/// Bulk switch: on when burning cells pass `BULK_ON` × the fire budget (or hot cells that × the heat budget), off
+/// again under `BULK_OFF` ×.
+pub const BULK_ON: f32 = 3.0;
+pub const BULK_OFF: f32 = 1.5;
+
 /// Burning cells resolved per fire tick (each: char it black, put it out; no gas, heat or flames).
 pub const FAR_FIRES_PER_TICK: usize = 4000;
 /// Far loose pieces dropped and settled per tick.
@@ -126,6 +145,16 @@ pub const PLUME_CELL_M: f32 = 12.0;
 mod tests {
     use super::*;
     use crate::math::v3;
+
+    #[test]
+    fn bulk_fast_forwards_what_is_in_view_and_a_smaller_bubble_resolves_more() {
+        let e = Eye::new(v3(0.0, 2.0, 0.0), v3(0.0, 0.0, -1.0), true);
+        assert_eq!(e.class(v3(0.0, 0.0, -30.0)), Att::View);
+        let b = e.with(NEAR_M, true);
+        assert_eq!(b.class(v3(0.0, 0.0, -30.0)), Att::Hidden, "in view past HIDE_M fast-forwards in bulk");
+        assert_eq!(b.class(v3(0.0, 0.0, -10.0)), Att::View, "right beside the player stays at its pace");
+        assert_eq!(e.with(40.0, false).class(v3(0.0, 0.0, -60.0)), Att::Far);
+    }
 
     #[test]
     fn classes_by_distance_and_view() {
