@@ -122,6 +122,8 @@ impl Ctx {
             "resolved_heat" => g.resolved.heat as f64,
             "plumes" => g.plumes.len() as f64,
             "hidden_fires" => g.resolved.hidden_fires as f64,
+            // the highest an awake loose body hangs over what is under it (a chunk flying off is the bug)
+            "body_gap_max" => g.bodies.iter().filter(|b| !b.sleep).map(|b| body_gap(g, b)).fold(0.0f32, f32::max) as f64,
             "shows" => g.shows.len() as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {
@@ -812,6 +814,20 @@ impl Ctx {
                 }
                 self.log.push(format!("bodies {} awake {} (samples {}) · cells {} · hot cells {} burning {} · sizes <8 {} · <64 {} · <512 {} · <4k {} · <32k {} · more {}", g.bodies.len(), awake, samp, cells, heat, fire, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5]));
             }
+            // the fastest loose body: speed and height over the ground under it (things flung or flying off)
+            "bodyfast" => {
+                let mut best = (0.0f32, 0.0f32, 0usize, 0.0f32);
+                for b in &g.bodies {
+                    let s = b.v.len();
+                    if s > best.0 {
+                        best = (s, body_gap(g, b), b.gm.iter().filter(|&&m| m != 0).count(), b.rho);
+                    }
+                }
+                for b in g.bodies.iter().filter(|b| !b.sleep && body_gap(g, b) > 2.0) {
+                    self.log.push(format!("  high body: gap {:.1} m, v {:.2} {:.2} {:.2}, rho {:.0}, cells {}", body_gap(g, b), b.v.x, b.v.y, b.v.z, b.rho, b.gm.iter().filter(|&&m| m != 0).count()));
+                }
+                self.log.push(format!("fastest body {:.1} m/s, {:.1} m over what is under it, {} cells, {:.0} kg/m³", best.0, best.1, best.2, best.3));
+            }
             "bodylist" => {
                 // every loose body: id, cells, debris/asleep, seconds still, burning cells, distance from the player
                 for b in &g.bodies {
@@ -1176,4 +1192,23 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()
     chunk(b"IDAT", &z);
     chunk(b"IEND", &[]);
     std::fs::write(path, out)
+}
+
+/// The gap (m) under a loose body: from its lowest surface sample down to the first solid or water.
+fn body_gap(g: &smokesteel_core::Game, b: &smokesteel_core::bodies::Body) -> f32 {
+    let low = b.samp.iter().map(|s| b.q.rot(*s) + b.pos).min_by(|a, c| a.y.total_cmp(&c.y)).unwrap_or(b.pos);
+    gap_under(g, low)
+}
+
+/// The gap (m) straight down from window point `p` to the first solid world cell or water under it.
+fn gap_under(g: &smokesteel_core::Game, p: smokesteel_core::V3) -> f32 {
+    // in water (or within 30 cm over it) is resting on something
+    if g.water_level(p - smokesteel_core::v3(0.0, 0.3, 0.0)).is_some() {
+        return 0.0;
+    }
+    let vs = smokesteel_core::world::VS;
+    let (x, z) = ((p.x / vs).floor() as i32, (p.z / vs).floor() as i32);
+    let y0 = (p.y / vs).floor() as i32;
+    let under = (0..y0).rev().find(|&y| g.world.solid(x, y, z)).map_or(0.0, |y| (y + 1) as f32 * vs);
+    p.y - under
 }

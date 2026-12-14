@@ -1,0 +1,15 @@
+# Chunks blasted into a water-filled pit settle (guard; the old column rule passed it too: the flaw it fixed, water
+# resting on a chunk or a splash high up counting as water down the whole column, is pinned by a buoyancy unit test).
+# The bug as reported: water resting on a chunk, or a splash high up, counted as
+# water all the way down its column, and wood chunks lifted themselves and their puddle into the air).
+outskirts
+gpos 790 1052
+gaim 790 30 1060
+blasts 6 790 1060 1.0 3
+wait 2
+gpour water 790 32 1060 5000
+wait 4
+blasts 2 790 1060 1.0 9
+wait 10
+expect body_gap_max < 2
+expect nonfinite == 0
