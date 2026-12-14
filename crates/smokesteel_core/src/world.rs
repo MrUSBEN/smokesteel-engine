@@ -278,6 +278,31 @@ impl Layer {
         };
         &mut self.pages[s]
     }
+    /// A layer holding copies of only this layer's stored pages that meet the box of `n` cells at `lo`, with the same
+    /// default and generator (shared cache): reads of the box from it match this layer, on any thread, without the
+    /// generator having run here (a support check copies a building this way and generates on its worker).
+    pub fn snapshot(&self, lo: [i32; 3], n: [i32; 3]) -> Layer {
+        let mut out = Layer { def: self.def.clone(), gen: self.gen.clone(), keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() };
+        if self.pages.is_empty() {
+            return out;
+        }
+        let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+        let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
+        for py in p0[1].max(0)..=p1[1] {
+            for pz in p0[2]..=p1[2] {
+                for px in p0[0]..=p1[0] {
+                    let k = page_key(idx(px * CS, py * CS, pz * CS));
+                    if let Some(s) = self.find(k) {
+                        let slot = out.pages.len() as u32;
+                        out.pages.push(self.pages[s].clone());
+                        out.page_keys.push(k);
+                        out.insert_key(k, slot);
+                    }
+                }
+            }
+        }
+        out
+    }
     /// Copy the box of `n` cells at global cell `lo` into `out` (index `x + n.x (z + n.z y)`), page by page.
     pub fn read_box(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8]) {
         self.read_box_with(lo, n, out, None);

@@ -292,3 +292,10 @@ the live game; the pool update walks every slot and checks the world (next: walk
 | lava-call (new, radio lava L) | 14.7 / 23.5 | was 15.3 / 64.6: setting lava ran a 31 ms support check; it fills up from its bed, so none |
 | lava setting (60 s on, 600 frames) | 12.0 / 21.5 | cols 1.3–2.9 ms a step while writing basalt (geometry refresh ~1.3 ms) |
 | flood-water / flood-lava (10k / 5k particles, unchanged) | 24.0 / 37.5, 27.1 / 70.2 | the particle path for small pours near the player; still over target |
+
+**Round 4 step 2 (2026-12-14, support checks, piece size, near draws):**
+| Scenario | Before → after | What did it |
+|---|---|---|
+| support check, main thread (RPG house / barrage / lava) | 31 / 16 / 31 ms → 1 / 2.3 / 0 ms | only stored pages copied; top search, generation and solve on the worker, landing later for a big box |
+| rpg-house | worst 30 → 24 ms | same |
+| barrage wreckage (80 blasts, then 30 m away) | 12.0 / 20.9 → 11.5 / 22.0 ms; near draws ~300 → ~90 | near chunks merged per 3.2 m group |

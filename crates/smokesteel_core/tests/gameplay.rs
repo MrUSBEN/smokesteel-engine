@@ -177,7 +177,8 @@ fn knocking_out_a_pillar_drops_the_slab_as_a_body() {
             }
         }
     }
-    run(&mut g, 0.3);
+    // a big support check lands a few ticks later than a small one (`STAB_CELLS_PER_TICK`)
+    run(&mut g, 0.5);
     assert!(!g.bodies.is_empty(), "overhanging slab became a loose body");
     // it breaks into chunks by the concrete's `frag` size: big pieces, all of the slab
     let total: f32 = g.bodies.iter().map(|b| b.m).sum();

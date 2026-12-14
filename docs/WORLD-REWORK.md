@@ -340,6 +340,9 @@ and acid simmer for minutes.
 2. **Breaking by size and drawing.** Piece size grows with hit size and distance (big events: 1–10 m chunks with debris
    and dust effects; small near hits stay 5 cm). Resting pieces and rubble drawn as a few batched meshes. Support checks
    at piece scale (the 25–30 ms spikes). Loose-soil shading.
+   **Built 2026-12-14** (ENGINE-SPEC `[levels]`): support checks moved to the worker (main thread ≤ 2.3 ms), pieces by
+   distance (16 near → whole past 150 m), near draws merged per 3.2 m group, crater ground as churned soil/clay/stones
+   with streaks. Resting rubble already bakes back into the world (S2b), so it rides the merged near draws.
 3. **Smoke, gas, clouds.** Cell size by event size and distance (20 cm leak near, 10–20 m nuke, one blob far), hard cell
    cap; drawn as a lit ray-marched volume with world-pinned noise, lit from inside by fire and blasts. Mushroom cloud
    rebuilt on it (fireball core, stem, rolling cap, skirt ring). Fixes the street fire's single-gas-box spike.

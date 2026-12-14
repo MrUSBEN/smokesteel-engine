@@ -153,6 +153,10 @@ const STAB_GAP: f32 = 4e-6;
 /// Sim ticks between taking a support check's copy of the world and applying what it found (the solve runs on a
 /// worker meanwhile; applied on exactly this tick whatever the worker's speed, so replays match).
 pub const STAB_DELAY: u64 = 6;
+/// Cells of support check a worker gets through per tick (generating fresh pages included), for its landing tick.
+const STAB_CELLS_PER_TICK: usize = 400_000;
+/// At most this many ticks added for a big box (0.25 s at 60 Hz).
+const STAB_EXTRA_MAX: u64 = 15;
 
 /// A support check running on a worker: the tick its result is applied, and where it comes back (the solver with
 /// its updated costs, and the unsupported components).
@@ -1449,12 +1453,15 @@ impl Game {
     fn launch_stability(&mut self) -> f32 {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
         let mut work = 0.0;
-        let snaps: Vec<crate::stability::Snap> = boxes
+        // only the stored pages are copied here; the worker generates the rest and solves
+        let mut cells = 0usize;
+        let snaps: Vec<crate::stability::SnapSrc> = boxes
             .into_iter()
             .map(|b| {
-                let r = Region::around(&self.world, b);
-                work += ((r.x1 - r.x0 + 1) * (r.z1 - r.z0 + 1)) as f32;
-                crate::stability::snap(&self.world, r)
+                let sn = crate::stability::SnapSrc::take(&self.world, b);
+                work += sn.columns() as f32;
+                cells += sn.cells_guess();
+                sn
             })
             .collect();
         let mut stab = std::mem::take(&mut self.stab);
@@ -1462,11 +1469,15 @@ impl Game {
         std::thread::Builder::new()
             .name("smokesteel-stability".into())
             .spawn(move || {
-                let comps: Vec<Vec<usize>> = snaps.into_iter().flat_map(|s| stab.solve(s)).collect();
+                crate::pool::serial_here();
+                let comps: Vec<Vec<usize>> = snaps.into_iter().flat_map(|s| stab.solve(s.fill())).collect();
                 let _ = tx.send((stab, comps));
             })
             .expect("spawn stability worker");
-        self.stab_job = Some(StabJob { due: self.tick + STAB_DELAY, rx });
+        // a big box lands later (a tick per `STAB_CELLS_PER_TICK`), so the main thread does not wait on the worker;
+        // still a fixed number of ticks, so replays stay the same
+        let extra = ((cells / STAB_CELLS_PER_TICK) as u64).min(STAB_EXTRA_MAX);
+        self.stab_job = Some(StabJob { due: self.tick + STAB_DELAY + extra, rx });
         work
     }
 

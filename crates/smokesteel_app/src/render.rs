@@ -142,8 +142,10 @@ enum MeshRef {
     Lod(crate::lod::CKey),
     /// A far LOD cluster's previous mesh, fading out under its new one.
     LodOld(crate::lod::CKey),
-    /// A near store chunk (`near.rs`): opaque, glass.
-    Near(smokesteel_core::store::Key),
+    /// Near store chunks (`near.rs`): opaque merged per cluster (a run of its index buffer: chunks changing right
+    /// now are left out and drawn on their own, `NearHot`), glass per chunk.
+    Near(crate::lod::CKey, u32, u32),
+    NearHot(smokesteel_core::store::Key),
     NearGlass(smokesteel_core::store::Key),
     /// A natural ground tile (`ground.rs`).
     Ground(crate::ground::TKey),
@@ -162,6 +164,25 @@ enum Pipe {
     Flat,
     /// Debug overlay: alpha-blended, depth-tested, no depth write.
     Tint,
+}
+
+/// Seconds a near cluster's chunks stay still before it is merged again, and merge time a frame (ms).
+const NEAR_SETTLE: f32 = 0.75;
+/// Near chunks merged into one draw per group of this many a side (2³ chunks, 3.2 m: inside one LOD cluster).
+const NEAR_GROUP: i32 = 2;
+fn near_group(k: smokesteel_core::store::Key) -> crate::lod::CKey {
+    (k.0.div_euclid(NEAR_GROUP), k.1.div_euclid(NEAR_GROUP), k.2.div_euclid(NEAR_GROUP))
+}
+const NEAR_MERGE_MS: f32 = 2.0;
+
+impl MeshRef {
+    /// The run of the index buffer this draw uses (`count`: the mesh's whole buffer).
+    fn irange(&self, count: u32) -> std::ops::Range<u32> {
+        match *self {
+            MeshRef::Near(_, s, n) => s..s + n,
+            _ => 0..count,
+        }
+    }
 }
 
 struct Draw {
@@ -930,8 +951,18 @@ pub struct Renderer {
     /// upload, store chunks the window changed this frame, and per cluster since when it is drawn near (fading in
     /// over the far mesh) or since when it stopped (fading out).
     near: Option<crate::near::Near>,
+    /// Near store chunks meshed (opaque drawn through their cluster, `near_cl`; glass per chunk).
     near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<GpuMesh>, Option<GpuMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
+    /// Opaque near meshes kept on the CPU, merged per group of 2³ chunks (`NEAR_GROUP`, 3.2 m) into one draw
+    /// (WORLD-REWORK round 4 step 2: a street of houses was ~300 draws plus their shadows, one per 1.6 m chunk).
+    near_cpu: std::collections::HashMap<smokesteel_core::store::Key, MeshData>,
+    /// Merged group mesh and each chunk's run of its index buffer (key, first index, count), in buffer order.
+    near_cl: std::collections::HashMap<crate::lod::CKey, (GpuMesh, Vec<(smokesteel_core::store::Key, u32, u32)>)>,
+    /// Clusters with chunks that changed since their merge, and when the last one did: merged again once still for
+    /// `NEAR_SETTLE` s. Until then a changed chunk draws on its own (`near_hot`; None = nothing opaque now).
+    near_cl_dirty: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
+    near_hot: std::collections::HashMap<smokesteel_core::store::Key, Option<GpuMesh>>,
     near_on: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     near_off: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
@@ -1547,6 +1578,10 @@ impl Renderer {
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
+            near_cpu: std::collections::HashMap::new(),
+            near_cl: std::collections::HashMap::new(),
+            near_cl_dirty: std::collections::HashMap::new(),
+            near_hot: std::collections::HashMap::new(),
             near_on: std::collections::HashMap::new(),
             near_off: std::collections::HashMap::new(),
             ground: None,
@@ -1963,6 +1998,10 @@ impl Renderer {
         self.near_todo.extend(done);
         for k in std::mem::take(&mut near.dropped) {
             self.near_mesh.remove(&k);
+            if self.near_cpu.remove(&k).is_some() {
+                self.near_hot.insert(k, None);
+                self.near_cl_dirty.insert(near_group(k), std::time::Instant::now());
+            }
         }
         let done = lod.step(&mut os.store, cam);
         self.lod_todo.extend(done);
@@ -1993,17 +2032,89 @@ impl Renderer {
         // near chunk meshes: all of an edit's at once (no half-updated wall), the rest within a budget
         let t = std::time::Instant::now();
         while let Some(m) = self.near_todo.pop() {
-            let up = (self.upload(&m.opaque), self.upload(&m.glass));
-            if up.0.is_none() && up.1.is_none() {
-                self.near_mesh.remove(&m.key);
-            } else {
-                self.near_mesh.insert(m.key, up);
-            }
+            self.near_take(m, false);
             if t.elapsed().as_secs_f32() * 1e3 > 3.0 {
                 break;
             }
         }
+        self.near_merge(false);
         self.near_handover();
+    }
+
+    /// A near chunk mesh in: glass uploaded for the chunk, opaque kept for its cluster's merged mesh and, until that is
+    /// merged again (`prime`: at once), drawn on its own.
+    fn near_take(&mut self, m: crate::near::NearMesh, prime: bool) {
+        let glass = self.upload(&m.glass);
+        let c = near_group(m.key);
+        let had = self.near_cpu.contains_key(&m.key);
+        if !(had || !m.opaque.idx.is_empty()) {
+            // nothing opaque before or now
+        } else {
+            let now = std::time::Instant::now();
+            if !prime {
+                self.near_hot.insert(m.key, self.upload(&m.opaque));
+            }
+            if m.opaque.idx.is_empty() {
+                self.near_cpu.remove(&m.key);
+            } else {
+                self.near_cpu.insert(m.key, m.opaque);
+            }
+            self.near_cl_dirty.insert(c, if prime { now - std::time::Duration::from_secs(5) } else { now });
+        }
+        if glass.is_none() && !self.near_cpu.contains_key(&m.key) {
+            self.near_mesh.remove(&m.key);
+        } else {
+            self.near_mesh.insert(m.key, (None, glass));
+        }
+    }
+
+    /// Merge again the clusters whose chunks have been still for `NEAR_SETTLE` s (all of them with `all`), within
+    /// `NEAR_MERGE_MS` a frame; their chunks stop drawing on their own.
+    fn near_merge(&mut self, all: bool) {
+        if self.near_cl_dirty.is_empty() {
+            return;
+        }
+        let sc = smokesteel_core::store::SC;
+        let cl = NEAR_GROUP;
+        let now = std::time::Instant::now();
+        let t0 = now;
+        let mut ready: Vec<(crate::lod::CKey, std::time::Instant)> =
+            self.near_cl_dirty.iter().filter(|(_, t)| all || (now - **t).as_secs_f32() > NEAR_SETTLE).map(|(c, t)| (*c, *t)).collect();
+        ready.sort_by_key(|r| r.1);
+        for (c, _) in ready {
+            if !all && t0.elapsed().as_secs_f32() * 1e3 > NEAR_MERGE_MS {
+                break;
+            }
+            self.near_cl_dirty.remove(&c);
+            let mut md = MeshData::default();
+            let mut runs = Vec::new();
+            for y in 0..cl {
+                for z in 0..cl {
+                    for x in 0..cl {
+                        let k = (c.0 * cl + x, c.1 * cl + y, c.2 * cl + z);
+                        self.near_hot.remove(&k);
+                        let Some(m) = self.near_cpu.get(&k) else { continue };
+                        let off = [(x * sc) as f32 * VS, (y * sc) as f32 * VS, (z * sc) as f32 * VS];
+                        let base = md.verts.len() as u32;
+                        runs.push((k, md.idx.len() as u32, m.idx.len() as u32));
+                        md.verts.extend(m.verts.iter().map(|v| {
+                            let mut v = *v;
+                            v.pos = [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]];
+                            v
+                        }));
+                        md.idx.extend(m.idx.iter().map(|i| i + base));
+                    }
+                }
+            }
+            match self.upload(&md) {
+                Some(g) => {
+                    self.near_cl.insert(c, (g, runs));
+                }
+                None => {
+                    self.near_cl.remove(&c);
+                }
+            }
+        }
     }
 
     /// Per cluster: drawn near once every chunk of it is meshed and it is inside the near reach; the far mesh fades
@@ -2090,6 +2201,10 @@ impl Renderer {
         self.near = None;
         self.near_mesh.clear();
         self.near_todo.clear();
+        self.near_cpu.clear();
+        self.near_cl.clear();
+        self.near_cl_dirty.clear();
+        self.near_hot.clear();
         self.near_on.clear();
         self.near_off.clear();
         if let Some(os) = game.outskirts.as_ref() {
@@ -2098,11 +2213,9 @@ impl Renderer {
             let mut near = crate::near::Near::new(os.store.terrain.clone());
             let ms = near.prime(&os.store, cam, (0, 0, 0));
             for m in ms {
-                let up = (self.upload(&m.opaque), self.upload(&m.glass));
-                if up.0.is_some() || up.1.is_some() {
-                    self.near_mesh.insert(m.key, up);
-                }
+                self.near_take(m, true);
             }
+            self.near_merge(true);
             self.near = Some(near);
             self.near_handover();
         }
@@ -2324,7 +2437,8 @@ impl Renderer {
             MeshRef::Far => self.far.as_ref(),
             MeshRef::Lod(k) => self.lod_mesh.get(&k),
             MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
-            MeshRef::Near(k) => self.near_mesh.get(&k).and_then(|m| m.0.as_ref()),
+            MeshRef::Near(c, _, _) => self.near_cl.get(&c).map(|m| &m.0),
+            MeshRef::NearHot(k) => self.near_hot.get(&k).and_then(|m| m.as_ref()),
             MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
             MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
 
@@ -2548,34 +2662,82 @@ impl Renderer {
         if let Some(_) = game.outskirts.as_ref() {
             let now = std::time::Instant::now();
             let sc = smokesteel_core::store::SC;
-            for (&k, m) in &self.near_mesh {
-                let c = crate::lod::cluster_of(k);
-                let fade = if let Some(t) = self.near_on.get(&c) {
+            let fade_of = |c: &crate::lod::CKey| {
+                if let Some(t) = self.near_on.get(c) {
                     let a = (now - *t).as_secs_f32() / LOD_FADE;
-                    if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) }
-                } else if let Some(t) = self.near_off.get(&c) {
-                    -((now - *t).as_secs_f32() / LOD_FADE).clamp(0.001, 0.999)
+                    Some(if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) })
                 } else {
+                    self.near_off.get(c).map(|t| -((now - *t).as_secs_f32() / LOD_FADE).clamp(0.001, 0.999))
+                }
+            };
+            // opaque: one merged mesh per cluster, drawn in runs that leave out chunks changing right now
+            let cs = NEAR_GROUP * sc;
+            for (&c, (_, runs)) in &self.near_cl {
+                let Some(fade) = fade_of(&crate::lod::cluster_of((c.0 * NEAR_GROUP, c.1 * NEAR_GROUP, c.2 * NEAR_GROUP))) else { continue };
+                let lo = Vec3::new((c.0 * cs) as f32, (c.1 * cs) as f32, (c.2 * cs) as f32) * VS;
+                let hi = lo + Vec3::splat(cs as f32 * VS);
+                let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
+                let mut spans: Vec<(u32, u32)> = Vec::new();
+                for &(k, s, n) in runs {
+                    if self.near_hot.contains_key(&k) {
+                        continue;
+                    }
+                    match spans.last_mut() {
+                        Some(l) if l.0 + l.1 == s => l.1 += n,
+                        _ => spans.push((s, n)),
+                    }
+                }
+                for (s, n) in spans {
+                    let mesh = MeshRef::Near(c, s, n);
+                    if cam_sees {
+                        draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                    }
+                    if sun_sees && fade >= 0.0 {
+                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                    }
+                    if fade >= 0.0 {
+                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                    }
+                }
+            }
+            // chunks changing right now: on their own until their cluster is merged again
+            for (&k, m) in &self.near_hot {
+                if m.is_none() {
                     continue;
-                };
-                let o = [k.0 * sc, k.1 * sc, k.2 * sc];
-                let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
+                }
+                let Some(fade) = fade_of(&crate::lod::cluster_of(k)) else { continue };
+                let lo = Vec3::new((k.0 * sc) as f32, (k.1 * sc) as f32, (k.2 * sc) as f32) * VS;
                 let hi = lo + Vec3::splat(sc as f32 * VS);
                 let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
-                if m.0.is_some() {
-                    if cam_sees {
-                        draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
-                    }
-                    if sun_sees && fade >= 0.0 {
-                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
-                    }
-                    if fade >= 0.0 {
-                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 });
-                    }
+                let mesh = MeshRef::NearHot(k);
+                if cam_sees {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
                 }
-                if m.1.is_some() && cam_sees && fade == 0.0 {
+                if sun_sees && fade >= 0.0 {
+                    shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                }
+                if fade >= 0.0 {
+                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                }
+            }
+            // glass: per chunk (sorted with the rest of the glass)
+            for (&k, m) in &self.near_mesh {
+                if m.1.is_none() {
+                    continue;
+                }
+                let c = crate::lod::cluster_of(k);
+                let Some(fade) = fade_of(&c) else { continue };
+                let o = [k.0 * sc, k.1 * sc, k.2 * sc];
+                let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
+                let hi = lo + Vec3::splat(sc as f32 * VS);
+                let cam_sees = fr_cam.sees(lo, hi);
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
+                if cam_sees && fade == 0.0 {
                     near_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::NearGlass(k), first, count: 1 });
                 }
             }
@@ -3315,7 +3477,7 @@ impl Renderer {
                 if let Some(m) = self.mesh(d.mesh) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
+                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
                 }
             }
         }
@@ -3338,7 +3500,7 @@ impl Renderer {
                 if let Some(m) = self.mesh(d.mesh) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
+                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
                 }
             }
         }
@@ -3371,7 +3533,7 @@ impl Renderer {
                 if let Some(m) = self.mesh(d.mesh) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
+                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
                 }
             }
         };

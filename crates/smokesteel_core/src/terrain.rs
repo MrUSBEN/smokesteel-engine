@@ -373,23 +373,48 @@ impl Terrain {
         if scars && self.scar_n.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             for sc in self.scars.read().unwrap().iter() {
                 let d = sc.dist(x, z);
+                // loose ground, pinned to the world: patches (a few metres) and streaks thrown out along the radius
+                let patch = fbm(91, x * 0.18, z * 0.18, 3) * 0.5 + 0.5;
+                let fine = vnoise(92, x * 1.3, z * 1.3);
+                let ang = (z - sc.z).atan2(x - sc.x);
+                let streak = vnoise(93, ang * sc.r * 0.35, d * 0.04);
                 if d < sc.r {
                     let k = d / sc.r;
                     let floor = sc.y - sc.depth * (1.0 - k * k);
                     if floor < h {
                         h = floor;
-                        top = id::SLAG;
-                        top_d = 0.3;
+                        // fused only at the very centre; the bowl is churned soil with clay showing and stones
+                        top = if k < 0.12 + 0.08 * patch {
+                            id::SLAG
+                        } else if fine > 0.88 {
+                            id::GRAVEL
+                        } else if patch > 0.62 {
+                            id::CLAY
+                        } else {
+                            id::SOIL
+                        };
+                        top_d = 0.4;
                     }
                 } else if d < sc.r * 1.3 {
                     // the thrown-out rim
                     let k = (d - sc.r) / (sc.r * 0.3);
                     h += sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0);
                 }
-                // the levelled ring is burnt bare: soil shows where the grass was
+                // the levelled ring is burnt bare: soil and thrown-out clay and stones where the grass was, grass
+                // surviving in tufts toward its outer edge (no hard circle)
                 if d >= sc.r && d < sc.level_r && top == 0 {
-                    top = id::SOIL;
-                    top_d = 0.15;
+                    let out = (d - sc.r) / (sc.level_r - sc.r).max(1.0);
+                    if out + (patch - 0.5) * 0.5 + (fine - 0.5) * 0.25 < 0.92 {
+                        let ejecta = (1.0 - out).powi(2) * (0.4 + streak);
+                        top = if fine > 0.94 - ejecta * 0.2 {
+                            id::GRAVEL
+                        } else if streak * (1.0 - out) > 0.45 || patch > 0.72 {
+                            id::CLAY
+                        } else {
+                            id::SOIL
+                        };
+                        top_d = 0.15;
+                    }
                 }
             }
         }

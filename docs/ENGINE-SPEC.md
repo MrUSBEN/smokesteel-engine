@@ -1274,9 +1274,20 @@ everything at full rate. Each rule keeps totals (heat, gas, fuel) and only chang
 - **Sound** (`fx.rs`): `Fx::at(p, ..)` plays sim sounds as coming from `p`: full within `EAR_NEAR_M` 6 m of the camera
   (`Fx::ear`), then (6 / d)^1.3, dropped under 1 %; blasts (`at_reach` ×8) carry 8 times as far. Fire crackle comes from
   the nearest flame; impacts, crumble, glass, metal, gas flashes from where they happen. UI sounds stay full.
+- **Support checks off the main thread** (round 4 step 2): the main thread copies only the stored pages over an edit
+  box's columns (`SnapSrc::take`, ~1 ms); the worker finds the box's top, generates the rest and solves, landing
+  `STAB_DELAY` + cells / `STAB_CELLS_PER_TICK` (400k, at most +15) ticks later. Main-thread cost 16–31 ms → ≤ 2.3 ms
+  (RPG house, barrage, lava). Set liquid (`columns.rs`) queues no check: it fills up from what it lies on.
+- **Pieces by distance** (`bodies.rs` `fracture_max`): a component breaks into up to 16 chunks within 30 m of the player,
+  fewer and bigger past that (16 × 30 / d), whole past 150 m.
+- **Near draws merged** (app `render.rs`): opaque near-chunk meshes are merged per 2³ chunks (3.2 m, `NEAR_GROUP`); a
+  chunk that just changed draws on its own and its run of the group's index buffer is skipped until the group has been
+  still for 0.75 s and is merged again (≤ 2 ms a frame). Barrage wreckage: near draws ~300 → ~90.
+- **Crater ground** (`terrain.rs` scars): the bowl is churned soil with clay patches and stones (slag only at the very
+  centre), the rim and levelled ring soil, clay and stones thrown out in radial streaks, grass surviving in tufts toward
+  the outer edge; all pinned to the world by noise.
 Open: the near inferno (street fire 49 / 96 ms after S2 round 3: one gas box stepping ~290k cells is a 40–50 ms tick;
-splitting it needs a new design), support checks landing over a big building (25–30 ms: the copy off the main thread
-needs shared pages), coarse 20 cm fire/heat cells, batched rubble meshes, plane-cut brush, event coalescing (sounds and
+splitting it needs a new design), coarse 20 cm fire/heat cells, plane-cut brush, event coalescing (sounds and
 flashes merged per tick), governor knobs still unwired (`far_levels`, `zone_size`).
 
 ## [attention] Attention: what the player can see decides what runs (Built 2026-12-14, S2a)

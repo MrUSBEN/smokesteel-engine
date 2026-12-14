@@ -11,9 +11,10 @@
 //! (`World::read_box`), solved densely, and its support costs written back to `Stability::dist` (a paged layer over
 //! global cells; cells never checked read 0, standing, as everything the generator made stands).
 //!
-//! In play the copy is taken on the main thread (`snap`, rows in parallel) and solved on a worker (`solve`); the
-//! game applies what it found a fixed number of ticks later (`Game::stab_job`), so a check over a burning house
-//! does not stall a frame and replays stay the same.
+//! In play the main thread copies only the stored pages in the columns over each edit box (`SnapSrc::take`); a
+//! worker finds the box's top, fills in generated pages (`SnapSrc::fill`) and solves; the game applies what it found
+//! a fixed number of ticks later, more for a bigger box (`Game::stab_job`, `STAB_CELLS_PER_TICK`), so a check over a
+//! burning house does not stall a frame and replays stay the same.
 
 use crate::material::{class, material, MAX_SPAN};
 use crate::world::{idx, Def, Layer, World, NX, NY, NZ};
@@ -57,9 +58,46 @@ impl Snap {
     }
 }
 
+/// The stored pages in the columns over an edit box (everything a support path through it can reach, at any height),
+/// copied on the main thread; `fill` finds the box's top (`Region::around`) and turns it into a `Snap` on any thread.
+/// The generator runs there for pages never stored (10+ ms over a fresh building, 15 ms for a barrage's tops).
+pub struct SnapSrc {
+    b: [i32; 6],
+    mat: Layer,
+    crack: Layer,
+    burn: Layer,
+}
+
+impl SnapSrc {
+    pub fn take(w: &World, b: [i32; 6]) -> Self {
+        let m = MAX_SPAN as i32 + 2;
+        let lo = [b[0] - m - 1, (b[4] - m).max(0) - 1, b[2] - m - 1];
+        let n = [b[1] - b[0] + 2 * m + 3, b[5] + MAX_UP + 2 - lo[1], b[3] - b[2] + 2 * m + 3];
+        SnapSrc { b, mat: w.mat.snapshot(lo, n), crack: w.crack.snapshot(lo, n), burn: w.burn.snapshot(lo, n) }
+    }
+    /// Columns the check covers.
+    pub fn columns(&self) -> usize {
+        let m = MAX_SPAN as i32 + 2;
+        ((self.b[1] - self.b[0] + 2 * m + 1) * (self.b[3] - self.b[2] + 2 * m + 1)) as usize
+    }
+    /// About how many cells it will solve (the box reaches some way over its edits: a storey or two).
+    pub fn cells_guess(&self) -> usize {
+        let m = MAX_SPAN as i32 + 2;
+        self.columns() * (self.b[5] - self.b[4] + m + 120) as usize
+    }
+    pub fn fill(self) -> Snap {
+        let r = Region::around_in(&self.mat, self.b);
+        snap_from(&self.mat, &self.crack, &self.burn, r)
+    }
+}
+
 /// Copy box `r` (plus a one-cell border) out of the world: materials, and which cells are intact. Rows of the box
 /// are read in parallel on the pool.
 pub fn snap(w: &World, r: Region) -> Snap {
+    snap_from(&w.mat, &w.crack, &w.burn, r)
+}
+
+fn snap_from(wmat: &Layer, wcrack: &Layer, wburn: &Layer, r: Region) -> Snap {
     let lo = [r.x0 - 1, r.y0 - 1, r.z0 - 1];
     let n = [r.x1 - r.x0 + 3, r.y1 - r.y0 + 3, r.z1 - r.z0 + 3];
     let len = (n[0] * n[1] * n[2]) as usize;
@@ -74,11 +112,11 @@ pub fn snap(w: &World, r: Region) -> Snap {
         let (l, nn) = ([lo[0], lo[1] + *y0, lo[2]], [n[0], ny, n[2]]);
         // built as generated and not damaged: counts as properly built (beams, lintels, joists the voxels do not
         // show), so it spans `MAX_SPAN`; damaged, burnt or player-made cells span what their material does
-        w.mat.read_box_with(l, nn, m, Some(&mut **d));
+        wmat.read_box_with(l, nn, m, Some(&mut **d));
         let mut ck = vec![0u8; m.len()];
-        w.crack.read_box(l, nn, &mut ck);
+        wcrack.read_box(l, nn, &mut ck);
         let mut bu = vec![0u8; m.len()];
-        w.burn.read_box(l, nn, &mut bu);
+        wburn.read_box(l, nn, &mut bu);
         for i in 0..m.len() {
             d[i] = (d[i] != 0 && d[i] == m[i] && ck[i] == 0 && bu[i] == 0) as u8;
         }
@@ -105,6 +143,10 @@ impl Region {
     /// The edit box `b` (x0, x1, z0, z1, y0, y1) grown by the reach of any support path: `MAX_SPAN + 2` sideways and
     /// below, and up to the first layer of the grown box that is all air.
     pub fn around(w: &World, b: [i32; 6]) -> Self {
+        Self::around_in(&w.mat, b)
+    }
+    /// `around`, reading materials from `mat`.
+    pub fn around_in(mat: &Layer, b: [i32; 6]) -> Self {
         let m = MAX_SPAN as i32 + 2;
         let (x0, x1, z0, z1) = (b[0] - m, b[1] + m, b[2] - m, b[3] + m);
         let n = [x1 - x0 + 1, 1, z1 - z0 + 1];
@@ -112,7 +154,7 @@ impl Region {
         let mut y1 = b[5];
         while y1 < b[5] + MAX_UP {
             y1 += 1;
-            w.mat.read_box([x0, y1, z0], n, &mut layer);
+            mat.read_box([x0, y1, z0], n, &mut layer);
             if layer.iter().all(|&v| v == 0) {
                 break;
             }

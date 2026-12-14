@@ -67,6 +67,17 @@ fn worker(sh: &'static Shared) {
     }
 }
 
+thread_local! {
+    /// Set on a background thread by `serial_here`.
+    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run every parallel loop on this thread serially from now on (a background worker such as the support check must
+/// not take the pool from the main thread, whose loops would then run serially).
+pub fn serial_here() {
+    SERIAL.with(|s| s.set(true));
+}
+
 /// Run chunks of generation `g` until none are left.
 fn claim(sh: &Shared, g: u64) {
     loop {
@@ -111,6 +122,10 @@ impl Pool {
     /// Call `f(chunk)` for every chunk in `0..chunks` on all workers plus the calling thread; returns when all are done.
     pub fn run(&self, chunks: usize, f: &(dyn Fn(usize) + Sync)) {
         if chunks == 0 {
+            return;
+        }
+        if SERIAL.with(|s| s.get()) {
+            (0..chunks).for_each(f);
             return;
         }
         let busy = self.busy.try_lock();

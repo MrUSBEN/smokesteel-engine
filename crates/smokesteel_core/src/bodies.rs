@@ -1045,7 +1045,12 @@ impl Game {
         if self.now - self.piece_burst.0 > PIECE_BURST_S {
             self.piece_burst = (self.now, 0);
         }
-        let pieces = if self.piece_burst.1 >= PIECES_PER_EVENT { vec![cells] } else { fracture(cells, &mut self.fx.rng) };
+        // piece count by distance: the player sees chunks near, a far collapse falls as a few big blocks
+        let (sx, sy, sz) = cells.iter().fold((0.0f32, 0.0f32, 0.0f32), |a, r| (a.0 + r.i as f32, a.1 + r.j as f32, a.2 + r.k as f32));
+        let nc = cells.len() as f32;
+        let at = v3((sx / nc + 0.5) * VS, (sy / nc + 0.5) * VS, (sz / nc + 0.5) * VS);
+        let kmax = fracture_max(at.dist(self.pl.p));
+        let pieces = if self.piece_burst.1 >= PIECES_PER_EVENT { vec![cells] } else { fracture(cells, kmax, &mut self.fx.rng) };
         self.piece_burst.1 += pieces.len() as u32;
         let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
         for piece in pieces {
@@ -1353,10 +1358,22 @@ fn spread_pick(pts: &[V3], n: usize) -> Vec<V3> {
 /// Cut a broken-off piece into chunks by its materials' `frag` sizes: random seeds about `frag` apart, every cell
 /// goes to its nearest seed (distance jittered per cell, so the cracks wander), then each chunk is split into its
 /// connected parts. Metal, wood and anything with `frag` 0 stay whole (rebar rides with the chunk around it).
-fn fracture(cells: Vec<Cell>, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
+/// Most pieces a component breaks into at `d` m from the player: 16 within `FRACTURE_NEAR_M`, then fewer (bigger)
+/// with distance, whole past `FRACTURE_FAR_M` (WORLD-REWORK round 4 step 2: piece size by distance).
+pub fn fracture_max(d: f32) -> usize {
+    if d >= FRACTURE_FAR_M {
+        1
+    } else {
+        ((16.0 * FRACTURE_NEAR_M / d.max(FRACTURE_NEAR_M)).round() as usize).clamp(2, 16)
+    }
+}
+pub const FRACTURE_NEAR_M: f32 = 30.0;
+pub const FRACTURE_FAR_M: f32 = 150.0;
+
+fn fracture(cells: Vec<Cell>, kmax: usize, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
     let fr = cells.iter().map(|c| material(c.m).frag).max().unwrap_or(0) as f32;
     let n = cells.len();
-    if fr < 1.0 || (n as f32) < fr * fr * fr * 1.5 {
+    if kmax < 2 || fr < 1.0 || (n as f32) < fr * fr * fr * 1.5 {
         return vec![cells];
     }
     // a wall is thin: size chunks by area there, not volume
@@ -1370,7 +1387,7 @@ fn fracture(cells: Vec<Cell>, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
     let thin = (0..3).map(|a| hi[a] - lo[a] + 1).min().unwrap() as f32;
     let per = fr * fr * fr.min(thin.max(1.0));
     // a big collapse breaks into big chunks, not gravel: at most 16 pieces
-    let k = ((n as f32 / per).round() as usize).clamp(2, 16);
+    let k = ((n as f32 / per).round() as usize).clamp(2, kmax);
     let seeds: Vec<[f32; 3]> = (0..k)
         .map(|_| {
             let c = &cells[(rng.f() * n as f32) as usize % n];
