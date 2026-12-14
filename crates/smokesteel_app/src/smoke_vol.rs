@@ -105,17 +105,31 @@ impl SmokeVol {
     pub fn update(&mut self, queue: &wgpu::Queue, smoke: &smokesteel_core::fluids::Smoke, sun_dir: V3, o: V3) -> Option<(V3, V3)> {
         self.parts.clear();
         smoke.sprites(&mut self.parts);
-        // the grid's box (view-volume metres): puffs outside it are drawn as sprites instead (`outside`)
+        // the grid's box (view-volume metres): puffs outside it are drawn as sprites instead (`outside`). A puff
+        // goes in the grid only when its whole ball fits (one crossing a face was cut flat there: a seam), and over
+        // `BLEND_M` inside the faces it is shared between the two by optical depth, so smoke drifting out of the
+        // grid fades from one look to the other instead of switching
+        const BLEND_M: f32 = 1.0;
         let (ex, ey, ez) = (GX as f32 * G, GY as f32 * G, GZ as f32 * G);
         self.outside.clear();
         let mut k = 0;
         for j in 0..self.parts.len() {
             let (p, s, c) = self.parts[j];
             let l = p - o;
-            if l.x < 0.0 || l.z < 0.0 || l.y < 0.0 || l.x > ex || l.z > ez || l.y > ey {
+            let inside = l.x.min(l.y).min(l.z).min(ex - l.x).min(ey - l.y).min(ez - l.z);
+            let re = (s * 0.5).max(0.12);
+            let w = ((inside - re) / BLEND_M).clamp(0.0, 1.0);
+            if w <= 0.0 {
                 self.outside.push((p, s, c));
-            } else {
+            } else if w >= 1.0 {
                 self.parts[k] = (l, s, c);
+                k += 1;
+            } else {
+                // split the puff's optical depth: (1 - a) = (1 - a_grid)(1 - a_sprite)
+                let t = 1.0 - c[3].min(0.999);
+                let (ag, asp) = (1.0 - t.powf(w), 1.0 - t.powf(1.0 - w));
+                self.outside.push((p, s, [c[0], c[1], c[2], asp]));
+                self.parts[k] = (l, s, [c[0], c[1], c[2], ag]);
                 k += 1;
             }
         }
