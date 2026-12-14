@@ -98,6 +98,8 @@ pub struct Resolved {
     pub fire_queue: u32,
     /// Stand-in plumes alive.
     pub plumes: u32,
+    /// Cells cut by big-event scars from what was in memory.
+    pub scar_cells: u64,
 }
 
 /// Burning cells resolved per fire tick (each: char it black, put it out; no gas, heat or flames).

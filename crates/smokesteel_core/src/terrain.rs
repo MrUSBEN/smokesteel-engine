@@ -231,11 +231,45 @@ pub struct Terrain {
     pub d: TerrainDesc,
     /// Buildings and landmarks stamped into the ground.
     pub structures: Structures,
+    /// Big events written into the generator at their own size (S2e, `Scar`): read by every worker through the
+    /// shared terrain. `scar_n` is the quick check (most columns never look at the list).
+    scars: std::sync::RwLock<Vec<Scar>>,
+    scar_n: std::sync::atomic::AtomicUsize,
+}
+
+/// A big event's mark on the land, as coarse as it is big (S2e "big events at their own size"): a bowl-shaped crater
+/// of radius `r` and depth `depth` under ground height `y` at (`x`, `z`), its floor glassed to slag; out to `level_r`
+/// everything built is levelled to a `stump` (m) of wall above the ground. It is part of the generator, so it costs
+/// nothing to keep and every page, mesh and tile made after it shows it; what was already in memory is cut once
+/// (`Game::apply_scar`). A 100 m blast is a few numbers, not billions of 5 cm cells.
+#[derive(Clone, Copy, Debug)]
+pub struct Scar {
+    pub x: f32,
+    pub z: f32,
+    pub y: f32,
+    pub r: f32,
+    pub depth: f32,
+    pub level_r: f32,
+    pub stump: f32,
+}
+
+impl Scar {
+    /// Horizontal distance from the centre.
+    #[inline]
+    pub fn dist(&self, x: f32, z: f32) -> f32 {
+        ((x - self.x).powi(2) + (z - self.z).powi(2)).sqrt()
+    }
+    /// Global cell box (lo inclusive, hi exclusive) it can change.
+    pub fn cell_box(&self) -> ([i32; 3], [i32; 3]) {
+        let r = self.level_r.max(self.r * 1.3);
+        let c = |v: f32| (v / VS).floor() as i32;
+        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + 60.0), c(self.z + r) + 1])
+    }
 }
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        let mut t = Terrain { d, structures: Structures::default() };
+        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default() };
         t.structures = crate::structures::place(&t, t.d.start);
         t
     }
@@ -325,7 +359,87 @@ impl Terrain {
                 }
             }
         }
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            for sc in self.scars.read().unwrap().iter() {
+                let d = sc.dist(x, z);
+                if d < sc.r {
+                    let k = d / sc.r;
+                    let floor = sc.y - sc.depth * (1.0 - k * k);
+                    if floor < h {
+                        h = floor;
+                        top = id::SLAG;
+                        top_d = 0.3;
+                    }
+                } else if d < sc.r * 1.3 {
+                    // the thrown-out rim
+                    let k = (d - sc.r) / (sc.r * 0.3);
+                    h += sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0);
+                }
+                // the levelled ring is burnt bare: soil shows where the grass was
+                if d >= sc.r && d < sc.level_r && top == 0 {
+                    top = id::SOIL;
+                    top_d = 0.15;
+                }
+            }
+        }
         Column { h, top, top_d, strip }
+    }
+
+    /// Add a scar to the generator (every worker sharing this terrain sees it from now on).
+    pub fn add_scar(&self, sc: Scar) {
+        self.scars.write().unwrap().push(sc);
+        self.scar_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The scars so far.
+    pub fn scars(&self) -> Vec<Scar> {
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        self.scars.read().unwrap().clone()
+    }
+
+    /// Height (m) above which nothing stands at (x, z) (a scar levelled it), given the ground height `h` there.
+    #[inline]
+    pub fn scar_cut(&self, x: f32, z: f32, h: f32) -> Option<f32> {
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut cut: Option<f32> = None;
+        for sc in self.scars.read().unwrap().iter() {
+            let d = sc.dist(x, z);
+            if d < sc.level_r {
+                let c = if d < sc.r { h } else { h + sc.stump };
+                cut = Some(cut.map_or(c, |v: f32| v.min(c)));
+            }
+        }
+        cut
+    }
+
+    /// Clear what scars levelled in a generated box at global cell `o`, `n` cells a side, index `x + n0 (z + n2 y)`.
+    pub fn scar_filter(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let scars = self.scars();
+        let (x0, x1) = (o[0] as f32 * VS, (o[0] + n[0]) as f32 * VS);
+        let (z0, z1) = (o[2] as f32 * VS, (o[2] + n[2]) as f32 * VS);
+        if !scars.iter().any(|sc| {
+            let r = sc.level_r.max(sc.r * 1.3);
+            sc.x + r > x0 && sc.x - r < x1 && sc.z + r > z0 && sc.z - r < z1
+        }) {
+            return;
+        }
+        for z in 0..n[2] {
+            for x in 0..n[0] {
+                let (wx, wz) = ((o[0] + x) as f32 * VS + VS * 0.5, (o[2] + z) as f32 * VS + VS * 0.5);
+                let Some(cut) = self.scar_cut(wx, wz, self.height(wx, wz)) else { continue };
+                let y0 = ((cut / VS).ceil() as i32 - o[1]).max(0);
+                for y in y0..n[1] {
+                    out[(x + n[0] * (z + n[2] * y)) as usize] = 0;
+                }
+            }
+        }
     }
 
     /// Ground height (m) at (x, z).
@@ -355,7 +469,10 @@ impl Terrain {
     pub fn cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
         let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
         if let Some(m) = self.structures.cell(cx, cy, cz) {
-            return m;
+            let levelled = self.scar_cut(x, z, self.height(x, z)).is_some_and(|cut| (cy as f32 + 0.5) * VS > cut);
+            if !levelled {
+                return m;
+            }
         }
         let c = self.column(x, z);
         self.mat_below(&c, x, z, c.h - (cy as f32 + 0.5) * VS)

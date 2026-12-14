@@ -151,6 +151,12 @@ impl Ground {
         }
     }
 
+    /// The generator changed over the global cell columns `lo..hi` (x, z; a big-event scar): every tile there is
+    /// rebuilt.
+    pub fn region_changed(&mut self, lo: [i32; 2], hi: [i32; 2]) {
+        self.mark([lo[0] - 4, lo[1] - 4], [hi[0] + 4, hi[1] + 4], false);
+    }
+
     /// Store chunks rewritten (a load): every tile whose field reads them is rebuilt.
     pub fn chunks_saved(&mut self, keys: &[Key]) {
         for k in keys {
@@ -387,7 +393,10 @@ fn cell_ground(t: &Terrain, edited: &HashMap<Key, Chunk>, win: Option<&WinPatch>
         return if is_ground(m) { m } else { 0 };
     }
     if let Some(m) = t.structures.cell(x, y, z) {
-        return if is_ground(m) { m } else { 0 };
+        let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+        if !t.scar_cut(wx, wz, t.height(wx, wz)).is_some_and(|c| (y as f32 + 0.5) * VS > c) {
+            return if is_ground(m) { m } else { 0 };
+        }
     }
     let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
     let own;

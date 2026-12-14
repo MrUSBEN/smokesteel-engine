@@ -379,3 +379,46 @@ fn a_long_fall_reaches_terminal_speed_and_lands() {
     let h = os.store.terrain.height(gp.x, gp.z);
     assert!((gp.y - h).abs() < 2.5, "landed on the ground: feet {:.2}, ground {h:.2}", gp.y);
 }
+
+#[test]
+fn a_nuke_is_a_scar_in_the_generator_not_billions_of_cells() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    // the village centre, and a house cell standing there before
+    let (cx, cz) = (826.0f32, 1005.0f32);
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let h0 = t.height(cx, cz);
+    let built = |g: &Game| {
+        let mut n = 0;
+        for z in (((cz - 60.0) / VS) as i32..((cz + 60.0) / VS) as i32).step_by(8) {
+            for x in (((cx - 60.0) / VS) as i32..((cx + 60.0) / VS) as i32).step_by(8) {
+                let y = ((t.height((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS) + 3.0) / VS) as i32;
+                if g.world.mat[idx(x, y, z)] != 0 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let before = built(&g);
+    assert!(before > 20, "houses stand 3 m up around the centre: {before}");
+    // read some pages first, so the cut into memory is exercised too
+    for _ in 0..10 {
+        g.step(1.0 / 60.0);
+    }
+    let t0 = std::time::Instant::now();
+    g.big_event(0, v3(cx, 0.0, cz));
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    println!("nuke applied in {ms:.1} ms, {} cells cut from memory", g.resolved.scar_cells);
+    let h1 = t.height(cx, cz);
+    assert!(h1 < h0 - 10.0, "a crater: {h0:.1} → {h1:.1}");
+    assert_eq!(built(&g), 0, "everything 3 m up within 60 m is levelled");
+    // a stump stays in the ring (60 cm of wall over the ground)
+    assert!(!g.shows.is_empty() && !g.scar_boxes.is_empty(), "a spectacle runs and the renderer is told");
+    for _ in 0..120 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.smoke.live() > 50, "the cloud shows: {} puffs", g.smoke.live());
+    assert!(ms < 200.0, "applying it is cheap: {ms:.1} ms");
+}

@@ -122,6 +122,12 @@ impl Ctx {
             "resolved_heat" => g.resolved.heat as f64,
             "plumes" => g.plumes.len() as f64,
             "hidden_fires" => g.resolved.hidden_fires as f64,
+            "shows" => g.shows.len() as f64,
+            "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
+            "ground_y" => {
+                let p = g.pl.p;
+                g.outskirts.as_ref().map_or(0.0, |o| o.store.terrain.height(p.x, p.z)) as f64
+            }
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
             "mem_mb" => crate::devlog::process_mb() as f64,
             "gov_spend" => g.gov.spend() as f64,

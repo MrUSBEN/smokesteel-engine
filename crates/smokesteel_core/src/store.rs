@@ -50,7 +50,7 @@ impl Chunk {
             Chunk::Dense(v) => v.to_vec().into_boxed_slice(),
         }
     }
-    fn compact(v: Box<[u8]>) -> Chunk {
+    pub fn compact(v: Box<[u8]>) -> Chunk {
         let m = v[0];
         if v.iter().all(|&c| c == m) {
             Chunk::Uniform(m)
@@ -122,6 +122,7 @@ impl Store {
                 }
             }
         }
+        self.terrain.scar_filter([x0, y0, z0], [SC, SC, SC], &mut v);
         Chunk::compact(v)
     }
 
@@ -466,4 +467,5 @@ pub fn gen_box(t: &Terrain, o: [i32; 3], n: i32, out: &mut [u8]) {
     for s in t.structures.overlapping(lo, hi) {
         s.stamp(o, [n, n, n], out);
     }
+    t.scar_filter(o, [n, n, n], out);
 }

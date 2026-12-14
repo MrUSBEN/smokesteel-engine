@@ -28,6 +28,9 @@ pub enum Motion {
     Drift,
     Column,
     Blast,
+    /// A spectacle puff (`bigevent.rs`): keeps the velocity it was given (slowly damped), no wind, no collision, its
+    /// own life (a mushroom cloud hangs for minutes, kilometres up).
+    Show,
 }
 
 /// A rising, spreading thermal from an explosion. Its puffs circulate around a ring (up through the middle, out over
@@ -128,8 +131,15 @@ impl Smoke {
     /// A drifting puff.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(&mut self, p: V3, v: V3, c: [f32; 3], a: f32, s0: f32, s1: f32, life: f32, ht: f32) -> usize {
-        let i = self.head;
-        self.head = (self.head + 1) % SMAX;
+        // live spectacle puffs keep their slots (a mushroom cloud hangs for minutes; fire smoke would eat it)
+        let mut i = self.head;
+        for _ in 0..SMAX {
+            if self.motion[i] != Motion::Show || self.life[i] <= 0.0 {
+                break;
+            }
+            i = (i + 1) % SMAX;
+        }
+        self.head = (i + 1) % SMAX;
         self.sky[i] = false;
         self.p[i] = p;
         self.v[i] = v;
@@ -188,6 +198,14 @@ impl Smoke {
         }
     }
 
+    /// A spectacle puff: moves at `v`, damped by `drag` (share lost a second), growing `s0` → `s1` over `life`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_show(&mut self, p: V3, v: V3, c: [f32; 3], a: f32, s0: f32, s1: f32, life: f32, drag: f32) {
+        let i = self.spawn(p, v, c, a, s0, s1, life, drag.clamp(0.0, 0.99));
+        self.motion[i] = Motion::Show;
+        self.sky[i] = true;
+    }
+
     /// A puff that rises in a column (fires, beams, steam).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_column(&mut self, p: V3, v: V3, c: [f32; 3], a: f32, s0: f32, s1: f32, life: f32, rise: f32) {
@@ -239,6 +257,13 @@ impl Smoke {
         }
         for i in 0..SMAX {
             if self.life[i] <= 0.0 {
+                continue;
+            }
+            if self.motion[i] == Motion::Show {
+                self.life[i] -= dt;
+                let d = self.ht[i];
+                self.v[i] *= (1.0 - d).powf(dt);
+                self.p[i] += self.v[i] * dt;
                 continue;
             }
             // far from the camera (big worlds): open air, and bumps tested on its turn only

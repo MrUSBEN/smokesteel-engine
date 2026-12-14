@@ -20,6 +20,9 @@ pub enum Effect {
     Fire,
     /// A loose object of `sandbox::OBJECTS[k]` dropped from above onto a random point of the area.
     Drop(usize),
+    /// A big event (`bigevent::BIG[k]`) at the aimed point, at its own size (crater and levelling as a terrain scar,
+    /// spectacle as scripted puffs).
+    Big(usize),
 }
 
 pub struct CallKind {
@@ -36,13 +39,15 @@ pub struct CallKind {
     pub point: bool,
 }
 
-pub static CALLS: [CallKind; 6] = [
+pub static CALLS: [CallKind; 8] = [
     CallKind { name: "Artillery barrage", desc: "10 guns × 8 shells over 10 s, anywhere in the ring", effect: Effect::Shells(crate::rocket::SHELL), r: 30.0, n: 80, secs: 10.0, col: 0xff3b2f, point: false },
     CallKind { name: "Meteor shower", desc: "100 meteors over 12 s across the ring", effect: Effect::Shells(crate::rocket::METEOR), r: 60.0, n: 100, secs: 12.0, col: 0xff8a1e, point: false },
     CallKind { name: "Water flood", desc: "9000 water particles (~1.1 m³, the pool's limit until coarse water, S2d) dumped at the entry point over 4 s", effect: Effect::Pour("water"), r: 1.5, n: 9000, secs: 4.0, col: 0x3aa0ff, point: true },
     CallKind { name: "Lava flood", desc: "4500 lava particles (~0.6 m³) dumped at the entry point over 4 s", effect: Effect::Pour("lava"), r: 1.5, n: 4500, secs: 4.0, col: 0xff4a10, point: true },
     CallKind { name: "Firestorm", desc: "60 fires started on whatever burns across the ring over 3 s", effect: Effect::Fire, r: 8.0, n: 60, secs: 3.0, col: 0xffc030, point: false },
     CallKind { name: "Junk drop", desc: "120 crates dropped over 4 s across the ring", effect: Effect::Drop(3), r: 8.0, n: 120, secs: 4.0, col: 0xb8bcc4, point: false },
+    CallKind { name: "Nuke", desc: "one 100 m blast: crater, everything levelled to 100 m, fires, mushroom cloud (call it far away)", effect: Effect::Big(0), r: 100.0, n: 1, secs: 0.0, col: 0xffffff, point: false },
+    CallKind { name: "Fuel depot blast", desc: "one 25 m blast: crater, levelled ring, fireball", effect: Effect::Big(1), r: 25.0, n: 1, secs: 0.0, col: 0xffa040, point: false },
 ];
 
 /// Size steps the R key cycles (radius and count scale), and their names.
@@ -75,9 +80,9 @@ impl Call {
 pub fn scaled(kind: usize, size: usize) -> (f32, u32) {
     let k = &CALLS[kind.min(CALLS.len() - 1)];
     let s = SIZES[size.min(SIZES.len() - 1)];
-    let r = if k.point { k.r } else { k.r * s };
+    let r = if k.point || matches!(k.effect, Effect::Big(_)) { k.r } else { k.r * s };
     // area calls scale their count with the area's side, floods with the size directly
-    let n = ((k.n as f32 * s).round() as u32).max(1);
+    let n = if matches!(k.effect, Effect::Big(_)) { 1 } else { ((k.n as f32 * s).round() as u32).max(1) };
     (r, n)
 }
 
@@ -170,6 +175,9 @@ impl Game {
                 let col = c.at - om + v3(dx, 20.0, dz);
                 let top = if self.outskirts.is_some() { self.top_of_column(col) } else { c.at - om + v3(dx, 0.0, dz) };
                 self.ignite_area(top - v3(0.0, 0.1, 0.0), 0.8);
+            }
+            Effect::Big(k) => {
+                self.big_event(k, c.at);
             }
             Effect::Drop(row) => {
                 let o = crate::sandbox::OBJECTS[row.min(crate::sandbox::OBJECTS.len() - 1)];

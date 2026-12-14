@@ -317,6 +317,9 @@ pub struct Game {
     /// What the far queues finished (F3 budget panel) and the stand-in plumes of far fires.
     pub resolved: crate::attention::Resolved,
     pub plumes: Vec<crate::attention::Plume>,
+    /// Spectacles running (`bigevent.rs`) and scar boxes (global cells) the renderer has not rebuilt yet.
+    pub shows: Vec<crate::bigevent::Show>,
+    pub scar_boxes: Vec<([i32; 3], [i32; 3])>,
     pub fire_lights: Vec<(V3, f32)>,
     pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
@@ -559,6 +562,8 @@ impl Game {
             fire_class_n: 0,
             resolved: Default::default(),
             plumes: Vec::new(),
+            shows: Vec::new(),
+            scar_boxes: Vec::new(),
             fire_lights: Vec::new(),
             crackle_t: 0.0,
             prof: Prof::default(),
@@ -1102,6 +1107,7 @@ impl Game {
         self.prof.tools = lap(&mut t);
         self.update_explosives(dt);
         self.update_calls(dt);
+        self.update_shows(dt);
         self.update_rockets(dt);
         self.update_puffs(dt);
         self.prof.explosives = lap(&mut t);

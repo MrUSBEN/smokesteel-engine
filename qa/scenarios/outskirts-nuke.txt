@@ -1,0 +1,14 @@
+# A nuke called on the village (S2e, big events at their own size): a scar in the generator (crater, everything
+# levelled to 100 m), a mushroom cloud of scripted puffs, and the frame stays in budget.
+outskirts
+gpos 826 1150
+gaim 826 40 1005
+call nuke M 826 1005
+wait 2
+expect scars == 1
+expect shows == 1
+expect smoke > 100
+gpos 826 1005
+wait 0.5
+expect ground_y < 25
+expect nonfinite == 0

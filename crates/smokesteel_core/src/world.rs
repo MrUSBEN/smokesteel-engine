@@ -399,6 +399,11 @@ impl Layer {
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
+    /// The generator changed (a scar, `terrain::Scar`): forget every generated page so the next read makes it anew.
+    pub fn regen(&mut self) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 40);
+        self.gen = Arc::new(GenCache { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), shards: (0..GEN_SHARDS).map(|_| Default::default()).collect() });
+    }
     /// Drop every page (everything reads as the default again).
     pub fn clear(&mut self) {
         self.keys.iter_mut().for_each(|k| *k = EMPTY);

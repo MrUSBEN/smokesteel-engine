@@ -113,6 +113,12 @@ fn build(store: &Store, k: Key) -> OccChunk {
                                 m = Some(v);
                             }
                         }
+                        if m.is_some() {
+                            let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
+                            if store.terrain.scar_cut(wx, wz, h).is_some_and(|c| (y as f32 + 0.5) * VS > c) {
+                                m = None;
+                            }
+                        }
                         n += match m {
                             Some(v) => solid(v) as i32,
                             None => ground as i32,

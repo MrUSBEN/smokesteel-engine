@@ -933,6 +933,8 @@ pub struct Renderer {
     /// mesh should be rebuilt with new tops.
     far_tops: crate::far::Tops,
     tops_todo: Vec<(i32, i32)>,
+    /// Every column left in `tops_todo` waits only for the camera to leave (`TOPS_NEAR_M`): the far terrain may rebuild.
+    tops_near_only: bool,
     far_force: bool,
     bodies: HashMap<u32, GpuBody>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
@@ -1517,6 +1519,7 @@ impl Renderer {
             ground_todo: Vec::new(),
             far_tops: Default::default(),
             tops_todo: Vec::new(),
+            tops_near_only: false,
             far_force: false,
             bodies: HashMap::new(),
             parts: HashMap::new(),
@@ -1774,7 +1777,7 @@ impl Renderer {
         if let Some(os) = game.outskirts.as_ref() {
             let o = self.vo();
             let away = self.far_anchor.map_or(f32::MAX, |a| ((a.0 - o.0) as f32).hypot((a.2 - o.2) as f32) * VS + ((a.1 - o.1) as f32 * VS).abs());
-            if self.far_job.is_none() && self.far_done.is_none() && (away > crate::far::REANCHOR || (self.far_force && self.tops_todo.is_empty())) {
+            if self.far_job.is_none() && self.far_done.is_none() && (away > crate::far::REANCHOR || (self.far_force && (self.tops_todo.is_empty() || self.tops_near_only))) {
                 self.far_force = false;
                 let terrain = os.store.terrain.clone();
                 let tops = self.far_tops.clone();
@@ -1887,9 +1890,12 @@ impl Renderer {
             let g = os.to_global(game.cam_pos);
             let span = smokesteel_core::store::SC as f32 * VS;
             let mut keep = Vec::new();
+            let mut near_n = 0;
             while let Some(c) = self.tops_todo.pop() {
                 let (dx, dz) = ((c.0 as f32 + 0.5) * span - g.x, (c.1 as f32 + 0.5) * span - g.z);
-                if dx * dx + dz * dz < TOPS_NEAR_M * TOPS_NEAR_M || t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                let near = dx * dx + dz * dz < TOPS_NEAR_M * TOPS_NEAR_M;
+                if near || t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                    near_n += near as usize;
                     keep.push(c);
                     continue;
                 }
@@ -1899,10 +1905,23 @@ impl Renderer {
                     self.far_force = true;
                 }
             }
+            self.tops_near_only = near_n == keep.len();
             self.tops_todo = keep;
         }
         // the near mesher: what the store changed (edits far from the window too), then its own step
         let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
+        // big-event scars (`terrain::Scar`): the generator changed over a whole area: everything built from it there
+        // is rebuilt (near meshes, far LOD clusters, ground tiles, the far terrain)
+        for (lo, hi) in std::mem::take(&mut game.scar_boxes) {
+            // (occupancy is cheap to make again: dropped whole)
+            self.occ.clear();
+            near.region_changed(lo, hi);
+            lod.region_changed(lo, hi);
+            if let Some(gr) = self.ground.as_mut() {
+                gr.region_changed([lo[0], lo[2]], [hi[0], hi[2]]);
+            }
+            self.far_force = true;
+        }
         near.changed(&os.store.saved, true);
         let done = near.step(&os.store, cam, (0, 0, 0));
         self.near_todo.extend(done);

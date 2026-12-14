@@ -94,6 +94,32 @@ impl Lod {
         Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), planned: None }
     }
 
+    /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
+    /// built again, their chunks reduced again.
+    pub fn region_changed(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        let hit: Vec<CKey> = self
+            .content
+            .iter()
+            .copied()
+            .filter(|c| {
+                let o = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
+                (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
+            })
+            .collect();
+        for c in hit {
+            self.stale.insert(c);
+            for y in -1..=CL {
+                for z in -1..=CL {
+                    for x in -1..=CL {
+                        self.forget.push((c.0 * CL + x, c.1 * CL + y, c.2 * CL + z));
+                    }
+                }
+            }
+        }
+        self.forget.sort_unstable();
+        self.forget.dedup();
+    }
+
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
     /// back what it finished. `cam` is the camera in global metres.
     pub fn step(&mut self, store: &mut Store, cam: [f32; 3]) -> Vec<Built> {
@@ -293,10 +319,22 @@ fn reduce(view: &Store, k: Key) -> Grid {
         if structs.is_empty() {
             return None;
         }
+        // what a big-event scar levelled is gone (per sampled column: the height nothing stands above)
+        let t = &view.terrain;
+        let cuts: Vec<Option<f32>> = (0..SC / 2)
+            .flat_map(|z| (0..SC / 2).map(move |x| (x * 2, z * 2)))
+            .map(|(x, z)| {
+                let (wx, wz) = ((x0 + x) as f32 * VS + VS * 0.5, (z0 + z) as f32 * VS + VS * 0.5);
+                t.scar_cut(wx, wz, t.height(wx, wz))
+            })
+            .collect();
         // structures alone: sampled every other cell (any wall or beam is at least 3 cells thick)
         for y in (0..SC).step_by(2) {
             for z in (0..SC).step_by(2) {
                 for x in (0..SC).step_by(2) {
+                    if cuts[(x / 2 + SC / 2 * (z / 2)) as usize].is_some_and(|c| (y0 + y) as f32 * VS > c) {
+                        continue;
+                    }
                     let mut m = None;
                     for s in &structs {
                         if let Some(v) = s.cell(x0 + x, y0 + y, z0 + z) {

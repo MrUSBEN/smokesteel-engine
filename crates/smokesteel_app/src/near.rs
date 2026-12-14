@@ -138,6 +138,29 @@ impl Near {
         }
     }
 
+    /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters there are worked out and
+    /// meshed again from scratch.
+    pub fn region_changed(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        let inb = |c: &CKey| {
+            let o = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
+            (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
+        };
+        self.known.retain(|c, _| !inb(c));
+        let hit: Vec<CKey> = self.clusters.keys().copied().filter(|c| inb(c)).collect();
+        for c in hit {
+            if let Some(cl) = self.clusters.remove(&c) {
+                for k in cl.keys {
+                    if !self.done.remove(&k) {
+                        self.undone = self.undone.saturating_sub(1);
+                    }
+                    self.forget.push(k);
+                    self.dropped.push(k);
+                }
+            }
+        }
+        self.tracked_at = None;
+    }
+
     /// Is cluster `c` drawn near (inside the near reach and every chunk of it meshed)?
     pub fn shown(&self, c: CKey) -> bool {
         self.clusters.get(&c).is_some_and(|cl| cl.on)
@@ -432,6 +455,8 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
             let (gx, gz) = (lo[0] + x, lo[2] + z);
             let (sx, sz) = ((gx - o[0]).div_euclid(SC) + 1, (gz - o[2]).div_euclid(SC) + 1);
             let mut col: Option<smokesteel_core::terrain::Column> = None;
+            // a big-event scar levelled what stood above this height (worked out once a column, when needed)
+            let mut cut: Option<Option<f32>> = None;
             for y in 0..np {
                 let gy = lo[1] + y;
                 let sy = (gy - o[1]).div_euclid(SC) + 1;
@@ -442,6 +467,13 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
                         for s in ss {
                             if let Some(v) = s.cell(gx, gy, gz) {
                                 m = Some(v);
+                            }
+                        }
+                        if m.is_some() {
+                            let (fx, fz) = ((gx as f32 + 0.5) * VS, (gz as f32 + 0.5) * VS);
+                            let c = *cut.get_or_insert_with(|| t.scar_cut(fx, fz, t.height(fx, fz)));
+                            if c.is_some_and(|c| (gy as f32 + 0.5) * VS > c) {
+                                m = None;
                             }
                         }
                         match m {
