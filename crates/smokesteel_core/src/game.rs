@@ -1109,6 +1109,7 @@ impl Game {
         if !self.is_frozen(sys::BODIES) {
             self.update_bodies(dt);
             self.resolve_far_pieces();
+            self.cap_awake_pieces();
             self.carry_apply(dt);
         }
         self.prof.bodies = lap(&mut t);

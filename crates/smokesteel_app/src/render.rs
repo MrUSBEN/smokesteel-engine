@@ -52,8 +52,12 @@ struct Globals {
 const SHADOW2_SIZE: u32 = 2048;
 /// A loose piece whose shape did not change (only burn or crack marks) is re-meshed at most this often (frames).
 const MARK_FRAMES: u64 = 8;
-/// Time a frame may spend re-meshing loose pieces that already have a mesh (ms); new pieces always mesh.
-const BODY_MESH_MS: f32 = 2.0;
+/// Loose pieces that already have a mesh re-meshed a frame (nearest first), and their cells (the first always
+/// goes); new pieces always mesh.
+const BODY_MESH_N: usize = 16;
+const BODY_MESH_CELLS: f32 = 6000.0;
+/// Edited store columns nearer the camera than this (m) wait to be rescanned for the far terrain.
+const TOPS_NEAR_M: f32 = 120.0;
 const SHADOW2_HALF: f32 = 800.0;
 
 #[repr(C)]
@@ -1877,17 +1881,25 @@ impl Renderer {
             }
         }
         if !self.tops_todo.is_empty() {
+            // columns near the camera wait: there the near meshes and ground tiles hide the far terrain, and a
+            // rescan through a burning house cost 2-9 ms a frame (each column walks its cells down to the ground)
             let t = std::time::Instant::now();
+            let g = os.to_global(game.cam_pos);
+            let span = smokesteel_core::store::SC as f32 * VS;
+            let mut keep = Vec::new();
             while let Some(c) = self.tops_todo.pop() {
+                let (dx, dz) = ((c.0 as f32 + 0.5) * span - g.x, (c.1 as f32 + 0.5) * span - g.z);
+                if dx * dx + dz * dz < TOPS_NEAR_M * TOPS_NEAR_M || t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                    keep.push(c);
+                    continue;
+                }
                 let v = crate::far::column_tops(&os.store, c.0, c.1);
                 if v.iter().any(|e| !e.0.is_nan()) || self.far_tops.contains_key(&c) {
                     self.far_tops.insert(c, v);
                     self.far_force = true;
                 }
-                if t.elapsed().as_secs_f32() * 1e3 > 1.0 {
-                    break;
-                }
             }
+            self.tops_todo = keep;
         }
         // the near mesher: what the store changed (edits far from the window too), then its own step
         let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
@@ -2182,20 +2194,31 @@ impl Renderer {
         for (i, b) in game.bodies.iter().enumerate() {
             seen.insert(b.id);
             let have = self.bodies.get(&b.id);
-            let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + MARK_FRAMES));
+            // marks only (burn, crack): big pieces wait longer (a burning wall slab is ~10k cells: 5-10 ms a mesh)
+            let wait = MARK_FRAMES * (1 + b.m as u64 / 1000);
+            let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + wait));
             if stale {
                 todo.push((have.is_some(), b.pos.dist_sq(game.cam_pos), i));
             }
         }
         todo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let tb = std::time::Instant::now();
-        for (had, _, i) in todo {
-            if had && tb.elapsed().as_secs_f32() * 1000.0 > BODY_MESH_MS {
+        // meshed in parallel on the pool: every new piece, then the nearest stale ones up to `BODY_MESH_N`
+        let mut cells = 0.0f32;
+        let mut pick: Vec<usize> = Vec::new();
+        for &(had, _, i) in &todo {
+            let m = game.bodies[i].m;
+            if had && (pick.len() >= BODY_MESH_N || cells > 0.0 && cells + m > BODY_MESH_CELLS) {
                 self.stats.bodies_waiting += 1;
                 continue;
             }
-            let b = &game.bodies[i];
-            let (o, gl) = mesh::mesh_body(b);
+            cells += m;
+            pick.push(i);
+        }
+        let mut meshes: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..pick.len()).map(|_| None).collect();
+        smokesteel_core::pool::par_for(&mut meshes, |k, out| *out = Some(mesh::mesh_body(&game.bodies[pick[k]])));
+        for (k, m) in meshes.into_iter().enumerate() {
+            let Some((o, gl)) = m else { continue };
+            let b = &game.bodies[pick[k]];
             let gb = GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl) };
             self.bodies.insert(b.id, gb);
             self.stats.bodies_remeshed += 1;

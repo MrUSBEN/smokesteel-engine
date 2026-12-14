@@ -545,24 +545,78 @@ impl Game {
             // rubble burnt or carved down to a crumb goes the way a crumb knocked off does (`create_body`): a few
             // chips, not a rigid body spinning in the pile (a burning house left hundreds of them)
             if self.bodies[idx].debris && left < CRUMB {
-                let b = &self.bodies[idx];
-                let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
-                    .filter(|&k| b.gm[k] != 0)
-                    .map(|k| {
-                        let (x, y, z) = b.cell_of(k);
-                        (b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), b.color(k))
-                    })
-                    .collect();
-                for (p, col) in chips {
-                    if self.fx.erng.f() < 0.5 {
-                        let (a, c) = (self.fx.erng.r(1.0), self.fx.erng.r(1.0));
-                        self.fx.chunk(p, col, a, 0.3, c, 0.6);
-                    }
-                }
-                self.remove_body(id);
+                self.crumble_body(id);
                 return;
             }
             self.refresh_body(idx);
+        }
+    }
+
+    /// A piece bursts into chips (effects) and is gone: a crumb of rubble, or a small piece over the awake cap.
+    pub(crate) fn crumble_body(&mut self, id: u32) {
+        let Some(idx) = self.body_index(id) else { return };
+        let b = &self.bodies[idx];
+        let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
+            .filter(|&k| b.gm[k] != 0)
+            .map(|k| {
+                let (x, y, z) = b.cell_of(k);
+                (b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), b.color(k))
+            })
+            .collect();
+        let keep = (24.0 / chips.len().max(1) as f32).min(0.5);
+        for (p, col) in chips {
+            if self.fx.erng.f() < keep {
+                let (a, c) = (self.fx.erng.r(1.0), self.fx.erng.r(1.0));
+                self.fx.chunk(p, col, a, 0.3, c, 0.6);
+            }
+        }
+        self.remove_body(id);
+    }
+
+    /// Hard cap on awake pieces (the governor's piece budget, S2a): over it, the least-watched pieces stop costing.
+    /// Ranked by attention (hidden before in view) then distance (farthest first); each over the cap: hidden rubble
+    /// drops and settles, small rubble (under `CAP_CRUMBLE` cells) crumbles to chips, a slow piece (under
+    /// `CAP_REST_V` m/s) comes to rest. Up to `CAP_PER_TICK` a tick.
+    pub(crate) fn cap_awake_pieces(&mut self) {
+        use crate::attention::Att;
+        let cap = (self.gov.work_budget[0].max(16.0)) as usize;
+        let awake = self.bodies.iter().filter(|b| !b.sleep).count();
+        if awake <= cap {
+            return;
+        }
+        let eye = self.eye();
+        let held = self.held.as_ref().map(|h| h.body);
+        let mut cand: Vec<(u8, f32, u32)> = self
+            .bodies
+            .iter()
+            .filter(|b| !b.sleep && Some(b.id) != held)
+            .map(|b| (if eye.class(b.pos) == Att::View { 1 } else { 0 }, eye.d2(b.pos), b.id))
+            .collect();
+        cand.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+        let mut over = awake - cap;
+        let mut done = 0;
+        for (vis, _, id) in cand {
+            if over == 0 || done >= CAP_PER_TICK {
+                break;
+            }
+            let Some(b) = self.body(id) else { continue };
+            let (debris, m, v) = (b.debris, b.m, b.v.len());
+            if vis == 0 && debris {
+                self.drop_and_settle(id);
+            } else if debris && m < CAP_CRUMBLE {
+                self.crumble_body(id);
+            } else if v < CAP_REST_V {
+                if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
+                    b.sleep = true;
+                    b.v = V3::ZERO;
+                    b.wv = V3::ZERO;
+                }
+            } else {
+                continue;
+            }
+            self.gov.pools[crate::governor::pool::BODIES].dropped += 1;
+            over -= 1;
+            done += 1;
         }
     }
 
@@ -1040,6 +1094,10 @@ pub const PIECE_BURST_S: f32 = 0.5;
 /// Pieces of fewer cells are not made (they burst into chips), and rubble that burns or is carved down below it
 /// crumbles the same way (`split_body`).
 pub const CRUMB: usize = 20;
+/// Awake-cap (`cap_awake_pieces`): rubble under this many cells crumbles, slower than this (m/s) rests; most a tick.
+pub const CAP_CRUMBLE: f32 = 150.0;
+pub const CAP_REST_V: f32 = 1.5;
+pub const CAP_PER_TICK: usize = 16;
 
 /// `Game::wake_near` radius up to which a piece must really touch the point to wake.
 pub const WAKE_TOUCH_M: f32 = 0.45;

@@ -65,6 +65,8 @@ pub fn oxygen_factor(b: f32) -> f32 {
 pub const SCORCH_LAYER: u8 = 9;
 /// Most burning voxels stepped per tick (the rest wait their turn).
 const BUDGET: usize = 4000;
+/// Burning cells of loose pieces stepped a fire tick before they take turns (`burn_bodies`).
+const BODY_BUDGET: usize = 3000;
 
 const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
 
@@ -349,12 +351,21 @@ impl Game {
         let now = self.now;
         let mut split: Vec<u32> = Vec::new();
         let mut world_heat: Vec<V3> = Vec::new();
+        // budget: over `BODY_BUDGET` burning body cells each steps on every `stride`th fire tick with that much more
+        // burn and heat (a collapsed burning house is ~90k cells on 250 pieces: stepping all was most of the fire
+        // step); hidden pieces burn fast-forwarded like world fires
+        let total: usize = self.bodies.iter().map(|b| b.fire.len()).sum();
+        let stride = total.div_ceil(BODY_BUDGET).max(1);
+        let phase = (now / FIRE_TICK).round() as usize;
+        let eye = self.eye();
+        let tick0 = tick;
         for bi in 0..self.bodies.len() {
             if self.bodies[bi].fire.is_empty() {
                 continue;
             }
+            let tick = tick0 * stride as f32 * Eye::rate(eye.class(self.bodies[bi].pos));
             let b = &mut self.bodies[bi];
-            let keys: Vec<usize> = b.fire.keys().copied().collect();
+            let keys: Vec<usize> = b.fire.keys().copied().filter(|&k| stride == 1 || (k + phase) % stride == 0).collect();
             let mut heat: Vec<(usize, f32)> = Vec::new();
             let mut gone = false;
             for k in keys {
@@ -449,7 +460,7 @@ impl Game {
             let (x, y, z) = p.cell();
             for &(dx, dy, dz) in &[(0, 0, 0), (0, 1, 0), (0, -1, 0)] {
                 if in_bounds(x + dx, y + dy, z + dz) {
-                    self.flame_world(idx(x + dx, y + dy, z + dz), FLAME_T, spread_ha(0), FIRE_TICK);
+                    self.flame_world(idx(x + dx, y + dy, z + dz), FLAME_T, spread_ha(0), FIRE_TICK * stride as f32);
                 }
             }
         }

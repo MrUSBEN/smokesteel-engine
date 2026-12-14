@@ -51,13 +51,19 @@ pub const FAR_HEAT_EVERY: u32 = 8;
 /// whether tick `n` is its turn.
 #[inline]
 pub fn heat_stride(k: usize, me: (f32, f32), big: bool, n: u32) -> (u32, bool) {
+    heat_stride_r(k, me, big, n, HEAT_NEAR_M)
+}
+
+/// `heat_stride` with the full-rate radius `near` (shrunk under load: `Game::heat_near_m`).
+#[inline]
+pub fn heat_stride_r(k: usize, me: (f32, f32), big: bool, n: u32, near: f32) -> (u32, bool) {
     if !big {
         return (1, true);
     }
     let (x, _, z) = crate::world::xyz(k);
     let (dx, dz) = ((x as f32 + 0.5) * VS - me.0, (z as f32 + 0.5) * VS - me.1);
     let d2 = dx * dx + dz * dz;
-    let s = if d2 < HEAT_NEAR_M * HEAT_NEAR_M {
+    let s = if d2 < near * near {
         return (1, true);
     } else if d2 < HEAT_FAR_M * HEAT_FAR_M {
         HEAT_MID_EVERY
@@ -257,6 +263,13 @@ impl Game {
         temp(b.heat.get(&k).copied().unwrap_or(self.ambient), mt.melt, mt.therm.lk())
     }
 
+    /// Full-rate heat radius (m): `HEAT_NEAR_M`, shrunk as hot cells pass the work budget (√ of the ratio, down to a
+    /// quarter): a 16 m fire ball around the player lists ~270k hot cells, all inside the full-rate radius.
+    pub fn heat_near_m(&self) -> f32 {
+        let (w, b) = (self.heat.len() as f32, self.gov.work_budget[1].max(1.0));
+        HEAT_NEAR_M * (b / w.max(1.0)).sqrt().clamp(0.25, 1.0)
+    }
+
     /// Smallest warmth (K off the world temperature) a world cell stays listed with: `SETTLE_K`, raised as the
     /// `heat_floor` knob drops under load (a barrage warms millions of soil cells by a degree or two).
     fn heat_floor(&self) -> f32 {
@@ -347,7 +360,7 @@ impl Game {
         // temperature). World cells are looked up in the heat list directly when a piece's surface meets them (a
         // barrage lists ~700k warm cells: filing them all cost 150–230 ms a contact pass)
         let mut hot: CellMap<(usize, usize, f32)> = CellMap::default();
-        let (big, me, n) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n);
+        let (big, me, n, near) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n, self.heat_near_m());
         for (bi, b) in self.bodies.iter().enumerate() {
             for (&k, &e) in &b.heat {
                 let m = b.gm[k];
@@ -388,7 +401,7 @@ impl Game {
         for (bi, b) in self.bodies.iter().enumerate() {
             // far pieces take their turn like far world heat, with the longer step
             let (bx, by, bz) = b.pos.cell();
-            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride(idx(bx, by, bz), me, big, n) } else { (1, true) };
+            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_r(idx(bx, by, bz), me, big, n, near) } else { (1, true) };
             if !due {
                 continue;
             }
@@ -522,12 +535,12 @@ impl Game {
         // it stays listed; what it gives to unlisted neighbours is handed back to be added after. Doing the update
         // and the settle test here keeps the serial part to one walk of the list (a burning house lists ~40k cells)
         // far cells only on their turn, with their longer step (`heat_stride`)
-        let (big, me, n) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n);
+        let (big, me, n, near) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n, self.heat_near_m());
         let all = heat.len();
         let keys: Vec<(usize, f32, f32)> = heat
             .iter()
             .filter_map(|(&k, &e)| {
-                let (s, due) = heat_stride(k, me, big, n);
+                let (s, due) = heat_stride_r(k, me, big, n, near);
                 due.then_some((k, e, dt * s as f32))
             })
             .collect();

@@ -28,6 +28,9 @@ pub type CKey = (i32, i32, i32);
 
 /// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
+/// Changed clusters nearer than `FINE_REACH` less this (m) keep their old far mesh until the camera comes this close
+/// to the edge.
+const STALE_MARGIN_M: f32 = 10.0;
 
 /// Far detail level for a cluster `d` m from the camera: 1 = 20 cm (also inside `FINE_REACH`, where the near mesher
 /// draws instead), 2 = 40 cm, 3 = 80 cm. `cur` adds hysteresis so a cluster on a boundary does not flip every frame.
@@ -137,7 +140,11 @@ impl Lod {
                 }
                 let cur = self.level.get(&c).copied();
                 let l = level_for(d, cur);
-                if cur != Some(l) || self.stale.contains(&c) {
+                // a changed cluster well inside the near mesher's reach is drawn at 5 cm: its far mesh waits until the
+                // camera nears the edge (a burning house beside the player re-sent its ring of store chunks to the
+                // worker every batch: 5-8 ms a frame of copying)
+                let stale = self.stale.contains(&c) && (cur.is_none() || d > FINE_REACH - STALE_MARGIN_M);
+                if cur != Some(l) || stale {
                     want.push((d, c, l));
                 }
             }
