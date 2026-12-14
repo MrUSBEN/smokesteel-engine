@@ -260,6 +260,21 @@ User repro (40 blasts at 45 m, then 260 m away): near 104 → 34 ms; walked away
 support check). Over target: street fire (the near inferno), lava and far support-check spikes (25–30 ms). The bench
 "window" stream cost (3.6 ms) is the GI/fog backlog after the scenario's teleport, not a steady cost.
 
+**Round 3 (2026-12-14, S2 attention + budgets + big events; ENGINE-SPEC `[attention]`, `[bigevents]`):** run-to-run
+noise on this machine is about ±15 % (the same build measured flood-water 23.5 and 26.7 ms, street fire 56 and 65).
+| Scenario | Avg / worst ms (round 2 → now) | What did it |
+|---|---|---|
+| rpg-house | 14.6 / 32 → 15.0 / 30 | — |
+| street-fire | 84 / 151 → 56–65 / 96–121 | burning pieces take turns, awake cap, heat radius, moisture turns (a 56 ms spike), gas half-tick heat + double step |
+| junkyard | 11.6 / 23 → 11.6 / 29 | — |
+| flood-water | 25.6 / 40 → 23.5–29 / 34–52 | water neighbourhood reads through a page cache |
+| flood-lava | 26.6 / 57 → 26.1 / 56 | — |
+| barrage | 14.4 / 26 → 13.1 / 21 | — |
+| meteors | 12.3 / 18 → 12.2 / 18 | — |
+| nuke (new, 100 m on the village) | 6.3–7.6 / 12.6–14.4 | a generator scar + a scripted spectacle, no carve |
+User repro (far barrage, walk away): 20 → 8 ms after 8 s (fires 0, awake 0, hot 0). Still over target: the street
+fire (one gas box stepping ~290k cells is a 40–50 ms tick) and lava's worst frame.
+
 Findings: (1) GPU is not the wall: every scenario is CPU-bound (gpu wall ≤ ⅓ of the frame); queue writes are
 0.2–1.3 MB a frame. The play-test's "hidden GPU time" in the live game is the pipelined frame (F3 now shows the GPU period).
 (2) Big events are smoke + gas (S2d coarse cells) and heat (S2c zones); the street fire is pieces from burning

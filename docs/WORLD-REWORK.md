@@ -278,6 +278,12 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    crumbs, touch wakes, ground tiles via worker, sound falloff. Stress: barrage 359 → 14 ms, meteors 225 → 12,
    street fire 179 → 84, lava 39 → 27. Left: near inferno (fire/heat on 20 cm cells), support-check landing spikes,
    far LOD re-mesh, plane-cut brush, batched rubble meshes; S2a; S2e big events at their own size (coarse store edits).
+   **S2 round 3 2026-12-14** (user: no full sims in the background; ENGINE-SPEC `[attention]`, `[bigevents]`): far
+   work resolved at once (fires charred with stand-in plumes, pieces dropped and settled, warm cells let go), hidden
+   work ×4, near hard budgets (burning pieces take turns, awake-piece cap, heat radius, moisture turns, gas half-tick
+   heat + double step, gas page cap), nuke and fuel depot as generator scars + table spectacles (the acceptance test
+   passes: 6.3 / 12.6 ms). Walk-away 20 → 8 ms, street fire 84 → 49 / 96. Left: the street fire's single gas box
+   tick, support-check spikes, 20 cm fire/heat cells, batched rubble meshes, plane-cut brush, event coalescing.
    **S2a** islands, attention score, work-unit budgets, sleep for every system, F3 budget panel;
    **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, fluid levels (fill cells, lake/flood height field,
    lava, buoyancy on any level); **S2e** big-event resolution (event queue, coalescing, memory caps) and the nuke

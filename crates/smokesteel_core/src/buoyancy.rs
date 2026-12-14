@@ -131,6 +131,17 @@ impl Game {
         }
     }
 
+    /// `water_level` with the open-water level already looked up (`open_water_level` at the thing's middle: terrain
+    /// lookups are slow, so a ragdoll does one for all its parts).
+    pub fn water_level_with(&self, p: V3, open: Option<f32>) -> Option<f32> {
+        let a = self.buoy.fluid_level(p);
+        let b = open.filter(|l| p.y < *l);
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// One buoyancy step for bodies (called each physics substep `h`).
     pub(crate) fn buoyancy_step(&mut self, h: f32, first: bool) {
         if first {

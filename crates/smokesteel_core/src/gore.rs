@@ -117,7 +117,8 @@ impl Game {
             let wet: Vec<Option<f32>> = if self.chars[ci].asleep && !self.chars[ci].ragdoll {
                 Vec::new()
             } else {
-                self.chars[ci].parts.iter().map(|p| self.water_level(p.x())).collect()
+                let open = self.open_water_level(self.chars[ci].center());
+                self.chars[ci].parts.iter().map(|p| self.water_level_with(p.x(), open)).collect()
             };
             if wet.iter().flatten().next().is_some() && self.chars[ci].asleep {
                 // a body lying where water came: it moves again

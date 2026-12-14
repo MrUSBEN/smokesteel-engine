@@ -1096,11 +1096,15 @@ needed layers, then edit, instead of building from scratch.
 - **Buoyancy — Built** (`buoyancy.rs`): materials have a `density` column (by class: metal 7800, masonry 2300, grains
   1600, other 900, flammable 600, glass 2500, ice 917; `dens` overrides). Bodies keep their average (`Body::rho`).
   Water: open water in big worlds (terrain below the river level, as the far terrain draws it) and poured fluid
-  summarised into 20 cm columns with the densest fluid's density (`FLUID_DENSITY` table; films under 12 cm float
-  nothing; a sample looks for fluid just outside itself, so a crate of water is not lifted by its own water). Lift
-  at the submerged samples' middle (rights tipped boxes), water drag. The player floats ~60 % under with the head
-  out, jump swims up (`Player::swim`); under open water the view turns murky green (`voxel.wgsl` `under_water`).
-  Not yet: ragdolls and people in water, currents, splash on entry.
+  summarised into 20 cm **cells** (count, densest fluid, highest particle; a cell needs 10 particles and a wet
+  neighbour above or below; the surface is the top of the wet cells straight above). Per column (lowest..highest
+  particle) made water resting on a chunk count as water all the way down, so chunks lifted themselves (fixed
+  2026-12-14; unit test). A sample looks for fluid just outside itself, so a crate of water is not lifted by its own
+  water. Lift at the submerged samples' middle (rights tipped boxes), water drag. The player floats ~60 % under with
+  the head out, jump swims up (`Player::swim`); under open water the view turns murky green (`voxel.wgsl`
+  `under_water`). **Ragdolls float** (`ragdoll.rs` `simulate_wet`): each part is lifted by its share under the
+  surface at 0.9 of water's density, with drag 3/s; a body sinks ~1.5 m and comes back up (test
+  `a_body_in_the_lake_floats`). Not yet: living people wading or swimming, currents, splash on entry.
 - **Getting up — Built** (`character.rs` `stand_up`, `gore.rs` `maybe_get_up`): someone knocked over (`contact.rs`
   KNOCK) who is not badly hurt lies still `GETUP_DELAY` 2.5 s, then stands where the pelvis lies, facing the way the
   body lay; parts blend from the ragdoll into the standing pose over `RISE_S` 1.1 s. Badly hurt, burning, legless or
@@ -1114,11 +1118,18 @@ needed layers, then edit, instead of building from scratch.
   time; guards carry `PISTOL`). Aiming people with a fresh threat fire at the player's chest when facing them, in
   range and with a clear line (cover blocks); spread per shot, a capsule hit test, tracers and sparks. Player health
   (`Game::pl_hp`, regenerates after 4 s, down for 3 s at zero then half health), HUD bar, red hit flash, "You are
-  down"; console `god`. Not yet: NPC melee, NPCs shooting each other, ammo/reload, flanking or taking cover.
+  down"; console `god`. **Melee** (2026-12-14): within the weapon row's `melee_reach` (1.4 m) they strike instead
+  (`melee` 12, `melee_interval` 1.1 s, a knock-back step). **Cover**: an armed person in the open with a fresh threat
+  tries 16 directions × 2/3.5/5/7 m every 1.5 s for the nearest spot with a clear run that hides them from the
+  player's eye kneeling (0.9 m) and, preferably, lets them fire over it standing (1.55 m); they run there (×2.2 walk
+  speed), then kneel 1.6 s and stand 1.8 s to fire (`Character::cover`, `npc_cover`). Tests
+  `guards_strike_the_player_close_in`, `guards_run_for_cover_and_fire_over_it`. Not yet: NPCs shooting each other,
+  ammo/reload, flanking, a strike animation.
 - **Acid shimmer through walls — Fixed** (`render.rs` `acid_fumes`): a fume pool is only drawn when a ray from the
   camera reaches it (middle or a corner); partly hidden pools still shimmer over the whole rectangle.
-- **Glass seen through glass — Not done** (time-boxed): the glass pass still shows only the opaque scene behind a
-  pane. Needs ordered transparent layers (sort glass chunks back to front, or a second refraction layer).
+- **Glass seen through glass — Not done** (time-boxed twice): the glass pass samples a copy of the opaque scene, so a
+  pane behind a pane vanishes. Plan: two-layer depth peeling — a glass depth-only pass for the front layer, the glass
+  pass drawn for fragments behind it (sampling the opaque copy), a copy, then the front layer sampling that copy.
 
 ## [juice] Feel (from the prototype, keep all of it)
 Hit stop on heavy blows, camera shake scaled by impact, tool swing animations that visibly connect, sparks and chunks on every hit,
@@ -1243,9 +1254,47 @@ everything at full rate. Each rule keeps totals (heat, gas, fuel) and only chang
 - **Sound** (`fx.rs`): `Fx::at(p, ..)` plays sim sounds as coming from `p`: full within `EAR_NEAR_M` 6 m of the camera
   (`Fx::ear`), then (6 / d)^1.3, dropped under 1 %; blasts (`at_reach` ×8) carry 8 times as far. Fire crackle comes from
   the nearest flame; impacts, crumble, glass, metal, gas flashes from where they happen. UI sounds stay full.
-Open: the near inferno (street fire 84 ms: gas box step ~35 ms and heat walk per gas tick, heat 11, bodies 11, render
-3M triangles), support checks landing over a big building (25–30 ms, also for far burning houses), far LOD re-mesh
-after far edits (~6 ms), big events at their own size (a 100 m nuke cannot go through the 5 cm carve).
+Open: the near inferno (street fire 49 / 96 ms after S2 round 3: one gas box stepping ~290k cells is a 40–50 ms tick;
+splitting it needs a new design), support checks landing over a big building (25–30 ms: the copy off the main thread
+needs shared pages), coarse 20 cm fire/heat cells, batched rubble meshes, plane-cut brush, event coalescing (sounds and
+flashes merged per tick), governor knobs still unwired (`far_levels`, `zone_size`).
+
+## [attention] Attention: what the player can see decides what runs (Built 2026-12-14, S2a)
+Decision (user, 2026-12-14): no full sims in the background, and no slow ones either (slow only hangs longer). Far
+events are **resolved** to their end result at once and free their resources; hidden ones **fast-forward**; work near
+the player has **hard budgets**, and work over budget is finished in one step or turned into an effect, never queued.
+- **Classes** (core `attention.rs`, `Eye`): *View* (inside `NEAR_M` 80 m and in front, `VIEW_COS` −0.2), *Hidden* (behind
+  the camera and past `HIDE_M` 18 m), *Far* (past 80 m). `Eye::rate`: Hidden runs ×`FF` 4.
+- **Far resolve** (`Resolved` counters, F3 attention rows): far fires are charred to burn 15 and put out through a queue
+  (4000 a tick, re-sorted every 5 fire ticks) with a stand-in smoke **plume** per 12 m cell (`PLUME_S` 40 s); far
+  pieces (awake, burning or restless debris) **drop and settle**: the gap below each column is found, the piece moves
+  down and bakes into the world or sleeps (4 a tick, farthest first); far warm cells that are not burning or fed let go
+  (every 8 heat ticks).
+- **Near budgets**: burning pieces take turns over 3000 cells (stride, tick scaled); an awake-piece hard cap
+  (`work_budget[0]`) settles hidden debris, crumbles small pieces, rests slow ones (16 a tick, into `pools[BODIES]
+  .dropped`); the full-rate heat radius shrinks with hot cells over budget (`heat_near_m`); wet cells take turns over
+  15k (`MOIST_BUDGET`); gas gathers its heat half a tick ahead and steps every other tick with the double step past
+  `GAS_HEAVY` 150k cells; gas pages are capped at `GAS_PAGE_CAP` 6000 (the keep radius shrinks over it). App: piece
+  re-meshes in parallel with a cell budget, far-terrain column rescans and stale LOD clusters near the camera wait.
+- QA: `outskirts-barrage-walk-away`, `outskirts-fire-behind`, `outskirts-fire-left-behind`; tests bigworld.rs.
+
+## [bigevents] Big events at their own size (Built 2026-12-14, S2e)
+A 100 m nuke cannot go through the 5 cm carve (billions of cells). What it does is written into the **generator**; how it
+looks is a table-driven **spectacle** of scripted puffs.
+- **Scars** (core `terrain.rs` `Scar`): crater (radius, depth; floor `y − depth·(1 − (d/r)²)`, slag top), a thrown-up
+  rim to 1.3 r, a **levelled ring** to `level_r` where structures stand at most `stump` m and the ground is burnt to
+  soil. The generator applies scars when it makes a column or a page (`scar_filter`), so near, LOD, ground, occupancy
+  and far meshers all see it (each skips structure cells above `scar_cut`). Edited store chunks in range are filtered
+  once; in-memory pages are cut column by column (`apply_scar`); the generator caches get a new id (`Layer::regen`);
+  the renderer drains `Game::scar_boxes` to rebuild what overlaps.
+- **Rows** (core `bigevent.rs` `BIG`): Nuke (crater 40 m, depth 14, levelled to 100 m, stumps 0.6 m, push 220 m,
+  kills 130 m, burns 140 m, 80 ring fires) and Fuel depot (10 / 3 / 25 m). Bodies inside the ring are removed, the rest
+  pushed; people killed or knocked over; ring fires outside the Far class.
+- **Spectacles** (`SHOWS`): mushroom cloud (flash, fireball, ground ring at 160 m/s, stem, a rolling cap rising to
+  420 m over 22 s; 900 puffs, 150 s) and fireball. Puffs are `fluids::Motion::Show` (no world collision; slots kept);
+  the boom arrives at distance / 343 m/s. Radio calls `Nuke` and `Fuel depot blast` (`Effect::Big`).
+- Cost: the nuke applies in ~70 ms of core time in a test, a 27 ms frame in the game; stress `nuke` 6.3 / 12.6 ms.
+  Test `a_nuke_is_a_scar_in_the_generator_not_billions_of_cells`; QA `outskirts-nuke`.
 
 ## [calls] Field radio and calls (Built 2026-12-13, S2b)
 Core `calls.rs` (`CALLS` table), tool 15 "Field radio" (`tools::RADIO`, Kind::Call, sandbox; in the backpack, Tab):
