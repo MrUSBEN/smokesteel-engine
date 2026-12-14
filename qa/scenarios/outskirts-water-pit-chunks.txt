@@ -1,7 +1,6 @@
-# Chunks blasted into a water-filled pit settle (guard; the old column rule passed it too: the flaw it fixed, water
-# resting on a chunk or a splash high up counting as water down the whole column, is pinned by a buoyancy unit test).
-# The bug as reported: water resting on a chunk, or a splash high up, counted as
-# water all the way down its column, and wood chunks lifted themselves and their puddle into the air).
+# Chunks blasted into a water-filled pit settle. A guard: the old column rule passed it too. The flaw fixed (water
+# resting on a chunk, or a splash high up, counted as water down the whole column, so a chunk could lift itself and
+# its puddle) is pinned by the buoyancy unit test `water_high_up_does_not_make_the_column_below_water`.
 outskirts
 gpos 790 1052
 gaim 790 30 1060
