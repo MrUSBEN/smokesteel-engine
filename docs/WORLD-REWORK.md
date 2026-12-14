@@ -272,6 +272,12 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    **S2b** (near field, see "Near field" above; real vs effect and the piece cap go through the governor): brush operations (plane cut, shaped blast), material-sized
    fracture + dust + caps, `detail` column on tools, cheap pieces (proxy contacts, sleep, settle to rubble, batched
    meshes), heat/fire on 20 cm cells near;
+   **S2b–S2d round 2 2026-12-14** (ENGINE-SPEC `[levels]`): fixed-tick catch-up capped by tick cost; heat by distance
+   (full 16 m, ×4 to 64 m, ×16 beyond), gas grid within 32 m with far smoke as puffs, far puffs as effects, area
+   fireballs flash bare ground in the core only, crater/lava ground skips support checks, fire budget order per pass,
+   crumbs, touch wakes, ground tiles via worker, sound falloff. Stress: barrage 359 → 14 ms, meteors 225 → 12,
+   street fire 179 → 84, lava 39 → 27. Left: near inferno (fire/heat on 20 cm cells), support-check landing spikes,
+   far LOD re-mesh, plane-cut brush, batched rubble meshes; S2a; S2e big events at their own size (coarse store edits).
    **S2a** islands, attention score, work-unit budgets, sleep for every system, F3 budget panel;
    **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, fluid levels (fill cells, lake/flood height field,
    lava, buoyancy on any level); **S2e** big-event resolution (event queue, coalescing, memory caps) and the nuke

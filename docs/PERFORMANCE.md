@@ -246,6 +246,20 @@ S2e target: ≥ 30 fps avg (33.3 ms), no frame over 50 ms. Baselines in `qa/loca
 | flood-lava (5k particles) | 38.6 / 63.8 | 12.0 | 1.99 GB | water 6.8 |
 | barrage (80 RPG blasts at once) | 359 / 692 | 91 | 1.63 GB | smoke 65, gas 59, heat 17.6, fx 6.1 |
 | meteors (100 bombs over 120 m) | 225 / 342 | 73 | 1.48 GB | smoke 20, fx 15.8, heat 8 |
+**Round 2 (2026-12-14, S2b–S2d, same setup; rules in ENGINE-SPEC `[levels]`):**
+| Scenario | Avg / worst ms (S2.0 → now) | What did it |
+|---|---|---|
+| rpg-house | 18.5 / 32 → 14.6 / 32 | carve as one brush pass |
+| street-fire | 179 / 342 → 84 / 151 | fire order sorted once a pass, crumbs, touch wakes, gas heat walk on the pool |
+| junkyard | 12.1 / 26 → 11.6 / 23 | — |
+| flood-water | 29.4 / 40 → 25.6 / 40 | — |
+| flood-lava | 38.6 / 64 → 26.6 / 57 | ground tiles via worker, bare-ground clears skip support |
+| barrage | 359 / 692 → 14.4 / 26 | contact pass looks up heat, area fireballs, crater support skip, heat/gas levels |
+| meteors | 225 / 342 → 12.3 / 18 | far puffs skip collisions, gas puffs far |
+User repro (40 blasts at 45 m, then 260 m away): near 104 → 34 ms; walked away 20 ms avg (worst 52: a far house's
+support check). Over target: street fire (the near inferno), lava and far support-check spikes (25–30 ms). The bench
+"window" stream cost (3.6 ms) is the GI/fog backlog after the scenario's teleport, not a steady cost.
+
 Findings: (1) GPU is not the wall: every scenario is CPU-bound (gpu wall ≤ ⅓ of the frame); queue writes are
 0.2–1.3 MB a frame. The play-test's "hidden GPU time" in the live game is the pipelined frame (F3 now shows the GPU period).
 (2) Big events are smoke + gas (S2d coarse cells) and heat (S2c zones); the street fire is pieces from burning

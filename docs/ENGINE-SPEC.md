@@ -1157,7 +1157,7 @@ the worst frame split into step/sync/render, and the average of each sim system 
 listed hot cells by |T − ambient|; `bench` also prints the worst frame's step systems and sync split; `gov [on|off|preset N|frame MS SECS]` prints the detail governor (and drives its frame knobs with a given frame time);
 `mem` prints process memory and pool use (METRIC `mem_mb`); stress events in global metres: `blasts N X Z R SEED [TOOL]`
 (N blasts at once on top of random columns, default RPG), `gpour NAME X Y Z N`, `gobjs ROW N X Z [SPACING]`; metrics
-`mem_mb`, `gov_spend`, `gov_<knob id>`. `bench` also prints `gpu wall` (submit → idle) and queue-write KB. `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells), `bodylist` each one (debris, asleep, still, fire, distance); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
+`mem_mb`, `gov_spend`, `gov_<knob id>`. `bench` also prints `gpu wall` (submit → idle) and queue-write KB. `bodystats` lists loose pieces (awake, contact samples, sizes, hot/burning cells), `bodylist` each one (debris, asleep, rest frames, still, speed, spin, contacts, fire, distance); `counters` prints every system's counters (gas box cells, pages). Without `shot` commands the `--shot` path is written at the end; always pass
 `--shot` (without it the real window opens). Release builds have no console, so it also writes `out.log`.
 Good views: museum inside `eye 22.4 1.7 14.6; aim 19.5 1.0 9.5`; chest `pos 20.4 12.6; aim 20.4 0.93 13.9`; fog shed
 `pos 17.1 2.5; aim 21 1.2 2.4`; glowing fluids `pos 12 3.2; tool 8; aim 13.6 0 1.6; opt 4; fire 1`; smoke
@@ -1214,6 +1214,38 @@ twice a second, at most 6 a pass, farthest first; over the soft cap (160 × `liv
 leaves the piece calm (an edit or fire beside it) and resets only when it moves, so rubble beside a fire settles. F3/`gov`: pieces broke off / settled.
 F3 shows a governor column beside the perf one (budget, spend, each knob, work over budget in orange, pools near their ceiling); console
 `gov [on|off|preset N]`. Left: tools, rockets and fire spawn some particles straight into the pools (not scaled).
+
+## [levels] Fidelity by distance and the near inferno (Built 2026-12-14, S2b–S2d round 2)
+Distance is horizontal from the player (heat, gas) or from the camera (puffs, sound) in big worlds; the test room runs
+everything at full rate. Each rule keeps totals (heat, gas, fuel) and only changes how often or how finely they step.
+- **Fixed tick catch-up** (`present.rs`): ticks per frame capped by measured tick cost (`CATCHUP_MS` 30 / tick ms, 1–4);
+  the rest is dropped (slow motion instead of a spiral). F3 worst frame: work, ticks, true outside-frame time.
+- **Heat** (`thermal.rs`): full rate within `HEAT_NEAR_M` 16 m, every 4th thermal tick to 64 m (`HEAT_MID_EVERY`), every
+  16th beyond (`HEAT_FAR_EVERY`), with the longer step; phase by 1.6 m block (`heat_stride`). Loose pieces in the
+  contact pass take the same turns; their surfaces look up world heat directly (no map of every hot cell: 150–230 ms
+  a pass in a barrage). `Game::melting` holds part-melted cells for the renderer. Glow instances skip cells > 120 m.
+- **Fireballs** (`fire.rs` `blast_ignite`): an area weapon (tool `detail` 1) flashes bare ground only in the crater core
+  (`AREA_BARE` 0.3 of the ball); what burns is lit all the way. Barrage hot cells 700k → 2k.
+- **Gas** (`gas.rs`): the 20 cm grid within `GAS_NEAR_M` 32 m; smoke made beyond turns into column puffs
+  (`far_smoke`, other species dropped), clouds wholly beyond `GAS_KEEP_M` 48 m leave the grid as puffs. Hot cells and
+  fires are gathered once a gas tick over the thread pool (`gather_heat`).
+- **Smoke puffs** (`fluids.rs`): beyond `PUFF_NEAR_M` 40 m from the camera a puff is an effect: open air, no collision
+  tests (each could run the terrain generator for an unbuilt page: 40 ms frames under a far meteor shower).
+- **Support** (`world.rs`): removing natural ground (`Material::smooth`) with nothing built on it queues no support
+  check (craters, lava eating a field), in `clear_cell` and `clear_many`.
+- **Fire budget**: over `BUDGET` (4000) burning cells, they step in cell order, `BUDGET` a tick, sorted once a pass
+  (`Game::fire_order`); spread evenly instead, a house fire draws its air down everywhere and mostly smothers.
+- **Pieces** (`bodies.rs`): rubble burnt or carved below `CRUMB` (20) cells crumbles to chips; a small wake (≤
+  `WAKE_TOUCH_M` 0.45 m: a cell burning out, melting) wakes only pieces with a cell that close, not every bounding
+  sphere; over `CROWD` (48) awake pieces the calm test loosens to 0.3 m/s, 0.8 rad/s.
+- **Ground tiles** (app `ground.rs`): tiles over window edits go to the ground worker first in line (one built on the
+  main thread cost 5–9 ms under flowing lava).
+- **Sound** (`fx.rs`): `Fx::at(p, ..)` plays sim sounds as coming from `p`: full within `EAR_NEAR_M` 6 m of the camera
+  (`Fx::ear`), then (6 / d)^1.3, dropped under 1 %; blasts (`at_reach` ×8) carry 8 times as far. Fire crackle comes from
+  the nearest flame; impacts, crumble, glass, metal, gas flashes from where they happen. UI sounds stay full.
+Open: the near inferno (street fire 84 ms: gas box step ~35 ms and heat walk per gas tick, heat 11, bodies 11, render
+3M triangles), support checks landing over a big building (25–30 ms, also for far burning houses), far LOD re-mesh
+after far edits (~6 ms), big events at their own size (a 100 m nuke cannot go through the 5 cm carve).
 
 ## [calls] Field radio and calls (Built 2026-12-13, S2b)
 Core `calls.rs` (`CALLS` table), tool 15 "Field radio" (`tools::RADIO`, Kind::Call, sandbox; in the backpack, Tab):

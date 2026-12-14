@@ -58,3 +58,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - scenario outskirts-rubble-settles: FAIL expect bodies < 6 (got 23)
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (203 s)
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (177 s)
+- 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (187 s)
