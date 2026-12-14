@@ -1189,7 +1189,7 @@ which runs this exe headless in a child process per check (a crash fails one che
 - **Stress** `qa/stress.txt` (full, or `--only stress`; ~2.5 min): the any-scenario suite at 1280×720 (RPG house, street
   fire, junkyard, water and lava floods, barrage, meteors). Prints avg/worst, GPU wall, memory and the top step systems;
   fails on crash/FAIL/regression vs `qa/local/stress-baselines.txt` (`--qa accept --only stress`); over the S2e target
-  (33.3 / 50 ms) is a note. Numbers: PERFORMANCE.md `[stress]`.
+  (16.7 / 33.3 ms since 2026-12-14) is a note. Numbers: PERFORMANCE.md `[stress]`.
 - **Soak** `qa/soak.txt` (full only): `soak SECONDS SEED` seeded random input (keys, look, tools, mouse, wheel), renders every
   20th frame, checks for non-finite positions every second. Same seed reruns the same way.
 - `accept` stores the current views and perf numbers as references (after an intended change, or on a new machine).
@@ -1309,6 +1309,8 @@ small ring with a column of light (flood entry points); running calls keep a rin
 
 ## [perf] Performance targets
 Details, budget, Teardown notes and the plan: `docs/PERFORMANCE.md`.
+**Target (user, 2026-12-14): ≥ 60 fps average, no frame over 33.3 ms, in every scenario (stress suite included), on weak
+machines (GTX 1060 / Steam Deck class).** QA `STRESS_AVG` 16.7 / `STRESS_WORST` 33.3 ms (notes until met).
 60 fps at 1080p on a mid GPU in the test room; 144 fps on the RTX 4070 at 1440p (now ~170 fps with fire, blast smoke and 2 600 water
 particles). Measured (cloud CPU): build 17 ms, whole-room stability ~20 ms, full mesh 0.1 s / 0.92 M triangles.
 RTX 4070, 1080p, sim + shadows + HUD, headless bench: ~200 fps idle, ~120 fps during a pipe-bomb blast (volumetric smoke + splashing

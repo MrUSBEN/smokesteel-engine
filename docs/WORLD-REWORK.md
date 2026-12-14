@@ -209,8 +209,9 @@ is caught). Each prints per-system cost, governor levels and memory, and fails o
 | 100 meteors on a dense city | big-event resolution, memory caps |
 | 100 m nuke on the village | the S2e acceptance test below |
 
-**Acceptance test (S2e):** a nuke-sized blast (100 m) on the Outskirts village keeps ≥ 30 fps and no frame over
-50 ms at 2560×1369 on the RTX 4070, then stays in budget after flying away; Steam Deck profile set before S2 ends.
+**Acceptance test:** a nuke-sized blast (100 m) on the Outskirts village keeps ≥ 60 fps and no frame over 33.3 ms
+(user raised it from 30 fps / 50 ms on 2026-12-14: weak machines must run all of it), then stays in budget after
+flying away; Steam Deck / GTX 1060 profile set before S2 ends.
 F3 shows per system: budget, work done, islands per level, demotions/promotions.
 
 ## Plan (each phase ships, QA green, play-tested; perf checked against a Steam Deck–class budget profile)
@@ -288,6 +289,7 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
    **S2c** fire and heat zones; **S2d** gas/smoke coarse cells, fluid levels (fill cells, lake/flood height field,
    lava, buoyancy on any level); **S2e** big-event resolution (event queue, coalescing, memory caps) and the nuke
    acceptance test, plus the flood, barrage and meteor scenarios in budget.
+   **S2 round 4 (agreed 2026-12-14, next chat; "Round 4 plan" below).**
 5. **S3 — Whole-world systems.** Structure per building across chunks (today: per-edit dense box solve);
    resting water and ice as fill cells, converting to and from particles. Done in S1b: gas and smoke everywhere,
    window streaming / parking / converters deleted.
@@ -297,3 +299,53 @@ F3 shows per system: budget, work done, islands per level, demotions/promotions.
 
 Risk: S1 touches every core system (done behind the `World` API so it stays incremental); the mesher (P0/R1) decides
 the look of everything, hence the gate. Perf targets per phase go into PERFORMANCE.md before each phase starts.
+
+## Round 4 plan (agreed with the user 2026-12-14, after the S2 round 3 play-test)
+**Rules for every sim** (user):
+- **Static until touched.** The world costs nothing until something acts on it.
+- **Coarse and fast when touched.** Cell / piece size = max(what the event's size calls for, what distance allows):
+  5 cm for player-scale work near the player, 1–20 m for big or far events; the sim gets to its result quickly and
+  goes still again.
+- **Fixed budgets that promote, not queue.** Over budget, the least important parts go up a level first (farthest,
+  unseen, inside); state is carried over (burnt share, heat, fuel, volume); a margin stops flicker; parts refine as
+  the player walks up. Cost holds whether it is one house or a whole village. A finished coarse cell writes its
+  result back into the 5 cm world (charring, rubble) so the aftermath stays detailed.
+- **Visuals carry the look.** Shaders and effects (volume noise, waves, foam, flames, dust, debris) do the detail, are
+  pinned to world positions, and never feed back into the sim.
+- **No special-case rules.** If something needs one (the "crater rule"), the system underneath is wrong: fix it.
+- **Close-up detail stays.** Lance, carving, small breaks (pipe bomb, RPG on a wall), small pours, room gas and
+  per-voxel burning near the player are unchanged.
+- **Target ≥ 60 fps, no frame over 33.3 ms, on weak machines** (GTX 1060 / Steam Deck class).
+
+Play-test findings it answers (user screenshots 2026-12-14): walking away recovers (good); ~47 fps in barrage wreckage
+was water 11.3 ms (7.7k flood particles left elsewhere) + heat 8.5 ms (aftermath cooling) + 2.3k draws / 3.9M tris
+(GPU 13 ms), not the loose crates (0.15 ms); the particle gun stopped (pool full of leftover flood water: a pour stops
+at 8000/10000; QA never chained a flood with the gun); floods add tiny amounts; lakes don't look like water; the nuke
+crater shows a flat blue plane (the "below river level = water" shortcut) and a sky-coloured base from afar (far
+meshes not rebuilt); the mushroom looks fake and lags; loose-soil shading; fire sound from fires out of sight; fire
+and acid simmer for minutes.
+
+**Steps** (commit after each; QA green; headless shots; F3 costs):
+1. **Water and lava as columns.** Shallow-water columns (water height + flow to 4 neighbours, volume kept), cells 1 m
+   near growing to 16 m far, a few spans per column (a flooded basement under a dry floor), falling streams as
+   effects. Lakes are one still level per basin until touched; disturbed cells wake, then sleep. Floods, house-sized
+   spammable blocks and big pours go into columns; small pours near the player stay particles, and the two convert
+   both ways. Frees the particle pool (particle gun fixed). A crater cut into a lake drains it, otherwise stays dry.
+   Lava on the same columns (thick, crusting, ignites). Buoyancy, swimming, ragdolls read columns. Look: surface mesh +
+   shader waves, reflection, depth colour, foam where fast, waterfalls at edges, lava glow. Fix far meshes not rebuilt
+   after a nuke. Retires `open_water_level`'s terrain shortcut.
+2. **Breaking by size and drawing.** Piece size grows with hit size and distance (big events: 1–10 m chunks with debris
+   and dust effects; small near hits stay 5 cm). Resting pieces and rubble drawn as a few batched meshes. Support checks
+   at piece scale (the 25–30 ms spikes). Loose-soil shading.
+3. **Smoke, gas, clouds.** Cell size by event size and distance (20 cm leak near, 10–20 m nuke, one blob far), hard cell
+   cap; drawn as a lit ray-marched volume with world-pinned noise, lit from inside by fire and blasts. Mushroom cloud
+   rebuilt on it (fireball core, stem, rolling cap, skirt ring). Fixes the street fire's single-gas-box spike.
+4. **Fire, heat, speed-ups, sound.** Fire and heat promote by the same rules (a village burns as 1–4 m cells past what
+   the player looks at). Lifetime per row for fire, acid and other spreading effects: they finish fast and coarse;
+   aftermath heat cools in one coarse pass. Anything unseen fast-forwards; past a load threshold ("bulk switch")
+   everything does. Fire sound only from audible fires, fading. Wire `far_levels`, `zone_size`.
+5. **QA that chains actions.** Scenarios: flood → walk away → particle gun and other tools; nuke beside a lake; spam
+   water and lava blocks; walk through barrage wreckage. Stress rows: village inferno started from the lance,
+   skyscraper rocket hit, city flood, nuke, wreckage walk. Target 16.7 / 33.3 ms.
+6. **Finish.** Docs, full QA, shots, exe to `dist/`, commits; no push.
+Parked: glass seen through glass (`[gaps]` has the plan).

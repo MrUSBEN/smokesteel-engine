@@ -27,9 +27,10 @@ const AVG_FACTOR: f64 = 1.25;
 const AVG_SLACK: f64 = 0.5;
 const WORST_FACTOR: f64 = 1.6;
 const WORST_SLACK: f64 = 3.0;
-/// The S2e target every stress scenario should reach (ms, 1280×720 here): ≥ 30 fps, no frame over 50 ms.
-const STRESS_AVG: f64 = 33.3;
-const STRESS_WORST: f64 = 50.0;
+/// The target every stress scenario should reach (user, 2026-12-14: weak machines must run all of it): ≥ 60 fps
+/// average, no frame over 33.3 ms (here on the RTX 4070 at 1280×720; the weak-machine profile is stricter).
+const STRESS_AVG: f64 = 16.7;
+const STRESS_WORST: f64 = 33.3;
 
 struct Run {
     lines: Vec<String>,

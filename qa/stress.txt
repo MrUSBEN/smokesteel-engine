@@ -1,7 +1,7 @@
 # name: script — stress suite (WORLD-REWORK §5 "any scenario"). Runs in full QA and with `--only stress`, 1280x720.
 # Each ends in `bench 30; bench N` (the first warms up), `mem` and a sanity check. Fails on a crash, a FAIL line or a
-# regression against qa/local/stress-baselines.txt (`--qa accept --only stress` stores them). Over the S2e target
-# (avg 33.3 ms, worst 50 ms) is reported as a note until the phase that fixes it.
+# regression against qa/local/stress-baselines.txt (`--qa accept --only stress` stores them). Over the target
+# (≥ 60 fps: avg 16.7 ms, worst 33.3 ms; user 2026-12-14) is reported as a note until the phase that fixes it.
 # Not scriptable yet: building collapse without weapons (needs a support-removal command), gas or steam filling a
 # closed building, digging a tunnel, buoyancy lake (S2d height field).
 rpg-house: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; wield 14; fire 0.1; wait 1.2; fire 0.1; wait 1.2; gaim 824 32 1012; fire 0.1; wait 1.2; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0

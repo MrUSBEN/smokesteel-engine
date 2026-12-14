@@ -236,7 +236,9 @@ tick ~12–17 ms every 6th frame (page setup, mix, gather each 2–5 ms), suppor
 carve still visits ~80k cells for an RPG (area weapons making chunks plus dust is the real fix).
 
 ## [stress] Stress suite, first numbers (S2.0, 2026-12-13, headless 1280×720, RTX 4070, effects at full)
-S2e target: ≥ 30 fps avg (33.3 ms), no frame over 50 ms. Baselines in `qa/local/stress-baselines.txt`.
+Target (raised by the user 2026-12-14, weak machines must run all of it): **≥ 60 fps average (16.7 ms), no frame
+over 33.3 ms** on the GTX 1060 / Steam Deck class; on the RTX 4070 that leaves ample headroom. (Was S2e: ≥ 30 fps,
+50 ms.) Baselines in `qa/local/stress-baselines.txt`.
 | Scenario | Avg / worst ms | GPU wall | Mem | Biggest step costs (ms avg) |
 |---|---|---|---|---|
 | rpg-house (4 RPG hits) | 18.5 / 32.2 | 6.8 | 1.96 GB | smoke 1.6, gas 1.2, heat 0.8 |
