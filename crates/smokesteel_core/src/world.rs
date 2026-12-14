@@ -81,6 +81,31 @@ fn page_off(i: usize) -> usize {
     (i & 0xF) | (((i >> B) & 0xF) << 4) | (((i >> (2 * B)) & 0xF) << 8)
 }
 
+/// A page held for reading many of its cells (`Layer::page_ref`).
+pub enum PageRef<'a> {
+    Const(u8),
+    Slice(&'a [u8; PS3]),
+    Gen(Arc<[u8; PS3]>),
+}
+
+impl PageRef<'_> {
+    #[inline]
+    fn at(&self, o: usize) -> u8 {
+        match self {
+            PageRef::Const(v) => *v,
+            PageRef::Slice(p) => p[o],
+            PageRef::Gen(p) => p[o],
+        }
+    }
+}
+
+/// A few pages of `mat` and `fmask` held for `World::fsolid_in` (a particle's neighbourhood spans at most 8 pages:
+/// a lookup each instead of two hashed ones per cell).
+#[derive(Default)]
+pub struct FsolidCache<'a> {
+    slots: Vec<(u64, PageRef<'a>, PageRef<'a>)>,
+}
+
 /// Every byte value, so a read of a cell that has no page can hand out a reference.
 static VALUES: [u8; 256] = {
     let mut v = [0u8; 256];
@@ -215,6 +240,17 @@ impl Layer {
         match &self.def {
             Def::Const(v) => *v,
             Def::Gen { .. } => self.gen_page(page_key(i))[page_off(i)],
+        }
+    }
+    /// What page-reading code holds to read many cells of one page: the stored page, a generated one, or one value.
+    pub fn page_ref(&self, i: usize) -> PageRef<'_> {
+        let k = page_key(i);
+        match self.find(k) {
+            Some(s) => PageRef::Slice(&self.pages[s]),
+            None => match &self.def {
+                Def::Const(v) => PageRef::Const(*v),
+                Def::Gen { .. } => PageRef::Gen(self.gen_page(k)),
+            },
         }
     }
     /// The page holding chunk `c` (a chunk id), if any.
@@ -856,6 +892,30 @@ impl World {
     #[inline]
     pub fn fsolid(&self, x: i32, y: i32, z: i32) -> bool {
         self.get(x, y, z) != 0 || (in_bounds(x, y, z) && self.fmask[idx(x, y, z)] != 0)
+    }
+    /// `fsolid` through a cache of the pages read (for code reading a small neighbourhood cell by cell).
+    #[inline]
+    pub fn fsolid_in<'a>(&'a self, c: &mut FsolidCache<'a>, x: i32, y: i32, z: i32) -> bool {
+        if y < 0 {
+            return true;
+        }
+        if !in_bounds(x, y, z) {
+            return false;
+        }
+        let i = idx(x, y, z);
+        let (k, o) = (page_key(i), page_off(i));
+        let s = match c.slots.iter().position(|e| e.0 == k) {
+            Some(s) => s,
+            None => {
+                if c.slots.len() >= 8 {
+                    c.slots.remove(0);
+                }
+                c.slots.push((k, self.mat.page_ref(i), self.fmask.page_ref(i)));
+                c.slots.len() - 1
+            }
+        };
+        let e = &c.slots[s];
+        e.1.at(o) != 0 || e.2.at(o) != 0
     }
     /// Forget last frame's body cells.
     pub fn fmask_clear(&mut self) {

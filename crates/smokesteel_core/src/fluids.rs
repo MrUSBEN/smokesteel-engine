@@ -1349,10 +1349,11 @@ impl Water {
             let (cx, cy, cz) = pi.cell();
             g.n = 0;
             let r2 = (H + 0.01) * (H + 0.01);
+            let mut pc = crate::world::FsolidCache::default();
             for y in cy - 2..=cy + 2 {
                 for z in cz - 2..=cz + 2 {
                     for x in cx - 2..=cx + 2 {
-                        if (g.n as usize) < MAXG && w.fsolid(x, y, z) {
+                        if (g.n as usize) < MAXG && w.fsolid_in(&mut pc, x, y, z) {
                             let c = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                             if (c - pi).len_sq() < r2 {
                                 g.p[g.n as usize] = c;
