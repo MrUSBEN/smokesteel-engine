@@ -433,15 +433,15 @@ impl Game {
         }
         let n = h.n;
         if res.tore {
-            self.fx.tear();
+            self.fx.at(hp, |fx| fx.tear());
             self.fx.sparks(hp, 16, 0xffe6b0, 5.0, -dir);
             self.fx.sparks(hp + dir * 0.1, 8, 0xffc070, 4.0, dir);
         } else if res.inc > 0 {
-            self.fx.dent(res.inc as f32);
+            self.fx.at(hp, |fx| fx.dent(res.inc as f32));
             self.fx.sparks(hp, 5 + res.inc as usize * 3, 0xffd890, 3.0, n);
         } else {
             if !o.bullet {
-                self.fx.clang();
+                self.fx.at(hp, |fx| fx.clang());
             }
             self.fx.sparks(hp, if res.chips > 0 { 14 } else { 8 }, 0xfff0c0, 3.5, n);
         }
@@ -852,8 +852,14 @@ impl Game {
                 self.fx.glow.spawn(r, p, v, crate::fx::hex(0x99ccff), 0.012, l, crate::fx::POpt { g: 6.0, sr: Some(0.0), ..Default::default() });
             }
         }
-        self.fx.mat_sound(id::GLASS, 1.0);
-        self.fx.mat_sound_at(id::GLASS, 0.5, 0.09);
+        let here = seed.first().map_or(self.fx.ear, |&k| {
+            let (x, y, z) = xyz(k);
+            cell_center(x, y, z)
+        });
+        self.fx.at(here, |fx| {
+            fx.mat_sound(id::GLASS, 1.0);
+            fx.mat_sound_at(id::GLASS, 0.5, 0.09);
+        });
     }
 
     /// Blasts push the nearest metal of every sheet around them (rays would slip through mesh gaps).
@@ -964,7 +970,7 @@ impl Game {
         self.trauma = (self.trauma + 0.9 * fall).min(1.0);
         self.fov_k += 10.0 * fall;
         self.stop_t = self.stop_t.max(0.06 * fall);
-        self.fx.boom();
+        self.fx.at_reach(p, 8.0, |fx| fx.boom());
         for i in 0..self.bodies.len() {
             let dp = self.bodies[i].pos - p;
             let dd = dp.len();

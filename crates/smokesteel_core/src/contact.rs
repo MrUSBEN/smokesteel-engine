@@ -250,7 +250,7 @@ impl Game {
                 c.threat = c.def().threat_hold;
                 c.threat_at = pl;
             }
-            self.fx.noise(0.05, crate::fx::Filter::Low, 220.0, (j.len() / 60.0).clamp(0.15, 0.6));
+            self.fx.at(at, |fx| fx.noise(0.05, crate::fx::Filter::Low, 220.0, (j.len() / 60.0).clamp(0.15, 0.6)));
         }
     }
 

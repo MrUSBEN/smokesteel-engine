@@ -443,7 +443,10 @@ impl Game {
             self.crackle_t = self.now;
             let vol = (0.04 + n as f32 * 0.002).min(0.22);
             let f = 1800.0 + self.fx.rng.f() * 1400.0;
-            self.fx.noise(vol, crate::fx::Filter::High, f, 0.05);
+            // heard from the nearest flame
+            let ear = self.fx.ear;
+            let near = flames.iter().copied().min_by(|a, b| a.dist_sq(ear).total_cmp(&b.dist_sq(ear))).unwrap_or(ear);
+            self.fx.at(near, |fx| fx.noise(vol, crate::fx::Filter::High, f, 0.05));
         }
         // lights: 0.6 m bins, biggest first
         let mut bins: HashMap<(i32, i32, i32), (V3, f32)> = HashMap::new();

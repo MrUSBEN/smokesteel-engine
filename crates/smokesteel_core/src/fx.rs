@@ -197,7 +197,14 @@ pub fn hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
 }
 
 /// All effect state: particle pools, the sound queue and a budget for body impact sounds.
+/// Sounds closer than this play at full volume (`Fx::at`).
+pub const EAR_NEAR_M: f32 = 6.0;
+
 pub struct Fx {
+    /// Where the listener is (the camera, set each step): sounds made `at` a place fall off with distance from it.
+    pub ear: V3,
+    /// Volume scale for the sounds being made (1 except inside `at`).
+    gain: f32,
     pub chunks: Particles,
     pub glow: Particles,
     pub sounds: Vec<Sound>,
@@ -220,7 +227,7 @@ impl Particles {
 
 impl Fx {
     pub fn new(seed: u64) -> Self {
-        Fx { chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
+        Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
     }
     pub fn update(&mut self, dt: f32, w: &World) {
         self.chunks.update(dt, w);
@@ -283,11 +290,26 @@ impl Fx {
         }
     }
 
+    /// Make the sounds `f` makes as coming from `p`: full volume within `EAR_NEAR_M` of the listener, then falling
+    /// off as near/distance (a crackle 300 m away is a whisper, a blast there still a thud; under 1 % is dropped).
+    pub fn at<R>(&mut self, p: V3, f: impl FnOnce(&mut Fx) -> R) -> R {
+        self.at_reach(p, 1.0, f)
+    }
+    /// `at` for loud sounds heard `reach` times as far (a blast carries over a kilometre).
+    pub fn at_reach<R>(&mut self, p: V3, reach: f32, f: impl FnOnce(&mut Fx) -> R) -> R {
+        let (d, near) = ((p - self.ear).len(), EAR_NEAR_M * reach);
+        self.gain = (near / d.max(near)).powf(1.3);
+        let r = f(self);
+        self.gain = 1.0;
+        r
+    }
+
     // ---- sound recipes (prototype `noise`, `tone`, `matSound`, `SFX`) ----
     pub fn noise(&mut self, dur: f32, filter: Filter, freq: f32, vol: f32) {
         self.noise_at(dur, filter, freq, vol, 0.0);
     }
     pub fn noise_at(&mut self, dur: f32, filter: Filter, freq: f32, vol: f32, delay: f32) {
+        let vol = vol * self.gain;
         if vol >= 0.01 {
             self.sounds.push(Sound::Noise { dur, filter, freq, vol, delay });
         }
@@ -296,6 +318,7 @@ impl Fx {
         self.tone_at(f0, f1, dur, vol, wave, 0.0);
     }
     pub fn tone_at(&mut self, f0: f32, f1: f32, dur: f32, vol: f32, wave: Wave, delay: f32) {
+        let vol = vol * self.gain;
         if vol >= 0.01 {
             self.sounds.push(Sound::Tone { f0, f1, dur, vol, wave, delay });
         }
@@ -394,5 +417,26 @@ impl Fx {
     }
     pub fn drop(&mut self) {
         self.tone(480.0, 260.0, 0.09, 0.06, Wave::Sine);
+    }
+}
+
+#[cfg(test)]
+mod ear_tests {
+    use super::*;
+
+    #[test]
+    fn far_sounds_fade_and_loud_ones_carry() {
+        let mut fx = Fx::new(1);
+        let v = V3 { x: 0.0, y: 0.0, z: 0.0 };
+        fx.ear = v;
+        let at = |x: f32| V3 { x, ..v };
+        fx.at(at(3.0), |f| f.noise(0.1, Filter::High, 2000.0, 0.2));
+        assert_eq!(fx.sounds.len(), 1, "near: full volume");
+        fx.at(at(300.0), |f| f.noise(0.1, Filter::High, 2000.0, 0.2));
+        assert_eq!(fx.sounds.len(), 1, "a crackle 300 m away is dropped");
+        fx.at_reach(at(300.0), 8.0, |f| f.noise(0.1, Filter::Low, 80.0, 1.0));
+        assert_eq!(fx.sounds.len(), 2, "a blast 300 m away is still heard");
+        fx.noise(0.1, Filter::High, 2000.0, 0.2);
+        assert_eq!(fx.sounds.len(), 3, "outside `at`: full volume again");
     }
 }

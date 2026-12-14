@@ -536,10 +536,12 @@ impl Game {
             }
         }
         let mass = b.m;
-        self.fx.mat_sound(m, vol);
-        if mass > 300.0 {
-            self.fx.noise(0.3, Filter::Low, 200.0, vol * 0.5);
-        }
+        self.fx.at(p, |fx| {
+            fx.mat_sound(m, vol);
+            if mass > 300.0 {
+                fx.noise(0.3, Filter::Low, 200.0, vol * 0.5);
+            }
+        });
         self.fx.dust(p, mat_rgb(m), ((2.0 + speed * mass / 1600.0) as usize).min(12), 0.1, 0.4);
         if speed > 5.0 && mass > 500.0 {
             self.trauma = (self.trauma + 0.12 * (mass / 3000.0).min(1.0) * (1.0 - p.dist(self.cam_pos) / 8.0).max(0.0)).min(1.0);
@@ -771,7 +773,7 @@ impl Game {
                 }
                 Some(bid) => {
                     self.carve_body(bid, hp, (0.08 * k.sqrt()).clamp(0.08, 0.3), 0, 9, &crate::damage::CarveOpts { shell: 0.05, chunks: 4.0, ..Default::default() });
-                    self.fx.mat_sound(m, 0.9);
+                    self.fx.at(hp, |fx| fx.mat_sound(m, 0.9));
                 }
             }
             self.events.log(self.now, "Bodies", "impact", hp, || format!("{} shattered ({e:.0} J)", mt.name));
@@ -957,7 +959,7 @@ impl Game {
         }
         let m = total as f32 * 2.0;
         if big_m > 0.0 && m > 300.0 {
-            self.fx.crumble((m / 4000.0).min(1.0));
+            self.fx.at(big_pos, |fx| fx.crumble((m / 4000.0).min(1.0)));
             self.fx.dust(big_pos, mat_rgb(m0), ((m / 240.0) as usize).min(30), big_rad.max(0.3), 0.3);
         }
     }

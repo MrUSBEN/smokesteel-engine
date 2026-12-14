@@ -1157,7 +1157,7 @@ impl Game {
             }
             if self.now - self.sizzle_t > 0.15 {
                 self.sizzle_t = self.now;
-                self.fx.noise(0.25, crate::fx::Filter::Low, 400.0, 0.2);
+                self.fx.at(c, |fx| fx.noise(0.25, crate::fx::Filter::Low, 400.0, 0.2));
             }
         }
     }
