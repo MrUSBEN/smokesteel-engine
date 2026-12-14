@@ -14,3 +14,7 @@ lava-call: outskirts; gpos 826 990; gaim 826 31 1005; call lava L 826 1005; wait
 barrage: outskirts; gpos 826 960; gaim 826 31 1005; blasts 80 826 1005 50 11; bench 30; bench 60; mem; expect nonfinite == 0
 meteors: outskirts; gpos 826 900; gaim 826 31 1005; blasts 100 826 1005 120 23 3; bench 30; bench 60; mem; expect nonfinite == 0
 nuke: outskirts; gpos 826 1150; gaim 826 40 1005; bench 30; call nuke M 826 1005; bench 30; bench 240; mem; expect nonfinite == 0
+village-inferno: outskirts; gpos 826.5 1013.8; gaim 826.5 35.5 1014.5; tool 6; fire 4; gpos 826 985; gaim 826.5 36 1013.8; ignite 826.5 33 1013.8 8; ignite 828.1 33 1024.0 8; ignite 810.0 33 1024.4 8; wait 8; bench 30; bench 180; mem; expect fires > 1000; expect nonfinite == 0
+tall-hit: outskirts; gpos 770 740; gaim 770 50 790; tool 14; fire 0.1; wait 1.5; fire 0.1; wait 1.5; gaim 770 40 790; fire 0.1; wait 1.5; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
+city-flood: outskirts; gpos 826 960; gaim 826 31 1005; call water L 800 1005; call water L 850 1005; call water L 826 1040; wait 2; bench 30; bench 180; mem; expect nonfinite == 0
+wreckage-walk: outskirts; gpos 826 950; gaim 826 31 1005; blasts 60 826 1005 40 11; wait 4; bench 30; bench 300 w; mem; expect nonfinite == 0

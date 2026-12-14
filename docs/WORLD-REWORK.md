@@ -366,6 +366,16 @@ and acid simmer for minutes.
 5. **QA that chains actions.** Scenarios: flood → walk away → particle gun and other tools; nuke beside a lake; spam
    water and lava blocks; walk through barrage wreckage. Stress rows: village inferno started from the lance,
    skyscraper rocket hit, city flood, nuke, wreckage walk. Target 16.7 / 33.3 ms.
+   **Built 2026-12-14:** scenarios `outskirts-chain-flood-walk-gun`, `-chain-nuke-river`, `-chain-pour-spam`,
+   `-chain-wreckage-walk` (no water/lava block objects exist: spam is repeated pours); stress rows `village-inferno`
+   (lance lights a ceiling, which smothers indoors as it should, then three houses are lit), `tall-hit` (no skyscraper
+   in the generator: RPG on the 46 m chimney), `city-flood` (three L floods), `wreckage-walk`. Fixes found on the way:
+   burning pieces re-meshed every tick (a mass change skipped the wait; budget now by grid box: body mesh 29 → 8 ms
+   avg), the piece↔world contact pass ran serially over every cell of every piece (38–148 ms; now per piece on the
+   pool with strides), and pieces' hot cells now count in the heat budget and get the aftermath pass. Over target:
+   village inferno ~70 ms avg (one huge burning house piece: 25–97 ms heat pass when due, ~50 ms first mesh; GPU ~18 ms),
+   street fire, flood-lava, meteors worst (one 27 ms LOD stream rebuild). Measured while another game ran on the
+   machine for part of it: re-measure idle before accepting baselines.
 6. **Finish.** Docs, full QA, shots, exe to `dist/`, commits; no push.
 After step 6: glass seen through glass (`[gaps]` has the plan; user 2026-12-14: "should not be too complex", check how
 Blender (Eevee) and other engines layer transparent surfaces before building it).

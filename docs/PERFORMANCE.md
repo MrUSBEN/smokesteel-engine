@@ -315,3 +315,14 @@ Still over: the street fire's heat + thermal (6.8 + 5.5 ms a step) — round 4 s
 | street fire, 33 s in | hot 250k → 10k cells; frame avg 13 ms | aftermath pass lets lukewarm cells go over budget |
 | street fire frame | 30 → 27 ms avg | sync stream ~6 ms (window 3.6, lod 2) and CPU render ~10 ms remain |
 Spike left: a burning house collapsing (stability apply 72 ms + piece mesh 84 ms in one frame).
+
+**Round 4 step 5 (2026-12-14, chained QA, new stress rows):**
+| Row | Avg / worst ms | Notes |
+|---|---|---|
+| village-inferno | 96 / 494 → ~70 / 220 | burning pieces re-mesh by grid box with a wait (body mesh 29 → 8 ms avg); contact pass per piece on the pool; pieces in the heat budget. Left: one huge burning house piece (heat pass 25–97 ms when due, ~50 ms first mesh), GPU ~18 ms |
+| tall-hit (RPG on the 46 m chimney) | 9.5 / 15.1 | |
+| city-flood (three L floods) | 11.1 / 16.6 | |
+| wreckage-walk | 11.0 / 22.7 | |
+| meteors | 13.5 / 48.5 | worst = one LOD stream rebuild (27 ms) |
+| flood-lava | 31.9 / 43 (baseline 24) | particles 12 + columns 6.5 ms a step, sync 15 |
+Part of these ran while another game was using the machine (QA perf rows 3–5× slow then): re-measure idle.

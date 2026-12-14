@@ -1,0 +1,18 @@
+# Chained (round 4 step 5): a big radio flood on the village, walk out past the bubble and back, then the particle gun
+# still pours (the flood lives in columns, the particle pool stays free) and the frame is back in budget.
+outskirts
+gpos 826 990
+gaim 826 31 1005
+call water L 826 1005
+wait 8
+expect cols_volume > 500
+gpos 826 1300
+wait 6
+gpos 826 990
+wait 4
+expect cols_ms < 3
+tool 8
+gaim 826 31 1000
+fire 1
+expect water > 20
+expect nonfinite == 0

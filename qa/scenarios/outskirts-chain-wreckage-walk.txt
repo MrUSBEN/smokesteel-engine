@@ -1,0 +1,12 @@
+# Chained (round 4 step 5): a barrage on the village, then walking straight through the wreckage. The player stays on
+# the ground, pieces settle and nothing goes non-finite.
+outskirts
+gpos 826 950
+gaim 826 31 1005
+blasts 60 826 1005 40 11
+wait 4
+expect bodies > 0
+bench 600 w
+expect moves >= 1
+expect on_ground == 1
+expect nonfinite == 0

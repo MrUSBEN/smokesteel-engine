@@ -1,0 +1,15 @@
+# Chained (round 4 step 5): a nuke beside the river. The crater is a scar, the river runs into it as columns, the cloud
+# shows, and walking to the rim works.
+outskirts
+gpos 1128 1300
+gaim 1128 40 1000
+call nuke M 1090 1000
+wait 3
+expect scars == 1
+expect clouds > 0
+wait 20
+expect cols_volume > 50
+gpos 1128 1060
+wait 2
+expect on_ground == 1
+expect nonfinite == 0

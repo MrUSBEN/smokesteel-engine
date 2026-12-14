@@ -413,78 +413,85 @@ impl Game {
             let t = temp(e, mt.melt, mt.therm.lk());
             ((t - amb).abs() >= CONTACT_K).then_some((0, wi, t))
         };
-        // (0 = world / body index + 1, cell, joules)
-        let mut flows: Vec<(usize, usize, f32)> = Vec::new();
+        // (0 = world / body index + 1, cell, joules). Each due piece works out its own flows on the pool (a burning
+        // street's pieces walked serially cost 40-150 ms a contact pass); they are added in piece order after.
+        // Far pieces take their turn like far world heat, with the longer step.
+        let mul = self.therm_mul;
+        let mut jobs: Vec<(usize, f32, Vec<(usize, usize, f32)>)> = Vec::new();
         for (bi, b) in self.bodies.iter().enumerate() {
-            // far pieces take their turn like far world heat, with the longer step
             let (bx, by, bz) = b.pos.cell();
-            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_r(idx(bx, by, bz), me, big, n, near) } else { (1, true) };
-            if !due {
-                continue;
+            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_m(idx(bx, by, bz), me, big, n, near, mul) } else { (1, true) };
+            if due {
+                jobs.push((bi, dt * stride as f32, Vec::new()));
             }
-            let dt = dt * stride as f32;
-            for k in 0..b.gm.len() {
-                let m = b.gm[k];
-                if m == 0 {
-                    continue;
-                }
-                let (x, y, z) = b.cell_of(k);
-                if NB6.iter().all(|&(a, bb, c)| b.get(x + a, y + bb, z + c) != 0) {
-                    continue;
-                }
-                let mt = material(m);
-                let own = b.heat.get(&k).copied();
-                let tb = temp(own.unwrap_or(amb), mt.melt, mt.therm.lk());
-                let (cx, cy, cz) = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).cell();
-                for &(a, bb, c) in &NB6 {
-                    // the face's neighbour, or across one cell of air: touching surfaces conduct and radiate, a
-                    // surface facing a hot one across a small gap takes its radiation
-                    for gap in 1..=RAD_GAP {
-                        let (nx, ny, nz) = (cx + a * gap, cy + bb * gap, cz + c * gap);
-                        if !in_bounds(nx, ny, nz) {
-                            break;
-                        }
-                        let wi = idx(nx, ny, nz);
-                        if let Some((tag, j, ts)) = hot.get(&wi).copied().or_else(|| world_hot(wi)) {
-                            if tag == bi + 1 {
+        }
+        let (bodies, world) = (&self.bodies, &self.world);
+        crate::pool::par_each(&mut jobs, |_, (bi, dt, out)| {
+            let (bi, dt) = (*bi, *dt);
+            let b = &bodies[bi];
+                for k in 0..b.gm.len() {
+                    let m = b.gm[k];
+                    if m == 0 {
+                        continue;
+                    }
+                    let (x, y, z) = b.cell_of(k);
+                    if NB6.iter().all(|&(a, bb, c)| b.get(x + a, y + bb, z + c) != 0) {
+                        continue;
+                    }
+                    let mt = material(m);
+                    let own = b.heat.get(&k).copied();
+                    let tb = temp(own.unwrap_or(amb), mt.melt, mt.therm.lk());
+                    let (cx, cy, cz) = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)).cell();
+                    for &(a, bb, c) in &NB6 {
+                        // the face's neighbour, or across one cell of air: touching surfaces conduct and radiate, a
+                        // surface facing a hot one across a small gap takes its radiation
+                        for gap in 1..=RAD_GAP {
+                            let (nx, ny, nz) = (cx + a * gap, cy + bb * gap, cz + c * gap);
+                            if !in_bounds(nx, ny, nz) {
                                 break;
                             }
-                            if ts <= tb {
+                            let wi = idx(nx, ny, nz);
+                            if let Some((tag, j, ts)) = hot.get(&wi).copied().or_else(|| world_hot(wi)) {
+                                if tag == bi + 1 {
+                                    break;
+                                }
+                                if ts <= tb {
+                                    break;
+                                }
+                                let ms = if tag == 0 { world.mat[j] } else { bodies[tag - 1].gm[j] };
+                                if ms == 0 {
+                                    break;
+                                }
+                                let th = material(ms).therm;
+                                let cond = if gap == 1 { cond_between(&mt.therm, &th) * CONTACT } else { 0.0 };
+                                let g = limit_g(cond + rad_g(ts, tb, th.emis, mt.therm.emis), mt.therm.c(), th.c(), dt);
+                                // and this face sees the hot thing instead of the room: give back what `thermal_bodies`
+                                // counted it radiating to the room
+                                let (ka, kb) = (tb + 273.15, amb + 273.15);
+                                let back = (FACE * mt.therm.emis * SIGMA * (ka * ka * ka * ka - kb * kb * kb * kb)).max(0.0);
+                                let back = back.min(STEP_SHARE * mt.therm.c() * (tb - amb).abs() / dt.max(1e-6));
+                                let q = g * (ts - tb) * dt;
+                                out.push((bi + 1, k, q + back * dt));
+                                out.push((tag, j, -q));
                                 break;
                             }
-                            let ms = if tag == 0 { self.world.mat[j] } else { self.bodies[tag - 1].gm[j] };
-                            if ms == 0 {
+                            let wm = world.mat[wi];
+                            if gap == 1 && own.is_some() && tb > amb + CONTACT_K && wm != 0 {
+                                // a hot piece on cold ground warms it
+                                let th = material(wm).therm;
+                                let g = limit_g(cond_between(&mt.therm, &th) * CONTACT, mt.therm.c(), th.c(), dt);
+                                let q = g * (tb - amb) * dt;
+                                out.push((bi + 1, k, -q));
+                                out.push((0, wi, q));
+                            }
+                            if wm != 0 {
                                 break;
                             }
-                            let th = material(ms).therm;
-                            let cond = if gap == 1 { cond_between(&mt.therm, &th) * CONTACT } else { 0.0 };
-                            let g = limit_g(cond + rad_g(ts, tb, th.emis, mt.therm.emis), mt.therm.c(), th.c(), dt);
-                            // and this face sees the hot thing instead of the room: give back what `thermal_bodies`
-                            // counted it radiating to the room
-                            let (ka, kb) = (tb + 273.15, amb + 273.15);
-                            let back = (FACE * mt.therm.emis * SIGMA * (ka * ka * ka * ka - kb * kb * kb * kb)).max(0.0);
-                            let back = back.min(STEP_SHARE * mt.therm.c() * (tb - amb).abs() / dt.max(1e-6));
-                            let q = g * (ts - tb) * dt;
-                            flows.push((bi + 1, k, q + back * dt));
-                            flows.push((tag, j, -q));
-                            break;
-                        }
-                        let wm = self.world.mat[wi];
-                        if gap == 1 && own.is_some() && tb > amb + CONTACT_K && wm != 0 {
-                            // a hot piece on cold ground warms it
-                            let th = material(wm).therm;
-                            let g = limit_g(cond_between(&mt.therm, &th) * CONTACT, mt.therm.c(), th.c(), dt);
-                            let q = g * (tb - amb) * dt;
-                            flows.push((bi + 1, k, -q));
-                            flows.push((0, wi, q));
-                        }
-                        if wm != 0 {
-                            break;
                         }
                     }
                 }
-            }
-        }
+        });
+        let flows: Vec<(usize, usize, f32)> = jobs.into_iter().flat_map(|j| j.2).collect();
         // what the contact pushed past its melting heat melts now (the next step's air loss must not undo it)
         let mut melt_w: Vec<usize> = Vec::new();
         let mut melt_b: Vec<(usize, usize)> = Vec::new();
@@ -564,10 +571,8 @@ impl Game {
             .collect();
         // the budget promotes rather than queues: over it, mid and far cells take twice as long a step half as often
         // (up to 16x); well under it, they come back
-        let budget = self.gov.work_budget[1].max(5_000.0);
-        let stepped = keys.len() as f32;
-        let next_mul = if stepped > budget { (mul * 2).min(THERM_MUL_MAX) } else if stepped < budget * 0.3 { (mul / 2).max(1) } else { mul };
-        self.therm_mul = next_mul;
+        // (pieces' hot cells are added in `thermal_bodies`, which sets the next multiplier)
+        self.therm_stepped = keys.len();
         let whole = keys.len() == all;
         let mut res: Vec<WorldStep> = vec![WorldStep::default(); keys.len()];
         crate::pool::par_for(&mut res, |i, r| {
@@ -698,6 +703,8 @@ impl Game {
         // hot pieces step on the pool, one task each; far ones only on their turn with the longer step, like world
         // heat (a burning street lists ~100 hot pieces: 13-16 ms a tick serially)
         let (big, me, n, near, mul) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n, self.heat_near_m(), self.therm_mul);
+        // aftermath, as for world cells: over the budget, pieces past `HIDE_M` let lukewarm cells go
+        let after = big && self.heat.len() + self.bodies.iter().map(|b| b.heat.len()).sum::<usize>() > self.gov.work_budget[1] as usize;
         let mut jobs: Vec<(usize, &mut crate::bodies::Body, f32, Vec<usize>)> = Vec::new();
         for (bi, b) in self.bodies.iter_mut().enumerate() {
             if b.heat.is_empty() {
@@ -706,6 +713,14 @@ impl Game {
             let (bx, by, bz) = b.pos.cell();
             let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_m(idx(bx, by, bz), me, big, n, near, mul) } else { (1, true) };
             if due {
+                let far = after && {
+                    let (dx, dz) = (b.pos.x - me.0, b.pos.z - me.1);
+                    dx * dx + dz * dz > crate::attention::HIDE_M * crate::attention::HIDE_M
+                };
+                if far {
+                    let (gm, fire) = (&b.gm, &b.fire);
+                    b.heat.retain(|&k, e| fire.contains_key(&k) || gm[k] != 0 && (*e - amb).abs() >= AFTER_K);
+                }
                 jobs.push((bi, b, dt * stride as f32, Vec::new()));
             }
         }
@@ -784,7 +799,13 @@ impl Game {
                 (temp(*e, mt.melt, lk) - amb).abs() > SETTLE_K
             });
         });
+        let stepped = self.therm_stepped + jobs.iter().map(|j| j.1.heat.len()).sum::<usize>();
         let melted: Vec<(usize, usize)> = jobs.into_iter().flat_map(|(bi, _, _, m)| m.into_iter().map(move |k| (bi, k))).collect();
+        // the budget promotes rather than queues: over it, mid and far cells (world and pieces) take twice as long a
+        // step half as often (up to 16x); well under it, they come back
+        let budget = self.gov.work_budget[1].max(5_000.0);
+        let (mul, st) = (self.therm_mul, stepped as f32);
+        self.therm_mul = if st > budget { (mul * 2).min(THERM_MUL_MAX) } else if st < budget * 0.3 { (mul / 2).max(1) } else { mul };
         for (bi, k) in melted {
             if bi < self.bodies.len() && self.bodies[bi].gm[k] != 0 {
                 // already past its melting heat: any push melts it by the body rule

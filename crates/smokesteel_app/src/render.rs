@@ -55,7 +55,8 @@ const MARK_FRAMES: u64 = 8;
 /// Loose pieces that already have a mesh re-meshed a frame (nearest first), and their cells (the first always
 /// goes); new pieces always mesh.
 const BODY_MESH_N: usize = 16;
-const BODY_MESH_CELLS: f32 = 6000.0;
+/// Grid cells (a piece's whole box, what its mesh walks) of stale pieces re-meshed per frame.
+const BODY_MESH_CELLS: f32 = 600_000.0;
 /// Edited store columns nearer the camera than this (m) wait to be rescanned for the far terrain.
 const TOPS_NEAR_M: f32 = 120.0;
 const SHADOW2_HALF: f32 = 800.0;
@@ -2399,9 +2400,11 @@ impl Renderer {
         for (i, b) in game.bodies.iter().enumerate() {
             seen.insert(b.id);
             let have = self.bodies.get(&b.id);
-            // marks only (burn, crack): big pieces wait longer (a burning wall slab is ~10k cells: 5-10 ms a mesh)
-            let wait = MARK_FRAMES * (1 + b.m as u64 / 1000);
-            let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m || frame >= g.at + wait));
+            // marks (burn, crack) and small losses (a burning piece sheds ash every tick): big pieces wait longer, by
+            // their grid box, which is what a mesh walks (a 60x85x38 burning wall: ~6 ms a mesh, re-meshed every tick)
+            let wait = MARK_FRAMES * (1 + b.gm.len() as u64 / 20_000);
+            let small = have.map_or(false, |g| (g.m - b.m).abs() < g.m.max(1.0) * 0.1);
+            let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m && !small || frame >= g.at + wait));
             if stale {
                 todo.push((have.is_some(), b.pos.dist_sq(game.cam_pos), i));
             }
@@ -2411,7 +2414,7 @@ impl Renderer {
         let mut cells = 0.0f32;
         let mut pick: Vec<usize> = Vec::new();
         for &(had, _, i) in &todo {
-            let m = game.bodies[i].m;
+            let m = game.bodies[i].gm.len() as f32;
             if had && (pick.len() >= BODY_MESH_N || cells > 0.0 && cells + m > BODY_MESH_CELLS) {
                 self.stats.bodies_waiting += 1;
                 continue;
@@ -2420,7 +2423,9 @@ impl Renderer {
             pick.push(i);
         }
         let mut meshes: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..pick.len()).map(|_| None).collect();
-        smokesteel_core::pool::par_for(&mut meshes, |k, out| *out = Some(mesh::mesh_body(&game.bodies[pick[k]])));
+        smokesteel_core::pool::par_for(&mut meshes, |k, out| {
+            *out = Some(mesh::mesh_body(&game.bodies[pick[k]]));
+        });
         for (k, m) in meshes.into_iter().enumerate() {
             let Some((o, gl)) = m else { continue };
             let b = &game.bodies[pick[k]];

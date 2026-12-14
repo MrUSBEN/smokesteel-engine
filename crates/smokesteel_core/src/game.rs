@@ -254,6 +254,8 @@ pub struct Game {
     pub(crate) therm_n: u32,
     /// Mid and far heat stride multiplier from the hot-cell budget (1 = no stretch).
     pub therm_mul: u32,
+    /// World cells the last thermal tick stepped (pieces are added in `thermal_bodies`).
+    pub therm_stepped: usize,
     /// The bulk switch (`attention::Eye::bulk`).
     pub bulk: bool,
     /// Fire sound level (smoothed, fades out when the fire does) and where it is heard from.
@@ -535,6 +537,7 @@ impl Game {
             therm_t: 0.0,
             therm_n: 0,
             therm_mul: 1,
+            therm_stepped: 0,
             bulk: false,
             fire_loud: 0.0,
             fire_ear: V3::ZERO,

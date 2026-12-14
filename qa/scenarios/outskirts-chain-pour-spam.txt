@@ -1,0 +1,17 @@
+# Chained (round 4 step 5): spam water and lava pours around the village square. Lava sets, water runs, the pool and
+# columns stay sane, and the step stays cheap once it is still.
+outskirts
+gpos 826 980
+gaim 826 31 1005
+gpour water 820 40 1000 2000
+gpour lava 832 40 1000 1500
+gpour water 826 40 1010 2000
+gpour lava 820 40 1012 1500
+wait 2
+gpour water 832 40 1012 2000
+gpour lava 826 40 995 1500
+wait 20
+expect water < 500
+expect cols_set > 5
+expect cols_ms < 3
+expect nonfinite == 0
