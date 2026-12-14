@@ -856,7 +856,8 @@ fn burning_pieces_drop_ash_in_batches() {
         }
     }
     assert!(last + 10 < c0, "the crate burned: {c0} -> {last}");
-    assert!(drops <= 40, "ash dropped in batches, not cell by cell: {drops} drops in 25 s");
+    // (fire got faster 2026-12-14, so more of the crate burns in 25 s: judge cells per drop, not the count)
+    assert!((c0 - last) >= drops * 8, "ash dropped in batches, not cell by cell: {drops} drops for {} cells in 25 s", c0 - last);
 }
 
 /// Hot fluid is a heat source like any other, at its own temperature: lava (1200 °C) sets wood alight but cannot

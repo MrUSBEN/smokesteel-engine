@@ -467,7 +467,9 @@ reactions every 0.35 s. Hot fluids (lava, molten metal) burn people through the 
   fluid film and half cell in series), not the cell average: a 5 cm wood cell barely warms, its face reaches the lava's heat.
 Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours toward `FLAME_T` 500 °C (`SPREAD_UP`
 160, `SPREAD_SIDE` 60, `SPREAD_DOWN` 4 K/s on steel), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 %
-and do not spread) and is gone when its fuel is spent. Burning cells are held at ≥ `ignite`. Flame points heat loose bodies (0.5 m
+and do not spread) and is gone when its fuel is spent; a cell that burns out lights the flammable cells it lays bare (the char front moves into
+the wood; wood fuel 2 s a cell, was 7; flames fed fully above 0.7 breathable air, out below 0.45, was 0.8 / 0.66: a solid
+1 m³ block in the demo room burns down in about 2 min instead of smouldering 10+). Burning cells are held at ≥ `ignite`. Flame points heat loose bodies (0.5 m
 bins), people (`heat_char`) and, from bodies, the world. `douse` on a fluid row puts fire out where its particles touch; blasts
 ignite flammable voxels near the centre (30 %). Heat and fire ride along when pieces break off (`Cell.heat/fire`, NaN = ambient).
 Char is a surface layer, not a whole-object state: neighbours of a burning cell char by ⅔ of its char, a cell that burns out
@@ -985,6 +987,11 @@ A new start-menu sandbox next to the current test room, built to exercise all of
 - **Look:** flat facets (user's P0 pick). Solids are surface nets through each cell's fill (`pmesh.rs` + `nets::mesh_ex`),
   quads of non-ground materials drawn as flat facets; glass and ice stay cube faces (flat panes), bedrock its own pass.
   Fill: wood thins as it chars, acid progress and melting latent heat lower it. Console/headless `mstyle 0|1|2`.
+- **Closed pieces:** the mesher makes a face from a cell towards +x/+y/+z only (the neighbour chunk owns the rest), so
+  a standalone grid (loose piece, door, part: `mesh::mesh_grid`) is meshed with one cell of air around it, else its
+  low-side faces were missing (balls, crates and blocks showed their insides, 2026-12-14).
+- **Apart materials** (`Material.apart`, loot: cash, jewels, gold): each is meshed in a surface pass of its own, so a
+  bundle lying on a table stays a separate bundle instead of melting into the wood.
 - **No box seams:** a window chunk reads 2 cells past its edge (`mesh::Outside`: window, floor row, else the store, one
   terrain column per x/z), far clusters read their neighbour chunks (`lod.rs` `gather`), so a surface carries on across
   the window's and clusters' edges instead of closing there. Walls carry on below the ground line (natural ground counts
@@ -1336,7 +1343,7 @@ looks is a table-driven **spectacle** of scripted puffs.
   kills 130 m, burns 140 m, 80 ring fires) and Fuel depot (10 / 3 / 25 m). Bodies inside the ring are removed, the rest
   pushed; people killed or knocked over; ring fires outside the Far class.
 - **Spectacles** (`SHOWS`): mushroom cloud (flash, fireball, ground ring at 160 m/s, stem, a rolling cap rising to
-  420 m over 22 s, 150 s) and fireball, drawn as clouds (below). The boom arrives at distance / 343 m/s.
+  420 m over 22 s, then 70 s while the cap spreads 60 % wider and thins away) and fireball (35 s), drawn as clouds (below). The boom arrives at distance / 343 m/s.
 - **Clouds** (round 4 step 3): `Game::clouds()` lists up to 16 big clouds nearest the camera — shows (cap height and
   radius, stem, fireball, ground ring, heat, fade), far fire plumes and a big near fire's smoke columns (`fire_cols`:
   past `BIG_FIRE_ON` 6000 burning cells, back under 4000, smoke goes per `FIRE_COL_M` 6 m column to a plume, not the

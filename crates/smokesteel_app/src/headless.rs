@@ -89,6 +89,8 @@ impl Ctx {
             "smoke" => g.smoke.live() as f64,
             "clouds" => g.clouds().len() as f64,
             "fires" => g.fires.len() as f64,
+            "body_fires" => g.bodies.iter().map(|b| b.fire.len()).sum::<usize>() as f64,
+            "body_mass" => g.bodies.iter().map(|b| b.m).sum::<f32>() as f64,
             "hot" => g.heat.len() as f64,
             "money" => g.money as f64,
             "tick" => g.tick as f64,
@@ -335,8 +337,8 @@ impl Ctx {
             }
             "ignite" => {
                 // big world: set everything flammable within R m of global point X Y Z alight
-                let os = g.outskirts.as_ref().ok_or("ignite needs the outskirts")?;
-                let c = v3(f(1)?, f(2)?, f(3)?) - os.origin_m();
+                // (sandbox / test room: window metres)
+                let c = v3(f(1)?, f(2)?, f(3)?) - g.outskirts.as_ref().map_or(v3(0.0, 0.0, 0.0), |os| os.origin_m());
                 let r = f(4)?;
                 let vs = smokesteel_core::world::VS;
                 let n = (r / vs).ceil() as i32;
@@ -950,6 +952,7 @@ impl Ctx {
                 let (mut gsum, mut gbusy, mut gper, mut gworst, mut gn) = ([0f32; 6], 0f32, 0f32, 0f32, 0);
                 let (mut wall_sum, mut wall_worst, mut up_sum, mut up_worst) = (0f32, 0f32, 0f32, 0f32);
                 let mut worst_sync = ([0f32; 5], [0f32; 3], 0u32, 0u32);
+                let mut worst_rec = [0f32; 4];
                 let mut sys_sum: Vec<(&'static str, f32)> = Vec::new();
                 let mut sys_worst: Vec<(&'static str, f32)> = Vec::new();
                 for _ in 0..n {
@@ -995,6 +998,7 @@ impl Ctx {
                         parts_worst = (t_step, t_sync - t_step, el - t_sync);
                         worst_sync = (self.r.stats.sync_parts, self.r.stats.stream_parts, self.r.stats.chunks_remeshed, self.r.stats.bodies_remeshed);
                         sys_worst = self.game.prof.rows();
+                        worst_rec = self.r.stats.record_parts;
                     }
                     worst = worst.max(el);
                     if el > 1.0 / 60.0 {
@@ -1038,6 +1042,7 @@ impl Ctx {
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
                 let (sp, st, wc, wb) = worst_sync;
                 self.log.push(format!("worst frame sync: stream {:.1} (window {:.1}, ground {:.1}, lod {:.1}) / chunk mesh {:.1} ({wc} chunks) / gi+fog+shadow {:.1} / body boxes {:.1} / body mesh {:.1} ({wb} bodies) ms", sp[0], st[0], st[1], st[2], sp[1], sp[2], sp[3], sp[4]));
+                self.log.push(format!("worst frame record: lights {:.1} / build {:.1} / upload {:.1} / encode {:.1} ms", worst_rec[0], worst_rec[1], worst_rec[2], worst_rec[3]));
                 let ks = 1.0 / n.max(1) as f32;
                 sys_sum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                 let top: Vec<String> = sys_sum.iter().filter(|s| s.1 * ks >= 0.05).map(|s| format!("{} {:.2}", s.0, s.1 * ks)).collect();

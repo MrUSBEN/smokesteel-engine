@@ -61,6 +61,9 @@ pub fn nets_box(
     let mut d = vec![0.0f32; n[0] * n[1] * n[2]];
     let mut mats = vec![0u8; d.len()];
     let mut any = false;
+    // surface groups: everything shares one surface, except `apart` materials (loot lying on a table), each of which
+    // is meshed in a pass of its own so it never melts into what it lies on
+    let mut groups: Vec<u8> = vec![0];
     for y in 0..n[1] {
         for z in 0..n[2] {
             for x in 0..n[0] {
@@ -73,6 +76,9 @@ pub fn nets_box(
                 if m != 0 && material(m).glass == glass && !(no_ground && material(m).smooth) {
                     d[k] = fill(cx, cy, cz, m).clamp(0.0, 1.0);
                     any |= x > 0 && y > 0 && z > 0;
+                    if material(m).apart && !groups.contains(&m) {
+                        groups.push(m);
+                    }
                 }
             }
         }
@@ -80,44 +86,48 @@ pub fn nets_box(
     if !any {
         return;
     }
-    let g = Grid { n, d };
+    let grp = |m: u8| if m != 0 && material(m).apart { m } else { 0 };
     let ki = |c: [usize; 3]| c[0] + n[0] * (c[2] + n[2] * c[1]);
     let own = |m: u8| m != 0 && m != id::BEDROCK && !(no_ground && material(m).smooth);
-    // glass shows only against air (as the cube mesher does); opaque shows against air and glass
-    let keep = |sol: [usize; 3], air: [usize; 3]| own(mats[ki(sol)]) && (!glass || mats[ki(air)] == 0);
-    // a vertex takes the material of the fullest solid cell around it (own materials before ground)
-    let mat = |c: [usize; 3], _p: [f32; 3], _n: [f32; 3]| -> (u8, [f32; 3]) {
-        let mut best: Option<(f32, [usize; 3])> = None;
-        for i in 0..8usize {
-            let q = [c[0] + (i & 1), c[1] + ((i >> 1) & 1), c[2] + ((i >> 2) & 1)];
-            let k = ki(q);
-            let m = mats[k];
-            if m == 0 || material(m).glass != glass {
-                continue;
-            }
-            if !own(m) && no_ground {
-                continue;
-            }
-            let score = g.d[k] + if own(m) { 2.0 } else { 0.0 };
-            if best.map_or(true, |b| score > b.0) {
-                best = Some((score, q));
-            }
-        }
-        match best {
-            Some((_, q)) => {
-                let m = mats[ki(q)];
-                let [x, y, z] = cell(q);
-                (m, col(x, y, z, m))
-            }
-            None => (0, [0.5; 3]),
-        }
-    };
-    let flat = |m: u8| m != 0 && !material(m).smooth && !glass;
-    let o = Opts { keep: Some(&keep), wide_normals: st == 1, flat: if st == 2 { Some(&flat) } else { None } };
-    let origin = [(lo[0] as f32 - 0.5) * VS + offset[0], (lo[1] as f32 - 0.5) * VS + offset[1], (lo[2] as f32 - 0.5) * VS + offset[2]];
     let first = out.verts.len();
+    let origin = [(lo[0] as f32 - 0.5) * VS + offset[0], (lo[1] as f32 - 0.5) * VS + offset[1], (lo[2] as f32 - 0.5) * VS + offset[2]];
     let own_hi = [n[0] - 1, n[1] - 1, n[2] - 1];
-    nets::mesh_ex(&g, VS, origin, [1, 1, 1], own_hi, &mat, 0.0, out, &o);
+    for &gk in &groups {
+        let gd: Vec<f32> = if groups.len() == 1 { d.clone() } else { d.iter().zip(&mats).map(|(&v, &m)| if grp(m) == gk { v } else { 0.0 }).collect() };
+        let g = Grid { n, d: gd };
+        // glass shows only against air (as the cube mesher does); opaque shows against air and glass
+        let keep = |sol: [usize; 3], air: [usize; 3]| own(mats[ki(sol)]) && grp(mats[ki(sol)]) == gk && (!glass || mats[ki(air)] == 0);
+        // a vertex takes the material of the fullest solid cell of this group around it (own materials before ground)
+        let mat = |c: [usize; 3], _p: [f32; 3], _n: [f32; 3]| -> (u8, [f32; 3]) {
+            let mut best: Option<(f32, [usize; 3])> = None;
+            for i in 0..8usize {
+                let q = [c[0] + (i & 1), c[1] + ((i >> 1) & 1), c[2] + ((i >> 2) & 1)];
+                let k = ki(q);
+                let m = mats[k];
+                if m == 0 || material(m).glass != glass || grp(m) != gk {
+                    continue;
+                }
+                if !own(m) && no_ground {
+                    continue;
+                }
+                let score = g.d[k] + if own(m) { 2.0 } else { 0.0 };
+                if best.map_or(true, |b| score > b.0) {
+                    best = Some((score, q));
+                }
+            }
+            match best {
+                Some((_, q)) => {
+                    let m = mats[ki(q)];
+                    let [x, y, z] = cell(q);
+                    (m, col(x, y, z, m))
+                }
+                None => (0, [0.5; 3]),
+            }
+        };
+        let flat = |m: u8| m != 0 && !material(m).smooth && !glass;
+        let o = Opts { keep: Some(&keep), wide_normals: st == 1, flat: if st == 2 { Some(&flat) } else { None } };
+        nets::mesh_ex(&g, VS, origin, [1, 1, 1], own_hi, &mat, 0.0, out, &o);
+    }
     if glass {
         return;
     }

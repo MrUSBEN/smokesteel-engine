@@ -61,8 +61,8 @@ pub struct ShowRow {
 }
 
 pub static SHOWS: [ShowRow; 2] = [
-    ShowRow { name: "mushroom cloud", flash: 60.0, reach: 120.0, ball_r: 45.0, ball_s: 4.0, cap_h: 420.0, cap_r: 150.0, rise_s: 22.0, stem_r: 28.0, ring_v: 160.0, ring_r: 380.0, life: 150.0, fire: [1.0, 0.55, 0.2], smoke: [0.42, 0.36, 0.32], dust: [0.5, 0.45, 0.38] },
-    ShowRow { name: "fireball", flash: 20.0, reach: 40.0, ball_r: 14.0, ball_s: 2.5, cap_h: 90.0, cap_r: 30.0, rise_s: 10.0, stem_r: 6.0, ring_v: 60.0, ring_r: 70.0, life: 60.0, fire: [1.0, 0.5, 0.15], smoke: [0.2, 0.18, 0.17], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "mushroom cloud", flash: 60.0, reach: 120.0, ball_r: 45.0, ball_s: 4.0, cap_h: 420.0, cap_r: 150.0, rise_s: 22.0, stem_r: 28.0, ring_v: 160.0, ring_r: 380.0, life: 70.0, fire: [1.0, 0.55, 0.2], smoke: [0.42, 0.36, 0.32], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "fireball", flash: 20.0, reach: 40.0, ball_r: 14.0, ball_s: 2.5, cap_h: 90.0, cap_r: 30.0, rise_s: 10.0, stem_r: 6.0, ring_v: 60.0, ring_r: 70.0, life: 35.0, fire: [1.0, 0.5, 0.15], smoke: [0.2, 0.18, 0.17], dust: [0.5, 0.45, 0.38] },
 ];
 
 /// A spectacle running.
@@ -265,7 +265,8 @@ impl Game {
             let ring = (r.ring_v * s.t).min(r.ring_r);
             let ring_k = (1.0 - s.t / (r.ring_r / r.ring_v * 3.0)).clamp(0.0, 1.0);
             let fade = (1.0 - (s.t - r.rise_s) / r.life).clamp(0.0, 1.0);
-            let cap_r = r.cap_r * (0.25 + 0.75 * grow);
+            // while it fades the cap spreads out and thins (wind shear), then it is gone
+            let cap_r = r.cap_r * (0.25 + 0.75 * grow) * (1.0 + 0.6 * (1.0 - fade));
             out.push(Cloud {
                 kind: 0,
                 at: s.at,

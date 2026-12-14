@@ -421,6 +421,7 @@ struct App {
     /// `--selftest`: run this many frames in a hidden, never-focused window, print timing and exit.
     selftest: Option<u32>,
     selftest_t0: Option<Instant>,
+    selftest_fly: Option<u32>,
 }
 
 impl App {
@@ -432,13 +433,35 @@ impl App {
         }
         if let Some(n) = self.selftest.as_mut() {
             let t0 = *self.selftest_t0.get_or_insert_with(Instant::now);
-            if st.game.now > 0.5 && !st.game.started {
+            if let Some(f) = self.selftest_fly.as_mut() {
+                // `--selftest fly`: the big world in the real window path, flying with the camera turning
+                *f += 1;
+                if *f == 5 {
+                    let seed = st.game.seed;
+                    st.game = Game::new_outskirts(seed);
+                    st.renderer.load_world(&mut st.game);
+                    st.hud.settings.apply(&mut st.renderer, Some(&st.audio), &mut st.game);
+                    st.game.start(true);
+                } else if *f == 120 {
+                    st.game.apply(0, Cmd::KeyDown(Key::N));
+                    st.game.apply(0, Cmd::KeyUp(Key::N));
+                    st.game.apply(0, Cmd::KeyDown(Key::Space));
+                    st.game.apply(0, Cmd::KeyDown(Key::W));
+                } else if *f == 300 {
+                    st.game.apply(0, Cmd::KeyUp(Key::Space));
+                    for _ in 0..6 {
+                        st.game.apply(0, Cmd::Wheel(-1));
+                    }
+                } else if *f > 300 {
+                    st.game.apply(0, Cmd::Look(0.8, 0.0));
+                }
+            } else if st.game.now > 0.5 && !st.game.started {
                 st.game.start(true);
             }
             *n -= 1;
             if *n == 0 {
                 let s = t0.elapsed().as_secs_f32();
-                let msg = format!("selftest ok: GPU {}, surface {:?}, 300 frames in {:.2}s", st.renderer.adapter_name, st.renderer.format, s);
+                let msg = format!("selftest ok: GPU {}, surface {:?}, frames done in {:.2}s", st.renderer.adapter_name, st.renderer.format, s);
                 println!("{msg}");
                 let _ = std::fs::write("selftest.log", msg + "
 ");
@@ -457,7 +480,7 @@ impl ApplicationHandler for App {
             el.create_window(
                 Window::default_attributes()
                     .with_title("Smokesteel — Vault Toy")
-                    .with_inner_size(LogicalSize::new(1280.0, 720.0))
+                    .with_inner_size(if self.selftest_fly.is_some() { LogicalSize::new(2560.0, 1369.0) } else { LogicalSize::new(1280.0, 720.0) })
                     .with_visible(self.selftest.is_none())
                     .with_active(self.selftest.is_none()),
             )
@@ -697,6 +720,10 @@ fn main() {
     let mut app = App::default();
     if args.iter().any(|a| a == "--selftest") {
         app.selftest = Some(300);
+        if args.iter().any(|a| a == "fly") {
+            app.selftest = Some(1500);
+            app.selftest_fly = Some(0);
+        }
     }
     el.run_app(&mut app).expect("run app");
 }

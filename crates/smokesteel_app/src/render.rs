@@ -791,6 +791,8 @@ pub struct RenderStats {
     pub chars_ms: f32,
     /// Building instance lists and recording commands (ms).
     pub record_ms: f32,
+    /// record split: globals+lights, build draws, upload, encode passes (ms)
+    pub record_parts: [f32; 4],
     /// Waiting for a swapchain image (ms): high when GPU-bound or vsync-limited.
     pub acquire_ms: f32,
     /// Building and recording the HUD (ms).
@@ -2648,6 +2650,8 @@ impl Renderer {
             self.ready_dirty = false;
         }
 
+        let t_build = std::time::Instant::now();
+        self.stats.record_parts[0] = (t_build - t_rec).as_secs_f32() * 1e3;
         // ---------- build instances and draws ----------
         // instance 1 draws the window's chunks: in a big world flagged so their ambient is the baked sky light
         let world_flag = if game.outskirts.is_some() { WORLD } else { RECV };
@@ -3489,6 +3493,8 @@ impl Renderer {
             }
         }
 
+        let t_up = std::time::Instant::now();
+        self.stats.record_parts[1] = (t_up - t_build).as_secs_f32() * 1e3;
         // ---------- upload ----------
         if insts.len() > self.inst_cap {
             self.inst_cap = insts.len().next_power_of_two();
@@ -3513,6 +3519,8 @@ impl Renderer {
             crate::render::wbuf(&self.queue, &self.sprite_buf, 0, bytemuck::cast_slice(&sprites));
         }
 
+        let t_enc = std::time::Instant::now();
+        self.stats.record_parts[2] = (t_enc - t_up).as_secs_f32() * 1e3;
         // ---------- target ----------
         self.stats.draws = (draws.len() + shadow_draws.len()) as u32;
         self.stats.instances = (insts.len() + sprites.len()) as u32;
@@ -3875,6 +3883,7 @@ impl Renderer {
         overlay(&self.device, &self.queue, &mut enc, &view);
         self.stats.hud_ms = t_hud.elapsed().as_secs_f32() * 1000.0;
         self.stats.record_ms = rec;
+        self.stats.record_parts[3] = rec - self.stats.record_parts[0] - self.stats.record_parts[1] - self.stats.record_parts[2];
         ts(&mut enc, 6, &self.gpu_timer);
         // resolve timestamps into a free readback slot (skipped if all are still in flight)
         let mut mapped_slot = None;

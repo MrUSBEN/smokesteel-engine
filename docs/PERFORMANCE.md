@@ -344,3 +344,10 @@ Part of these ran while another game was using the machine (QA perf rows 3–5×
 | city-flood | 11.8 / 20.8 | 4.8 | |
 | wreckage-walk | 11.5 / 24.8 | 4.6 | |
 Baselines not accepted: accepting would hide the flood-lava regression. Open: village inferno, flood-lava/flood-water particle path, street-fire collapse spike.
+
+**Fixes round (2026-12-14, after user play):** QA quick 39/39. Stress with faster fire: rpg-house 20.0 / 36.5 (was 17.0 /
+30.3), street-fire 34.6 / 204 (39 / 175), village-inferno 79.8 / 277 (75 / 242: heat 15 + therm 12.6 ms, burn time was not
+its cost), meteors worst 40.7 (one LOD rebuild), flood-lava 32.6 (regression stays). Fly-through stutter: the user's log
+showed 150–225 ms `render record` frames while flying (many window refreshes) and after a nuke; not reproduced headless or
+in `--selftest fly` (hidden 2560x1369 window, 57 m/s, 4800 to refresh: no hitch). Record is now split (lights / build /
+upload / encode) in F3's worst frame, headless bench and the dev log's HITCH lines, to name the part next time.

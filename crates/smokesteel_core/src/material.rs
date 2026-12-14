@@ -168,6 +168,9 @@ pub struct Material {
     /// Natural ground (soil, grass, sand…): meshed with smooth slope normals and no corner darkening between its own
     /// cells, so 5 cm steps on a gentle slope light like a smooth hill instead of dark contour lines.
     pub smooth: bool,
+    /// A separate thing lying on whatever is under it (loot: cash bundles, jewels, gold): its surface is meshed on
+    /// its own, never blended into the neighbouring cells' surface.
+    pub apart: bool,
     /// Hardness tier (99 = unbreakable by tools: bedrock, loot).
     pub tier: u8,
     pub class: u8,
@@ -300,6 +303,7 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
         },
         name,
         smooth: false,
+        apart: false,
         tier,
         class,
         span,
@@ -415,6 +419,7 @@ const fn sheet(mut mt: Material, k: f32, tear: f32, pierce: u8, tough: f32) -> M
 const fn loot(name: &'static str, color: u32, value: f32) -> Material {
     let mut mt = m(name, 99, class::LOOT, 48, color, NEVER, "Press E to grab it");
     mt.value = value;
+    mt.apart = true;
     mt.pattern = Pattern::Noise { base: 110, var: 130 };
     mt
 }
@@ -472,7 +477,8 @@ const fn burns(mut mt: Material) -> Material {
         mt.density = 600.0;
     }
     mt.ignite = 300.0;
-    mt.fuel = 7.0;
+    // seconds per 5 cm cell (was 7: a big wooden thing burnt for many minutes; the char front now moves in too)
+    mt.fuel = 2.0;
     mt.therm = WOOD_T;
     mt.chem = chem::ORGANIC;
     mt.absorb = 0.03;

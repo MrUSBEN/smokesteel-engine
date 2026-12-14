@@ -55,10 +55,11 @@ pub const AREA_BARE: f32 = 0.3;
 pub const BURN_SMOKE: f32 = 1.0;
 pub const SMOULDER_CO: f32 = 3.0;
 pub const PLUME_K: f32 = 400.0;
-/// Flames need oxygen: how hard a fire burns in air of breathable share `b` (`Game::breathable`): fully above 0.8
-/// (17 % oxygen), out below 0.66 (about 14 %).
+/// Flames need oxygen: how hard a fire burns in air of breathable share `b` (`Game::breathable`): fully above 0.7,
+/// out below 0.45 (was 0.8 / 0.66: a fire's own exhaust round it choked it, so a big wooden thing in a room smouldered
+/// for many minutes; a sealed room still puts a fire out).
 pub fn oxygen_factor(b: f32) -> f32 {
-    ((b - 0.66) / 0.14).clamp(0.0, 1.0)
+    ((b - 0.45) / 0.25).clamp(0.0, 1.0)
 }
 /// Char a fire leaves on whatever it touched (burn channel, 15 = black): the surface layer next to a flame is
 /// scorched in step with how far the flame has burnt, and the layer under a voxel that burnt away is left at this.
@@ -395,10 +396,18 @@ impl Game {
         self.sheet_loss(k);
         self.world.clear_cell(k);
         self.heat.remove(&k);
-        // the layer it burnt against keeps the char
+        // the layer it burnt against keeps the char, and flammable cells it laid bare catch: the char front moves into
+        // the wood instead of waiting for the flames beside it to heat the next layer (thick wood burnt for minutes)
         for &(dx, dy, dz) in &NB6 {
             if in_bounds(x + dx, y + dy, z + dz) {
-                self.scorch_world(idx(x + dx, y + dy, z + dz), SCORCH_LAYER);
+                let j = idx(x + dx, y + dy, z + dz);
+                self.scorch_world(j, SCORCH_LAYER);
+                let mt = material(self.world.mat[j]);
+                if mt.ignite > 0.0 && mt.fuel > 0.0 && !self.fires.contains_key(&j) {
+                    self.fires.insert(j, mt.fuel);
+                    let t = self.heat.get(&j).copied().unwrap_or(f32::MIN);
+                    self.heat.insert(j, t.max(mt.ignite));
+                }
             }
         }
         self.wake_near(p, 0.3);
@@ -479,7 +488,19 @@ impl Game {
                     b.rev = b.rev.wrapping_add(1);
                 }
                 if left <= 0.0 {
-                    // burnt out: ash, dropped with the rest of the batch below
+                    // burnt out: ash, dropped with the rest of the batch below; flammable cells it touched catch (the
+                    // char front moves in, as in the world)
+                    for &(dx, dy, dz) in &NB6 {
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        let nm = b.get(nx, ny, nz);
+                        if nm != 0 {
+                            let j = b.idx(nx, ny, nz);
+                            let nt = material(nm);
+                            if nt.ignite > 0.0 && nt.fuel > 0.0 && b.gb[j] != ASH && !b.fire.contains_key(&j) {
+                                b.fire.insert(j, nt.fuel);
+                            }
+                        }
+                    }
                     b.fire.remove(&k);
                     if b.gb[k] != ASH {
                         b.gb[k] = ASH;

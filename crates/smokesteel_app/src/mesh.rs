@@ -63,7 +63,9 @@ pub fn mesh_grid(
     glass_out: &mut MeshData,
     bed_out: Option<&mut MeshData>,
 ) {
-    mesh_grid_ex(get, false, col, x0, y0, z0, x1, y1, z1, offset, plain, opaque_out, glass_out, bed_out)
+    // a standalone grid (a loose piece, a door, a part) has no neighbour to own the faces on its low side: the surface
+    // mesher makes a face from a cell towards +x/+y/+z only, so mesh one cell of air around it
+    mesh_grid_ex(get, false, col, x0 - 1, y0 - 1, z0 - 1, x1 + 1, y1 + 1, z1 + 1, offset, plain, opaque_out, glass_out, bed_out)
 }
 
 /// `mesh_grid`; with `no_ground` natural ground (`smooth` materials) is left out, it is drawn by the ground tiles

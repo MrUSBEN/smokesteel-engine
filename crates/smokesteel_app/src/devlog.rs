@@ -165,7 +165,7 @@ impl Frames {
             line(
                 "HITCH",
                 format!(
-                    "{dt:.1} ms (step {:.1} / sync {:.1} / render {:.1}) · systems [{}] · renderer shift {:.1} stream {:.1} far {:.1} · chunks remeshed {} · moving {}",
+                    "{dt:.1} ms (step {:.1} / sync {:.1} / render {:.1}) · systems [{}] · renderer shift {:.1} stream {:.1} far {:.1} · chunks remeshed {} · record lights {:.1} build {:.1} upload {:.1} encode {:.1} · wait {:.1} hud {:.1} present {:.1}",
                     split.0,
                     split.1,
                     split.2,
@@ -174,7 +174,13 @@ impl Frames {
                     r.load_ms[1],
                     r.load_ms[2],
                     r.chunks_remeshed,
-                    false
+                    r.record_parts[0],
+                    r.record_parts[1],
+                    r.record_parts[2],
+                    r.record_parts[3],
+                    r.acquire_ms,
+                    r.hud_ms,
+                    r.present_ms
                 ),
             );
         }
