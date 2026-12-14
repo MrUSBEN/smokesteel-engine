@@ -804,7 +804,7 @@ impl Ctx {
                 // every loose body: id, cells, debris/asleep, seconds still, burning cells, distance from the player
                 for b in &g.bodies {
                     let n = b.gm.iter().filter(|&&m| m != 0).count();
-                    self.log.push(format!("body {} cells {} debris {} sleep {} still {:.1} fire {} dist {:.1} at {:.1} {:.1} {:.1}", b.id, n, b.debris, b.sleep, b.still, b.fire.len(), b.pos.dist(g.pl.p), b.pos.x, b.pos.y, b.pos.z));
+                    self.log.push(format!("body {} cells {} debris {} sleep {} rest {} still {:.1} v {:.2} spin {:.2} hits {} fire {} dist {:.1} at {:.1} {:.1} {:.1}", b.id, n, b.debris, b.sleep, b.rest, b.still, b.v.len(), b.wv.len(), b.hits, b.fire.len(), b.pos.dist(g.pl.p), b.pos.x, b.pos.y, b.pos.z));
                 }
             }
             "heathist" => {

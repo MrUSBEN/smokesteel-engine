@@ -115,14 +115,26 @@ impl Game {
 
     /// Step burning world voxels.
     fn burn_world(&mut self, tick: f32, flames: &mut Vec<V3>) {
-        let mut keys: Vec<usize> = self.fires.keys().copied().collect();
-        if keys.len() > BUDGET {
-            keys.sort_unstable();
-            let s = self.fire_scan % keys.len();
-            keys.rotate_left(s);
-            keys.truncate(BUDGET);
-            self.fire_scan = self.fire_scan.wrapping_add(BUDGET);
-        }
+        // over budget: the next `BUDGET` in cell order, so a region burns through together (spread evenly, every
+        // part of a big fire draws the air down at once and most of it smothers). The order is sorted once a pass,
+        // not every tick (a house fire lists 240k cells: that sort was most of the fire step); fires lit since wait
+        // for the next pass.
+        let n = self.fires.len();
+        let keys: Vec<usize> = if n > BUDGET {
+            if self.fire_scan >= self.fire_order.len() {
+                self.fire_order = self.fires.keys().copied().collect();
+                self.fire_order.sort_unstable();
+                self.fire_scan = 0;
+            }
+            let end = (self.fire_scan + BUDGET).min(self.fire_order.len());
+            let ks: Vec<usize> = self.fire_order[self.fire_scan..end].iter().copied().filter(|k| self.fires.contains_key(k)).collect();
+            self.fire_scan = end;
+            ks
+        } else {
+            self.fire_order.clear();
+            self.fire_scan = 0;
+            self.fires.keys().copied().collect()
+        };
         let scale = (self.fires.len() as f32 / BUDGET as f32).max(1.0);
         let mut out: Vec<usize> = Vec::new();
         let mut heat: Vec<(usize, f32)> = Vec::new();

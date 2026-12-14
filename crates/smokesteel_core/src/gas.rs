@@ -605,8 +605,7 @@ impl Game {
         self.gas.stepped = 0;
         // hot voxels and fires warm the air and light gas: gathered once a tick for all clouds (a burning house lists
         // ~40k hot cells, so walking them per cloud was most of the gas cost, and warmed the air once per cloud)
-        self.warm_from_heat();
-        let hot = self.hot_gas_cells();
+        let hot = self.gather_heat();
         for bx in boxes {
             if let Some(nb) = self.step_gas_box(bx, tick, &mut total, &hot) {
                 kept.push(nb);
@@ -1048,10 +1047,14 @@ impl Game {
         self.work_out_open(&todo);
     }
 
-    /// Hot voxels (60 K over the world) and fires warm the gas cell above them, where there is a cloud.
-    fn warm_from_heat(&mut self) {
+    /// Hot voxels and fires, gathered in one walk a tick (a burning house lists ~400k hot cells and 240k fires):
+    /// they warm the air over them (a cloud forms there), and the gas cells with something hot enough in them to
+    /// light the lowest-lighting gas are returned with their hottest temperature.
+    fn gather_heat(&mut self) -> CellMap<f32> {
         let amb = self.ambient;
+        let lowest = GASES.iter().filter(|g| g.burn_t > 0.0).map(|g| g.burn_t).fold(f32::INFINITY, f32::min);
         let mut add: CellMap<f32> = CellMap::default();
+        let mut hot: CellMap<f32> = CellMap::default();
         for (&k, &e) in self.heat.iter() {
             let m = self.world.mat[k];
             if m == 0 {
@@ -1059,18 +1062,33 @@ impl Game {
             }
             let mt = material(m);
             let t = crate::thermal::temp(e, mt.melt, mt.therm.lk());
-            if t - amb < 60.0 {
+            if t - amb < 60.0 && t < lowest {
                 continue;
             }
-            let (x, y, z) = gcell(crate::probe::cell_pos(k) + v3(0.0, VS, 0.0));
-            if self.gas.has(x, y, z) {
-                *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02;
+            let c = crate::probe::cell_pos(k);
+            if t - amb >= 60.0 {
+                let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
+                if self.gas.has(x, y, z) {
+                    *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02;
+                }
+            }
+            if t >= lowest {
+                let (x, y, z) = gcell(c);
+                let h = hot.entry(gidx(x, y, z)).or_insert(t);
+                *h = h.max(t);
             }
         }
+        let pilot = lowest.is_finite();
         for &k in self.fires.keys() {
-            let (x, y, z) = gcell(crate::probe::cell_pos(k) + v3(0.0, VS, 0.0));
+            let c = crate::probe::cell_pos(k);
+            let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
             if self.gas.has(x, y, z) {
                 *add.entry(gidx(x, y, z)).or_insert(0.0) += 40.0;
+            }
+            if pilot {
+                let (x, y, z) = gcell(c);
+                let h = hot.entry(gidx(x, y, z)).or_insert(crate::fire::PILOT_T);
+                *h = h.max(crate::fire::PILOT_T);
             }
         }
         // in cell order, so the boxes grow the same way every run
@@ -1080,33 +1098,6 @@ impl Game {
             let (x, y, z) = crate::world::xyz(i);
             self.gas.grow(x, y, z);
             self.gas.warm[i] = (self.gas.warm[i] + k * 0.25).min(WARM_MAX);
-        }
-    }
-
-    /// Gas cells with something hot enough in them to light the lowest-lighting gas (hottest temperature in each).
-    fn hot_gas_cells(&self) -> CellMap<f32> {
-        let mut hot: CellMap<f32> = CellMap::default();
-        let lowest = GASES.iter().filter(|g| g.burn_t > 0.0).map(|g| g.burn_t).fold(f32::INFINITY, f32::min);
-        if !lowest.is_finite() {
-            return hot;
-        }
-        for (&k, &e) in self.heat.iter() {
-            let m = self.world.mat[k];
-            if m == 0 {
-                continue;
-            }
-            let mt = material(m);
-            let t = crate::thermal::temp(e, mt.melt, mt.therm.lk());
-            if t >= lowest {
-                let (x, y, z) = gcell(crate::probe::cell_pos(k));
-                let e = hot.entry(gidx(x, y, z)).or_insert(t);
-                *e = e.max(t);
-            }
-        }
-        for &k in self.fires.keys() {
-            let (x, y, z) = gcell(crate::probe::cell_pos(k));
-            let e = hot.entry(gidx(x, y, z)).or_insert(crate::fire::PILOT_T);
-            *e = e.max(crate::fire::PILOT_T);
         }
         hot
     }

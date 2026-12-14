@@ -308,6 +308,9 @@ pub struct Game {
     pub cast_t: f32,
     pub fire_t: f32,
     pub fire_scan: usize,
+    /// Over budget: the burning cells in cell order, taken `fire::BUDGET` at a time from `fire_scan` and sorted
+    /// again once per pass (not every tick).
+    pub fire_order: Vec<usize>,
     pub fire_lights: Vec<(V3, f32)>,
     pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
@@ -545,6 +548,7 @@ impl Game {
             cast: std::collections::HashMap::new(),
             cast_t: 0.0,
             fire_scan: 0,
+            fire_order: Vec::new(),
             fire_lights: Vec::new(),
             crackle_t: 0.0,
             prof: Prof::default(),

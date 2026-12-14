@@ -120,6 +120,25 @@ impl Body {
         let l = self.to_grid(p);
         self.get((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32) != 0
     }
+    /// Has a solid cell within `r` (whole cells, at least one) of world point `p`?
+    pub fn touches(&self, p: V3, r: f32) -> bool {
+        let l = self.to_grid(p);
+        let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+        let n = ((r / VS).ceil() as i32).max(1);
+        if cx + n < 0 || cy + n < 0 || cz + n < 0 || cx - n >= self.w || cy - n >= self.h || cz - n >= self.d {
+            return false;
+        }
+        for y in cy - n..=cy + n {
+            for z in cz - n..=cz + n {
+                for x in cx - n..=cx + n {
+                    if self.get(x, y, z) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
     /// Inverse inertia applied in world space.
     #[inline]
     fn iw(&self, v: V3) -> V3 {
@@ -226,11 +245,19 @@ impl Game {
     pub fn body_index(&self, id: u32) -> Option<usize> {
         self.bodies.iter().position(|b| b.id == id)
     }
+    /// Wake sleeping pieces within `r` of `p`. A small wake (a cell burning out, melting, a grain going: `r` up to
+    /// `WAKE_TOUCH_M`) wakes only a piece with a cell within `r` of the point, not every piece whose bounding sphere
+    /// reaches it: a burning house drops a cell every few milliseconds, and a collapsed roof piece metres across would
+    /// otherwise never sleep.
     pub fn wake_near(&mut self, p: V3, r: f32) {
         for b in &mut self.bodies {
-            if b.sleep && b.pos.dist(p) < b.rad + r {
-                b.wake();
+            if !b.sleep || b.pos.dist(p) >= b.rad + r {
+                continue;
             }
+            if r <= WAKE_TOUCH_M && !b.touches(p, r) {
+                continue;
+            }
+            b.wake();
         }
     }
 
@@ -240,7 +267,7 @@ impl Game {
         if n == 0 {
             return None;
         }
-        if n < 20 {
+        if n < CRUMB {
             for c in cells {
                 if self.fx.rng.f() < 0.5 {
                     let p = f.q.rot(v3((c.i as f32 + 0.5) * VS, (c.j as f32 + 0.5) * VS, (c.k as f32 + 0.5) * VS) - f.c) + f.pos;
@@ -478,6 +505,7 @@ impl Game {
             }
             comps
         };
+        let left = comps.iter().map(|c| c.len()).max().unwrap_or(0);
         if comps.len() > 1 {
             let mut comps = comps;
             comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
@@ -514,6 +542,26 @@ impl Game {
             }
         }
         if let Some(idx) = self.body_index(id) {
+            // rubble burnt or carved down to a crumb goes the way a crumb knocked off does (`create_body`): a few
+            // chips, not a rigid body spinning in the pile (a burning house left hundreds of them)
+            if self.bodies[idx].debris && left < CRUMB {
+                let b = &self.bodies[idx];
+                let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
+                    .filter(|&k| b.gm[k] != 0)
+                    .map(|k| {
+                        let (x, y, z) = b.cell_of(k);
+                        (b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), b.color(k))
+                    })
+                    .collect();
+                for (p, col) in chips {
+                    if self.fx.erng.f() < 0.5 {
+                        let (a, c) = (self.fx.erng.r(1.0), self.fx.erng.r(1.0));
+                        self.fx.chunk(p, col, a, 0.3, c, 0.6);
+                    }
+                }
+                self.remove_body(id);
+                return;
+            }
             self.refresh_body(idx);
         }
     }
@@ -854,6 +902,10 @@ impl Game {
         let held = self.held.as_ref().map(|h| h.body);
         let big = self.outskirts.is_some();
         let mut gone = Vec::new();
+        // a crowd of awake pieces (a collapsed burning roof) jostles in its pile forever under the strict calm test:
+        // then a piece that is barely moving and touching things counts as calm
+        let crowd = self.bodies.iter().filter(|b| !b.sleep).count() > CROWD;
+        let (cv, cw) = if crowd { (CROWD_V * CROWD_V, CROWD_W * CROWD_W) } else { (0.04, 0.12) };
         for b in &mut self.bodies {
             if b.sleep {
                 continue;
@@ -868,7 +920,7 @@ impl Game {
                 gone.push(b.id);
                 continue;
             }
-            let calm = b.v.len_sq() < 0.04 && b.wv.len_sq() < 0.12;
+            let calm = b.v.len_sq() < cv && b.wv.len_sq() < cw;
             if b.hits > 0 && calm && Some(b.id) != held {
                 b.rest += 1;
             } else {
@@ -985,6 +1037,18 @@ impl Game {
 /// Pieces that may break off the world within `PIECE_BURST_S` seconds before further collapses fall unbroken.
 pub const PIECES_PER_EVENT: u32 = 32;
 pub const PIECE_BURST_S: f32 = 0.5;
+/// Pieces of fewer cells are not made (they burst into chips), and rubble that burns or is carved down below it
+/// crumbles the same way (`split_body`).
+pub const CRUMB: usize = 20;
+
+/// `Game::wake_near` radius up to which a piece must really touch the point to wake.
+pub const WAKE_TOUCH_M: f32 = 0.45;
+
+/// Awake pieces past which the calm test loosens to `CROWD_V` m/s and `CROWD_W` rad/s (`update_bodies`).
+pub const CROWD: usize = 48;
+pub const CROWD_V: f32 = 0.3;
+pub const CROWD_W: f32 = 0.8;
+
 /// Settling rubble: seconds asleep before a piece bakes back into the world, far from the player (beyond
 /// `SETTLE_FAR_M`) and anywhere but right beside them (`SETTLE_NEAR_M`); scaled by the governor's `merge_rest`.
 pub const SETTLE_FAR_S: f32 = 6.0;
