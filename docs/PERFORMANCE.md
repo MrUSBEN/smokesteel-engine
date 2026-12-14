@@ -325,4 +325,22 @@ Spike left: a burning house collapsing (stability apply 72 ms + piece mesh 84 ms
 | wreckage-walk | 11.0 / 22.7 | |
 | meteors | 13.5 / 48.5 | worst = one LOD stream rebuild (27 ms) |
 | flood-lava | 31.9 / 43 (baseline 24) | particles 12 + columns 6.5 ms a step, sync 15 |
-Part of these ran while another game was using the machine (QA perf rows 3–5× slow then): re-measure idle.
+Part of these ran while another game was using the machine (QA perf rows 3–5× slow then): re-measured idle below.
+
+**Round 4 idle re-measure (2026-12-14, `--qa full --only stress`, nothing else running):** QA quick 39/39 (perf room 12.5 / 16.1, museum 13.9 / 17.3, smoke 16.3 / 20.8).
+| Row | Avg / worst ms | GPU ms | Notes |
+|---|---|---|---|
+| rpg-house | 17.0 / 30.3 | 6.8 | gas 0.9 |
+| street-fire | 39.0 / 174.5 (baseline 55.4 / 113.4) | 10.6 | heat 5.6, therm 4.0, bodies 3.2; spike = house collapse |
+| junkyard | 13.3 / 20.2 | 5.8 | |
+| flood-water | 30.3 / 40.4 | 9.5 | water 9.5 |
+| flood-lava | **33.2 / 42.1 (baseline 24.9) FAIL** | 10.6 | water 10.5, cols 4.0 — a real regression, not load |
+| flood-call / lava-call | 17.3 / 26.1, 17.7 / 28.9 | 7.1 / 7.5 | |
+| barrage | 15.0 / 22.0 | 5.6 | |
+| meteors | 13.3 / 35.7 | 4.6 | worst = LOD stream rebuild |
+| nuke | 9.3 / 15.9 | 4.3 | |
+| village-inferno | 75.0 / 242.1 | 20.3 | heat 15.4, therm 13.2, gas 5.8, bodies 4.7 |
+| tall-hit | 9.4 / 18.1 | 4.2 | |
+| city-flood | 11.8 / 20.8 | 4.8 | |
+| wreckage-walk | 11.5 / 24.8 | 4.6 | |
+Baselines not accepted: accepting would hide the flood-lava regression. Open: village inferno, flood-lava/flood-water particle path, street-fire collapse spike.

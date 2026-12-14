@@ -74,3 +74,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf museum: avg 36.37 ms, worst 58.28 ms (baseline 11.20 / 13.77)
   - perf outskirts-walk: avg 18.96 ms, worst 40.53 ms (baseline 7.33 / 15.51)
   - perf outskirts-fly: avg 23.54 ms, worst 58.58 ms (baseline 11.43 / 17.74)
+- ? — qa quick: 39 passed, 0 failed, 0 notes (241 s)
