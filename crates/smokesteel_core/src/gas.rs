@@ -38,8 +38,8 @@ pub const CELL_L: f32 = GSIZE * GSIZE * GSIZE * 1000.0;
 /// the player. Farther, smoke shows as column puffs (effect only) and the other species are not tracked: far smoke
 /// changes nothing you can play with, and a burning village's column was a million cells. A cloud whose box lies
 /// wholly beyond `GAS_KEEP_M` leaves the grid the same way.
-pub const GAS_NEAR_M: f32 = 48.0;
-pub const GAS_KEEP_M: f32 = 64.0;
+pub const GAS_NEAR_M: f32 = 32.0;
+pub const GAS_KEEP_M: f32 = 48.0;
 /// Litres of far smoke per puff, and most puffs a cloud leaving the grid turns into.
 const FAR_PUFF_L: f32 = 1500.0;
 const FAR_PUFFS_MAX: usize = 150;

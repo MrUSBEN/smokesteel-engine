@@ -40,8 +40,8 @@ impl Hasher for CellHash {
 /// `HEAT_MID_EVERY`th thermal tick with that much longer a step, beyond `HEAT_FAR_M` every `HEAT_FAR_EVERY`th; cells
 /// in one 1.6 m block share their turn (pairs inside a block stay exact), blocks are staggered so the work is even.
 /// Conductance is limited per step (`limit_g`), so the long step stays stable: far heat moves a little slower.
-pub const HEAT_NEAR_M: f32 = 48.0;
-pub const HEAT_FAR_M: f32 = 128.0;
+pub const HEAT_NEAR_M: f32 = 16.0;
+pub const HEAT_FAR_M: f32 = 64.0;
 pub const HEAT_MID_EVERY: u32 = 4;
 pub const HEAT_FAR_EVERY: u32 = 16;
 
@@ -303,45 +303,11 @@ impl Game {
             return;
         }
         let amb = self.ambient;
-        // world cell -> (0 = world, else body index + 1; cell; temperature)
+        // hot (or cold) cells of pieces, filed by the world cell they sit in: world cell -> (body index + 1, cell,
+        // temperature). World cells are looked up in the heat list directly when a piece's surface meets them (a
+        // barrage lists ~700k warm cells: filing them all cost 150–230 ms a contact pass)
         let mut hot: CellMap<(usize, usize, f32)> = CellMap::default();
-        // 1 m bins holding any of them, so a piece far from everything hot costs one lookup per bin it spans
-        let mut bins: CellSet<(i32, i32, i32)> = CellSet::default();
-        let bin = |x: i32, y: i32, z: i32| (x.div_euclid(20), y.div_euclid(20), z.div_euclid(20));
-        // only world cells in a bin some piece reaches can touch one: a burning wall far from any piece costs a
-        // bin lookup per cell, not a map entry
-        let mut near: CellSet<(i32, i32, i32)> = CellSet::default();
-        for b in &self.bodies {
-            let r = b.rad + VS * (RAD_GAP + 1) as f32;
-            let lo = (b.pos - crate::math::v3(r, r, r)).cell();
-            let hi = (b.pos + crate::math::v3(r, r, r)).cell();
-            let (blo, bhi) = (bin(lo.0, lo.1, lo.2), bin(hi.0, hi.1, hi.2));
-            for y in blo.1..=bhi.1 {
-                for z in blo.2..=bhi.2 {
-                    for x in blo.0..=bhi.0 {
-                        near.insert((x, y, z));
-                    }
-                }
-            }
-        }
-        for (&k, &e) in &self.heat {
-            let m = self.world.mat[k];
-            if m == 0 {
-                continue;
-            }
-            let (x, y, z) = xyz(k);
-            if !near.contains(&bin(x, y, z)) {
-                continue;
-            }
-            let mt = material(m);
-            let t = temp(e, mt.melt, mt.therm.lk());
-            if (t - amb).abs() < CONTACT_K {
-                continue;
-            }
-            let (x, y, z) = xyz(k);
-            hot.insert(k, (0, k, t));
-            bins.insert(bin(x, y, z));
-        }
+        let (big, me, n) = (self.outskirts.is_some(), (self.pl.p.x, self.pl.p.z), self.therm_n);
         for (bi, b) in self.bodies.iter().enumerate() {
             for (&k, &e) in &b.heat {
                 let m = b.gm[k];
@@ -362,33 +328,31 @@ impl Game {
                 if hot.get(&wi).map_or(true, |h| (h.2 - amb).abs() < (t - amb).abs()) {
                     hot.insert(wi, (bi + 1, k, t));
                 }
-                bins.insert(bin(cx, cy, cz));
             }
         }
-        if hot.is_empty() {
-            return;
-        }
+        // a world cell's temperature, when it is listed and off the world temperature enough to matter
+        let heat = &self.heat;
+        let wmat = &self.world.mat;
+        let world_hot = |wi: usize| -> Option<(usize, usize, f32)> {
+            let e = *heat.get(&wi)?;
+            let m = wmat[wi];
+            if m == 0 {
+                return None;
+            }
+            let mt = material(m);
+            let t = temp(e, mt.melt, mt.therm.lk());
+            ((t - amb).abs() >= CONTACT_K).then_some((0, wi, t))
+        };
         // (0 = world / body index + 1, cell, joules)
         let mut flows: Vec<(usize, usize, f32)> = Vec::new();
         for (bi, b) in self.bodies.iter().enumerate() {
-            let r = b.rad + VS;
-            let lo = (b.pos - crate::math::v3(r, r, r)).cell();
-            let hi = (b.pos + crate::math::v3(r, r, r)).cell();
-            let (blo, bhi) = (bin(lo.0, lo.1, lo.2), bin(hi.0, hi.1, hi.2));
-            let mut near = false;
-            'scan: for y in blo.1..=bhi.1 {
-                for z in blo.2..=bhi.2 {
-                    for x in blo.0..=bhi.0 {
-                        if bins.contains(&(x, y, z)) {
-                            near = true;
-                            break 'scan;
-                        }
-                    }
-                }
-            }
-            if !near {
+            // far pieces take their turn like far world heat, with the longer step
+            let (bx, by, bz) = b.pos.cell();
+            let (stride, due) = if in_bounds(bx, by, bz) { heat_stride(idx(bx, by, bz), me, big, n) } else { (1, true) };
+            if !due {
                 continue;
             }
+            let dt = dt * stride as f32;
             for k in 0..b.gm.len() {
                 let m = b.gm[k];
                 if m == 0 {
@@ -411,7 +375,7 @@ impl Game {
                             break;
                         }
                         let wi = idx(nx, ny, nz);
-                        if let Some(&(tag, j, ts)) = hot.get(&wi) {
+                        if let Some((tag, j, ts)) = hot.get(&wi).copied().or_else(|| world_hot(wi)) {
                             if tag == bi + 1 {
                                 break;
                             }
@@ -891,7 +855,7 @@ mod stride_tests {
         let near = crate::world::idx(100, 10, 100);
         assert_eq!(heat_stride(near, me, true, 7), (1, true));
         // 80 m away: every 4th tick; 200 m: every 16th; each exactly once per stride
-        for (x, s) in [(1600, HEAT_MID_EVERY), (4000, HEAT_FAR_EVERY)] {
+        for (x, s) in [(600, HEAT_MID_EVERY), (2000, HEAT_FAR_EVERY)] {
             let k = crate::world::idx(x, 10, 100);
             let due = (0..s).filter(|&n| heat_stride(k, me, true, n).1).count();
             assert_eq!((heat_stride(k, me, true, 0).0, due), (s, 1));

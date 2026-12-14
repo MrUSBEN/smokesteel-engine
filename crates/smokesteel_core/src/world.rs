@@ -746,7 +746,9 @@ impl World {
         }
     }
     /// Remove many voxels at once (a brush edit): `clear_cell` for each, but one support box for all of them and no
-    /// grain check — the caller wakes the grains it saw around the hole.
+    /// grain check — the caller wakes the grains it saw around the hole. Natural ground (`Material::smooth`) going
+    /// only needs a support check when something built rests on it (a crater in a field holds nothing up, and its
+    /// check copied millions of generated cells).
     pub fn clear_many(&mut self, cells: &[usize]) {
         let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
         for &i in cells {
@@ -754,7 +756,23 @@ impl World {
             if !in_bounds(x, y, z) {
                 continue;
             }
+            let was = self.mat[i];
             self.mat[i] = 0;
+            let above = self.mat[idx(x, y + 1, z)];
+            let ground = |m: u8| m != 0 && material::material(m).smooth;
+            if ground(was) && (above == 0 || ground(above)) {
+                if self.crack[i] != 0 {
+                    self.crack[i] = 0;
+                }
+                if self.burn[i] != 0 {
+                    self.burn[i] = 0;
+                }
+                if self.owner[i] != 0 {
+                    self.owner[i] = 0;
+                }
+                self.mark_dirty(x, y, z);
+                continue;
+            }
             if self.crack[i] != 0 {
                 self.crack[i] = 0;
             }

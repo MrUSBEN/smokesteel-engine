@@ -46,6 +46,8 @@ pub const SMOULDER: f32 = 0.2;
 /// and the heat that carries them up; smouldering without air, carbon monoxide.
 pub const BURN_CO2: f32 = 6.0;
 pub const BURN_STEAM: f32 = 3.0;
+/// Share of an area weapon's fireball radius that flashes bare ground (`blast_ignite`).
+pub const AREA_BARE: f32 = 0.3;
 pub const BURN_SMOKE: f32 = 1.0;
 pub const SMOULDER_CO: f32 = 3.0;
 pub const PLUME_K: f32 = 400.0;
@@ -512,7 +514,10 @@ impl Game {
 
     /// A blast's fireball: everything within `r` of the centre sees a flame at `tf` with coefficient `h` for
     /// `FIREBALL_S` seconds, fading over the outer part of the ball: what burns catches, metal barely warms.
-    pub(crate) fn blast_ignite(&mut self, c: V3, r: f32, tf: f32, h: f32) {
+    /// `area`: an area weapon (`Tool::detail` 1) flashes bare ground (what cannot burn) only in the crater core
+    /// (`AREA_BARE` of the ball): a 0.3 s fireball warms soil a few millimetres deep, and listing every 5 cm ground
+    /// cell it touched was most of a barrage's heat work (~700k cells).
+    pub(crate) fn blast_ignite(&mut self, c: V3, r: f32, tf: f32, h: f32, area: bool) {
         if tf <= 0.0 || h <= 0.0 {
             return;
         }
@@ -520,7 +525,7 @@ impl Game {
         let (cx, cy, cz) = c.cell();
         // under load (`heat_floor` knob) the flash on what cannot burn only reaches the inner part of the ball: a
         // barrage would otherwise list hundreds of thousands of warm soil cells; what burns is still lit all the way
-        let bare_r = r * self.gov.get(crate::governor::knob::HEAT_FLOOR);
+        let bare_r = r * self.gov.get(crate::governor::knob::HEAT_FLOOR) * if area { AREA_BARE } else { 1.0 };
         // the ball's box (and a one-cell border) read once: the surface test looks at neighbours there
         let lo = [cx - rr - 1, cy - rr - 1, cz - rr - 1];
         let n = 2 * rr + 3;

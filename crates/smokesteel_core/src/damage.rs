@@ -942,7 +942,7 @@ impl Game {
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
         self.carve_world(p, tl.r, t, tl.p, &o);
         self.blast_chars(p, tl.r);
-        self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h);
+        self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0);
         self.alert(p, 25.0);
         for (id, pos, rad) in ids {
             if pos.dist(p) < rad + tl.r + 0.4 {
