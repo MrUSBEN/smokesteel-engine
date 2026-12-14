@@ -348,4 +348,5 @@ and acid simmer for minutes.
    water and lava blocks; walk through barrage wreckage. Stress rows: village inferno started from the lance,
    skyscraper rocket hit, city flood, nuke, wreckage walk. Target 16.7 / 33.3 ms.
 6. **Finish.** Docs, full QA, shots, exe to `dist/`, commits; no push.
-Parked: glass seen through glass (`[gaps]` has the plan).
+After step 6: glass seen through glass (`[gaps]` has the plan; user 2026-12-14: "should not be too complex", check how
+Blender (Eevee) and other engines layer transparent surfaces before building it).
