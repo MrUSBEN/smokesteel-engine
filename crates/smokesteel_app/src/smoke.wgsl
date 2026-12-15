@@ -172,8 +172,10 @@ fn cloud_shape(c: CloudU, p: vec3<f32>) -> vec3<f32> {
         // dust: the ground ring racing out and the base surge
         let rq = vec2<f32>(rxz - c.b.y, (p.y - stem_r * 0.4) * 1.8);
         let ring = sdf_soft(length(rq) - stem_r * 1.1, stem_r * 0.9) * c.b.z;
-        let bq = vec2<f32>(rxz / (cap_r * 0.75), p.y / (stem_r * 1.6));
-        let base = sdf_soft((length(bq) - 1.0) * stem_r, stem_r * 0.8) * 0.8;
+        // the base surge spreads out and thins as it ages (same smoke over a wider skirt)
+        let spread = 1.0 + 0.7 * (1.0 - exp(-c.c0.w / 45.0));
+        let bq = vec2<f32>(rxz / (cap_r * 0.75 * spread), p.y / (stem_r * 1.6 * (0.7 + 0.3 * spread)));
+        let base = sdf_soft((length(bq) - 1.0) * stem_r, stem_r * 0.8 * spread) * 0.8 / (spread * spread);
         // fireball: glowing core in the cap (and on the ground early)
         let core = sdf_soft(length(vec3<f32>(p.x, (p.y - cap_y) * 1.2, p.z)) - ball_r, ball_r * 0.8);
         return vec3<f32>(max(cap, stem), max(ring, base), core) * c.b.w;
@@ -198,13 +200,16 @@ fn cloud_noise(c: CloudU, p: vec3<f32>, wp: vec3<f32>, time: f32) -> f32 {
         let rxz = max(length(p.xz), 1e-3);
         let ctr = cap_r * 0.55;
         let tq = vec2<f32>(rxz - ctr, p.y - c.a.x);
-        let ang = c.c0.w * 0.05;
+        // the billows run fast while the blast drives them and settle as it ages (motion time saturates at ~25 s:
+        // a cloud drifting at rest, not a column with wind blowing through it)
+        let mt = 25.0 * (1.0 - exp(-c.c0.w / 25.0));
+        let ang = mt * 0.05;
         let cs = cos(ang);
         let sn = sin(ang);
         let rq = vec2<f32>(tq.x * cs - tq.y * sn, tq.x * sn + tq.y * cs);
         let inc = smoothstep(c.a.x * 0.6, c.a.x * 0.8, p.y);
         let rolled = vec3<f32>(p.x / rxz * (ctr + rq.x), c.a.x + rq.y, p.z / rxz * (ctr + rq.x));
-        q = c.p.xyz + mix(p - vec3<f32>(0.0, c.c0.w * c.a.z * 0.15, 0.0), rolled, inc);
+        q = c.p.xyz + mix(p - vec3<f32>(0.0, mt * c.a.z * 0.15, 0.0), rolled, inc);
     } else {
         q = wp - vec3<f32>(c.b.x, 2.5, c.b.y) * time;
     }

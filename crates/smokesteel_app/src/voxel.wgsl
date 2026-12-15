@@ -451,9 +451,14 @@ fn weather_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
 }
 
 /// Seen from under open water: murky green-blue, thick within a few metres.
-const UNDER_COL: vec3<f32> = vec3<f32>(0.05, 0.16, 0.17);
+// Clear water seen from inside: a light blue that is brighter near the surface (sunlight coming down) and darker
+// deep; red goes first with distance, so things a few metres off turn blue-green and fade out by ~40 m.
+const UNDER_COL: vec3<f32> = vec3<f32>(0.16, 0.42, 0.55);
 fn under_water(c: vec3<f32>, d: f32) -> vec3<f32> {
-    return mix(c * vec3<f32>(0.55, 0.85, 0.9), UNDER_COL * max(g.wsun.w, 0.1), 1.0 - exp(-d * 0.22));
+    let depth = max(g.under.y - g.cam_pos.y, 0.0);
+    let lit = max(g.wsun.w, 0.15) * mix(1.0, 0.45, clamp(depth / 25.0, 0.0, 1.0));
+    let tint = exp(-d * vec3<f32>(0.22, 0.06, 0.04));
+    return mix(c * tint, UNDER_COL * lit, 1.0 - exp(-d * 0.055));
 }
 
 fn fog_mix(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {

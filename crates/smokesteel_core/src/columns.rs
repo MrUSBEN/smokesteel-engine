@@ -275,6 +275,8 @@ pub struct ColStats {
     /// Columns of liquid set into voxels so far, and the voxels written.
     pub set: usize,
     pub set_cells: usize,
+    /// Melt particles quenched by the liquid they fell into (lava into water).
+    pub quenched: usize,
 }
 
 /// Every liquid column in the world.
@@ -1479,7 +1481,29 @@ impl crate::game::Game {
             let k = self.water.kind[i];
             if col_ok(k) {
                 let p = self.water.p[i];
-                let into = self.cols.surface(p.x, p.z).is_some_and(|(l, b, _, _)| p.y < l - 0.03 && p.y > b - 0.2 && l - b.max(p.y - 1.0) > 0.12);
+                let surf = self.cols.surface(p.x, p.z);
+                // a melt that sets in the liquid it fell into (lava into water) stays a particle: the water quenches
+                // it (steam, hiss) and it sets where it lands, at the voxel scale, instead of joining the column and
+                // laying a column-sized slab on the bed
+                let fd = &FLUIDS[k as usize];
+                if let Some((l, b, ck, ce)) = surf {
+                    if ck != k && fd.freeze != 0 && fd.melt.is_finite() && col_temp(&FLUIDS[ck as usize], ce) < fd.melt {
+                        if p.y < l && p.y > b - 0.2 {
+                            if self.water.temp_of(i) > fd.melt - 1.0 {
+                                self.water.temp[i] = fd.melt - 40.0;
+                                self.water.v[i] = self.water.v[i] * 0.3;
+                                if self.water.quench.len() < 48 {
+                                    self.water.quench.push(v3(p.x, l + 0.05, p.z));
+                                }
+                                self.cols.stats.quenched += 1;
+                            }
+                        }
+                        i = (i + 1) % n;
+                        looked += 1;
+                        continue;
+                    }
+                }
+                let into = surf.is_some_and(|(l, b, _, _)| p.y < l - 0.03 && p.y > b - 0.2 && l - b.max(p.y - 1.0) > 0.12);
                 let rest = pressure && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > ABSORB_FAR_M * ABSORB_FAR_M;
                 if into || rest {
                     taken.push(i);

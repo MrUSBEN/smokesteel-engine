@@ -312,7 +312,7 @@ fn fs_wcomp(i: FOut) -> COut {
         discard;
     }
     let thick = f.g;
-    let foam = clamp(f.b, 0.0, 1.0);
+    var foam = clamp(f.b, 0.0, 1.0);
     let lk = looks[code_kind(f.a)];
     let alb = mix(lk.a.rgb, lk.b.rgb, code_mix(f.a));
     // glowing fluids: hot lava and metal by temperature, radioactive goo always
@@ -341,6 +341,11 @@ fn fs_wcomp(i: FOut) -> COut {
     let back = -g.cam_fwd.xyz;
     let n = normalize(g.cam_right.xyz * nv.x + g.cam_up.xyz * nv.y + back * nv.z);
     let wpos = g.cam_pos.xyz + g.cam_fwd.xyz * d + g.cam_right.xyz * vp.x + g.cam_up.xyz * vp.y;
+    // shore foam: a broken white line where the water thins against the ground (not for glowing or thick fluids)
+    if (looks[code_kind(f.a)].e.w < 0.5 && looks[code_kind(f.a)].b.w < 0.06) {
+        let br = vnoise3(vec3<f32>(wpos.x * 2.3, g.wx.w * 0.4, wpos.z * 2.3));
+        foam = max(foam, (1.0 - smoothstep(0.015, 0.09 + 0.05 * br, thick)) * smoothstep(0.3, 0.7, br) * 0.8);
+    }
     let v = normalize(g.cam_pos.xyz - wpos);
     let ndv = max(dot(n, v), 0.0);
     let fres = lk.k.w + (1.0 - lk.k.w) * pow(1.0 - ndv, 5.0);

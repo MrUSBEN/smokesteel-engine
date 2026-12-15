@@ -132,6 +132,7 @@ impl Ctx {
             "cols_volume" => g.cols.volume(None) as f64,
             "cols_lava" => g.cols.volume(Some(smokesteel_core::fluids::fluid::LAVA)) as f64,
             "cols_pages" => g.cols.pages.len() as f64,
+            "cols_quenched" => g.cols.stats.quenched as f64,
             "cols_awake" => g.cols.stats.awake as f64,
             "cols_ms" => g.cols.stats.ms as f64,
             "cols_set" => g.cols.stats.set as f64,
@@ -402,6 +403,16 @@ impl Ctx {
                 g.pl.v = v3(0.0, 0.0, 0.0);
                 g.pl.eye = 0.2;
                 g.pl.ground = true;
+                self.step(DT);
+            }
+            "geye" => {
+                // geye x y z: put the eye at global metres in the big world, flying (no fall)
+                let p = v3(f(1)?, f(2)?, f(3)?) - g.world_origin();
+                g.pl.fly = true;
+                let y = p.y - (g.pl.h - 0.1);
+                g.pl.p = v3(p.x, y, p.z);
+                g.pl.v = v3(0.0, 0.0, 0.0);
+                g.pl.eye = y;
                 self.step(DT);
             }
             "eye" => {
