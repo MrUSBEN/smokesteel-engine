@@ -312,7 +312,14 @@ pub struct Columns {
     pub ev: Events,
     /// Player position (pages pick their level by distance to it).
     pub focus: V3,
+    /// Rings spreading from impacts on liquid (x, z, game time, radius of the hit): drawn only (`fluid.wgsl`
+    /// ripples), the newest `RIPPLES`.
+    pub ripples: Vec<[f32; 4]>,
 }
+
+/// Impact rings kept for the renderer, and how long one lasts (s).
+pub const RIPPLES: usize = 16;
+pub const RIPPLE_S: f32 = 7.0;
 
 fn page_key(x: f32, z: f32) -> (i32, i32) {
     ((x / PAGE_M).floor() as i32, (z / PAGE_M).floor() as i32)
@@ -1523,12 +1530,27 @@ impl crate::game::Game {
     /// the columns again (`absorb_particles`). The volume comes out of the columns, so nothing is made from nothing.
     pub(crate) fn splash_cols(&mut self, p: V3, r: f32) {
         /// Splash particles per blast at most, and the most liquid (m³) one particle stands for.
-        const MAX_N: usize = 400;
+        const MAX_N: usize = 150;
         const MAX_MASS: f32 = 8.0;
-        /// Splash particles in flight at most over all blasts (a meteor shower on a lake: 100 blasts in 12 s).
-        const IN_FLIGHT: usize = 2500;
+        /// Splash particles in flight at most over all blasts (a meteor shower on a lake: 100 blasts in 12 s). Most of
+        /// the look is the drawn spray and ring (`Fx::spray`, `ripples`), not simulated water.
+        const IN_FLIGHT: usize = 1200;
         if self.cols.pages.is_empty() && self.outskirts.is_none() {
             return;
+        }
+        // the look: a ring spreading over the surface and white spray thrown up (drawn only, never starved by the pool)
+        if let Some((l, b, _, _)) = self.cols.surface(p.x, p.z) {
+            if l - b > 0.03 && (p.y - l).abs() < r + 0.5 {
+                let now = self.now;
+                let rp = &mut self.cols.ripples;
+                rp.retain(|q| now - q[2] < RIPPLE_S);
+                if rp.len() >= RIPPLES {
+                    rp.remove(0);
+                }
+                rp.push([p.x, p.z, now, r]);
+                let k = (r / 3.0).clamp(0.3, 3.0);
+                self.fx.spray(v3(p.x, l + 0.05, p.z), (90.0 * k) as usize, 6.0 * k.sqrt(), r * 0.6);
+            }
         }
         let room = (crate::fluids::WMAX - crate::fluids::GRAIN_RESERVE).saturating_sub(self.water.n).min(IN_FLIGHT.saturating_sub(self.water.n));
         let n = ((MAX_N as f32 * (r / 3.0).clamp(0.25, 1.0)) as usize).min(room);

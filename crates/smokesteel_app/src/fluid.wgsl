@@ -1,5 +1,5 @@
 // Screen-space fluid rendering for every fluid's particles (appended to voxel.wgsl, shares its globals). Nothing
-// here is per-fluid code: each pixel takes the look row (`looks[k]`, uploaded from FLUIDS[k].look) of the nearest
+// here is per-fluid code: each pixel takes the look row (`fu.looks[k]`, uploaded from FLUIDS[k].look) of the nearest
 // particle and is shaded by its numbers.
 //   zres:    MSAA scene depth (sample 0) -> linear eye depth (R32F)
 //   wdepth:  particles as sphere impostors -> nearest surface depth + look code (RG32F, own depth test)
@@ -25,7 +25,12 @@ struct Look {
     p: vec4<f32>,
     e: vec4<f32>,
 };
-@group(1) @binding(5) var<uniform> looks: array<Look, 16>;
+// The looks, then impact rings on liquid surfaces: (x, z, start time, radius of the hit); radius 0 = none.
+struct FluidU {
+    looks: array<Look, 16>,
+    ripples: array<vec4<f32>, 16>,
+};
+@group(1) @binding(5) var<uniform> fu: FluidU;
 // Look code = kind + 0.99 * texture mix.
 fn code_kind(c: f32) -> u32 {
     return min(u32(max(c, 0.0) + 0.001), 15u);
@@ -158,7 +163,7 @@ fn blur_dir(p: vec2<i32>, dir: vec2<i32>, first: bool) -> vec4<f32> {
         dim = vec2<i32>(textureDimensions(t_c));
     }
     let kind = code_kind(c0);
-    let smooth_m = select(0.04, looks[kind].b.w, d0 > 0.0);
+    let smooth_m = select(0.04, fu.looks[kind].b.w, d0 > 0.0);
     let rad = blur_px(max(d0, 0.05), smooth_m);
     let n = i32(ceil(rad));
     let s2 = 2.0 * (rad * 0.5) * (rad * 0.5);
@@ -230,6 +235,8 @@ struct CsOut {
     @location(1) foam: f32,
     @location(2) code: f32,
     @location(3) depth: f32,
+    // flow velocity (m/s, x and z), shared per mesh corner (see `cols.rs`)
+    @location(4) flow: vec2<f32>,
 };
 
 @vertex
@@ -240,28 +247,102 @@ fn vs_wsurf(v: CIn) -> CsOut {
     o.foam = v.dat.x;
     o.code = v.dat.y;
     o.depth = v.dat.z;
+    o.flow = v.col.xy;
     return o;
+}
+
+// Two-phase flow advection (Vlachos' flow maps): a pattern at `p` carried along `flow` (m/s) by two copies half a
+// cycle apart, each faded out as it resets, so it drifts downstream for ever without stretching. Returns (phase
+// offsets for copy 0 and 1 in metres, weight of copy 0).
+fn flow_phase(flow: vec2<f32>) -> vec4<f32> {
+    let t = g.wx.w * 0.6;
+    let f0 = fract(t);
+    let f1 = fract(t + 0.5);
+    let w0 = 1.0 - abs(2.0 * f0 - 1.0);
+    let span = 1.0 / 0.6;
+    return vec4<f32>(f0 * span, f1 * span, w0, 0.0);
+}
+
+// Ripples carried by the flow: value-noise chop moving downstream (0 on still water), in metres before scaling.
+fn flow_ripples(p: vec2<f32>, flow: vec2<f32>) -> f32 {
+    let sp = length(flow);
+    if (sp < 0.05) {
+        return 0.0;
+    }
+    let ph = flow_phase(flow);
+    let a = p - flow * ph.x;
+    let b = p - flow * ph.y + vec2<f32>(3.7, 1.9);
+    let na = vnoise3(vec3<f32>(a.x * 2.6, 0.0, a.y * 2.6)) + 0.5 * vnoise3(vec3<f32>(a.x * 6.1, 1.3, a.y * 6.1));
+    let nb = vnoise3(vec3<f32>(b.x * 2.6, 0.0, b.y * 2.6)) + 0.5 * vnoise3(vec3<f32>(b.x * 6.1, 1.3, b.y * 6.1));
+    return (mix(nb, na, ph.z) - 0.75) * min(sp, 3.0);
+}
+
+// Foam texture carried by the flow: broken white patches and streaks (0..1), denser with more foam.
+fn foam_pattern(p: vec2<f32>, flow: vec2<f32>, foam: f32) -> f32 {
+    let ph = flow_phase(flow);
+    // streaks stretched along the flow
+    let dir = select(vec2<f32>(1.0, 0.0), normalize(flow), length(flow) > 0.05);
+    let side = vec2<f32>(-dir.y, dir.x);
+    let a = p - flow * ph.x;
+    let b = p - flow * ph.y + vec2<f32>(5.1, 2.3);
+    let qa = vec2<f32>(dot(a, dir) * 1.2, dot(a, side) * 3.5);
+    let qb = vec2<f32>(dot(b, dir) * 1.2, dot(b, side) * 3.5);
+    let na = vnoise3(vec3<f32>(qa.x, g.wx.w * 0.15, qa.y)) * 0.65 + vnoise3(vec3<f32>(qa.x * 3.1, 2.0, qa.y * 3.1)) * 0.35;
+    let nb = vnoise3(vec3<f32>(qb.x, g.wx.w * 0.15, qb.y)) * 0.65 + vnoise3(vec3<f32>(qb.x * 3.1, 2.0, qb.y * 3.1)) * 0.35;
+    let n = mix(nb, na, ph.z);
+    // more foam lowers the threshold: a little foam is scattered flecks, a lot is a white sheet
+    let th = mix(0.72, 0.2, clamp(foam, 0.0, 1.0));
+    return smoothstep(th, th + 0.12, n);
 }
 
 // Surface height offset (m) at global x, z: a few travelling swells plus noise chop, scaled by how deep and how fast
 // the liquid is (a puddle barely moves, a lake rolls, a torrent is choppy); thick fluids (look smoothing > 6 cm) calm.
-fn surf_wave(wp: vec3<f32>, depth: f32, foam: f32, calm: f32) -> f32 {
+fn surf_wave(wp: vec3<f32>, depth: f32, foam: f32, calm: f32, flow: vec2<f32>) -> f32 {
     let t = g.wx.w;
     let p = wp.xz;
     var h = 0.5 * sin(dot(p, vec2<f32>(0.62, 0.35)) * 1.7 + t * 1.3);
     h += 0.35 * sin(dot(p, vec2<f32>(-0.31, 0.83)) * 2.9 + t * 1.9);
     h += 0.25 * sin(dot(p, vec2<f32>(0.9, -0.2)) * 5.3 + t * 2.7);
     h += 0.6 * (vnoise3(vec3<f32>(p.x * 1.3, t * 0.6, p.y * 1.3)) - 0.5);
-    let amp = clamp(depth * 0.06, 0.0, 0.035) * (1.0 + foam * 2.0) * calm;
-    return h * amp;
+    // ripples running with the current show which way it flows
+    h += 0.9 * flow_ripples(p, flow);
+    // every input here is per mesh corner and interpolated, so the amplitude never steps at a column edge
+    let amp = clamp(depth * 0.06, 0.0, 0.035) * (1.0 + foam * 2.0) * calm * smoothstep(0.0, 0.05, depth);
+    return h * amp + ripple_h(p) * calm * smoothstep(0.0, 0.08, depth);
+}
+
+// Rings spreading from impacts (meteors, shells, splashes): a short wave train running out at ~5 m/s, lower and
+// wider as it goes, fading over `RIPPLE_S`.
+fn ripple_h(p: vec2<f32>) -> f32 {
+    var h = 0.0;
+    for (var k = 0; k < 16; k++) {
+        let r = fu.ripples[k];
+        if (r.w <= 0.0) {
+            continue;
+        }
+        let age = g.wx.w - r.z;
+        if (age < 0.0 || age > 7.0) {
+            continue;
+        }
+        let d = length(p - r.xy);
+        let front = age * 5.0 + r.w * 0.5;
+        let x = d - front;
+        let width = 0.8 + age * 0.6 + r.w * 0.3;
+        if (abs(x) > width * 3.0) {
+            continue;
+        }
+        let env = exp(-x * x / (width * width)) * (1.0 - age / 7.0) / (1.0 + d * 0.08);
+        h += sin(x * 6.2832 / (1.2 + r.w * 0.4)) * env * clamp(0.08 * r.w, 0.06, 0.4);
+    }
+    return h;
 }
 
 fn surf_lin(i: CsOut) -> f32 {
-    let lk = looks[code_kind(i.code)];
+    let lk = fu.looks[code_kind(i.code)];
     let calm = clamp(1.0 - (lk.b.w - 0.03) * 25.0, 0.0, 1.0);
     let rd = normalize(i.wp - g.cam_pos.xyz);
     let lin = dot(i.wp - g.cam_pos.xyz, g.cam_fwd.xyz);
-    let h = surf_wave(i.wp, i.depth, i.foam, calm);
+    let h = surf_wave(i.wp, i.depth, i.foam, calm, i.flow);
     let ry = select(min(rd.y, -0.12), max(rd.y, 0.12), rd.y > 0.0);
     return lin + h / ry * dot(rd, g.cam_fwd.xyz);
 }
@@ -288,7 +369,9 @@ fn fs_wsthick(i: CsOut) -> @location(0) vec4<f32> {
     }
     let rd = normalize(i.wp - g.cam_pos.xyz);
     let t = (scene - lin) / max(dot(rd, g.cam_fwd.xyz), 0.2);
-    return vec4<f32>(t, i.foam * min(t, 0.15) * 6.0, 0.0, 0.0);
+    // foam as a flow-carried texture of white patches, not a tint (thin water at the very edge carries none)
+    let fm = foam_pattern(i.wp.xz, i.flow, i.foam) * smoothstep(0.0, 0.25, i.foam) * smoothstep(0.0, 0.04, t);
+    return vec4<f32>(t, fm, 0.0, 0.0);
 }
 
 fn view_pos(p: vec2<f32>, d: f32, dim: vec2<f32>) -> vec3<f32> {
@@ -313,7 +396,7 @@ fn fs_wcomp(i: FOut) -> COut {
     }
     let thick = f.g;
     var foam = clamp(f.b, 0.0, 1.0);
-    let lk = looks[code_kind(f.a)];
+    let lk = fu.looks[code_kind(f.a)];
     let alb = mix(lk.a.rgb, lk.b.rgb, code_mix(f.a));
     // glowing fluids: hot lava and metal by temperature, radioactive goo always
     let glow = select(0.0, code_mix(f.a), lk.e.w > 0.5);
@@ -342,7 +425,7 @@ fn fs_wcomp(i: FOut) -> COut {
     let n = normalize(g.cam_right.xyz * nv.x + g.cam_up.xyz * nv.y + back * nv.z);
     let wpos = g.cam_pos.xyz + g.cam_fwd.xyz * d + g.cam_right.xyz * vp.x + g.cam_up.xyz * vp.y;
     // shore foam: a broken white line where the water thins against the ground (not for glowing or thick fluids)
-    if (looks[code_kind(f.a)].e.w < 0.5 && looks[code_kind(f.a)].b.w < 0.06) {
+    if (fu.looks[code_kind(f.a)].e.w < 0.5 && fu.looks[code_kind(f.a)].b.w < 0.06) {
         let br = vnoise3(vec3<f32>(wpos.x * 2.3, g.wx.w * 0.4, wpos.z * 2.3));
         foam = max(foam, (1.0 - smoothstep(0.015, 0.09 + 0.05 * br, thick)) * smoothstep(0.3, 0.7, br) * 0.8);
     }
@@ -384,7 +467,9 @@ fn fs_wcomp(i: FOut) -> COut {
     col = mix(col, env, fres * lk.p.w);
     let hv = normalize(g.sun_dir.xyz + v);
     col += vec3<f32>(1.0, 0.97, 0.9) * pow(max(dot(n, hv), 0.0), lk.p.x) * sh * lk.p.y * smoothstep(0.0, 0.03, thick);
-    col = mix(col, vec3<f32>(0.9, 0.94, 0.97) * min(light, vec3<f32>(1.1)), foam * 0.85);
+    // foam is white water lit by the sky and sun (bright even in shade: it scatters light in every direction)
+    let flum = dot(light, vec3<f32>(0.3, 0.5, 0.2));
+    col = mix(col, vec3<f32>(0.93, 0.96, 0.98) * clamp(0.45 + 0.6 * flum, 0.45, 1.15), foam);
     // incandescence: a hot crust cracks open to a bright core (glow^2 keeps cooling fluid dark at the edges); the
     // crust is a world-pinned crack pattern: freshly hot all of it glows, cooling it closes to glowing seams
     let seam = 1.0 - smoothstep(0.0, 0.07, abs(vnoise3(wpos * 1.3 + vec3<f32>(0.0, g.wx.w * 0.03, 0.0)) - 0.5));

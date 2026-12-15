@@ -267,6 +267,25 @@ impl Fx {
             self.chunks.spawn(r, q, v, c, s, l, POpt { g: -0.2, dr: 2.4, gr: true, sr: Some(sr), bo: false });
         }
     }
+    /// White water thrown up by an impact on liquid at `p`: `n` drops up to `up` m/s from a disc of radius `r`. Never
+    /// cut below half by the governor (a splash with no spray reads as nothing happening).
+    pub fn spray(&mut self, p: V3, n: usize, up: f32, r: f32) {
+        let k = n as f32 * self.detail.max(0.5);
+        for _ in 0..k as usize {
+            let e = &mut self.erng;
+            let (a, q) = (e.f() * std::f32::consts::TAU, e.f().sqrt());
+            let near = 1.0 - q;
+            let pos = V3 { x: p.x + a.cos() * q * r, y: p.y, z: p.z + a.sin() * q * r };
+            // a crown out of the middle, a lower wider spray from the ring
+            let vy = up * (0.35 + 0.65 * near * near) * (0.6 + 0.6 * e.f());
+            let out = up * 0.25 * (0.4 + q) * (0.5 + e.f());
+            let v = V3 { x: a.cos() * out, y: vy, z: a.sin() * out };
+            let w = 0.82 + e.f() * 0.15;
+            let s = 0.03 + e.f() * 0.06;
+            let l = 0.6 + e.f() * 1.2;
+            self.chunks.spawn(e, pos, v, [w, w + 0.04, w + 0.07], s, l, POpt { g: 9.8, dr: 0.8, gr: false, sr: Some(0.0), bo: false });
+        }
+    }
     pub fn sparks(&mut self, p: V3, n: usize, col: u32, sp: f32, nrm: V3) {
         let c = hex(col);
         for _ in 0..self.scaled(n) {

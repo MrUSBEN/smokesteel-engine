@@ -538,6 +538,8 @@ const COL_MESHES_PER_FRAME: usize = 48;
 
 /// Fluid look rows for the GPU: 5 vec4s each, matching `Look` in fluid.wgsl.
 const MAX_LOOKS: usize = 16;
+/// Impact rings on liquid surfaces the shader draws (`fluid.wgsl` `FluidU.ripples`).
+const RIPPLE_ROWS: usize = smokesteel_core::columns::RIPPLES;
 /// Dynamic lights the shaders see (nearest first).
 const MAX_LIGHTS: usize = 64;
 /// u32 words of the chunk-ready bit mask (one bit per window render chunk).
@@ -629,10 +631,13 @@ impl PostShared {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        // the fluid looks, then the impact rings (`RIPPLE_ROWS` rows, written each frame)
+        let mut rows = fluid_looks();
+        rows.extend(std::iter::repeat_n([0.0f32; 4], RIPPLE_ROWS));
         let looks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid looks"),
-            contents: bytemuck::cast_slice(&fluid_looks()),
-            usage: wgpu::BufferUsages::UNIFORM,
+            contents: bytemuck::cast_slice(&rows),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         PostShared {
             looks,
@@ -995,6 +1000,9 @@ pub struct Renderer {
     lake: Option<GpuMesh>,
     /// Liquid column pages (`crate::cols`): their version and mesh.
     col_meshes: std::collections::HashMap<(i32, i32), (u32, Option<GpuMesh>)>,
+    /// Drawn (eased) levels per column page, and when they were last eased.
+    col_shown: std::collections::HashMap<(i32, i32), crate::cols::Shown>,
+    col_shown_t: Option<std::time::Instant>,
     p_csdepth: wgpu::RenderPipeline,
     p_csthick: wgpu::RenderPipeline,
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
@@ -1673,6 +1681,8 @@ impl Renderer {
             far_job: None,
             lake: None,
             col_meshes: std::collections::HashMap::new(),
+            col_shown: std::collections::HashMap::new(),
+            col_shown_t: None,
             p_csdepth,
             p_csthick,
             far_done: None,
@@ -2304,6 +2314,7 @@ impl Renderer {
         self.far = far.and_then(|m| self.upload(&m));
         self.lake = lake.and_then(|m| self.upload(&m));
         self.col_meshes.clear();
+        self.col_shown.clear();
         self.far_tops = tops;
         self.chunk_off.iter_mut().for_each(|o| *o = [0; 3]);
         self.pending.clear();
@@ -3282,6 +3293,9 @@ impl Renderer {
         // liquid columns: a page's mesh is made again when its version changed, nearest first, a budget per frame
         {
             let cam = game.cam_pos;
+            let now = std::time::Instant::now();
+            let dt = self.col_shown_t.map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
+            self.col_shown_t = Some(now);
             let mut todo: Vec<(f32, usize)> = Vec::new();
             let mut live = std::collections::HashSet::new();
             for (i, pg) in game.cols.pages.iter().enumerate() {
@@ -3291,15 +3305,19 @@ impl Renderer {
                 if d > COL_DRAW_M {
                     continue;
                 }
-                if self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != pg.ver) {
+                // drawn levels ease toward the simulated ones (near pages only: far away the steps are below a pixel)
+                let easing = self.col_shown.entry(pg.key).or_default().ease(pg, if d < 120.0 { dt } else { 1.0 });
+                if easing || self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != pg.ver) {
                     todo.push((d, i));
                 }
             }
             self.col_meshes.retain(|k, _| live.contains(k));
+            self.col_shown.retain(|k, _| live.contains(k));
             todo.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let empty = crate::cols::Shown::default();
             for (_, i) in todo.into_iter().take(COL_MESHES_PER_FRAME) {
                 let pg = &game.cols.pages[i];
-                let m = crate::cols::page_mesh(pg);
+                let m = crate::cols::page_mesh(pg, self.col_shown.get(&pg.key).unwrap_or(&empty), &game.cols);
                 let gm = self.upload(&m);
                 self.col_meshes.insert(pg.key, (pg.ver, gm));
             }
@@ -3806,6 +3824,12 @@ impl Renderer {
                 };
             }
             self.queue.write_buffer(&self.cloud_buf, 0, bytemuck::bytes_of(&cu));
+            // impact rings on liquid (x, z, start time, radius); empty rows have radius 0
+            let mut rp = [[0.0f32; 4]; RIPPLE_ROWS];
+            for (k, r) in game.cols.ripples.iter().rev().take(RIPPLE_ROWS).enumerate() {
+                rp[k] = *r;
+            }
+            self.queue.write_buffer(&self.post_shared.looks, (MAX_LOOKS * 5 * 16) as u64, bytemuck::cast_slice(&rp));
         }
         let has_smoke = smoke_box.is_some() || !clouds.is_empty();
         let has_glass = draws[n_lit..].iter().any(|d| d.pipe == Pipe::Glass);

@@ -437,6 +437,7 @@ Findings (user + logs):
    cheaper (meteors 12–16 ms) so effects are not starved; effects keep a floor.
 6. **Breaking by impact and cheap pieces:** a hard landing splits a big piece into a few big chunks by impact energy
    and size (same `fracture`, `kmax` from energy; fewer, bigger far away); body remesh budgeted and spread; far pieces
-   drawn from coarse meshes; remesh cap while flying. Stress row: rockets through a village (≥ 60 fps avg, ≤ 33 ms
+   drawn from coarse meshes; remesh cap while flying; streaming and detail-level changes keep the old mesh drawn until
+   the new one is ready (user: empty chunks flicker for a moment while flying fast before the area loads). Stress row: rockets through a village (≥ 60 fps avg, ≤ 33 ms
    worst).
 7. **QA + docs:** chained stress rows above in full QA, PERFORMANCE round 5, HANDOFF.
