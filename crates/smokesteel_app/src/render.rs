@@ -2259,9 +2259,13 @@ impl Renderer {
                 let t = if self.lod_mesh.contains_key(&c) { now } else { past };
                 self.near_on.insert(c, t);
                 self.near_off.remove(&c);
-            } else if !on && self.near_on.remove(&c).is_some() {
-                let t = if self.lod_mesh.contains_key(&c) { now } else { past };
-                self.near_off.insert(c, t);
+            } else if !on && self.near_on.contains_key(&c) {
+                // no far mesh for it yet: keep drawing it near until there is one (never an empty cluster)
+                if !self.lod_mesh.contains_key(&c) && !self.lod_old.contains_key(&c) {
+                    continue;
+                }
+                self.near_on.remove(&c);
+                self.near_off.insert(c, now);
             }
         }
         let gone: Vec<_> = self.near_on.keys().copied().filter(|c| !near.has(*c)).collect();
@@ -2832,8 +2836,14 @@ impl Renderer {
                 if let Some(t) = self.near_on.get(c) {
                     let a = (now - *t).as_secs_f32() / LOD_FADE;
                     Some(if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) })
+                } else if let Some(t) = self.near_off.get(c) {
+                    Some(-((now - *t).as_secs_f32() / LOD_FADE).clamp(0.001, 0.999))
+                } else if !self.lod_mesh.contains_key(c) && !self.lod_old.contains_key(c) {
+                    // flying into a cluster whose far mesh is not built yet: the near chunks already meshed show
+                    // (part of it) rather than a hole
+                    Some(0.0)
                 } else {
-                    self.near_off.get(c).map(|t| -((now - *t).as_secs_f32() / LOD_FADE).clamp(0.001, 0.999))
+                    None
                 }
             };
             // opaque: one merged mesh per cluster, drawn in runs that leave out chunks changing right now
