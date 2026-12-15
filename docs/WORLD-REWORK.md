@@ -391,3 +391,8 @@ rule given tension (a cut mast leg hangs); smoke columns of finished fires fade;
 dragged, heat-trading particles; 0.5 m near columns with a cleaner surface (no curtains, banks only above the line,
 falls over ground drops, shallow films soak away); splashes from blasts; generated air/rock pages cached as one value.
 Open: pop-in after fast travel (not reproduced headless), spray cost on a lake under a meteor shower, village inferno.
+
+**Coarse sims round (2026-12-15).** Fire got its coarse layers: warm air with no gas on 1.6 m cells, big burning
+pieces burned by 30 cm zones (village-inferno 74/193 → 22/44 ms). Collapse detach on the pool, support checks never
+block. New: metal-bending warheads (one blast rule for all solid metal), the cutter, the blade launcher. A pool task
+panic no longer hangs the game. Open: street-fire's one-piece house collapse (122 ms worst: detach + mesh of 200k cells).

@@ -18,7 +18,8 @@ Every run writes a developer log to `logs/` next to the exe (last 3 runs kept; `
 
 Controls (same as the prototype): WASD move, Shift sprint, Space jump, hold C crouch, mouse aim, left click/hold use the tool,
 right mouse grab and flick (left click throws), E grab loot, B tool shop, 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
-hold V pour water, Esc pause. Clicking Start captures the mouse.
+hold V pour water, Esc pause. Clicking Start captures the mouse. Hold right mouse (or Q) on a tool with options for its radial
+menu (RPG warheads up to the heavy missile, cutter heads, blade launcher: plasma slicer, disc, spear).
 Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
 
 ## Layout

@@ -175,6 +175,10 @@ Loot grab needs an arm-sized opening: 4 rays offset ±0.09 m must reach it.
 | Breaching charge | 1800 | place | 2.3 | 1.05 | 4 | 12 | fuse 3 s |
 | Thermal lance | 4000 | beam | 1.8 | .15 | — | — | rate 30 maxT 40, heavy |
 | Rifle | 300 | gun | 60 | — | — | FMJ 2 / AP 4 | R swaps ammo |
+| RPG (sandbox) | — | launcher | — | warhead row | — | `cap` per row | radial: RPG, HE missile (28), bunker buster (60), heavy missile (110) |
+| Cutter (15) | — | held cut | 2.5 | 5 cm kerf | — | — | radial: grinder, plasma, diamond saw, water jet, wire saw (`[blades]`) |
+| Blade launcher (16) | — | projectile | — | edge width | power budget | — | radial: plasma slicer, disc, spear (`[blades]`) |
+Tools 15+ are items 18+ (`interact::tool_item`).
 Loot is carried to the van and sold; money buys tools. The vault is the end goal.
 
 ## [particles] Particles
