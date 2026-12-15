@@ -897,6 +897,12 @@ impl Ctx {
                 self.log.extend(rep);
             }
             // `call NAME [S|M|L] [X Z]`: a Field radio call at the aimed point, or on the ground at global X Z
+            "aimtime" => {
+                // aimtime: how long the radio's aim takes from here, this way
+                let t = std::time::Instant::now();
+                let a = self.game.call_aim();
+                self.log.push(format!("aimtime {:.2} ms -> {:?}", t.elapsed().as_secs_f64() * 1e3, a.map(|a| a.0)));
+            }
             "call" => {
                 let k = smokesteel_core::calls::find(parts.get(1).copied().unwrap_or("")).ok_or("call barrage|meteor|water|lava|fire|junk")?;
                 let size = parts.get(2).and_then(|s| smokesteel_core::calls::size_of(s)).unwrap_or(1);
@@ -953,6 +959,7 @@ impl Ctx {
                 let (mut wall_sum, mut wall_worst, mut up_sum, mut up_worst) = (0f32, 0f32, 0f32, 0f32);
                 let mut worst_sync = ([0f32; 5], [0f32; 3], 0u32, 0u32);
                 let mut worst_rec = [0f32; 4];
+                let mut worst_build = [0f32; 5];
                 let mut sys_sum: Vec<(&'static str, f32)> = Vec::new();
                 let mut sys_worst: Vec<(&'static str, f32)> = Vec::new();
                 for _ in 0..n {
@@ -999,6 +1006,7 @@ impl Ctx {
                         worst_sync = (self.r.stats.sync_parts, self.r.stats.stream_parts, self.r.stats.chunks_remeshed, self.r.stats.bodies_remeshed);
                         sys_worst = self.game.prof.rows();
                         worst_rec = self.r.stats.record_parts;
+                        worst_build = self.r.stats.build_parts;
                     }
                     worst = worst.max(el);
                     if el > 1.0 / 60.0 {
@@ -1042,7 +1050,7 @@ impl Ctx {
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
                 let (sp, st, wc, wb) = worst_sync;
                 self.log.push(format!("worst frame sync: stream {:.1} (window {:.1}, ground {:.1}, lod {:.1}) / chunk mesh {:.1} ({wc} chunks) / gi+fog+shadow {:.1} / body boxes {:.1} / body mesh {:.1} ({wb} bodies) ms", sp[0], st[0], st[1], st[2], sp[1], sp[2], sp[3], sp[4]));
-                self.log.push(format!("worst frame record: lights {:.1} / build {:.1} / upload {:.1} / encode {:.1} ms", worst_rec[0], worst_rec[1], worst_rec[2], worst_rec[3]));
+                self.log.push(format!("worst frame record: lights {:.1} / build {:.1} (near {:.1}, lod {:.1}, things {:.1}, cols {:.1}, rest {:.1}) / upload {:.1} / encode {:.1} ms", worst_rec[0], worst_rec[1], worst_build[0], worst_build[1], worst_build[2], worst_build[3], worst_build[4], worst_rec[2], worst_rec[3]));
                 let ks = 1.0 / n.max(1) as f32;
                 sys_sum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                 let top: Vec<String> = sys_sum.iter().filter(|s| s.1 * ks >= 0.05).map(|s| format!("{} {:.2}", s.0, s.1 * ks)).collect();

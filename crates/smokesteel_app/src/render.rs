@@ -793,6 +793,8 @@ pub struct RenderStats {
     pub record_ms: f32,
     /// record split: globals+lights, build draws, upload, encode passes (ms)
     pub record_parts: [f32; 4],
+    /// build split: chunks+near, far lod, bodies..pieces, liquid column meshes, the rest (ms)
+    pub build_parts: [f32; 5],
     /// Waiting for a swapchain image (ms): high when GPU-bound or vsync-limited.
     pub acquire_ms: f32,
     /// Building and recording the HUD (ms).
@@ -2843,6 +2845,7 @@ impl Renderer {
             // complementary pixels of one dither pattern)
             let now = std::time::Instant::now();
             let age = |t: Option<&std::time::Instant>| t.map_or(1.0, |t| (now - *t).as_secs_f32() / LOD_FADE);
+            self.stats.build_parts[0] = t_build.elapsed().as_secs_f32() * 1e3;
             self.lod_old.retain(|_, o| (now - o.1).as_secs_f32() < LOD_FADE);
             let keys: Vec<_> = self.lod_mesh.keys().map(|k| (*k, false)).chain(self.lod_old.keys().map(|k| (*k, true))).collect();
             for (k, old) in keys {
@@ -2888,6 +2891,8 @@ impl Renderer {
         }
         // loose bodies
         let mut body_glass = Vec::new();
+        let t_b1 = std::time::Instant::now();
+        self.stats.build_parts[1] = (t_b1 - t_build).as_secs_f32() * 1e3 - self.stats.build_parts[0];
         for b in &game.bodies {
             let first = insts.len() as u32;
             insts.push(inst(Mat4::from_rotation_translation(gq(b.q), gv(b.pos)), [1.0; 3], 1.0, [0.0; 3], RECV));
@@ -3176,6 +3181,8 @@ impl Renderer {
         }
         let _ = BOMB;
 
+        let t_b2 = std::time::Instant::now();
+        self.stats.build_parts[2] = (t_b2 - t_b1).as_secs_f32() * 1e3;
         // liquid columns: a page's mesh is made again when its version changed, nearest first, a budget per frame
         {
             let cam = game.cam_pos;
@@ -3201,6 +3208,8 @@ impl Renderer {
                 self.col_meshes.insert(pg.key, (pg.ver, gm));
             }
         }
+        let t_b3 = std::time::Instant::now();
+        self.stats.build_parts[3] = (t_b3 - t_b2).as_secs_f32() * 1e3;
         let surf_on = self.lake.is_some() || self.col_meshes.values().any(|e| e.1.is_some());
         // every fluid's particles (screen-space fluid passes; each pixel is shaded by its fluid's look row)
         self.tmp_sprites.clear();
@@ -3493,6 +3502,7 @@ impl Renderer {
             }
         }
 
+        self.stats.build_parts[4] = t_b3.elapsed().as_secs_f32() * 1e3;
         let t_up = std::time::Instant::now();
         self.stats.record_parts[1] = (t_up - t_build).as_secs_f32() * 1e3;
         // ---------- upload ----------

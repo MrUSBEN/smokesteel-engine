@@ -128,8 +128,41 @@ impl Game {
 
     /// Where the Field radio points: global metres of what the view ray hits (out to 2 km), and its surface normal.
     pub fn call_aim(&self) -> Option<(V3, V3)> {
-        let h = self.raycast(self.cam_pos, self.cam_dir, 2000.0, None)?;
-        Some((self.cam_pos + self.cam_dir * h.t + self.world_origin(), h.n))
+        // voxels (buildings, loose pieces) near the eye; past that the ground's height field in strides. A 2 km voxel
+        // walk through mostly empty pages took 150-240 ms a frame while the radio's ring was drawn (user 2026-12-15)
+        const NEAR: f32 = 64.0;
+        const FAR: f32 = 2000.0;
+        let om = self.world_origin();
+        if let Some(h) = self.raycast(self.cam_pos, self.cam_dir, NEAR, None) {
+            return Some((self.cam_pos + self.cam_dir * h.t + om, h.n));
+        }
+        let ter = &self.outskirts.as_ref()?.store.terrain;
+        let (o, d) = (self.cam_pos + om, self.cam_dir);
+        let above = |t: f32| {
+            let p = o + d * t;
+            p.y - ter.height(p.x, p.z)
+        };
+        let mut t = NEAR;
+        while t < FAR {
+            let t2 = (t + (t * 0.01).max(2.0)).min(FAR);
+            if above(t2) <= 0.0 {
+                let (mut a, mut b) = (t, t2);
+                for _ in 0..14 {
+                    let m = 0.5 * (a + b);
+                    if above(m) <= 0.0 {
+                        b = m;
+                    } else {
+                        a = m;
+                    }
+                }
+                let p = o + d * b;
+                let e = 0.5;
+                let (hx, hz) = (ter.height(p.x + e, p.z) - ter.height(p.x - e, p.z), ter.height(p.x, p.z + e) - ter.height(p.x, p.z - e));
+                return Some((v3(p.x, ter.height(p.x, p.z), p.z), v3(-hx, 2.0 * e, -hz).norm()));
+            }
+            t = t2;
+        }
+        None
     }
 
     /// Run every call one step: spawn the units due by now.

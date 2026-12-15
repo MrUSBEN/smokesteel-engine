@@ -422,6 +422,7 @@ struct App {
     selftest: Option<u32>,
     selftest_t0: Option<Instant>,
     selftest_fly: Option<u32>,
+    selftest_nuke: bool,
 }
 
 impl App {
@@ -442,6 +443,18 @@ impl App {
                     st.renderer.load_world(&mut st.game);
                     st.hud.settings.apply(&mut st.renderer, Some(&st.audio), &mut st.game);
                     st.game.start(true);
+                } else if self.selftest_nuke && *f == 60 {
+                    // `--selftest nuke`: the radio in hand, a nuke 700 m off, then look around
+                    st.game.apply(0, Cmd::Select(2));
+                    let om = st.game.world_origin();
+                    let at = st.game.top_of_column(smokesteel_core::math::v3(976.0, 0.0, 1540.0) - om) + om;
+                    if let Some(k) = smokesteel_core::calls::find("nuke") {
+                        st.game.call_in(k, at, 1);
+                    }
+                } else if self.selftest_nuke {
+                    if *f > 60 {
+                        st.game.apply(0, Cmd::Look(if (*f / 200) % 2 == 0 { 6.0 } else { -6.0 }, if (*f / 50) % 2 == 0 { 1.0 } else { -1.0 }));
+                    }
                 } else if *f == 120 {
                     st.game.apply(0, Cmd::KeyDown(Key::N));
                     st.game.apply(0, Cmd::KeyUp(Key::N));
@@ -720,6 +733,11 @@ fn main() {
     let mut app = App::default();
     if args.iter().any(|a| a == "--selftest") {
         app.selftest = Some(300);
+        if args.iter().any(|a| a == "nuke") {
+            app.selftest = Some(1500);
+            app.selftest_fly = Some(0);
+            app.selftest_nuke = true;
+        }
         if args.iter().any(|a| a == "fly") {
             app.selftest = Some(1500);
             app.selftest_fly = Some(0);
