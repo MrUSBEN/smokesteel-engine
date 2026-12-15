@@ -385,3 +385,9 @@ lava quenching in water as particles, explosion clouds that settle and thin, and
 real parallel body meshing, batched far rescans, late-landing support checks (PERFORMANCE "Fixes round 2"). Still open
 for round 4's budgets: flood-lava particle water (10 ms), the 160k-cell collapse detach (85 ms), village-inferno heat
 (70 ms avg, 122 ms thermal ticks, fire in 250–380k cells).
+
+**Play-test 3 fixes (2026-12-15).** Tower collapse at 4 fps (fluid binning over whole bodies) fixed and the support
+rule given tension (a cut mast leg hangs); smoke columns of finished fires fade; other fluids in water as buoyant,
+dragged, heat-trading particles; 0.5 m near columns with a cleaner surface (no curtains, banks only above the line,
+falls over ground drops, shallow films soak away); splashes from blasts; generated air/rock pages cached as one value.
+Open: pop-in after fast travel (not reproduced headless), spray cost on a lake under a meteor shower, village inferno.

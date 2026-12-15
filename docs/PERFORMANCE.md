@@ -352,6 +352,17 @@ showed 150–225 ms `render record` frames while flying (many window refreshes) 
 in `--selftest fly` (hidden 2560x1369 window, 57 m/s, 4800 to refresh: no hitch). Record is now split (lights / build /
 upload / encode) in F3's worst frame, headless bench and the dev log's HITCH lines, to name the part next time.
 
+**Fixes round 3 (2026-12-15, after user play 3):** a lance cut on a steel mast dropped a 15k-cell piece onto 23 melt
+drops: `settle_fluids` binned the body over its whole bounding sphere and the fluid mask walked its whole grid box
+(water stage 225 ms a frame, 4 fps): both now only where the fluid is (1.5 ms). The 0.5 m near columns made every
+world edit under a page rescan all 1024 columns (12 ms each, lava setting cell by cell): now only the edited ones
+(`geom_rect`, ~1 ms; flood-lava 36 → 26 ms avg, passes). Splash spray over a crater read thousands of generated air
+pages a substep and the generated-page cache (128 a shard, emptied when full) built each again: pages of one value
+are now kept as that value (32k a shard) and a full shard drops an eighth (water 600 → 18 ms a substep). Stress after:
+rpg-house 17.2/29.1, street-fire 30.5/138, flood-water 28.7/41.5, flood-lava 26.1/34.3, meteors 11.2/19.6, nuke
+7.4/14.3, village-inferno 73.8/193 (open). Meteor shower straight onto a crater lake: water ~34 ms with 2400 drops
+in flight (sweeps through non-flat generated pages, a lock and lookup a cell).
+
 **Fixes round 2 (2026-12-15, after user play 2):** the stutter was the Field radio: its aim ring cast a 2 km voxel ray a
 frame (100–155 ms aimed at the sky, the 200–240 ms `record build` HITCH lines). Now voxels to 64 m then the terrain
 height field (`aimtime`: ≤ 4 ms any way). Old lava-into-lake path wrote one column-sized basalt slab per particle (400

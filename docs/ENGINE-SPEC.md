@@ -90,6 +90,9 @@ Loot (cash $3/8, jewels $10/8, gold $25/8 per voxel) has tier 99: never broken, 
 - **Loot never supports non-loot** (fixed hovering dented metal resting on gold).
 - Metal also links across the 12 voxel **edges** so stepped dents stay one piece: cost +1 if the edge step has a vertical part, +2 if both parts are horizontal (keeps cost ≥ horizontal distance).
 - Regional recompute: box around the edit ± `MAX_SPAN + 2` (50) cells, full height, seeded from stored `dist` of the ring just outside. Tests prove it matches a full recompute.
+- **Tension:** moving down from metal into metal is free (a hanger: a cut post hangs from its beam). Intact generated
+  cells span `INTACT_SPAN` = 48 (2.4 m), metal `MAX_SPAN` = 64 (3.2 m), so a generated mast cut at one leg's foot hangs
+  from its ring beams (test `a_cut_steel_post_hangs_from_its_beam`).
 - Unsupported connected components (6-neighbour, plus edges between metal) become loose bodies.
 - **Off the main thread:** in play the box is copied out of the world (`stability::snap`, rows in parallel on the pool)
   and solved on a worker; the game applies the result exactly `STAB_DELAY` = 6 ticks (0.1 s) later, whatever the
@@ -212,7 +215,7 @@ white water, thin water at the shore gets broken foam; under water is light blue
 a melt particle that would set in the liquid it falls into, lava into water, is not absorbed: it is quenched to just
 under its setting point, slowed, makes steam and a hiss and sets where it lands at 5 cm). Big amounts of liquid (radio floods, lakes a
 crater opens, lava flows, particles that come to rest far away or join a column) are shallow-water columns (virtual
-pipes, Mei et al. 2007): 16 m pages of 1, 4 or 16 m columns by distance to the player (volume kept when a page changes
+pipes, Mei et al. 2007): 16 m pages of 0.5, 1, 4 or 16 m columns by distance to the player (0.5 m within 32 m; volume kept when a page changes
 level), each column one depth, heat content and kind, flowing to its 4 neighbours over sills (walls crossing the line
 between column centres; a door lets water through). Damping: quadratic bed friction, a settle term and overshoot
 damping on flow against the slope. Pages sleep when still and are dropped when dry; a generator lake is an endless
@@ -228,7 +231,15 @@ corner heights (edges thin out on flat ground), drawn into the same water depth/
 from world-pinned sines + noise scaled by depth and speed, foam where fast, sky reflection in big worlds; lava a
 world-pinned crust that closes to glowing seams as it cools. Far lakes are quads in the far mesh's lake mesh, drawn
 through the same passes. QA: `outskirts-flood-columns`, `outskirts-lava-sets`; stress `flood-call`, `lava-call`.
-Not yet: spans (a flooded basement under a dry floor), waterfalls as meshes, currents pushing bodies.
+Revised 2026-12-15 (play 3): a particle of another kind inside column or lake liquid is never absorbed: it gets lift by
+the liquid's density over its own (`FLUIDS.dens`), the liquid's drag and its heat (`fluids_in_cols`), so honey, tar and
+goo sink as globules, snow and ice cream float and thaw, nitrogen boils, lava quenches; the column's own heat is left
+alone. Blasts and big events landing in liquid throw it up as particles (`splash_cols`: volume taken out of the
+columns, crown from the middle, spray from the ring, ≤ 2500 in flight). Mesh: a corner averages only columns within
+35 cm of each other; a dry column gets a bank quad only where its ground is above the water line; water flowing over a
+drop in the ground is drawn as a falling white sheet; films under 8 mm are not drawn and pages of only shallow water
+soak it away (0.5 mm/s under 3 cm). Edits under a page rescan only the columns they touch (`geom_rect`).
+Not yet: spans (a flooded basement under a dry floor), currents pushing bodies.
 
 ## [fluids] Fluid kinds (Built, Tested)
 All fluids are particles of the one PBF solver; each particle carries a `kind` (row of `FLUIDS`) and a material coordinate `tex`.
