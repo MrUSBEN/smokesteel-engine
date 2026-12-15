@@ -385,3 +385,18 @@ Stress (`--qa full --only stress`, RTX 4070, 1280×720):
 - village-inferno 73.8 / 193 → 22 / 44 ms (final suite run; 23–25 / 53–67 earlier runs). Late gas was 1.06 M stepped cells a tick (175–200 ms), 1.04 M holding no gas: warm-only air now lives on 1.6 m cells. Peak thermal 60–90 ms a tick was 300k burning body cells: pieces over 1500 burning cells burn by 30 cm zones.
 - street-fire worst ~135 ms: a 200k-cell house breaking off whole (detach ~45 ms: heat removal 8, world writes 5, body build 18; mesh 10–20 ms on 16 threads). Parallel read, one dirty mark per chunk and sorted cells helped little; the frame no longer waits on a late support check (was 55–65 ms). Next: build big pieces over frames or as coarse blocks.
 - Heavy missile blast 90 → 20 ms (sheet search box capped to the blast, fireball flash ≤ 4 m, radius 3.6 m).
+
+## Round 5 (2026-12-15, headless, RTX 4070; perf rows taken while the GPU was free)
+- Water sleeps: sandbox puddles solve 3.2 → 1.7 ms; flood-water 13.5 → 6.8 ms water; flood-lava 7.7 → 2.9 ms.
+- Water look (continuous corner surface, easing, flow ripples, impact rings): city-flood 10.7 → 11.6 ms avg (meshing
+  while levels ease), flood-call unchanged within noise. Simulated splash crown 400 → 150 a hit, 2500 → 1200 in
+  flight; the look is drawn spray and rings.
+- Clouds: 11 stacked blasts (3 nukes + 8 depots) march 1 cloud instead of 11 (6 nukes + fires: 14 → 4); cloud pass
+  ~5 ms at 1080p for the stack. Note: the user's GPU numbers in play (42–45 ms) were at 2560×1369.
+- Nuke step 149 → 25 ms (burn-ring fires queued 2 ms a step; scar itself 2.4 ms). `Big/cost` event per big event.
+- Breaking: a brittle piece breaks across on a hard landing by energy (48k-cell brick block at 14 m/s: 2 pieces, was
+  whole). Open: body remesh budget for many pieces at once, far pieces from coarse meshes.
+- Streaming: near meshes stay until the far mesh exists; unbuilt far clusters show the near chunks meshed so far.
+  The user's flicker did not reproduce headless (fast low flight shots clean); recheck in play.
+- QA quick runs during another game on the GPU failed perf only (every scene 1.5–3× slower, room included); the
+  final run with the GPU free passed in full.

@@ -441,3 +441,9 @@ Findings (user + logs):
    the new one is ready (user: empty chunks flicker for a moment while flying fast before the area loads). Stress row: rockets through a village (≥ 60 fps avg, ≤ 33 ms
    worst).
 7. **QA + docs:** chained stress rows above in full QA, PERFORMANCE round 5, HANDOFF.
+
+**Round 5 done (2026-12-15):** 1 blades + log summing; 2 water sleeps; 3 one continuous water surface (corner means
+across pages, eased levels, flow-advected ripples, white foam texture, impact rings and drawn spray); 4 clouds merge
+(group then combine; fewer light samples and coarser far steps in the march); 5 big-event fires spread over steps;
+6 impact breaking by energy, no empty clusters while streaming. Open: body remesh budget and coarse far piece
+meshes; meteor explosions 12–16 ms; the flicker and the kiln drop rechecked in play.
