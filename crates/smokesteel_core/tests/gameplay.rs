@@ -2900,3 +2900,37 @@ fn stacked_blast_clouds_merge_into_one() {
     // far apart: kept apart
     assert_eq!(merge_clouds(vec![show(0.0, 1.0), show(500.0, 1.0)]).len(), 2);
 }
+
+#[test]
+fn big_brick_piece_breaks_when_it_lands_hard_and_a_brick_does_not() {
+    use smokesteel_core::bodies::{Cell, WORLD_FRAME};
+    // drop an n x n x h brick block at `speed`: (pieces made from it, largest piece's share of its cells)
+    let drop = |n: i32, h: i32, speed: f32| {
+        let mut g = game();
+        stand_and_aim(&mut g, 2.0, 2.0, v3(3.0, 1.0, 3.0));
+        let (x0, z0) = (240 - n / 2, 240 - n / 2);
+        let mut cells = Vec::new();
+        for j in 0..h {
+            for k in 0..n {
+                for i in 0..n {
+                    cells.push(Cell { i: x0 + i, j: 160 + j, k: z0 + k, m: BRICK, s: 0, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
+                }
+            }
+        }
+        let total = cells.len() as f32;
+        let old: Vec<u32> = g.bodies.iter().map(|b| b.id).collect();
+        g.create_body(&cells, WORLD_FRAME, Some(v3(0.0, -speed, 0.0)), Some(V3::ZERO)).unwrap();
+        for _ in 0..240 {
+            g.step(DT);
+        }
+        let new: Vec<f32> = g.bodies.iter().filter(|b| !old.contains(&b.id)).map(|b| b.m).collect();
+        (new.len(), new.iter().cloned().fold(0.0, f32::max) / total)
+    };
+    // a 2 x 2 x 1.5 m brick block (48 000 cells) hitting the floor at 14 m/s: a few big pieces, not one block
+    let (n, big) = drop(40, 30, 14.0);
+    eprintln!("big block: {n} pieces, largest {:.0} %", big * 100.0);
+    assert!(n >= 2 && big < 0.75, "big block stayed whole ({n} pieces, largest {:.0} %)", big * 100.0);
+    // a small chunk (1 000 cells) at the same speed stays whole (it may chip where it hits)
+    let (_, small) = drop(10, 10, 14.0);
+    assert!(small > 0.8, "small chunk broke up (largest {:.0} %)", small * 100.0);
+}

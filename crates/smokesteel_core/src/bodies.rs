@@ -835,6 +835,10 @@ impl Game {
             _ => ka,
         };
         let e = 0.5 * kg * speed * speed;
+        // a big piece landing hard breaks into a few big ones (then each may crack where it hits, below)
+        if self.impact_fracture(bi, e) {
+            return;
+        }
         let d = -n;
         // the weakest thing either side could give
         let id = self.bodies[bi].id;
@@ -864,6 +868,83 @@ impl Game {
                 self.bodies[bi].bump = now;
             }
         }
+    }
+
+    /// A brittle piece breaks across when an impact brings more energy than cracking it through takes: about its
+    /// material's `impact_j` per cell of a cross-section (cells^(2/3)) times `CRACK_K`. Pieces by how many times
+    /// over (at most the distance cap, `fracture_max`), so a far tower falling as one block lands as a few big
+    /// blocks and a pebble never breaks; each piece may break again where it lands, on its own energy.
+    fn impact_fracture(&mut self, bi: usize, e: f32) -> bool {
+        /// Cracking energy per cross-section cell, in `impact_j`, and the smallest piece that breaks across (cells).
+        const CRACK_K: f32 = 0.25;
+        const MIN_CELLS: f32 = 1500.0;
+        let b = &self.bodies[bi];
+        let n = b.m;
+        if n < MIN_CELLS || e < 45.0 * CRACK_K * n.powf(2.0 / 3.0) {
+            return false;
+        }
+        // the piece's own material: the commonest brittle one
+        let mut count = [0u32; 256];
+        for &m in &b.gm {
+            if m != 0 && material(m).frag > 0 {
+                count[m as usize] += 1;
+            }
+        }
+        let (m, c) = count.iter().enumerate().max_by_key(|x| *x.1).map(|(m, c)| (m as u8, *c)).unwrap();
+        if (c as f32) < n * 0.5 {
+            return false;
+        }
+        let over = e / (material(m).impact_j.max(1.0) * CRACK_K * n.powf(2.0 / 3.0));
+        if over < 1.0 {
+            return false;
+        }
+        if self.now - self.piece_burst.0 > PIECE_BURST_S {
+            self.piece_burst = (self.now, 0);
+        }
+        let room = PIECES_PER_EVENT.saturating_sub(self.piece_burst.1) as usize;
+        let k = (over.sqrt().round() as usize + 1).min(fracture_max(b.pos.dist(self.pl.p))).min(room).min(8);
+        if k < 2 {
+            return false;
+        }
+        let id = b.id;
+        crate::burnzone::unzone(&mut self.bodies[bi]);
+        let b = &mut self.bodies[bi];
+        let (f, v, w, debris) = (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.debris);
+        let mut cells = Vec::with_capacity(n as usize);
+        for s in 0..b.gm.len() {
+            if b.gm[s] == 0 {
+                continue;
+            }
+            let (i, j, kk) = b.cell_of(s);
+            let heat = b.heat.remove(&s).unwrap_or(f32::NAN);
+            let fire = b.fire.remove(&s).unwrap_or(0.0);
+            cells.push(Cell { i, j, k: kk, m: b.gm[s], s: b.gs[s], cr: b.gc[s], bu: b.gb[s], heat, fire });
+        }
+        let pieces = fracture(cells, k, &mut self.fx.rng);
+        if pieces.len() < 2 {
+            return false;
+        }
+        let at = f.pos;
+        self.remove_body(id);
+        self.piece_burst.1 += pieces.len() as u32;
+        let np = pieces.len();
+        let now = self.now;
+        for piece in pieces {
+            if let Some(nid) = self.create_body(&piece, f, Some(v), Some(w)) {
+                self.gov.pieces_made += 1;
+                if let Some(nb) = self.body_mut(nid) {
+                    let r = nb.pos - at;
+                    // the pieces spread a little from the break (the energy that cracked it)
+                    nb.v = nb.v * 0.6 + w.cross(r) + r.norm() * (0.6 + 0.2 * over.sqrt().min(5.0));
+                    nb.debris = debris;
+                    nb.bump = now;
+                }
+            }
+        }
+        let (mt, o) = (material(m).name, over);
+        self.fx.at(at, |fx| fx.crumble(1.0));
+        self.events.log(self.now, "Bodies", "impact", at, || format!("{mt} piece of {n:.0} cells broke into {np} ({e:.0} J, {o:.1} times what cracking it takes)"));
+        true
     }
 
     fn impact_on(&mut self, h: &crate::raycast::Hit, hp: V3, d: V3, e: f32) -> bool {
