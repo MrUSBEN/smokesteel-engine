@@ -64,6 +64,31 @@ const COOL: f32 = 0.15;
 const EMPTY: f32 = 1e-3;
 /// Hottest a cell's air gets above the world temperature (K).
 const WARM_MAX: f32 = 1500.0;
+/// Coarse warm air (level 2 of the gas): warmth with no gas in it lives on cells of `CW`³ gas cells (1.6 m), one
+/// number each, energy kept (a fine cell's K over `CW3` cells). Hot ash under a burnt village warmed a 24 m column of
+/// 20 cm cells: 1.04 M of the 1.06 M cells stepped a tick held no gas (175–200 ms a tick); the same plume is ~2000
+/// coarse cells. Fine cells add the coarse warmth to their own for buoyancy and air temperature.
+pub const CW: i32 = 8;
+const CW3: f32 = (CW * CW * CW) as f32;
+const CW_M: f32 = GSIZE * CW as f32;
+/// Coarse warmth under this (K) is gone; sideways share per face per tick (scaled by how open it is).
+const CW_MIN: f32 = 0.3;
+const CW_SIDE: f32 = 0.04;
+/// Coarse cells' open faces are looked at again every this many gas ticks (the world under a plume changes slowly).
+const CW_OPEN_EVERY: u32 = 20;
+
+/// A coarse warm-air cell: warmth (K over the world) and how open its six faces are (`DIRS` order).
+#[derive(Clone, Copy, Debug)]
+pub struct CoarseWarm {
+    pub w: f32,
+    open: [f32; 6],
+    seen: u32,
+}
+
+/// The coarse cell holding gas cell (x, y, z).
+pub fn ckey(x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    (x.div_euclid(CW), y.div_euclid(CW), z.div_euclid(CW))
+}
 
 pub const NGAS: usize = 6;
 pub mod gas {
@@ -181,8 +206,10 @@ pub struct GasBox {
 pub struct GasGrid {
     /// Volume fraction of each species per cell.
     pub c: Paged<[f32; NGAS]>,
-    /// Air temperature above the world's (K).
+    /// Air temperature above the world's (K), where there is gas (warm air with no gas in it is `coarse`).
     pub warm: Paged<f32>,
+    /// Warm air with no gas in it, on 1.6 m cells (`CW`).
+    pub coarse: std::collections::HashMap<(i32, i32, i32), CoarseWarm>,
     /// Open (air) fraction of each cell's voxels: solid cells hold no gas.
     pub open: Paged<f32>,
     /// How open each cell's +x, +y and +z faces are: the share of straight voxel lines from its centre to the next
@@ -217,6 +244,7 @@ impl Default for GasGrid {
         GasGrid {
             c: Paged::new([0.0; NGAS]),
             warm: Paged::new(0.0),
+            coarse: Default::default(),
             open: Paged::new(1.0),
             face: Paged::new([1.0; 3]),
             known: Paged::new(false),
@@ -238,6 +266,60 @@ impl Default for GasGrid {
 }
 
 impl GasGrid {
+    /// Breathable share of the air at `p` (see `Game::breathable`).
+    pub fn breathable(&self, p: V3) -> f32 {
+        let (x, y, z) = gcell(p);
+        if !self.has(x, y, z) || !self.active {
+            return 1.0;
+        }
+        let c = &self.c[gidx(x, y, z)];
+        let mut b = 1.0;
+        for (s, gd) in GASES.iter().enumerate() {
+            b -= c[s] * gd.breathe;
+        }
+        b.clamp(0.0, 1.0)
+    }
+    /// The best air a flame at `p` can draw in (see `Game::intake_air`).
+    pub fn intake_air(&self, p: V3) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        let mut best = self.breathable(p);
+        for d in [v3(GSIZE, 0.0, 0.0), v3(-GSIZE, 0.0, 0.0), v3(0.0, 0.0, GSIZE), v3(0.0, 0.0, -GSIZE), v3(0.0, -GSIZE, 0.0)] {
+            let q = p + d;
+            let (x, y, z) = gcell(q);
+            if self.has(x, y, z) && self.open[gidx(x, y, z)] > 0.0 {
+                best = best.max(self.breathable(q));
+            }
+        }
+        best
+    }
+    /// Coarse warmth (K) over gas cell (x, y, z).
+    #[inline]
+    pub fn coarse_w(&self, x: i32, y: i32, z: i32) -> f32 {
+        if self.coarse.is_empty() {
+            return 0.0;
+        }
+        self.coarse.get(&ckey(x, y, z)).map_or(0.0, |c| c.w)
+    }
+    /// All the warmth (K) of gas cell `i` at (x, y, z): its own and the coarse air's it sits in.
+    #[inline]
+    pub fn warm_at(&self, x: i32, y: i32, z: i32) -> f32 {
+        self.warm[gidx(x, y, z)] + self.coarse_w(x, y, z)
+    }
+    /// Add `k` kelvin of a fine cell's worth of warmth to the coarse air over gas cell (x, y, z).
+    pub fn add_coarse(&mut self, x: i32, y: i32, z: i32, k: f32) {
+        if k <= 0.0 {
+            return;
+        }
+        let e = self.coarse.entry(ckey(x, y, z)).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX });
+        e.w = (e.w + k / CW3).min(WARM_MAX);
+    }
+    /// Whether gas cell `i` holds any gas.
+    #[inline]
+    fn has_gas(&self, i: usize) -> bool {
+        self.c.has(i) && self.c[i].iter().any(|&v| v > 0.0)
+    }
     /// Whether gas cell (x, y, z) is part of the gas volume (the test room's box, or anywhere in big worlds).
     #[inline]
     pub fn has(&self, x: i32, y: i32, z: i32) -> bool {
@@ -358,6 +440,7 @@ impl GasGrid {
     pub fn clear(&mut self) {
         self.c.clear();
         self.warm.clear();
+        self.coarse.clear();
         self.known.clear();
         self.boxes.clear();
         self.active = false;
@@ -544,6 +627,10 @@ impl Game {
             return;
         }
         let i = gidx(x, y, z);
+        if !self.gas.has_gas(i) {
+            self.gas.add_coarse(x, y, z, k);
+            return;
+        }
         self.gas.grow(x, y, z);
         self.gas.warm[i] = (self.gas.warm[i] + k).min(WARM_MAX);
     }
@@ -551,42 +638,25 @@ impl Game {
     /// Breathable share of the air at `p` (1 = clean air, 0 = no oxygen or deadly): what is not displaced by gases,
     /// toxic ones counting many times over.
     pub fn breathable(&self, p: V3) -> f32 {
-        let (x, y, z) = gcell(p);
-        if !self.gas.has(x, y, z) || !self.gas.active {
-            return 1.0;
-        }
-        let c = &self.gas.c[gidx(x, y, z)];
-        let mut b = 1.0;
-        for (s, gd) in GASES.iter().enumerate() {
-            b -= c[s] * gd.breathe;
-        }
-        b.clamp(0.0, 1.0)
+        self.gas.breathable(p)
     }
 
     /// The best air a flame at `p` can draw in: its own cell or the open cells beside and below it (a fire pulls
     /// fresh air in at its base; it only starves when the whole space around it is spent).
     pub fn intake_air(&self, p: V3) -> f32 {
-        if !self.gas.active {
-            return 1.0;
-        }
-        let mut best = self.breathable(p);
-        for d in [v3(GSIZE, 0.0, 0.0), v3(-GSIZE, 0.0, 0.0), v3(0.0, 0.0, GSIZE), v3(0.0, 0.0, -GSIZE), v3(0.0, -GSIZE, 0.0)] {
-            let q = p + d;
-            let (x, y, z) = gcell(q);
-            if self.gas.has(x, y, z) && self.gas.open[gidx(x, y, z)] > 0.0 {
-                best = best.max(self.breathable(q));
-            }
-        }
-        best
+        self.gas.intake_air(p)
     }
 
     /// Air temperature (°C) at `p`.
     pub fn air_temp(&self, p: V3) -> f32 {
         let (x, y, z) = gcell(p);
-        if !self.gas.has(x, y, z) || !self.gas.active {
+        if !self.gas.has(x, y, z) {
             return self.ambient;
         }
-        self.ambient + self.gas.warm[gidx(x, y, z)]
+        if !self.gas.active {
+            return self.ambient + self.gas.coarse_w(x, y, z);
+        }
+        self.ambient + self.gas.warm_at(x, y, z)
     }
 
     pub(crate) fn update_gas(&mut self, dt: f32) {
@@ -608,7 +678,12 @@ impl Game {
         // what is open is worked out again where the world changed (blasts, melting, building), for the cells
         // worked out before; cells not reached yet are worked out when a cloud reaches them
         let edits = self.world.take_gas_edits();
+        self.step_coarse_warm(tick);
         if !self.gas.active {
+            if !self.gas.coarse.is_empty() {
+                // warm air alone still takes heat from hot cells (no fine cells made)
+                let _ = self.gather_heat();
+            }
             return;
         }
         self.refresh_open(&edits);
@@ -829,7 +904,9 @@ impl Game {
                 let o = lop[j];
                 let c = lc[j];
                 let w = lw[j];
-                let tair = amb + w;
+                // the coarse warm air it sits in lifts it and stirs it too
+                let wc = w + gr.coarse_w(x, y, z);
+                let tair = amb + wc;
                 let mut keep = c;
                 // mixing with the six neighbours: out of the box counts as clean air (the world's edges vent)
                 for (d, (dx, dy, dz)) in DIRS.into_iter().enumerate() {
@@ -851,7 +928,7 @@ impl Game {
                             None => (gr.c[gidx(ax, ay, az)], gr.warm[gidx(ax, ay, az)]),
                         }
                     };
-                    let turb = TURB * w.max(wn);
+                    let turb = TURB * wc.max(wn);
                     for s in 0..NGAS {
                         keep[s] += (rates[s].0 + turb).min(MIX_MAX) * pass * (cn[s] - c[s]);
                     }
@@ -859,7 +936,7 @@ impl Game {
                 }
                 // rising and sinking, as a mixture: the cell's gas moves up or down by its warmth and by how much
                 // lighter or heavier than air its mix is (a little carbon dioxide is still mostly air)
-                let mut v = BUOY * w;
+                let mut v = BUOY * wc;
                 for s in 0..NGAS {
                     v += rates[s].1 * c[s].min(1.0);
                 }
@@ -1000,7 +1077,12 @@ impl Game {
             if sum > 0.0 || gr.c.has(i) {
                 gr.c[i] = v;
             }
-            let wv = if nw[j] < 1.0 { 0.0 } else { nw[j].min(WARM_MAX) };
+            let mut wv = if nw[j] < 1.0 { 0.0 } else { nw[j].min(WARM_MAX) };
+            // warmth with no gas left in the cell goes to the coarse air (its energy kept)
+            if sum <= 0.0 && wv > 0.0 {
+                gr.add_coarse(x, y, z, wv);
+                wv = 0.0;
+            }
             if wv > 0.0 || gr.warm.has(i) {
                 gr.warm[i] = wv;
             }
@@ -1029,6 +1111,80 @@ impl Game {
         } else {
             Some(GasBox { lo: blo, hi: bhi, sky: bx.sky })
         }
+    }
+
+    /// One tick of the coarse warm air: it rises by its warmth, spreads a little sideways, cools, and leaves through
+    /// the top of the test room or fades out. Faces are as open as the voxels on them (a ceiling holds it).
+    fn step_coarse_warm(&mut self, tick: f32) {
+        if self.gas.coarse.is_empty() {
+            return;
+        }
+        let roll = self.gas.roll;
+        let bounded = self.gas.bounded;
+        // open faces: 4×4 voxels sampled on each face, looked at again now and then
+        {
+            let w = &self.world;
+            let n = (CW * GC) as i32;
+            for (&(cx, cy, cz), c) in self.gas.coarse.iter_mut() {
+                if c.seen != u32::MAX && roll.wrapping_sub(c.seen) < CW_OPEN_EVERY {
+                    continue;
+                }
+                c.seen = roll;
+                let (x0, y0, z0) = (cx * n, cy * n, cz * n);
+                for (d, &(dx, dy, dz)) in DIRS.iter().enumerate() {
+                    let mut open = 0;
+                    for a in 0..4 {
+                        for b in 0..4 {
+                            let (u, v) = (a * n / 4 + n / 8, b * n / 4 + n / 8);
+                            let (vx, vy, vz) = match (dx, dy, dz) {
+                                (1, 0, 0) => (x0 + n, y0 + u, z0 + v),
+                                (-1, 0, 0) => (x0 - 1, y0 + u, z0 + v),
+                                (0, 1, 0) => (x0 + u, y0 + n, z0 + v),
+                                (0, -1, 0) => (x0 + u, y0 - 1, z0 + v),
+                                (0, 0, 1) => (x0 + u, y0 + v, z0 + n),
+                                _ => (x0 + u, y0 + v, z0 - 1),
+                            };
+                            if vy >= 0 && !w.solid(vx, vy, vz) {
+                                open += 1;
+                            }
+                        }
+                    }
+                    c.open[d] = open as f32 / 16.0;
+                }
+            }
+        }
+        let top = if bounded { (GY - 1).div_euclid(CW) } else { i32::MAX };
+        let old: Vec<((i32, i32, i32), CoarseWarm)> = self.gas.coarse.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut add: Vec<((i32, i32, i32), f32)> = Vec::with_capacity(old.len() * 2);
+        let cool = (1.0 - COOL * tick).max(0.0);
+        for &((cx, cy, cz), c) in &old {
+            let mut w = c.w;
+            // rises: the share that leaves through the top this tick (out of the room's top: gone)
+            let r = (BUOY * w * tick / CW_M).min(0.5) * c.open[UP];
+            let up = w * r;
+            w -= up;
+            if cy + 1 <= top {
+                add.push(((cx, cy + 1, cz), up));
+            }
+            // a little sideways, toward cooler neighbours
+            for d in 0..4 {
+                let (dx, _, dz) = DIRS[d];
+                let k = (cx + dx, cy, cz + dz);
+                let wn = self.gas.coarse.get(&k).map_or(0.0, |n| n.w);
+                if wn < w {
+                    let m = (w - wn) * CW_SIDE * c.open[d];
+                    w -= m;
+                    add.push((k, m));
+                }
+            }
+            self.gas.coarse.get_mut(&(cx, cy, cz)).unwrap().w = w * cool;
+        }
+        for (k, m) in add {
+            if m > 0.0 {
+                self.gas.coarse.entry(k).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX }).w += m * cool;
+            }
+        }
+        self.gas.coarse.retain(|_, c| c.w >= CW_MIN);
     }
 
     /// Work out what is open for gas cells (index, x, y, z), on the pool.
@@ -1137,6 +1293,11 @@ impl Game {
         add.sort_unstable_by_key(|a| a.0);
         for (i, k) in add {
             let (x, y, z) = crate::world::xyz(i);
+            // air with no gas in it warms on the coarse grid (no 20 cm cloud over hot ash)
+            if !self.gas.has_gas(i) {
+                self.gas.add_coarse(x, y, z, k * 0.25);
+                continue;
+            }
             self.gas.grow(x, y, z);
             self.gas.warm[i] = (self.gas.warm[i] + k * 0.25).min(WARM_MAX);
         }
@@ -1154,7 +1315,7 @@ impl Game {
             {
                 {
                     let i = gidx(x, y, z);
-                    let t = (amb + self.gas.warm[i]).max(hot.get(&i).copied().unwrap_or(f32::NEG_INFINITY));
+                    let t = (amb + self.gas.warm_at(x, y, z)).max(hot.get(&i).copied().unwrap_or(f32::NEG_INFINITY));
                     for (s, gd) in GASES.iter().enumerate() {
                         if gd.burn_t <= 0.0 || t < gd.burn_t || self.gas.c[i][s] < gd.lel {
                             continue;
@@ -1283,7 +1444,10 @@ fn dbg_unbreathable(g: &Game, v: &View, out: &mut Vec<Mark>) {
     });
 }
 fn dbg_warm(g: &Game, v: &View, out: &mut Vec<Mark>) {
-    sample(g, v, out, |i| g.gas.warm[i]);
+    sample(g, v, out, |i| {
+        let (x, y, z) = crate::world::xyz(i);
+        g.gas.warm_at(x, y, z)
+    });
 }
 
 fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {

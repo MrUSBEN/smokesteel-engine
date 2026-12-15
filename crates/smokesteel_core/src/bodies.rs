@@ -70,6 +70,8 @@ pub struct Body {
     pub heat: crate::thermal::CellMap<f32>,
     /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
     pub fire: HashMap<usize, f32>,
+    /// A big burning piece burns by zones (`burnzone`): `fire` then holds only its lit zones' flame cells.
+    pub zones: Option<Box<crate::burnzone::Zones>>,
     /// Cells burnt out (fully charred, no fuel left) waiting to drop off together, and when the first of them burnt
     /// out: a burning piece sheds its ash in batches, so it is not re-split and woken for every cell (`burn_bodies`).
     pub ash: Vec<usize>,
@@ -338,6 +340,7 @@ impl Game {
             bsamp: Vec::new(),
             heat: Default::default(),
             fire: HashMap::new(),
+            zones: None,
             ash: Vec::new(),
             ash_t: 0.0,
             rev: 0,
@@ -471,6 +474,8 @@ impl Game {
     /// Split a carved body into its connected pieces (metal also connects across edges).
     pub fn split_body(&mut self, id: u32) {
         let Some(idx) = self.body_index(id) else { return };
+        // a zoned fire goes back to cells first, so every part keeps burning where it did
+        crate::burnzone::unzone(&mut self.bodies[idx]);
         let comps = {
             let b = &self.bodies[idx];
             let mut seen = vec![false; b.gm.len()];

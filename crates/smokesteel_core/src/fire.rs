@@ -429,13 +429,29 @@ impl Game {
         // budget: over `BODY_BUDGET` burning body cells each steps on every `stride`th fire tick with that much more
         // burn and heat (a collapsed burning house is ~90k cells on 250 pieces: stepping all was most of the fire
         // step); hidden pieces burn fast-forwarded like world fires
-        let total: usize = self.bodies.iter().map(|b| b.fire.len()).sum();
+        let total: usize = self.bodies.iter().filter(|b| b.zones.is_none()).map(|b| b.fire.len()).sum();
         let stride = total.div_ceil(BODY_BUDGET).max(1);
         let phase = (now / FIRE_TICK).round() as usize;
         let eye = self.eye();
         let tick0 = tick;
+        let amb = self.ambient;
         for bi in 0..self.bodies.len() {
             if self.bodies[bi].fire.is_empty() {
+                continue;
+            }
+            // big burning pieces burn by zones (`burnzone`): one step per zone instead of per cell
+            if self.bodies[bi].zones.is_none() && self.bodies[bi].fire.len() > crate::burnzone::ZONE_ON {
+                crate::burnzone::zone_body(&mut self.bodies[bi], amb);
+            }
+            if self.bodies[bi].zones.is_some() {
+                let tz = tick0 * Eye::rate(eye.class(self.bodies[bi].pos));
+                let gas = &self.gas;
+                let zt = crate::burnzone::tick_zones(&mut self.bodies[bi], tz, amb, &|p| gas.intake_air(p));
+                world_heat.extend_from_slice(&zt.flames);
+                flames.extend(zt.flames);
+                if zt.gone {
+                    split.push(self.bodies[bi].id);
+                }
                 continue;
             }
             let tick = tick0 * stride as f32 * Eye::rate(eye.class(self.bodies[bi].pos));

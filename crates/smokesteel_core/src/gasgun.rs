@@ -168,7 +168,7 @@ impl Game {
                         continue;
                     }
                     // hot air is a fire's exhaust: the flames and their smoke already show it
-                    if self.gas.warm[gidx(x, y, z)] > HAZE_WARM {
+                    if self.gas.warm_at(x, y, z) > HAZE_WARM {
                         continue;
                     }
                     let c = self.gas.c[gidx(x, y, z)];

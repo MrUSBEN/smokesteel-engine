@@ -91,6 +91,8 @@ impl Ctx {
             "clouds" => g.clouds().len() as f64,
             "fires" => g.fires.len() as f64,
             "body_fires" => g.bodies.iter().map(|b| b.fire.len()).sum::<usize>() as f64,
+            "zones_lit" => g.bodies.iter().filter_map(|b| b.zones.as_ref()).map(|z| z.lit()).sum::<usize>() as f64,
+            "zoned" => g.bodies.iter().filter(|b| b.zones.is_some()).count() as f64,
             "body_mass" => g.bodies.iter().map(|b| b.m).sum::<f32>() as f64,
             "hot" => g.heat.len() as f64,
             "money" => g.money as f64,

@@ -9,6 +9,7 @@ pub mod actions;
 pub mod attention;
 pub mod bigevent;
 pub mod bodies;
+pub mod burnzone;
 pub mod calls;
 pub mod buoyancy;
 pub mod carry;

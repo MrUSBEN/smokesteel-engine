@@ -420,7 +420,7 @@ impl Game {
         // cooler ones (a barrage lists ~300k warm ground cells) and far ones (sub-pixel) are skipped before any lookup
         let cam = self.cam_pos;
         for (&k, &v) in &self.heat {
-            if v < 600.0 {
+            if v < 600.0 || out.len() >= 3000 {
                 continue;
             }
             let (x, y, z) = xyz(k);
@@ -438,7 +438,18 @@ impl Game {
             emit(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS), Quat::IDENTITY, glow_of_temp(temp(v, mt.melt, mt.therm.lk())) * k, out);
         }
         for b in &self.bodies {
+            if out.len() >= 3000 {
+                break;
+            }
+            let (dx, dz) = (b.pos.x - cam.x, b.pos.z - cam.z);
+            if (dx * dx + dz * dz).sqrt() > GLOW_FAR_M + b.rad {
+                continue;
+            }
             for (&k, &v) in &b.heat {
+                // (as for world cells: under 600 its temperature cannot glow, so no lookups)
+                if v < 600.0 || out.len() >= 3000 {
+                    continue;
+                }
                 let m = b.gm[k];
                 if m == 0 {
                     continue;

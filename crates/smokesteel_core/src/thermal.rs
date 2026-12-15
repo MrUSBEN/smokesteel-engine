@@ -741,7 +741,7 @@ impl Game {
                 let air = {
                     let p = b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
                     let (gx, gy, gz) = crate::gas::gcell(p);
-                    if gas.active && crate::gas::gin(gx, gy, gz) { amb + gas.warm[crate::gas::gidx(gx, gy, gz)] } else { amb }
+                    if crate::gas::gin(gx, gy, gz) { amb + if gas.active { gas.warm_at(gx, gy, gz) } else { gas.coarse_w(gx, gy, gz) } } else { amb }
                 };
                 let mut q = 0.0f32;
                 for &(a, bb, c) in &NB6 {
