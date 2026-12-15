@@ -987,6 +987,33 @@ impl Ctx {
                 self.log.push(format!("METRIC cols_ms {:.3}", st.ms));
             }
             // process memory and pool use
+            "fluids" => {
+                // fluids: particles by kind: count, resting (< 0.2 m/s), mean temperature, mean distance to the player
+                let w = &self.game.water;
+                let me = self.game.pl.p;
+                let mut rows: Vec<(u8, usize, usize, f32, f32)> = Vec::new();
+                for i in 0..w.n {
+                    let k = w.kind[i];
+                    let r = match rows.iter_mut().find(|r| r.0 == k) {
+                        Some(r) => r,
+                        None => {
+                            rows.push((k, 0, 0, 0.0, 0.0));
+                            rows.last_mut().unwrap()
+                        }
+                    };
+                    r.1 += 1;
+                    if w.v[i].len_sq() < 0.04 {
+                        r.2 += 1;
+                    }
+                    r.3 += w.temp_of(i);
+                    r.4 += w.p[i].dist(me);
+                }
+                self.log.push(format!("fluids asleep {} of {}", w.sleeping(), w.n));
+                for (k, n, rest, t, d) in rows {
+                    let name = smokesteel_core::fluids::FLUIDS[k as usize].name;
+                    self.log.push(format!("fluids {name}: {n} particles, {rest} resting, {:.0} °C, {:.0} m away", t / n as f32, d / n as f32));
+                }
+            }
             "mem" => {
                 let mb = crate::devlog::process_mb();
                 self.log.push(format!("METRIC mem_mb {mb:.1}"));

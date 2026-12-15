@@ -1079,7 +1079,8 @@ pub struct Water {
     pub quench: Vec<V3>,
     sink_t: Vec<f32>,
     pub drains: Vec<Drain>,
-    lam: Vec<f32>,
+    /// Per particle: the solver's lambda and its density error (how squeezed it is: sleepers must not be).
+    lam: Vec<[f32; 2]>,
     dp: Vec<V3>,
     pub(crate) nb: Vec<Nb>,
     gh: Vec<Gh>,
@@ -1089,7 +1090,26 @@ pub struct Water {
     rho0: f32,
     scorr_w: f32,
     pub(crate) scan2: usize,
+    /// Substeps each particle has lain still and grounded; at `SLEEP_STEPS` it sleeps (see `asleep`).
+    still: Vec<u16>,
+    /// Where a particle was when it began lying still: it sleeps only if it stays within `SLEEP_DRIFT` of it (water
+    /// jitters in place; honey creeping 5 cm/s is slow but moving and must keep spreading).
+    anchor: Vec<V3>,
+    /// Substeps run (staggers the sleepers' support checks).
+    tick: u32,
 }
+
+/// Substeps a grounded particle must lie still (under `SLEEP_V` m/s) before it sleeps: it is no longer solved, only
+/// counted as a neighbour, until pushed, passed by a moving particle or a moving piece, or its support goes.
+pub const SLEEP_STEPS: u16 = 60;
+const SLEEP_V: f32 = 0.15;
+/// A particle moving faster than this wakes the sleepers round it.
+const WAKE_V: f32 = 0.6;
+/// A sleeper re-checks what holds it up every this many substeps.
+const SLEEP_CHECK: u32 = 16;
+const SLEEP_DRIFT: f32 = 0.02;
+/// Density error above which a particle is still being squeezed and must not sleep.
+const SLEEP_SQUEEZE: f32 = 0.05;
 
 impl Default for Water {
     fn default() -> Self {
@@ -1151,7 +1171,7 @@ impl Water {
             quench: Vec::new(),
             sink_t: vec![0.0; WMAX],
             drains: Vec::new(),
-            lam: vec![0.0; WMAX],
+            lam: vec![[0.0; 2]; WMAX],
             dp: vec![V3::ZERO; WMAX],
             nb: vec![Nb { n: 0, j: [0; MAXN] }; WMAX],
             gh: vec![Gh { n: 0, p: [V3::ZERO; MAXG] }; WMAX],
@@ -1161,7 +1181,24 @@ impl Water {
             rho0,
             scorr_w: poly6((0.2 * H) * (0.2 * H)),
             scan2: 0,
+            still: vec![0; WMAX],
+            anchor: vec![V3::ZERO; WMAX],
+            tick: 0,
         }
+    }
+    /// Whether particle `i` sleeps (lies still: not solved until something disturbs it).
+    #[inline]
+    pub fn asleep(&self, i: usize) -> bool {
+        self.still[i] >= SLEEP_STEPS
+    }
+    /// Wake particle `i` (it is solved again).
+    #[inline]
+    pub fn wake(&mut self, i: usize) {
+        self.still[i] = 0;
+    }
+    /// Particles asleep (tests, F3).
+    pub fn sleeping(&self) -> usize {
+        self.still[..self.n].iter().filter(|&&s| s >= SLEEP_STEPS).count()
     }
     /// Whether a pour (particle gun, taps) should stop: the last `GRAIN_RESERVE` slots are kept for grains knocked
     /// loose, so a pool full of poured fluid never makes a sand pile blast-proof.
@@ -1190,6 +1227,7 @@ impl Water {
         self.conc[n] = 1.0;
         self.set[n] = false;
         self.sink_t[n] = 0.0;
+        self.still[n] = 0;
         self.n += 1;
     }
     /// `del` that also moves the last particle's previous position (outside the solver's step).
@@ -1211,6 +1249,8 @@ impl Water {
         self.conc[i] = self.conc[n];
         self.set[i] = self.set[n];
         self.sink_t[i] = self.sink_t[n];
+        self.still[i] = self.still[n];
+        self.anchor[i] = self.anchor[n];
     }
     /// The window moved (big worlds): move every particle by `d`; particles for which `keep` fails are taken out
     /// and returned (to be parked), with their state.
@@ -1341,11 +1381,15 @@ impl Water {
             self.sort[off[k] as usize] = i as u32;
             off[k] += 1;
         }
-        let (p, cnt, sort) = (&self.p[..n], &self.cnt, &self.sort);
+        let (p, cnt, sort, still, tick) = (&self.p[..n], &self.cnt, &self.sort, &self.still[..n], self.tick);
         par_for(&mut self.nb[..n], |i, nb| {
             let pi = p[i];
             let (cx, cy, cz) = cell_of(pi);
             nb.n = 0;
+            // a sleeper needs its neighbours only when it checks its support
+            if still[i] >= SLEEP_STEPS && (i as u32).wrapping_add(tick) % SLEEP_CHECK != 0 {
+                return;
+            }
             for a in -1..=1 {
                 for b in -1..=1 {
                     for c in -1..=1 {
@@ -1364,11 +1408,15 @@ impl Water {
                 }
             }
         });
-        let (p, v, nbs) = (&self.p[..n], &self.v[..n], &self.nb[..n]);
+        let (p, v, nbs, still) = (&self.p[..n], &self.v[..n], &self.nb[..n], &self.still[..n]);
         par_for(&mut self.gh[..n], |i, g| {
             let pi = p[i];
             let (cx, cy, cz) = pi.cell();
             g.n = 0;
+            // sleepers are not solved: no wall ghosts (125 cell reads each)
+            if still[i] >= SLEEP_STEPS {
+                return;
+            }
             // a lone fast drop (splash, spray) needs no wall ghosts: the sweep stops it at what it hits, and the 125
             // cells around it in open air are mostly in generated pages that cost a page build each to read
             if nbs[i].n < 3 && v[i].len_sq() > 6.0 {
@@ -1421,7 +1469,17 @@ impl Water {
             let (x, y, z) = p.cell();
             w.fsolid(x, y, z)
         };
+        self.tick = self.tick.wrapping_add(1);
         for i in 0..n {
+            // a sleeper pushed from outside (a blast, a splash) wakes
+            if self.still[i] >= SLEEP_STEPS && self.v[i].len_sq() > SLEEP_V * SLEEP_V * 4.0 {
+                self.still[i] = 0;
+            }
+            if self.still[i] >= SLEEP_STEPS {
+                self.v[i] = V3::ZERO;
+                self.pp[i] = self.p[i];
+                continue;
+            }
             self.v[i].y -= 9.8 * dt;
             self.pp[i] = self.p[i];
             if solid_at(self.p[i]) {
@@ -1434,8 +1492,12 @@ impl Water {
         let inv_w = 1.0 / self.scorr_w;
         for _ in 0..ITERS {
             {
-                let (p, nb, gh) = (&self.p[..n], &self.nb[..n], &self.gh[..n]);
+                let (p, nb, gh, still) = (&self.p[..n], &self.nb[..n], &self.gh[..n], &self.still[..n]);
                 par_for(&mut self.lam[..n], |i, lam| {
+                    if still[i] >= SLEEP_STEPS {
+                        *lam = [0.0; 2];
+                        return;
+                    }
                     let pi = p[i];
                     let mut rho = poly6(0.0);
                     let mut gi = V3::ZERO;
@@ -1458,12 +1520,16 @@ impl Water {
                     }
                     // unilateral: only resist compression, so surfaces separate cleanly
                     let c = (rho / rho0 - 1.0).max(0.0);
-                    *lam = -c / (gi.len_sq() + sum2 + EPS);
+                    *lam = [-c / (gi.len_sq() + sum2 + EPS), c];
                 });
             }
             {
-                let (p, nb, gh, lam) = (&self.p[..n], &self.nb[..n], &self.gh[..n], &self.lam[..n]);
+                let (p, nb, gh, lam, still) = (&self.p[..n], &self.nb[..n], &self.gh[..n], &self.lam[..n], &self.still[..n]);
                 par_for(&mut self.dp[..n], |i, dp| {
+                    if still[i] >= SLEEP_STEPS {
+                        *dp = V3::ZERO;
+                        return;
+                    }
                     let pi = p[i];
                     let mut acc = V3::ZERO;
                     let nbi = &nb[i];
@@ -1472,17 +1538,20 @@ impl Water {
                         let r2 = d.len_sq();
                         let wr = poly6(r2) * inv_w;
                         let sc = -SCORR_K * wr * wr * wr * wr;
-                        acc += spiky_grad(d, r2.sqrt()) * (lam[i] + lam[j as usize] + sc);
+                        acc += spiky_grad(d, r2.sqrt()) * (lam[i][0] + lam[j as usize][0] + sc);
                     }
                     let ghi = &gh[i];
                     for &b in &ghi.p[..ghi.n as usize] {
                         let d = pi - b;
-                        acc += spiky_grad(d, d.len()) * lam[i];
+                        acc += spiky_grad(d, d.len()) * lam[i][0];
                     }
                     *dp = acc * (1.0 / rho0);
                 });
             }
             for i in 0..n {
+                if self.still[i] >= SLEEP_STEPS {
+                    continue;
+                }
                 let d = self.dp[i];
                 // cap a single correction to a fraction of the spacing (stability at contacts)
                 let l = d.len();
@@ -1500,8 +1569,12 @@ impl Water {
             self.dp[i] = v;
         }
         {
-            let (p, nb, vel, kind) = (&self.p[..n], &self.nb[..n], &self.dp[..n], &self.kind[..n]);
+            let (p, nb, vel, kind, still) = (&self.p[..n], &self.nb[..n], &self.dp[..n], &self.kind[..n], &self.still[..n]);
             par_for(&mut self.v[..n], |i, v| {
+                if still[i] >= SLEEP_STEPS {
+                    *v = V3::ZERO;
+                    return;
+                }
                 let pi = p[i];
                 let vi = vel[i];
                 let mut acc = V3::ZERO;
@@ -1517,6 +1590,19 @@ impl Water {
         let was_set = self.set.clone();
         for i in 0..n {
             let p = self.p[i];
+            if self.still[i] >= SLEEP_STEPS {
+                // a sleeper checks now and then that something still holds it up (a floor, or fluid below it)
+                if (i as u32).wrapping_add(self.tick) % SLEEP_CHECK == 0 {
+                    let (cx, _, cz) = p.cell();
+                    let fy = ((p.y - WR - REST_GAP) / VS).floor() as i32;
+                    let nbi = &self.nb[i];
+                    let held = w.fsolid(cx, fy, cz) || nbi.j[..nbi.n as usize].iter().any(|&j| self.p[j as usize].y < p.y - 0.02);
+                    if !held {
+                        self.still[i] = 0;
+                    }
+                }
+                continue;
+            }
             let fd = &FLUIDS[self.kind[i] as usize];
             let (cx, cy, cz) = p.cell();
             // (drops squeezed into a pocket ride a few mm high on each other: still resting on its floor)
@@ -1548,6 +1634,22 @@ impl Water {
                 self.p[i] = self.pp[i];
             }
             self.lone[i] = if self.nb[i].n < 3 { self.lone[i] + dt } else { 0.0 };
+            // lying still on something: count towards sleep; moving fast: wake the sleepers round it
+            let sp = self.v[i].len_sq();
+            if grounded && sp < SLEEP_V * SLEEP_V && self.lam[i][1] < SLEEP_SQUEEZE && (self.still[i] == 0 || self.p[i].dist_sq(self.anchor[i]) < SLEEP_DRIFT * SLEEP_DRIFT) {
+                if self.still[i] == 0 {
+                    self.anchor[i] = self.p[i];
+                }
+                self.still[i] = self.still[i].saturating_add(1);
+            } else {
+                self.still[i] = 0;
+                if sp > WAKE_V * WAKE_V {
+                    let nbi = &self.nb[i];
+                    for &j in &nbi.j[..nbi.n as usize] {
+                        self.still[j as usize] = 0;
+                    }
+                }
+            }
             // a film one particle deep lying on a surface (spilled water, never a filled container: those have water
             // below or above every particle) dries out
             if fd.evap > 0.0 && on_surface && self.v[i].len_sq() < 0.25 {
@@ -1699,9 +1801,38 @@ impl Game {
             hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
         let m = 0.2;
+        // particles bucketed by 2 m (each bucket keeps the box of its particles): a body masks only the part of its
+        // grid near particles that touch it, not the box of all the fluid (rubble round a crater with water spread
+        // across it masked every cell of 170 pieces each substep: 9-10 ms a tick)
+        let mut buckets: Vec<(V3, V3)> = Vec::new();
+        {
+            let mut at: std::collections::HashMap<(i32, i32, i32), usize> = std::collections::HashMap::new();
+            for p in &self.water.p[..n] {
+                let key = ((p.x * 0.5).floor() as i32, (p.y * 0.5).floor() as i32, (p.z * 0.5).floor() as i32);
+                let i = *at.entry(key).or_insert_with(|| {
+                    buckets.push((*p, *p));
+                    buckets.len() - 1
+                });
+                let bx = &mut buckets[i];
+                bx.0 = v3(bx.0.x.min(p.x), bx.0.y.min(p.y), bx.0.z.min(p.z));
+                bx.1 = v3(bx.1.x.max(p.x), bx.1.y.max(p.y), bx.1.z.max(p.z));
+            }
+        }
         for b in &self.bodies {
             let r = b.rad + m;
             if b.pos.x + r < lo.x || b.pos.x - r > hi.x || b.pos.y + r < lo.y || b.pos.y - r > hi.y || b.pos.z + r < lo.z || b.pos.z - r > hi.z {
+                continue;
+            }
+            // the box of the particles near this body
+            let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+            for (bl, bh) in &buckets {
+                let c = v3(b.pos.x.clamp(bl.x, bh.x), b.pos.y.clamp(bl.y, bh.y), b.pos.z.clamp(bl.z, bh.z));
+                if c.dist_sq(b.pos) <= r * r {
+                    lo = v3(lo.x.min(bl.x), lo.y.min(bl.y), lo.z.min(bl.z));
+                    hi = v3(hi.x.max(bh.x), hi.y.max(bh.y), hi.z.max(bh.z));
+                }
+            }
+            if lo.x > hi.x {
                 continue;
             }
             // a moving piece carries the fluid touching it (no slip at a moving wall): a lifted crucible takes its
@@ -1713,6 +1844,8 @@ impl Game {
                     if p.dist_sq(b.pos) > (b.rad + VS) * (b.rad + VS) {
                         continue;
                     }
+                    // a moving piece wakes the still fluid it reaches
+                    w.still[i] = 0;
                     let l = b.to_grid(p);
                     let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
                     // within two cells of its walls: the whole charge of a small vessel

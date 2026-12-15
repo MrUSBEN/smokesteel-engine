@@ -1612,8 +1612,8 @@ impl crate::game::Game {
         }
     }
 
-    /// Particles join the columns: ones that fall into column or open water deeper than a hand, and, once the pool
-    /// is a quarter full in a big world, ones resting far from the player (so a flood never fills the pool and the
+    /// Particles join the columns: ones that fall into column or open water deeper than a hand, and, in a big world,
+    /// ones resting away from the player (nearer once the pool is a quarter full) (so a flood never fills the pool and the
     /// particle gun always has room). Small pours near the player stay particles.
     fn absorb_particles(&mut self) {
         let n = self.water.n;
@@ -1643,7 +1643,10 @@ impl crate::game::Game {
                     continue;
                 }
                 let into = surf.is_some_and(|(l, b, _, _)| p.y < l - 0.03 && p.y > b - 0.2 && l - b.max(p.y - 1.0) > 0.12);
-                let rest = pressure && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > ABSORB_FAR_M * ABSORB_FAR_M;
+                // resting particles past arm's length always join in a big world (a few hundred left round a crater stayed
+                // particles for good while the pool was under a quarter full); under pressure the near ones go too
+                let far = if pressure { ABSORB_FAR_M * 0.5 } else { ABSORB_FAR_M };
+                let rest = big && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > far * far;
                 if into || rest {
                     taken.push(i);
                 }

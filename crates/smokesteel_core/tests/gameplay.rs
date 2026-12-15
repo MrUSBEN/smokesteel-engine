@@ -342,6 +342,37 @@ fn fluids_differ_only_by_their_numbers() {
     assert!(tar.1 .1 > cream.1 .1 && water.1 > tar.1 .1, "tar flows wider than ice cream, water widest");
 }
 
+#[test]
+fn still_water_sleeps_and_wakes_when_pushed() {
+    use smokesteel_core::fluids::{fluid::WATER, Tap, Water};
+    let mut w = smokesteel_core::World::new();
+    w.fill(0, 0, 0, NX, 4, NZ, BEDROCK, None);
+    // a 60 cm basin (a puddle on open floor spreads to a film and dries out)
+    w.fill(148, 4, 148, 172, 12, 152, BEDROCK, None);
+    w.fill(148, 4, 168, 172, 12, 172, BEDROCK, None);
+    w.fill(148, 4, 148, 152, 12, 172, BEDROCK, None);
+    w.fill(168, 4, 148, 172, 12, 172, BEDROCK, None);
+    let mut water = Water::new();
+    let c = v3(8.0, 0.2, 8.0);
+    let mut taps = [Tap { p: c + v3(0.0, 1.4, 0.0), dir: v3(0.0, -1.0, 0.0), speed: 1.1, rate: 60.0, kind: WATER, ring: 1, radius: 0.0, spin: 0.0, range: 9.0, on: true, acc: 0.0, t: 0.0 }];
+    let mut t = 0.0;
+    while t < 8.0 {
+        taps[0].on = t < 2.0;
+        water.taps_and_drains(&mut taps, c, DT);
+        water.step(DT, &w);
+        t += DT;
+    }
+    let (n, z) = (water.n, water.sleeping());
+    eprintln!("{z} of {n} asleep after settling");
+    assert!(z * 10 > n * 6, "most of a settled puddle sleeps ({z} of {n})");
+    // a blast pushes it: all of it wakes and moves
+    for i in 0..water.n {
+        water.v[i] = v3(0.0, 2.0, 0.0);
+    }
+    water.step(DT, &w);
+    assert_eq!(water.sleeping(), 0, "pushed water wakes");
+}
+
 // ---------- people ----------
 use smokesteel_core::character::{bone, role};
 

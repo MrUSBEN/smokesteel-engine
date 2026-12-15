@@ -98,6 +98,19 @@ pub fn end(frames: u64) {
     }
 }
 
+/// Particle counts by fluid kind (" (Water 900, Lava 40)"), empty when there are none.
+fn water_kinds(w: &smokesteel_core::fluids::Water) -> String {
+    if w.n == 0 {
+        return String::new();
+    }
+    let mut c = [0usize; 32];
+    for &k in &w.kind[..w.n] {
+        c[(k as usize).min(31)] += 1;
+    }
+    let parts: Vec<String> = c.iter().enumerate().filter(|(_, &n)| n > 0).map(|(k, n)| format!("{} {n}", smokesteel_core::fluids::FLUIDS[k].name)).collect();
+    format!(" ({})", parts.join(", "))
+}
+
 /// Event kinds that can fire thousands of times a second: the run log sums them per second.
 const NOISY: [(&str, &str); 8] = [("Fire", "ignite"), ("Fire", "smothered"), ("Structure", "detach"), ("Gas", "burn"), ("Heat", "melt"), ("Fluids", "set"), ("Bodies", "settle"), ("Bodies", "impact")];
 
@@ -222,7 +235,7 @@ impl Frames {
         if now.duration_since(ls).as_secs_f32() >= 1.0 {
             let avg = self.acc_ms / self.acc_n.max(1) as f32;
             let mut s = format!("{:.0} fps · avg {avg:.1} ms · worst {:.1} · {} over 16.7 · {} · tris {}k · gpu {:.2} ms", 1000.0 / avg.max(0.01), self.worst, self.slow, mem_line(), tris / 1000, r.gpu.map_or(0.0, |v| v.busy));
-            s += &format!(" · bodies {} people {} water {} smoke {}", g.bodies.len(), g.chars.len(), g.water.n, g.smoke.live());
+            s += &format!(" · bodies {} people {} water {}{} smoke {}", g.bodies.len(), g.chars.len(), g.water.n, water_kinds(&g.water), g.smoke.live());
             if let Some(os) = g.outskirts.as_ref() {
                 let gp = os.to_global(g.pl.p);
                 s += &format!(

@@ -198,6 +198,9 @@ pub struct Prof {
     pub water: f32,
     /// Part of `water`: liquid columns (floods, lakes, lava flows).
     pub cols: f32,
+    /// Parts of `water`: the particle solver, and settling (heat traded, buoyancy, fluids in columns, absorbing).
+    pub wsolve: f32,
+    pub wsettle: f32,
     pub smoke: f32,
     pub stability: f32,
     pub fx: f32,
@@ -223,6 +226,8 @@ impl Prof {
             ("heat", self.heat),
             ("water", self.water),
             ("cols", self.cols),
+            ("wsolve", self.wsolve),
+            ("wsettle", self.wsettle),
             ("smoke", self.smoke),
             ("stability", self.stability),
             ("fx", self.fx),
@@ -1209,18 +1214,22 @@ impl Game {
         self.prof.heat = lap(&mut t);
         self.update_tracers(raw);
         self.update_hinges(dt);
+        let mut tw = std::time::Instant::now();
         if !self.is_frozen(sys::FLUIDS) {
             self.update_water(dt);
         }
+        self.prof.wsolve = lap(&mut tw);
         let mut tc = std::time::Instant::now();
         if !self.is_frozen(sys::FLUIDS) {
             self.update_cols(dt);
         }
         self.prof.cols = lap(&mut tc);
         self.prof.water = lap(&mut t);
+        let mut tw = std::time::Instant::now();
         if !self.is_frozen(sys::FLUIDS) {
             self.settle_fluids(dt);
         }
+        self.prof.wsettle = lap(&mut tw);
         if !self.is_frozen(sys::CASTS) {
             self.update_casts(dt);
         }
