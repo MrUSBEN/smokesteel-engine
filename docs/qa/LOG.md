@@ -87,3 +87,18 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - ? — qa quick: 38 passed, 1 failed, 0 notes (168 s)
   - scenario outskirts-rubble-settles: FAIL expect pieces_settled >= 15 (got 14)
 - ? — qa quick: 39 passed, 0 failed, 0 notes (168 s)
+- 2026-12-15 — qa quick: 39 passed, 0 failed, 0 notes (161 s)
+- 2026-12-15 — qa quick: 34 passed, 5 failed, 0 notes (310 s)
+  - perf room: avg 18.02 ms, worst 25.56 ms (baseline 9.86 / 11.63)
+  - perf smoke: avg 25.99 ms, worst 32.14 ms (baseline 16.10 / 26.32)
+  - perf museum: avg 33.97 ms, worst 119.12 ms (baseline 11.20 / 13.77)
+  - perf outskirts-walk: avg 19.36 ms, worst 51.14 ms (baseline 7.33 / 15.51)
+  - perf outskirts-fly: avg 26.21 ms, worst 115.11 ms (baseline 11.43 / 17.74)
+- 2026-12-15 — qa quick: 34 passed, 5 failed, 0 notes (277 s)
+  - perf room: avg 21.46 ms, worst 26.07 ms (baseline 9.86 / 11.63)
+  - perf smoke: avg 29.40 ms, worst 34.12 ms (baseline 16.10 / 26.32)
+  - perf museum: avg 40.26 ms, worst 284.91 ms (baseline 11.20 / 13.77)
+  - perf outskirts-walk: avg 14.05 ms, worst 24.97 ms (baseline 7.33 / 15.51)
+  - perf outskirts-fly: avg 25.17 ms, worst 179.01 ms (baseline 11.43 / 17.74)
+  - both perf-only failures above: another game was using the GPU during these runs (every scene slower, room
+    included, which round 5 did not touch); all scenario and view checks passed

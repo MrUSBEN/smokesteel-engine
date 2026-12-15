@@ -256,19 +256,24 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
     if (hit == 0u) {
         return vec4<f32>(0.0);
     }
-    // big steps through air, a third of that inside the cloud (crisper edges up close for the same cost)
+    // big steps through air, a third of that inside the cloud (crisper edges up close for the same cost); with many
+    // clouds on one ray, fewer light samples each (the cost is steps x clouds x samples)
     let big = (t1 - t0) / 72.0;
+    let nlight = select(3, 2, countOneBits(hit) > 2u);
     let time = g.smoke_max.w;
     var t = t0 + big * hash13(vec3<f32>(floor(pc.x), floor(pc.y), fract(time) * 61.0));
     var tr = 1.0;
     var acc = vec3<f32>(0.0);
     let sd = normalize(g.sun_dir.xyz);
     let sun = sun_c() * 1.1;
-    for (var k = 0; k < 200; k++) {
-        if (t >= t1 || tr < 0.01) {
+    for (var k = 0; k < 110; k++) {
+        if (t >= t1 || tr < 0.02) {
             break;
         }
         let wp = ro + dir * t;
+        // steps: a third of the air step inside a cloud, but never finer than 1.5 % of the distance (far detail is
+        // sub-pixel; standing inside a 100 m cloud used to take 200 fine steps a pixel)
+        var stp = big;
         var any = false;
         var sig = 0.0;
         var alb = vec3<f32>(0.0);
@@ -298,7 +303,7 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             // light toward the sun: the shape (no noise) at three distances
             let len = select(c.a.y * 0.5, c.a.x * 0.3, c.p.w < 0.5);
             var od = 0.0;
-            for (var j = 1; j <= 3; j++) {
+            for (var j = 1; j <= nlight; j++) {
                 let q = p + sd * (len * f32(j) * f32(j) * 0.25);
                 let s2 = cloud_shape(c, q);
                 od += (s2.x + s2.y) * len * f32(2 * j - 1) * 0.25;
@@ -309,6 +314,9 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             let hot = select(0.6 * c.b.z * smoothstep(0.15, 0.0, p.y / max(c.a.x, 1.0)), c.b.x * c.b.x, c.p.w < 0.5);
             emit += s * c.c1.rgb * (sh.z * hot * mix(6.0, 30.0, sh.z * hot) + hot * 0.4 * sh.x / tot);
             low += s * clamp(1.0 - p.y / max(c.a.x, 1.0), 0.0, 1.0);
+        }
+        if (any) {
+            stp = max(big / 3.0, min(t * 0.015, big));
         }
         if (sig > 0.0) {
             let a = alb / sig;
@@ -321,11 +329,11 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             let phase = 0.8 + 0.9 * pow(max(mu, 0.0), 6.0);
             var light = (amb + sun * ts_ * phase) * a * 1.4 + emit / sig;
             light *= g.misc.w;
-            let ext = exp(-sig * select(big, big / 3.0, any));
+            let ext = exp(-sig * stp);
             acc += tr * (1.0 - ext) * light;
             tr *= ext;
         }
-        t += select(big, big / 3.0, any);
+        t += stp;
     }
     return vec4<f32>(acc, 1.0 - tr);
 }

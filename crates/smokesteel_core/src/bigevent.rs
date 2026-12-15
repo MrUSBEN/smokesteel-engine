@@ -309,11 +309,67 @@ impl Game {
                 dust: [0.0; 3],
             });
         }
+        let mut out = merge_clouds(out);
         let eye = self.cam_pos;
         out.sort_by(|a, b| a.at.dist_sq(eye).total_cmp(&b.at.dist_sq(eye)));
         out.truncate(CLOUDS_MAX);
         out
     }
+}
+
+/// Overlapping clouds become one: the renderer marches every cloud a ray meets at every step, so eleven blasts
+/// stacked on one crater cost eleven times one (GPU 42-45 ms in play). Two shows whose caps overlap by half merge
+/// (with every show touching either) into the hottest one (its fireball, place and age), with a cap as wide as all
+/// together (areas add, at most 1.5 times the biggest) and the tallest column; plumes closer than their radii likewise.
+pub fn merge_clouds(v: Vec<Cloud>) -> Vec<Cloud> {
+    let close = |a: &Cloud, b: &Cloud| {
+        let d = hdist(a.at, b.at);
+        a.kind == b.kind && if a.kind == 0 { d < 0.5 * (a.a[1] + b.a[1]) } else { d < a.a[1] + b.a[1] }
+    };
+    // groups of clouds touching one another (directly or through others), then each group drawn as one
+    let mut group: Vec<usize> = (0..v.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..v.len() {
+        for j in i + 1..v.len() {
+            if close(&v[i], &v[j]) {
+                let (a, b) = (root(&mut group, i), root(&mut group, j));
+                group[b] = a;
+            }
+        }
+    }
+    let mut out: Vec<Cloud> = Vec::new();
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); v.len()];
+    for i in 0..v.len() {
+        let r = root(&mut group, i);
+        members[r].push(i);
+    }
+    for m in members.iter().filter(|m| !m.is_empty()) {
+        // the hottest show (strongest plume) leads: its place, age and fireball
+        let lead = |c: &Cloud| if c.kind == 0 { c.b[0] } else { c.a[2] };
+        let k = *m.iter().max_by(|&&x, &&y| lead(&v[x]).total_cmp(&lead(&v[y]))).unwrap();
+        let mut c = v[k];
+        let big = m.iter().map(|&i| v[i].a[1]).fold(0.0, f32::max);
+        // areas add, but a stack of blasts is one cloud at most half as wide again as its biggest
+        c.a[1] = m.iter().map(|&i| v[i].a[1] * v[i].a[1]).sum::<f32>().sqrt().min(big * 1.5);
+        c.a[0] = m.iter().map(|&i| v[i].a[0]).fold(0.0, f32::max);
+        if c.kind == 0 {
+            c.a[2] = m.iter().map(|&i| v[i].a[2]).fold(0.0, f32::max);
+            for f in 1..4 {
+                c.b[f] = m.iter().map(|&i| v[i].b[f]).fold(0.0, f32::max);
+            }
+        } else {
+            c.a[2] = m.iter().map(|&i| v[i].a[2]).sum::<f32>().min(1.0);
+            c.b[2] = m.iter().map(|&i| v[i].b[2]).fold(0.0, f32::max);
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[inline]

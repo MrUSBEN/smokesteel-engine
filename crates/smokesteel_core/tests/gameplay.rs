@@ -2886,3 +2886,17 @@ fn blades_cut_as_far_as_their_power_lasts() {
     let (sw, sc) = (full - lw, full - lc);
     assert!(sw > sc, "spear: wood {sw} cells, concrete {sc}");
 }
+
+#[test]
+fn stacked_blast_clouds_merge_into_one() {
+    use smokesteel_core::bigevent::{merge_clouds, Cloud};
+    let show = |x: f32, heat: f32| Cloud { kind: 0, at: v3(x, 0.0, 0.0), t: 1.0, a: [80.0, 40.0, 8.0, 12.0], b: [heat, 50.0, 1.0, 1.0], smoke: [0.2; 3], fire: [1.0; 3], dust: [0.3; 3] };
+    // eleven blasts on one crater: one cloud, the hottest one's fireball, a cap wider than one but not eleven
+    let v: Vec<Cloud> = (0..11).map(|k| show(k as f32 * 3.0, k as f32 * 0.05)).collect();
+    let m = merge_clouds(v);
+    assert_eq!(m.len(), 1);
+    assert!((m[0].b[0] - 0.5).abs() < 1e-6, "keeps the hottest fireball");
+    assert!(m[0].a[1] > 40.0 && m[0].a[1] <= 60.0, "cap {}", m[0].a[1]);
+    // far apart: kept apart
+    assert_eq!(merge_clouds(vec![show(0.0, 1.0), show(500.0, 1.0)]).len(), 2);
+}
