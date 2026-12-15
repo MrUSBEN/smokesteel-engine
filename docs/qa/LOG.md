@@ -80,3 +80,5 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf room: avg 13.58 ms, worst 19.87 ms (baseline 9.86 / 11.63)
   - perf museum: avg 14.64 ms, worst 18.87 ms (baseline 11.20 / 13.77)
 - ? — qa quick: 39 passed, 0 failed, 0 notes (241 s)
+- ? — qa quick: 39 passed, 0 failed, 0 notes (230 s)
+- ? — qa quick: 39 passed, 0 failed, 0 notes (230 s)

@@ -136,6 +136,7 @@ impl Ctx {
             "cols_quenched" => g.cols.stats.quenched as f64,
             "cols_awake" => g.cols.stats.awake as f64,
             "cols_ms" => g.cols.stats.ms as f64,
+            "cols_geom_ms" => g.cols.stats.geom_ms as f64,
             "cols_set" => g.cols.stats.set as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {

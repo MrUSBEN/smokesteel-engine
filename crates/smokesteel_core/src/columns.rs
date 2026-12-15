@@ -33,18 +33,25 @@ use crate::world::{World, VS};
 
 /// Page side (m).
 pub const PAGE_M: f32 = 16.0;
-/// Columns per page side by level: 1 m, 4 m, 16 m columns.
-pub const RES: [usize; 3] = [16, 4, 1];
-/// Distance from the player (m) up to which a page uses level 0 / level 1; past the last one level 2.
-pub const LEVEL_M: [f32; 2] = [80.0, 320.0];
+/// Columns per page side by level: 0.5 m (around the player, where a crater pond or a flood front is seen close),
+/// 1 m, 4 m, 16 m columns.
+pub const RES: [usize; 4] = [32, 16, 4, 1];
+/// Distance from the player (m) up to which a page uses level 0 / 1 / 2; past the last one level 3.
+pub const LEVEL_M: [f32; 3] = [32.0, 80.0, 320.0];
 /// Hysteresis on the level distances (m), so a page on a boundary does not flip each step.
 const LEVEL_HYST: f32 = 16.0;
 /// Ticks between steps of a page by level (a 16 m column is stable with a far longer step).
-const EVERY: [u32; 3] = [1, 4, 8];
+const EVERY: [u32; 4] = [1, 1, 4, 8];
 const G: f32 = 9.81;
 /// Thinner than this (m) a sheet does not flow and dries away at `DRY_RATE` m/s (soaks in, evaporates).
 pub const FILM: f32 = 0.004;
 const DRY_RATE: f32 = 0.0015;
+/// Water thinner than this (m) soaks away at `SOAK_RATE` m/s even while it flows, and keeps its page awake until it
+/// has: what a flood leaves on open ground drains in about a minute instead of lying as speckled patches for good.
+const SHEET: f32 = 0.03;
+const SOAK_RATE: f32 = 0.0005;
+/// Deepest column (m) of a page that soaks (`SHEET`).
+const SHEET_PAGE: f32 = 0.3;
 /// Bed friction: damping (1/s) on a face is `FRIC · speed / depth` (quadratic drag, as in Manning's law: fast
 /// shallow sheets are held back hard, slow deep water hardly at all).
 const FRIC: f32 = 0.06;
@@ -137,8 +144,8 @@ pub struct Page {
     /// unused: borders below).
     sx: Vec<f32>,
     sz: Vec<f32>,
-    qx: Vec<f32>,
-    qz: Vec<f32>,
+    pub qx: Vec<f32>,
+    pub qz: Vec<f32>,
     /// Faces toward the +x and +z neighbour page when it exists (as many as the finer of the two pages has along the
     /// edge): sill and flow (+ = out of this page).
     pub bs: [Vec<f32>; 2],
@@ -154,6 +161,9 @@ pub struct Page {
     pub ver: u32,
     /// Beds and sills must be found again (an edit, a scar, a level change, a neighbour appeared).
     pub geom: bool,
+    /// Columns (i0, j0, i1, j1 inclusive) whose ground changed: only these are scanned again (a pour setting cell by
+    /// cell under a 0.5 m page rescanned all 1024 columns for each edit: 12 ms). `None` with `geom`: all of them.
+    pub geom_rect: Option<[usize; 4]>,
     /// Moving liquid somewhere in it (foam): fastest face speed (m/s) per column, for the look.
     pub speed: Vec<f32>,
 }
@@ -185,6 +195,7 @@ impl Page {
             idle_t: 0.0,
             ver: 0,
             geom: true,
+            geom_rect: None,
             speed: vec![0.0; c],
         }
     }
@@ -490,7 +501,7 @@ impl Columns {
     fn level_for(&self, key: (i32, i32)) -> usize {
         let (cx, cz) = ((key.0 as f32 + 0.5) * PAGE_M, (key.1 as f32 + 0.5) * PAGE_M);
         let dist = (cx - self.focus.x).hypot(cz - self.focus.z);
-        LEVEL_M.iter().position(|&m| dist < m).unwrap_or(2)
+        LEVEL_M.iter().position(|&m| dist < m).unwrap_or(LEVEL_M.len())
     }
 
     /// Make the page at `key` now (beds found on the spot): for pours, which must land this step.
@@ -527,6 +538,7 @@ impl Columns {
         for (dx, dz) in SIDES {
             if let Some(&j) = self.map.get(&(key.0 + dx, key.1 + dz)) {
                 self.pages[j].geom = true;
+                self.pages[j].geom_rect = None;
                 self.pages[j].awake = true;
             }
         }
@@ -571,8 +583,24 @@ impl Columns {
         for kz in k0.1..=k1.1 {
             for kx in k0.0..=k1.0 {
                 if let Some(&i) = self.map.get(&(kx, kz)) {
-                    self.pages[i].geom = true;
-                    self.pages[i].awake = true;
+                    let pg = &mut self.pages[i];
+                    // the columns the box touches, one more each way (their sills look across)
+                    let (ox, oz) = pg.origin();
+                    let n = pg.n as i32;
+                    let col = |v: f32, o: f32| (((v - o) / pg.s).floor() as i32).clamp(0, n - 1) as usize;
+                    let r = [
+                        col(lo[0] as f32 * VS - pg.s, ox),
+                        col(lo[2] as f32 * VS - pg.s, oz),
+                        col(hi[0] as f32 * VS + pg.s, ox),
+                        col(hi[2] as f32 * VS + pg.s, oz),
+                    ];
+                    pg.geom_rect = match (pg.geom, pg.geom_rect) {
+                        (false, _) => Some(r),
+                        (true, Some(o)) => Some([o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])]),
+                        (true, None) => None,
+                    };
+                    pg.geom = true;
+                    pg.awake = true;
                     self.pages[i].still = 0;
                 }
             }
@@ -756,8 +784,8 @@ impl Columns {
             let pg = &self.pages[i];
             let (cx, cz) = ((pg.key.0 as f32 + 0.5) * PAGE_M, (pg.key.1 as f32 + 0.5) * PAGE_M);
             let dist = (cx - self.focus.x).hypot(cz - self.focus.z);
-            let want = LEVEL_M.iter().position(|&m| dist < m).unwrap_or(2);
-            let fits = if want < pg.lvl { dist < LEVEL_M[want] - LEVEL_HYST } else if want > pg.lvl { dist > LEVEL_M[want - 1] + LEVEL_HYST } else { true };
+            let want = LEVEL_M.iter().position(|&m| dist < m).unwrap_or(LEVEL_M.len());
+            let fits = if want < pg.lvl { dist < LEVEL_M[want] - LEVEL_HYST.min(LEVEL_M[want] * 0.25) } else if want > pg.lvl { dist > LEVEL_M[want - 1] + LEVEL_HYST.min(LEVEL_M[want - 1] * 0.25) } else { true };
             if want == pg.lvl || !fits {
                 continue;
             }
@@ -952,12 +980,15 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
     let w = &mut Probe::new(world, t, lo, hi);
     // the surface may have come near the scan start: start higher
     let top = (0..n * n).filter(|&c| pg.d[c] > 0.0 && pg.bed[c] < WALL).map(|c| pg.level(c)).fold(f32::MIN, f32::max);
+    let mut rect = pg.geom_rect.take();
     if top > pg.ref_y - 0.5 {
         pg.ref_y = top + 1.0;
+        rect = None;
     }
+    let [i0, j0, i1, j1] = rect.unwrap_or([0, 0, n - 1, n - 1]);
     let wy = t.map(|t| t.d.water_y);
-    for j in 0..n {
-        for i in 0..n {
+    for j in j0..=j1 {
+        for i in i0..=i1 {
             let (x, z) = pg.centre(i, j);
             let c = i + n * j;
             pg.bed[c] = column_bed(w, x, z, s, pg.ref_y);
@@ -969,8 +1000,8 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
     }
     let half = s * 0.25;
     let st = sill_step(s);
-    for j in 0..n {
-        for i in 0..n {
+    for j in j0.saturating_sub(1)..=j1 {
+        for i in i0.saturating_sub(1)..=i1 {
             let c = i + n * j;
             let a = pg.centre(i, j);
             pg.sx[c] = if i + 1 < n { scan_sill(w, a, pg.centre(i + 1, j), pg.bed[c].max(pg.bed[c + 1]), half, st) } else { WALL };
@@ -983,6 +1014,10 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
         for k in 0..n {
             let c = edge_col(n, side, k);
             let (i, j) = (c % n, c / n);
+            if rect.is_some() && pg.virt[side].len() == n && !((i0..=i1).contains(&i) && (j0..=j1).contains(&j)) {
+                v.push(pg.virt[side][k]);
+                continue;
+            }
             let a = pg.centre(i, j);
             let b = (a.0 + dx as f32 * s, a.1 + dz as f32 * s);
             let bed = column_bed(w, b.0, b.1, s, pg.ref_y);
@@ -1156,6 +1191,8 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
     let a = s * s;
     let cells = n * n;
     let d0: Vec<f32> = pg.d.clone();
+    // a page of only shallow sheets soaks them away (not a lake's shore: its lake refills it for good)
+    let sheets = d0.iter().all(|&d| d < SHEET_PAGE);
     let damp: Vec<f32> = (0..cells).map(|c| kind_damp(pg.kind[c], pg.e[c])).collect();
     let mut dv = vec![0.0f32; cells];
     // inflow per column: same kind (volume, heat) and other kind (kind, volume, heat)
@@ -1273,6 +1310,9 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
             // a film dries (soaks in, evaporates)
             pg.d[c] = (pg.d[c] - DRY_RATE * dt).max(0.0);
         }
+        if sheets && pg.kind[c] == crate::fluids::fluid::WATER && pg.d[c] > FILM && pg.d[c] < SHEET {
+            pg.d[c] = (pg.d[c] - SOAK_RATE * dt).max(0.0);
+        }
         maxmove = maxmove.max((pg.d[c] - old).abs());
     }
     if maxmove > SLEEP_EPS * 0.5 {
@@ -1280,7 +1320,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
     }
     if maxmove < SLEEP_EPS {
         pg.still = pg.still.saturating_add(1);
-        if pg.still > SLEEP_STEPS && !pg.d.iter().enumerate().any(|(c, &d)| d > FILM && col_temp(&FLUIDS[pg.kind[c] as usize], pg.e[c]) > ambient + 30.0) {
+        if pg.still > SLEEP_STEPS && !pg.d.iter().enumerate().any(|(c, &d)| d > FILM && (col_temp(&FLUIDS[pg.kind[c] as usize], pg.e[c]) > ambient + 30.0 || d < SHEET && pg.kind[c] == crate::fluids::fluid::WATER && pg.d.iter().all(|&e| e < SHEET_PAGE))) {
             pg.awake = false;
             pg.qx.iter_mut().for_each(|q| *q = 0.0);
             pg.qz.iter_mut().for_each(|q| *q = 0.0);
@@ -1691,7 +1731,10 @@ mod tests {
         let mut c = Columns::new();
         c.add(&w, v3(4.0, 0.5, 4.0), 2.0, fluid::LAVA, None);
         run(&mut c, &w, 2.0);
-        c.add(&w, v3(4.0, 0.5, 4.0), 0.2, fluid::WATER, None);
+        // spread over the pool (one 0.5 m column of it would be deeper than the lava under it)
+        for k in 0..16 {
+            c.add(&w, v3(2.5 + (k % 4) as f32, 0.5, 2.5 + (k / 4) as f32), 0.0125, fluid::WATER, None);
+        }
         run(&mut c, &w, 1.0);
         let boiled: f32 = c.ev.boiled.iter().map(|b| b.1).sum();
         println!("boiled {boiled:.3} m³, water left {:.3}", c.volume(Some(fluid::WATER)));
