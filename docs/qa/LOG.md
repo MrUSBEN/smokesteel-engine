@@ -83,3 +83,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - ? — qa quick: 39 passed, 0 failed, 0 notes (230 s)
 - ? — qa quick: 39 passed, 0 failed, 0 notes (230 s)
 - ? — qa quick: 39 passed, 0 failed, 0 notes (165 s)
+- ? — qa quick: 39 passed, 0 failed, 0 notes (189 s)
+- ? — qa quick: 38 passed, 1 failed, 0 notes (168 s)
+  - scenario outskirts-rubble-settles: FAIL expect pieces_settled >= 15 (got 14)
+- ? — qa quick: 39 passed, 0 failed, 0 notes (168 s)

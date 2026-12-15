@@ -501,7 +501,7 @@ impl Ctx {
             }
             "wield" => {
                 // wield tool N (1-based) even from the backpack: swap it into the selected quick-bar slot
-                let t = (f(1)? as usize).saturating_sub(1) as u16;
+                let t = smokesteel_core::interact::tool_item((f(1)? as usize).saturating_sub(1));
                 if let Some(k) = g.inv.find(t) {
                     let sel = g.inv.sel;
                     g.inv.swap(k, sel);
@@ -652,6 +652,14 @@ impl Ctx {
                     let top = self.game.top_of_column(v3(x + ix * sp, 0.0, z + iz * sp) - om);
                     self.game.spawn_object(&smokesteel_core::sandbox::OBJECTS[k], top + v3(0.0, 2.0, 0.0), 0.0, None);
                 }
+            }
+            "grocket" => {
+                // grocket K x y z: warhead `rocket::ROCKETS[K]` goes off at a global point (big world)
+                let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let _ = off;
+                let t0 = std::time::Instant::now();
+                g.rocket_blast(v3(f(2)?, f(3)?, f(4)?), v3(0.0, 1.0, 0.0), f(1)? as usize);
+                self.log.push(format!("grocket {} took {:.1} ms", smokesteel_core::rocket::ROCKETS[f(1)? as usize].name, t0.elapsed().as_secs_f32() * 1e3));
             }
             "gboom" => {
                 let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();

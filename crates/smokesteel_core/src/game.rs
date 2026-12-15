@@ -185,8 +185,6 @@ impl StabJob {
 /// faster than the worker and keep the fixed tick).
 pub static STAB_LATE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Ticks a big-world support check may land after its tick while its worker is still running (then the frame waits).
-pub const STAB_LATE_MAX: u64 = 90;
 
 /// Per-system timings of the last `Game::step` in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
@@ -396,6 +394,8 @@ pub struct Game {
     pub bombs: Vec<Bomb>,
     /// Rockets in flight and smoke puffs (global metres: they live in the world, not the window; see `rocket`).
     pub rockets: Vec<crate::rocket::Rocket>,
+    /// Blades in flight or stuck (`slicer`).
+    pub slicers: Vec<crate::slicer::Slicer>,
     pub puffs: Vec<crate::rocket::Puff>,
     /// Detail governor: quality knobs, budgets, pool ceilings (`governor`).
     pub gov: crate::governor::Governor,
@@ -429,6 +429,8 @@ pub struct Game {
     pub pose: [f32; 6],
     pub swing: Option<Swing>,
     pub lance_spool: f32,
+    /// The cutter's cut in progress (`cutter`).
+    pub cut: crate::cutter::CutState,
     pub beam_end: V3,
     /// How far the arm has reached out past its rest pose to bring a flame tool's flame to what is aimed at (m; less
     /// than 0 pulls it back from something close), and whether the flame touches anything.
@@ -641,6 +643,7 @@ impl Game {
             sand_t: 0.0,
             bombs: Vec::new(),
             rockets: Vec::new(),
+            slicers: Vec::new(),
             puffs: Vec::new(),
             gov: Default::default(),
             piece_burst: (-1.0, 0),
@@ -668,6 +671,7 @@ impl Game {
             pose: REST,
             swing: None,
             lance_spool: 0.0,
+            cut: Default::default(),
             beam_end: V3::ZERO,
             arm_ext: 0.0,
             flame_contact: false,
@@ -710,9 +714,10 @@ impl Game {
     pub fn start(&mut self, sandbox: bool) {
         if sandbox {
             self.sandbox = true;
-            for t in 0..TOOLS.len() as u16 {
-                if TOOLS[t as usize].given && !self.inv.has(t) {
-                    self.inv.add(t);
+            for t in 0..TOOLS.len() {
+                let it = crate::interact::tool_item(t);
+                if TOOLS[t].given && !self.inv.has(it) {
+                    self.inv.add(it);
                 }
             }
             self.ap_owned = true;
@@ -761,7 +766,7 @@ impl Game {
             self.fx.deny();
             return false;
         }
-        if self.inv.add(i as u16).is_none() {
+        if self.inv.add(crate::interact::tool_item(i)).is_none() {
             self.set_hint("Inventory full", HintKind::Bad);
             self.fx.deny();
             return false;
@@ -999,7 +1004,7 @@ impl Game {
         if i >= TOOLS.len() {
             return;
         }
-        match self.inv.find(i as u16) {
+        match self.inv.find(crate::interact::tool_item(i)) {
             Some(k) if k < crate::interact::BAR => self.select_slot(k),
             Some(_) => self.set_hint(format!("{} is in your backpack — Tab, then drag it to the quick bar", TOOLS[i].name), HintKind::Bad),
             None => self.set_hint(format!("{} is locked — buy it in the shop (B) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad),
@@ -1019,6 +1024,7 @@ impl Game {
         }
         self.fire_light_list(&mut v);
         self.sandbox_lights(&mut v);
+        self.slicer_lights(&mut v);
         v
     }
 
@@ -1054,6 +1060,9 @@ impl Game {
             self.beam_on = false;
             self.spray_on = false;
             let t = TOOLS[self.cur];
+            if !self.firing || t.kind != Kind::Cut {
+                self.cut.on = false;
+            }
             self.punch_t = (self.punch_t - dt).max(0.0);
             if self.throw_charging && (self.held.is_some() || self.softs.held.is_some()) {
                 self.throw_charge += dt;
@@ -1098,6 +1107,18 @@ impl Game {
                             }
                             self.cd = t.cd;
                         }
+                    }
+                    Kind::Cut => {
+                        self.beam_on = true;
+                        self.cut_tick(dt);
+                    }
+                    Kind::Slicer => {
+                        if self.cd <= 0.0 {
+                            self.fire_slicer();
+                            self.cd = t.cd;
+                        }
+                        // one blade per click
+                        self.firing = false;
                     }
                     Kind::Gun => {
                         if self.cd <= 0.0 {
@@ -1164,6 +1185,7 @@ impl Game {
         self.update_calls(dt);
         self.update_shows(dt);
         self.update_rockets(dt);
+        self.update_slicers(dt);
         self.update_puffs(dt);
         self.prof.explosives = lap(&mut t);
         use crate::probe::sys;
@@ -1284,9 +1306,11 @@ impl Game {
         if self.stab_job.as_ref().is_some_and(|j| self.tick >= j.due) {
             // in the big world a check still running at its tick lands when it is done (a few frames on) instead of
             // the frame waiting for it: a burning street's checks waited 50-220 ms; rooms keep the fixed tick so
-            // replays stay the same (up to `STAB_LATE_MAX` ticks late, then it waits)
+            // replays stay the same. No cap on how late: a whole burning street's check (20-40 M cells, its worker
+            // starved by the pool) ran past the old 90-tick cap and the frame then waited 55-65 ms for it; a collapse
+            // landing a few frames later is not seen, a stutter is
             let (big, tick) = (self.outskirts.is_some() && STAB_LATE_OK.load(std::sync::atomic::Ordering::Relaxed), self.tick);
-            let late = big && self.stab_job.as_mut().is_some_and(|j| tick < j.due + STAB_LATE_MAX && !j.ready());
+            let late = big && self.stab_job.as_mut().is_some_and(|j| tick >= j.due && !j.ready());
             if !late {
                 self.land_stability();
             }

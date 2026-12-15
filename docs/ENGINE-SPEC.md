@@ -122,6 +122,7 @@ For blows a material shrugs off (scratch mode or tool too weak): crack texture a
 facing the blow and only if **two solid layers remain behind it**, so wear never breaks through. Pure visual/physical flavour.
 
 ## [heat] Heat and melting (Built in prototype)
+Coarse layers (2026-12-15): warm air with no gas in it is on 1.6 m cells (`gas.coarse`, `GasGrid::warm_at` = fine + coarse); a loose piece with more than 1500 burning cells burns by 30 cm zones (`burnzone.rs`: summed fuel, air cells burn, buried smoulder, oxygen-scaled, neighbour zones heated up 0.6/s, side 0.18/s, down 0.025/s, front ramp 0.25/s).
 Per-voxel heat map. Beam tools add heat within radius r at `rate`/s up to their `maxT`: blowtorch rate 16, maxT 12; lance rate 30, maxT 40.
 A voxel melts when heat ≥ its `melt` (so the torch can never melt armor 18 or vault 30). Heat spreads to neighbours, cools at **2.2/s**.
 Hot voxels glow (additive instanced mesh, colour by heat). Wood burns (soot `burn`, smoke). Water hitting hot metal makes steam.
@@ -147,6 +148,11 @@ Melee hits within range: `canBreak(tool, mat)` decides. Non-metal of tier ≤ to
 anything harder goes to `[wear]`. Removed voxels spawn debris chunks (particles) with material colour.
 
 ## [explosions] Explosions
+Solid metal (2026-12-15, `metalblast.rs`): every blast pushes the exposed metal it reaches (radius × 1.8, ≤ 3 m) by its strength (`cap`, dent cells) × falloff × the metal's `SheetProps::k` (no sheet: k 0.6, tear 3), raised by fatigue (`1 + wear/chip_at`). Under 1 cell: it fatigues (wear, crack); ≥ 1: the cell is pushed away up to 3 cells, farthest first, so members bow; ≥ `tear` or fatigue past `chip_at·(1+tough/10)`: torn out. Warheads are `rocket::ROCKETS` rows (`cap`, `tier`, radius). Fireball flash reaches 4 m at most (`fire::FLASH_MAX_M`).
+
+## [blades] Cutters and flying blades (Built, Tested)
+`cutter.rs` (tool 15, held): a 5 cm kerf along the aim to the head's depth from the surface it first touched; a cell takes `tier / (factor × rate)` s, factor per class (metal, masonry, soft, glass; 0 = cannot). `slicer.rs` (tool 16): blades fly with a power budget, the edge (level, across the flight) cuts every cell it sweeps at `tier / factor` power each; when the next cell costs more than is left it stops (plasma fizzles, disc/spear stick for `stick_s`). People cost `flesh` power and lose a limb if `sever` power is left. New blades and arrows are rows.
+
 Pipe bomb (r 0.85 m, power 3, dent cap 9, dent radius 16), breaching charge (r 1.05 m, power 4, cap 12, radius 18, sticks to walls).
 Removes breakable voxels in radius with falloff, then finds the **nearest metal per sheet** (mesh gaps would miss rays) and calls deformSheet with noTear off.
 Throws nearby bodies, shakes camera, spawns smoke + debris.

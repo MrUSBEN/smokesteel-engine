@@ -21,6 +21,10 @@ pub enum Kind {
     Launcher,
     /// Click to call in the event picked in its radial menu where you aim (`calls`: barrage, meteors, floods…).
     Call,
+    /// Hold to cut a kerf where you aim, as deep as the head picked in its radial menu reaches (`cutter`).
+    Cut,
+    /// Click to fire or throw the blade picked in its radial menu (`slicer`): it cuts as far as its power lasts.
+    Slicer,
 }
 
 use crate::math::{v3, V3};
@@ -107,8 +111,10 @@ pub const GASGUN: usize = 11;
 pub const PICKAXE: usize = 12;
 pub const RPG: usize = 13;
 pub const RADIO: usize = 14;
-pub const AP_SHOP: usize = 15;
-pub const NTOOLS: usize = 15;
+pub const CUTTER: usize = 15;
+pub const SLICER: usize = 16;
+pub const AP_SHOP: usize = 17;
+pub const NTOOLS: usize = 17;
 
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
@@ -124,8 +130,10 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 12.0, cd: 0.25, desc: "Click to place a light or a fog volume. Hold right mouse (or Q) to pick the kind, R to cycle its colour.", shop: false, ..t("Light tool", 0, Kind::Build) },
     Tool { range: 8.0, wind: 90.0, tip: v3(0.0, 0.0, -0.51), exhaust_l: 60.0, desc: "Hold to blow. Wind pushes loose things, fluids and gas without harming them; hold right mouse (or Q) to spray a gas instead (each has its own tint).", shop: false, ..t("Gas gun", 0, Kind::Spray) },
     Tool { range: 2.4, r: 0.12, p: 3, cap: 2.0, dr: 3.0, fat: 0.04, wear: 1.0, desc: "Mines rock and ore: what it breaks off comes away as pieces to pick up (E). Chips brick and concrete.", shop: false, given: false, ..t("Pickaxe", 0, Kind::Melee) },
-    Tool { detail: 1, range: 1000.0, cd: 1.8, r: 1.3, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Click to launch a rocket. It flies on its own motor and keeps flying wherever it goes, near or far: a hit anywhere in the world blows a hole through reinforced concrete, rips steel plate. Its smoke trail hangs in the air, then thins out.", ..t("RPG", 2500, Kind::Launcher) },
+    Tool { detail: 1, range: 1000.0, cd: 1.8, r: 1.3, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Click to launch. Hold right mouse (or Q) to pick the warhead: RPG rocket (rips steel plate where it hits, bends it around), HE missile (wider), bunker buster (bends and tears armour), heavy missile (bends even vault steel). Every blast also fatigues the metal it reaches: hit the same beam again and it gives sooner. It flies on its own motor anywhere in the world; its smoke trail hangs, then thins out.", ..t("RPG", 2500, Kind::Launcher) },
     Tool { range: 2000.0, cd: 0.6, desc: "Field radio: click to call in what you picked where you aim, up to 2 km away. Hold right mouse (or Q) to pick: artillery barrage, meteor shower, water or lava flood, firestorm, junk drop. R changes the size. The ring (or the column for floods) shows where it lands.", shop: false, ..t("Field radio", 0, Kind::Call) },
+    Tool { range: 2.5, desc: "Hold to cut a 5 cm slot where you aim; sweep to draw the cut. Hold right mouse (or Q) to pick the head: angle grinder (6 cm, metal and wood), plasma cutter (15 cm, any metal, fast), diamond saw (35 cm, concrete, stone and brick), water jet (80 cm, anything, slow), wire saw (2.5 m, anything, slowest). What the cut frees falls.", shop: false, ..t("Cutter", 0, Kind::Cut) },
+    Tool { range: 60.0, cd: 0.45, p: 5, desc: "Click to fire or throw a blade. Hold right mouse (or Q) to pick: plasma slicer (an energy bolt that cuts a wide slot through anything until its power is spent, then fizzles), disc (a big spinning blade: slices through wood and people, takes limbs, sticks in what it cannot cut), spear (heavy, arcs, punches deep through soft things and sticks). Each cuts as far as the power it has left.", shop: false, ..t("Blade launcher", 0, Kind::Slicer) },
 ]);
 
 pub const AP_PRICE: i64 = 1500;

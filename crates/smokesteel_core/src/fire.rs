@@ -33,6 +33,8 @@ pub const PILOT_T: f32 = 1000.0;
 /// gas reaches past the crater the blast carves.
 pub const FIREBALL_S: f32 = 0.1;
 pub const FIREBALL_R: f32 = 1.6;
+/// Farthest a blast's fireball flashes surfaces (m), whatever its size.
+pub const FLASH_MAX_M: f32 = 4.0;
 /// Flame temperature (°C): what fire can heat things up to (ignites wood and cloth, below wood's 600 °C char-away
 /// point so a flame lights its neighbours rather than vaporising them; softens nothing structural,
 /// never melts steel or fuses sand).
@@ -745,6 +747,9 @@ impl Game {
         if tf <= 0.0 || h <= 0.0 {
             return;
         }
+        // the flash reaches surfaces 4 m out at most (a heavy missile's 7 m ball read 24 M cells: 15-27 ms); past that
+        // the fire and heat spread from what it lit
+        let r = r.min(FLASH_MAX_M);
         let rr = (r / VS).ceil() as i32;
         let (cx, cy, cz) = c.cell();
         // under load (`heat_floor` knob) the flash on what cannot burn only reaches the inner part of the ball: a
@@ -757,9 +762,13 @@ impl Game {
         self.world.mat.read_box(lo, [n, n, n], &mut mat);
         let at = |x: i32, y: i32, z: i32| (x + n * (z + n * y)) as usize;
         let mut lit: Vec<(usize, f32)> = Vec::new();
-        for ly in 1..n - 1 {
-            for lz in 1..n - 1 {
-                for lx in 1..n - 1 {
+        // a big ball (a heavy missile's is 7 m: 24 M cells) flashes every `st`th cell each way, each taking the heat of
+        // the cells it stands for along the surface (st²); the heat rule spreads it from there
+        let st = (((n * n * n) as f32 / 4.0e6).cbrt().ceil() as i32).max(1);
+        let h = h * (st * st) as f32;
+        for ly in (1..n - 1).step_by(st as usize) {
+            for lz in (1..n - 1).step_by(st as usize) {
+                for lx in (1..n - 1).step_by(st as usize) {
                     let i = at(lx, ly, lz);
                     if mat[i] == 0 {
                         continue;

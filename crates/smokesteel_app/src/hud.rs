@@ -335,6 +335,8 @@ fn hud(ctx: &egui::Context, game: &Game) {
         let sub = match def.use_ {
             Use::Tool(t) => match TOOLS[t].kind {
                 Kind::Beam | Kind::Spray => "hold".to_string(),
+                Kind::Slicer => { let n = game.slicers.iter().filter(|s| s.stuck.is_none()).count(); if n == 0 { "click: fire".to_string() } else { format!("{n} in flight") } }
+                Kind::Cut => if game.cut.at_depth { "at full depth".to_string() } else { "hold: cut".to_string() },
                 Kind::Throw => "throw".to_string(),
                 Kind::Place => "plant".to_string(),
                 Kind::Gun => format!("{} rounds", if game.ammo_ap { "AP" } else { "FMJ" }),

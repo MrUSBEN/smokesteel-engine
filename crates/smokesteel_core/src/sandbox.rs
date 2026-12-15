@@ -208,6 +208,9 @@ pub fn radial_options(t: usize) -> Vec<&'static str> {
         REMOVER => REMOVE_MODES.to_vec(),
         GASGUN => std::iter::once("Wind").chain(crate::gas::GASES.iter().map(|g| g.name)).collect(),
         crate::tools::RADIO => crate::calls::CALLS.iter().map(|c| c.name).collect(),
+        crate::tools::RPG => crate::rocket::launcher_rows().into_iter().map(|k| crate::rocket::ROCKETS[k].name).collect(),
+        crate::tools::CUTTER => crate::cutter::CUTTERS.iter().map(|c| c.name).collect(),
+        crate::tools::SLICER => crate::slicer::SLICERS.iter().map(|c| c.name).collect(),
         _ => Vec::new(),
     }
 }
@@ -220,6 +223,9 @@ pub fn radial_colors(t: usize, light_col: usize) -> Vec<u32> {
         REMOVER => vec![0xff6050, 0xff2a20],
         GASGUN => std::iter::once(0xdfe8f0).chain(crate::gas::GASES.iter().map(|g| g.color)).collect(),
         crate::tools::RADIO => crate::calls::CALLS.iter().map(|c| c.col).collect(),
+        crate::tools::RPG => crate::rocket::launcher_rows().into_iter().map(|k| crate::rocket::ROCKETS[k].glow).collect(),
+        crate::tools::CUTTER => crate::cutter::CUTTERS.iter().map(|c| c.icon).collect(),
+        crate::tools::SLICER => crate::slicer::SLICERS.iter().map(|c| if c.glow != 0 { c.glow } else { c.col }).collect(),
         _ => Vec::new(),
     }
 }

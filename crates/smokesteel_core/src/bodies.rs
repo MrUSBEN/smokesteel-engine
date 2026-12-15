@@ -349,6 +349,8 @@ impl Game {
             still: 0.0,
             e: 0.2,
         };
+        b.heat.reserve(cells.iter().filter(|c| !c.heat.is_nan()).count());
+        b.fire.reserve(cells.iter().filter(|c| c.fire > 0.0).count());
         for c in cells {
             let k = ((c.i - i0) + bw * ((c.k - k0) + bd * (c.j - j0))) as usize;
             b.gm[k] = c.m;
@@ -1018,29 +1020,68 @@ impl Game {
     }
 
     /// Unsupported world component -> loose body (thrown outward by a recent blast).
-    pub fn detach_component(&mut self, c: Vec<usize>) {
+    pub fn detach_component(&mut self, mut c: Vec<usize>) {
+        // in index order (a support check hands them over in flood order, which hops between chunks on every cell and
+        // missed the dirty-chunk ring: most of 45 ms for a house breaking off whole)
+        c.sort_unstable();
         if let Some(&k0) = c.first() {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
         }
+        // read the cells on the pool (a house breaking off whole is 160-200k cells: 29 ms on one thread), then clear
+        // them from the world here
+        let mut read = vec![Cell { i: 0, j: 0, k: 0, m: 0, s: 0, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 }; c.len()];
+        {
+            let (w, heat, fires) = (&self.world, &self.heat, &self.fires);
+            let hot = !heat.is_empty();
+            let lit = !fires.is_empty();
+            crate::pool::par_for(&mut read, |n, out| {
+                let i = c[n];
+                let m = w.mat[i];
+                // grains never ride along in a rigid piece: they stay voxels and fall by the grain rule (m 0 here)
+                if m == 0 || material(m).class & class::GRAIN != 0 {
+                    return;
+                }
+                let (x, y, z) = xyz(i);
+                *out = Cell {
+                    i: x,
+                    j: y,
+                    k: z,
+                    m,
+                    s: w.shade[i],
+                    cr: w.crack[i],
+                    bu: w.burn[i],
+                    heat: if hot { heat.get(&i).copied().unwrap_or(f32::NAN) } else { f32::NAN },
+                    fire: if lit { fires.get(&i).copied().unwrap_or(0.0) } else { 0.0 },
+                };
+            });
+        }
         let mut cells = Vec::with_capacity(c.len());
-        for &i in &c {
-            let i = i as usize;
-            // grains never ride along in a rigid piece: they stay voxels and fall by the grain rule
-            if material(self.world.mat[i]).class & class::GRAIN != 0 {
-                self.world.grain_wake.push(i);
+        for (n, cell) in read.into_iter().enumerate() {
+            let i = c[n];
+            if cell.m == 0 {
+                if self.world.mat[i] != 0 {
+                    self.world.grain_wake.push(i);
+                }
                 continue;
             }
-            let (x, y, z) = xyz(i);
-            let w = &self.world;
-            cells.push(Cell { i: x, j: y, k: z, m: w.mat[i], s: w.shade[i], cr: w.crack[i], bu: w.burn[i], heat: self.heat.get(&i).copied().unwrap_or(f32::NAN), fire: self.fires.get(&i).copied().unwrap_or(0.0) });
-            self.sheet_loss(i);
+            if self.world.owner[i] != 0 {
+                self.sheet_loss(i);
+            }
             self.world.mat[i] = 0;
-            self.world.crack[i] = 0;
-            self.world.burn[i] = 0;
-            self.heat.remove(&i);
-            self.world.mark_dirty(x, y, z);
+            if cell.cr != 0 {
+                self.world.crack[i] = 0;
+            }
+            if cell.bu != 0 {
+                self.world.burn[i] = 0;
+            }
+            if !cell.heat.is_nan() {
+                self.heat.remove(&i);
+            }
+            cells.push(cell);
         }
+        let at: Vec<(i32, i32, i32)> = cells.iter().map(|c| (c.i, c.j, c.k)).collect();
+        self.world.mark_dirty_many(&at);
         if cells.is_empty() {
             return;
         }

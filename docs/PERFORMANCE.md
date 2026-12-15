@@ -380,3 +380,8 @@ Stress (`--qa full --only stress`, RTX 4070, 1280×720):
 | village-inferno | 70.1 / 161.2 | heat 14 + therm 11; one 122 ms thermal tick; 250–380k burning cells |
 | others | | barrage, junkyard, flood-water, nuke ok; notes rows within 13–18 ms avg |
 
+
+## Coarse sims round (2026-12-15, headless 1280×720, RTX 4070)
+- village-inferno 73.8 / 193 → 22 / 44 ms (final suite run; 23–25 / 53–67 earlier runs). Late gas was 1.06 M stepped cells a tick (175–200 ms), 1.04 M holding no gas: warm-only air now lives on 1.6 m cells. Peak thermal 60–90 ms a tick was 300k burning body cells: pieces over 1500 burning cells burn by 30 cm zones.
+- street-fire worst ~135 ms: a 200k-cell house breaking off whole (detach ~45 ms: heat removal 8, world writes 5, body build 18; mesh 10–20 ms on 16 threads). Parallel read, one dirty mark per chunk and sorted cells helped little; the frame no longer waits on a late support check (was 55–65 ms). Next: build big pieces over frames or as coarse blocks.
+- Heavy missile blast 90 → 20 ms (sheet search box capped to the blast, fireball flash ≤ 4 m, radius 3.6 m).

@@ -722,6 +722,54 @@ impl World {
             }
         }
     }
+    /// `mark_dirty` for many cells at once (a house breaking off): each chunk they touch (and the chunk beside a
+    /// border cell) marked once, through a flag per chunk over their box, instead of set lookups per cell.
+    pub fn mark_dirty_many(&mut self, cells: &[(i32, i32, i32)]) {
+        if cells.len() < 2048 {
+            for &(x, y, z) in cells {
+                self.mark_dirty(x, y, z);
+            }
+            return;
+        }
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for &(x, y, z) in cells {
+            for (a, v) in [x, y, z].into_iter().enumerate() {
+                lo[a] = lo[a].min(v.div_euclid(CS) - 1);
+                hi[a] = hi[a].max(v.div_euclid(CS) + 1);
+            }
+        }
+        let n = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+        let mut bits = vec![false; (n[0] * n[1] * n[2]) as usize];
+        let axis = |v: i32| -> [i32; 2] {
+            let a = v.div_euclid(CS);
+            match v.rem_euclid(CS) {
+                0 => [a, a - 1],
+                r if r == CS - 1 => [a, a + 1],
+                _ => [a, a],
+            }
+        };
+        for &(x, y, z) in cells {
+            let (xs, ys, zs) = (axis(x), axis(y), axis(z));
+            for &a in &xs {
+                for &b in &ys {
+                    for &c in &zs {
+                        bits[((a - lo[0]) + n[0] * ((c - lo[2]) + n[2] * (b - lo[1]))) as usize] = true;
+                    }
+                }
+            }
+        }
+        for b in 0..n[1] {
+            for c in 0..n[2] {
+                for a in 0..n[0] {
+                    if bits[(a + n[0] * (c + n[2] * b)) as usize] {
+                        // a cell in a chunk's middle marks only that chunk
+                        let (a, b, c) = (a + lo[0], b + lo[1], c + lo[2]);
+                        self.mark_dirty(a * CS + CS / 2, b * CS + CS / 2, c * CS + CS / 2);
+                    }
+                }
+            }
+        }
+    }
     /// Grow the box that the next stability run must cover.
     pub fn mark_stab(&mut self, x: i32, y: i32, z: i32) {
         const JOIN: i32 = 16;

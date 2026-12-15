@@ -864,8 +864,13 @@ impl Game {
 
     /// Blasts push the nearest metal of every sheet around them (rays would slip through mesh gaps).
     pub fn blast_metal(&mut self, p: V3, t: usize, primary: Option<Hit>) {
-        let tl = TOOLS[t];
-        let rs = tl.cap * 0.06 + 0.3;
+        self.blast_metal_tl(p, TOOLS[t], primary);
+    }
+    /// `blast_metal` with the blast's own numbers (a warhead heavier than its tool's).
+    pub fn blast_metal_tl(&mut self, p: V3, tl: crate::tools::Tool, primary: Option<Hit>) {
+        // reach grows with strength, but no farther than the blast's own size (a heavy missile's 7 m box was 21 M
+        // owner reads, 37 ms)
+        let rs = (tl.cap * 0.06 + 0.3).min(tl.r * 1.8 + 0.3);
         let mut done = HashSet::new();
         if let Some(pr) = primary {
             let sid = pr.win_cell().map_or(0, |k| self.world.owner[k]);
@@ -876,7 +881,21 @@ impl Game {
         }
         let (cx, cy, cz, rc) = (p.x / VS, p.y / VS, p.z / VS, rs / VS);
         let mut near: std::collections::BTreeMap<u8, (f32, i32, i32, i32)> = Default::default();
-        for y in ((cy - rc).floor().max(0.0) as i32)..=((cy + rc).floor() as i32) {
+        // only where a sheet is: its plane's box (with room for dents) against the blast's
+        let any_sheet = self.sheets.list.iter().any(|s| {
+            let mut lo = [0f32; 3];
+            let mut hi = [0f32; 3];
+            lo[s.ax] = (s.b0 - 24) as f32;
+            hi[s.ax] = (s.b0 + s.t + 24) as f32;
+            lo[s.ua] = s.u0 as f32;
+            hi[s.ua] = (s.u0 + s.u_len) as f32;
+            lo[s.va] = s.v0 as f32;
+            hi[s.va] = (s.v0 + s.v_len) as f32;
+            let c = [cx, cy, cz];
+            (0..3).all(|a| c[a] + rc >= lo[a] && c[a] - rc <= hi[a])
+        });
+        let (y0, y1) = if any_sheet { ((cy - rc).floor().max(0.0) as i32, (cy + rc).floor() as i32) } else { (1, 0) };
+        for y in y0..=y1 {
             for z in ((cz - rc).floor() as i32)..=((cz + rc).floor() as i32) {
                 for x in ((cx - rc).floor() as i32)..=((cx + rc).floor() as i32) {
                     let sid = self.world.owner[idx(x, y, z)];
@@ -933,8 +952,17 @@ impl Game {
 
     /// A blast of tool `t`'s kind (power tier, fireball) with radius `r` m (artillery shells, meteors).
     pub fn explode_r(&mut self, p: V3, t: usize, r: f32, primary: Option<Hit>) {
+        let tl = TOOLS[t];
+        self.explode_with(p, t, r, tl.cap, tl.p, primary);
+    }
+
+    /// A blast of tool `t`'s kind with radius `r` m, metal strength `cap` (dent depth in cells) and breaking tier `p`
+    /// (heavier warheads: `rocket::ROCKETS`).
+    pub fn explode_with(&mut self, p: V3, t: usize, r: f32, cap: f32, tier: u8, primary: Option<Hit>) {
         let mut tl = TOOLS[t];
         tl.r = r;
+        tl.cap = cap;
+        tl.p = tier;
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
         let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0 };
         self.blast_softs(p, tl.r * 3.0, 18.0);
@@ -949,7 +977,9 @@ impl Game {
                 self.carve_body(id, p, tl.r, t, tl.p, &o);
             }
         }
-        self.blast_metal(p, t, primary);
+        self.blast_metal_tl(p, tl, primary);
+        // solid metal (beams, legs, plates, armour) bends and tears by the blast's strength against its own numbers
+        self.blast_solid_metal(p, tl.r, tl.cap);
         self.last_boom = Some((p, self.now, tl.r));
         self.stab_t = 1.0;
         self.fx.fire(p, 45, 4.0, true);

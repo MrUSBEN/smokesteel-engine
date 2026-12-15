@@ -67,6 +67,9 @@ fn worker(sh: &'static Shared) {
     }
 }
 
+/// The first panic of a pool task in the run under way (raised again by `Pool::run` on the caller's thread).
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
+
 thread_local! {
     /// Set on a background thread by `serial_here`.
     static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -94,7 +97,15 @@ fn claim(sh: &Shared, g: u64) {
         }
         // SAFETY: a claimed chunk of the live generation keeps the job alive until `done` counts it
         let f = unsafe { (*sh.job.get()).unwrap() };
-        unsafe { (*f)(k) };
+        // a chunk that panics still counts as done (the caller would otherwise spin for ever: a stress run hung on one
+        // core); the panic is kept and raised again on the caller's thread when the run ends
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*f)(k) }));
+        if let Err(e) = r {
+            let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "pool task panicked".into());
+            if let Ok(mut p) = PANIC.lock() {
+                p.get_or_insert(msg);
+            }
+        }
         sh.done.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -151,6 +162,9 @@ impl Pool {
         claim(sh, g);
         while sh.done.load(Ordering::Acquire) < chunks {
             std::hint::spin_loop();
+        }
+        if let Some(m) = PANIC.lock().ok().and_then(|mut p| p.take()) {
+            panic!("pool task: {m}");
         }
     }
 }

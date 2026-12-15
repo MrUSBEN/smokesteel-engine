@@ -104,6 +104,12 @@ pub struct RocketKind {
     /// The tool whose blast it carries (power tier, fireball), and the blast radius (m; 0 = the tool's).
     pub tool: usize,
     pub blast_r: f32,
+    /// Warhead strength against metal (dent depth in cells, as the tools' `cap`; 0 = the tool's) and the tier of
+    /// material it blows apart (0 = the tool's): see `metalblast`.
+    pub cap: f32,
+    pub tier: u8,
+    /// Fired from the launcher (its radial menu lists these, in order).
+    pub launcher: bool,
     /// Called in from the sky (`calls`): how far back along its path it starts (m) and how much it slants (sideways
     /// per metre down).
     pub drop_from: f32,
@@ -118,11 +124,31 @@ pub const RPG_ROCKET: usize = 0;
 pub const SHELL: usize = 1;
 pub const METEOR: usize = 2;
 
-pub static ROCKETS: [RocketKind; 3] = [
-    RocketKind { name: "RPG rocket", launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool: crate::tools::RPG, blast_r: 0.0, drop_from: 0.0, slant: 0.0, size: 0.7, col: 0x4b5a32, glow: 0xffbf66 },
-    RocketKind { name: "Artillery shell", launch: 260.0, thrust: 0.0, top: 300.0, burn: 6.0, life: 6.0, sag: 9.8, trail: puff::BACKBLAST, spacing: 10.0, tool: crate::tools::RPG, blast_r: 2.2, drop_from: 320.0, slant: 0.35, size: 0.9, col: 0x3d4130, glow: 0xfff0c0 },
-    RocketKind { name: "Meteor", launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, life: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 8.0, tool: crate::tools::CHARGE, blast_r: 3.2, drop_from: 520.0, slant: 0.6, size: 1.4, col: 0x2a2420, glow: 0xff7a20 },
+pub const HE_MISSILE: usize = 3;
+pub const BUNKER_BUSTER: usize = 4;
+pub const HEAVY_MISSILE: usize = 5;
+
+/// Defaults for a row: what it carries comes from its tool.
+const fn rk(name: &'static str, tool: usize) -> RocketKind {
+    RocketKind { name, launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool, blast_r: 0.0, cap: 0.0, tier: 0, launcher: false, drop_from: 0.0, slant: 0.0, size: 0.7, col: 0x4b5a32, glow: 0xffbf66 }
+}
+
+/// Every warhead is a row: blast radius, metal strength (`cap`: an RPG's 12 rips steel plate at its centre and bends
+/// it around; a bunker buster's 60 bends armour plate and tears it close in; a heavy missile's 110 bends even vault
+/// steel, which tears only after repeated hits), tier, flight and look.
+pub static ROCKETS: [RocketKind; 6] = [
+    RocketKind { launcher: true, ..rk("RPG rocket", crate::tools::RPG) },
+    RocketKind { launch: 260.0, thrust: 0.0, top: 300.0, life: 6.0, sag: 9.8, trail: puff::BACKBLAST, spacing: 10.0, blast_r: 2.2, drop_from: 320.0, slant: 0.35, size: 0.9, col: 0x3d4130, glow: 0xfff0c0, ..rk("Artillery shell", crate::tools::RPG) },
+    RocketKind { launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 8.0, blast_r: 3.2, cap: 30.0, drop_from: 520.0, slant: 0.6, size: 1.4, col: 0x2a2420, glow: 0xff7a20, ..rk("Meteor", crate::tools::CHARGE) },
+    RocketKind { launcher: true, launch: 55.0, thrust: 140.0, top: 220.0, blast_r: 2.6, cap: 28.0, tier: 4, size: 1.1, col: 0x5b6048, ..rk("HE missile", crate::tools::RPG) },
+    RocketKind { launcher: true, launch: 50.0, thrust: 160.0, top: 240.0, blast_r: 1.7, cap: 60.0, tier: 5, size: 1.3, col: 0x3b3f44, glow: 0xffe0a0, ..rk("Bunker buster", crate::tools::RPG) },
+    RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 200.0, sag: 3.5, spacing: 0.7, blast_r: 3.6, cap: 110.0, tier: 5, size: 2.0, col: 0x6a6e70, glow: 0xffd070, ..rk("Heavy missile", crate::tools::RPG) },
 ];
+
+/// The launcher's warheads (rows of `ROCKETS` with `launcher`), in order: its radial menu.
+pub fn launcher_rows() -> Vec<usize> {
+    (0..ROCKETS.len()).filter(|&k| ROCKETS[k].launcher).collect()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rocket {
@@ -151,9 +177,11 @@ impl Game {
     pub fn fire_rocket(&mut self) {
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         let om = self.world_origin();
-        let k = &ROCKETS[0];
+        let rows = launcher_rows();
+        let kind = rows[self.opt[crate::tools::RPG].min(rows.len() - 1)];
+        let k = &ROCKETS[kind];
         let p = cp + cd * 0.9 + om;
-        self.rockets.push(Rocket { kind: 0, p, v: cd * k.launch + self.pl.v, age: 0.0, trail: 0.0 });
+        self.rockets.push(Rocket { kind, p, v: cd * k.launch + self.pl.v, age: 0.0, trail: 0.0 });
         // back-blast out of the rear of the tube
         let back = cp - cd * 1.1 + om;
         for _ in 0..10 {
@@ -166,7 +194,7 @@ impl Game {
         self.trauma = (self.trauma + 0.25).min(1.0);
         self.kick_p += 0.05;
         self.recoil = 1.0;
-        self.events.log(self.now, "Rocket", "launch", cp, || format!("rocket launched, aim ({:.2}, {:.2}, {:.2})", cd.x, cd.y, cd.z));
+        self.events.log(self.now, "Rocket", "launch", cp, || format!("{} launched, aim ({:.2}, {:.2}, {:.2})", k.name, cd.x, cd.y, cd.z));
     }
 
     /// Add one puff at global `p` (skipped when the pool is full).
@@ -278,7 +306,10 @@ impl Game {
     pub fn rocket_blast(&mut self, gp: V3, n: V3, kind: usize) {
         let _ = n;
         let k = &ROCKETS[kind];
-        let r = if k.blast_r > 0.0 { k.blast_r } else { crate::tools::TOOLS[k.tool].r };
-        self.explode_r(gp, k.tool, r, None);
+        let tl = crate::tools::TOOLS[k.tool];
+        let r = if k.blast_r > 0.0 { k.blast_r } else { tl.r };
+        let cap = if k.cap > 0.0 { k.cap } else { tl.cap };
+        let tier = if k.tier > 0 { k.tier } else { tl.p };
+        self.explode_with(gp, k.tool, r, cap, tier, None);
     }
 }

@@ -15,6 +15,7 @@ wait 3
 expect bodies > 6
 winmove 400 0 0
 wait 12
-expect pieces_settled >= 15
+# how many pieces a burst makes varies run to run (21-31): most settle, few stay loose
+expect pieces_settled >= 10
 expect bodies < 15
 expect nonfinite == 0

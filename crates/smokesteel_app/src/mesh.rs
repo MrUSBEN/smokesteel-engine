@@ -392,8 +392,13 @@ pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, Mes
 }
 
 /// Join meshes (indices shifted).
-pub fn join(parts: Vec<MeshData>) -> MeshData {
+pub fn join(mut parts: Vec<MeshData>) -> MeshData {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
     let mut m = MeshData::default();
+    m.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());
+    m.idx.reserve(parts.iter().map(|p| p.idx.len()).sum());
     for p in parts {
         let base = m.verts.len() as u32;
         m.verts.extend(p.verts);

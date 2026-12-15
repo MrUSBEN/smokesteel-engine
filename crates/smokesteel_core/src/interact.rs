@@ -67,10 +67,21 @@ pub mod item {
     pub const GOLD_KEY: u16 = 15;
     pub const MIXED_METAL: u16 = 16;
     pub const COPPER_ORE: u16 = 17;
+    /// Tools past the first fifteen come after the other items (their ids are kept): `tool_item`.
+    pub const CUTTER: u16 = 18;
+}
+
+/// The item that wields tool `t` (the first fifteen tools share their index; later ones follow the other items).
+pub fn tool_item(t: usize) -> u16 {
+    if t < 15 {
+        t as u16
+    } else {
+        item::CUTTER + (t - 15) as u16
+    }
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 18] = [
+pub static ITEMS: [ItemDef; 20] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -255,6 +266,25 @@ pub static ITEMS: [ItemDef; 18] = [
         use_: Use::Stuff,
         stack: 999,
         model: &[bx([-0.05, -0.03, -0.04], [0.04, 0.02, 0.035], 0x5b5248), bx([-0.03, 0.02, -0.02], [0.02, 0.035, 0.02], 0x2fa37a), bx([0.01, -0.03, -0.05], [0.06, 0.0, 0.0], 0x3c8f6a)],
+    },
+    ItemDef {
+        name: "Cutter",
+        desc: "Cuts a slot as deep as its head reaches: grinder, plasma, diamond saw, water jet, wire saw.",
+        use_: Use::Tool(crate::tools::CUTTER),
+        stack: 1,
+        model: &[
+            bx([-0.16, -0.035, -0.035], [0.06, 0.035, 0.035], 0x2f6fb0),
+            bx([-0.2, -0.02, -0.02], [-0.16, 0.02, 0.02], 0x222222),
+            bx([0.06, -0.09, -0.012], [0.2, 0.05, 0.012], 0xb8bcc0),
+            lit([0.13, -0.095, -0.006], [0.15, -0.085, 0.006], 0xffb050, 0.6),
+        ],
+    },
+    ItemDef {
+        name: "Blade launcher",
+        desc: "Fires plasma slicers, throws discs and spears: each cuts as far as its power lasts.",
+        use_: Use::Tool(crate::tools::SLICER),
+        stack: 1,
+        model: &[bx([-0.16, -0.04, -0.05], [0.14, 0.04, 0.05], 0x3a3f46), lit([0.14, -0.03, -0.04], [0.18, 0.03, 0.04], 0x60d0ff, 0.9), bx([-0.06, -0.12, -0.02], [-0.02, -0.04, 0.02], 0x222222)],
     },
 ];
 
@@ -683,7 +713,7 @@ impl Game {
             }
         }
         for (t, o) in self.owned.iter_mut().enumerate() {
-            *o = self.inv.has(t as u16);
+            *o = self.inv.has(tool_item(t));
         }
     }
 

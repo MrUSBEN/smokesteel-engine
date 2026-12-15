@@ -58,7 +58,7 @@ const BODY_MESH_N: usize = 16;
 /// Far-terrain column rescans a frame (in parallel on the pool).
 const TOPS_PER_FRAME: usize = 8;
 /// Grid cells per slab task when a big body is meshed in parallel pieces.
-const BODY_SLAB_CELLS: usize = 150_000;
+const BODY_SLAB_CELLS: usize = 50_000;
 /// Grid cells of new pieces (no mesh yet) meshed a frame.
 const BODY_NEW_CELLS: f32 = 1_200_000.0;
 /// Grid cells (a piece's whole box, what its mesh walks) of stale pieces re-meshed per frame.
@@ -331,6 +331,21 @@ fn view_models() -> Vec<Vec<Part>> {
             bx(0.03, 0.02, 0.012, 0x501010, 0xff3b2f, [0.0, -0.05, -0.284], 0.0),
             bx(0.012, 0.3, 0.012, 0x2a2e33, 0, [0.035, 0.2, -0.33], 0.0),
             bx(0.05, 0.06, 0.08, 0x30363c, 0, [0.0, -0.13, -0.31], 0.0),
+        ],
+        // Cutter: blue body and grip, a guarded disc at the front that glows while it cuts
+        vec![
+            cy(0.04, 0.26, 0x2f6fb0, [0.0, -0.01, -0.22], HP),
+            bx(0.035, 0.1, 0.045, 0x222222, 0, [0.0, -0.07, -0.12], 0.3),
+            Part { prim: Prim::Cyl, size: [0.085, 0.012, 0.085], col: 0xb8bcc0, emis: 0, pos: [0.0, 0.0, -0.42], rot: [0.0, 0.0, HP], beam_only: false },
+            bx(0.012, 0.1, 0.06, 0x30363c, 0, [0.02, 0.05, -0.4], 0.0),
+            Part { prim: Prim::Cube, size: [0.02, 0.02, 0.02], col: 0xffb050, emis: 0xffa040, pos: [0.0, -0.08, -0.45], rot: [0.0, 0.0, 0.0], beam_only: true },
+        ],
+        // Blade launcher: a dark gauntlet launcher with a glowing blue emitter at the front and a grip below
+        vec![
+            bx(0.1, 0.09, 0.36, 0x3a3f46, 0, [0.0, 0.0, -0.3], 0.0),
+            bx(0.12, 0.02, 0.05, 0x60d0ff, 0x60d0ff, [0.0, 0.0, -0.49], 0.0),
+            bx(0.035, 0.1, 0.045, 0x222222, 0, [0.0, -0.09, -0.2], 0.3),
+            bx(0.02, 0.03, 0.2, 0x1c2024, 0x1a4a60, [0.0, 0.055, -0.3], 0.0),
         ],
     ]
 }
@@ -2504,6 +2519,11 @@ impl Renderer {
             let slabs = ((b.gm.len() / BODY_SLAB_CELLS) + 1).min(dims[axis].max(1) as usize / 4 + 1).max(1);
             let step = (dims[axis] as usize).div_ceil(slabs) as i32;
             for s in 0..slabs as i32 {
+                // rounding the step up can leave the last slabs past the end (37 cells in 9 slabs of 5: the ninth
+                // starts at 40): an empty slab is a negative box (the village-inferno panic), so stop at the end
+                if s > 0 && s * step >= dims[axis] {
+                    break;
+                }
                 tasks.push((k, axis, s * step, ((s + 1) * step).min(dims[axis])));
             }
         }
@@ -3137,6 +3157,40 @@ impl Renderer {
             let first = insts.len() as u32;
             insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.07 * s, 0.22 * s, 0.07 * s), q, p + d * 0.24 * s), hex(k.col).map(|v| v * 1.2), 1.0, [0.0; 3], NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cone), first, count: 1 });
+        }
+        // flying blades: plasma bolts (a glowing flat edge), discs (a spinning flat disc), spears (a shaft and a point)
+        for sl in &game.slicers {
+            let k = &smokesteel_core::slicer::SLICERS[sl.kind];
+            let p = gv(sl.p);
+            let d = gv(sl.v).normalize_or_zero();
+            let e = gv(sl.edge);
+            if k.plasma {
+                // the edge lies across the flight, level with the ground: a thin bright blade
+                let up = d.cross(e).normalize_or_zero();
+                let rot = GQuat::from_mat3(&glam::Mat3::from_cols(e, up, d));
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w * 2.0, 0.03, 0.12), rot, p), hex(k.col), 1.0, hex(k.glow).map(|v| v * 4.0), NO_RECV));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w * 2.4, 0.08, 0.3), rot, p - d * 0.1), hex(k.col), 1.0, hex(k.glow).map(|v| v * 1.2), NO_RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
+            } else if sl.kind == smokesteel_core::slicer::DISC {
+                let spin = if sl.stuck.is_none() { sl.age * k.spin } else { 0.0 };
+                let q = GQuat::from_rotation_y(spin);
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w, 0.012, k.half_w), q, p), hex(k.col), 1.0, [0.0; 3], NO_RECV));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w * 0.35, 0.03, k.half_w * 0.35), q, p), hex(0x3a3f46), 1.0, [0.0; 3], NO_RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 2 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 2 });
+            } else {
+                // a spear: its point at `p`, the shaft trailing behind
+                let q = y_to(d);
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.018, k.size * 0.5, 0.018), q, p - d * (k.size * 0.5 + 0.12)), hex(k.col), 1.0, [0.0; 3], NO_RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.03, 0.12, 0.03), q, p - d * 0.06), hex(0x9aa0a6), 1.0, [0.0; 3], NO_RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cone), first, count: 1 });
+            }
         }
         // thrown pipe bombs
         for b in &game.bombs {

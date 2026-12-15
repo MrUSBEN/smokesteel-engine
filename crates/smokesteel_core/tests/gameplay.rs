@@ -842,7 +842,7 @@ fn burning_pieces_drop_ash_in_batches() {
     let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
     let k = g.bodies[bi].gm.iter().position(|&m| m == WOOD).unwrap();
     g.heat_body(bi, k, 1.0e6, 400.0);
-    let near = |g: &smokesteel_core::game::Game| -> usize { g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum() };
+    let near = |g: &Game| -> usize { g.bodies.iter().filter(|b| b.pos.dist(v3(15.0, 0.4, 2.5)) < 1.5).map(|b| b.gm.iter().filter(|&&m| m != 0).count()).sum() };
     let (c0, mut last, mut drops) = (near(&g), near(&g), 0);
     for _ in 0..250 {
         run(&mut g, 0.1);
@@ -2730,4 +2730,128 @@ fn area_blast_throws_rim_chunks_precise_carve_does_not() {
     let o = CarveOpts { expl: true, shell: 0.4, chunks: 0.22, ..Default::default() };
     let r = g.carve_world(p, TOOLS[CHARGE].r, CHARGE, TOOLS[CHARGE].p, &o);
     assert!(r.n > 200 && g.bodies.len() == b0, "precise: {} cells, {} new bodies", r.n, g.bodies.len() - b0);
+}
+
+/// A blast bends solid steel by its strength against the metal's own numbers (`metalblast`): an RPG beside a steel
+/// post pushes the near face away (bent, nothing removed); vault steel only fatigues under it, and repeated rockets
+/// on the same spot bend it too (the repeat-hit rule); a heavy missile bends vault steel at once.
+#[test]
+fn blasts_bend_steel_and_repeated_hits_wear_down_vault_steel() {
+    use smokesteel_core::rocket::{HEAVY_MISSILE, RPG_ROCKET};
+    let post = |g: &mut Game, m: u8, x0: i32, z0: i32| {
+        g.world.clear_box(x0 - 30, 4, z0 - 30, x0 + 34, 70, z0 + 34);
+        g.world.fill(x0, 4, z0, x0 + 4, 64, z0 + 4, m, None);
+    };
+    let inside = |g: &Game, m: u8, x0: i32, z0: i32| count_box(g, m, x0, x0 + 4, 4, 64, z0, z0 + 4);
+    // steel plate post, RPG 60 cm off its side at mid height
+    let mut g = game();
+    let (x0, z0) = (270, 100);
+    post(&mut g, STEEL_PLATE, x0, z0);
+    run(&mut g, 0.2);
+    let n0 = inside(&g, STEEL_PLATE, x0, z0);
+    let at = v3((x0 as f32 - 12.0) * 0.05, 34.0 * 0.05, (z0 as f32 + 2.0) * 0.05);
+    g.rocket_blast(at, v3(1.0, 0.0, 0.0), RPG_ROCKET);
+    let n1 = inside(&g, STEEL_PLATE, x0, z0);
+    let all = count_box(&g, STEEL_PLATE, x0 - 30, x0 + 34, 4, 70, z0 - 30, z0 + 34);
+    assert!(n1 < n0, "the RPG bent the post ({n0} -> {n1} cells in place)");
+    assert!(all > n1, "bent metal moved out of the post's line, not vanished ({all} in all)");
+    // vault steel: one RPG only fatigues it; repeated ones on the same spot bend it
+    let mut g = game();
+    post(&mut g, VAULT_STEEL, x0, z0);
+    run(&mut g, 0.2);
+    let v0 = inside(&g, VAULT_STEEL, x0, z0);
+    g.rocket_blast(at, v3(1.0, 0.0, 0.0), RPG_ROCKET);
+    assert_eq!(inside(&g, VAULT_STEEL, x0, z0), v0, "one rocket does not bend vault steel");
+    for _ in 0..12 {
+        g.rocket_blast(at, v3(1.0, 0.0, 0.0), RPG_ROCKET);
+    }
+    assert!(inside(&g, VAULT_STEEL, x0, z0) < v0, "a dozen rockets on one spot bend vault steel");
+    // a heavy missile bends it at once
+    let mut g = game();
+    post(&mut g, VAULT_STEEL, x0, z0);
+    run(&mut g, 0.2);
+    let at2 = v3((x0 as f32 - 20.0) * 0.05, 34.0 * 0.05, (z0 as f32 + 2.0) * 0.05);
+    g.rocket_blast(at2, v3(1.0, 0.0, 0.0), HEAVY_MISSILE);
+    assert!(inside(&g, VAULT_STEEL, x0, z0) < v0, "a heavy missile bends vault steel");
+}
+
+/// The cutter cuts as deep as its head reaches and no deeper, only what its head can cut (`cutter::CUTTERS`): a
+/// diamond saw held on one spot of a 1 m concrete wall stops at its 35 cm, a plasma cutter does nothing to concrete, a
+/// wire saw goes far deeper.
+#[test]
+fn cutters_cut_to_their_depth_and_only_what_they_can() {
+    let try_head = |head: usize, secs: f32| -> (u32, usize) {
+        let mut g = game();
+        let (x0, z0) = (260, 110);
+        g.world.clear_box(x0 - 10, 4, z0 - 40, x0 + 40, 50, z0 + 30);
+        g.world.fill(x0, 4, z0, x0 + 30, 44, z0 + 20, CONCRETE, None);
+        run(&mut g, 0.2);
+        let before = count_box(&g, CONCRETE, x0, x0 + 30, 4, 44, z0, z0 + 20);
+        stand_and_aim(&mut g, (x0 + 15) as f32 * 0.05, (z0 - 20) as f32 * 0.05, v3((x0 + 15) as f32 * 0.05 + 0.025, 1.2, z0 as f32 * 0.05));
+        // the cutter is in the backpack: into the selected quick-bar slot, as `wield` does
+        let k = g.inv.find(smokesteel_core::interact::tool_item(CUTTER)).expect("the sandbox hands out the cutter");
+        let sel = g.inv.sel;
+        g.inv.swap(k, sel);
+        g.select_slot(sel);
+        assert_eq!(g.cur, CUTTER);
+        g.opt[CUTTER] = head;
+        hold_fire(&mut g, secs);
+        (g.cut.cells, before - count_box(&g, CONCRETE, x0, x0 + 30, 4, 44, z0, z0 + 20))
+    };
+    let (saw, saw_gone) = try_head(2, 4.0);
+    // 35 cm along a slanted aim is 7-12 cells (it steps through neighbours)
+    assert!((5..=12).contains(&saw), "diamond saw stops at its 35 cm depth, cut {saw}");
+    assert_eq!(saw as usize, saw_gone, "every cell cut left the wall");
+    let (plasma, _) = try_head(1, 2.0);
+    assert_eq!(plasma, 0, "plasma does not cut concrete");
+    let (wire, _) = try_head(4, 14.0);
+    assert!(wire > 12, "the wire saw goes much deeper, cut {wire}");
+}
+
+/// Flying blades cut as far as their power lasts (`slicer`): a plasma slicer goes through a thin wooden wall and on,
+/// but is spent part way into thick concrete; a disc sticks in concrete it cannot get through; a spear punches deeper
+/// into wood than into concrete.
+#[test]
+fn blades_cut_as_far_as_their_power_lasts() {
+    use smokesteel_core::slicer::{DISC, PLASMA, SPEAR};
+    let shoot = |kind: usize, m: u8, thick: i32| -> (u32, bool, usize) {
+        let mut g = game();
+        let (x0, z0) = (260, 110);
+        g.world.clear_box(x0 - 10, 4, z0 - 40, x0 + 40, 50, z0 + 60);
+        g.world.fill(x0, 4, z0, x0 + 30, 44, z0 + thick, m, None);
+        run(&mut g, 0.1);
+        let from = v3((x0 + 15) as f32 * 0.05, 1.2, (z0 - 30) as f32 * 0.05);
+        g.launch_slicer(kind, from, v3(0.0, 0.0, 1.0));
+        let mut cut = 0;
+        let mut alive = true;
+        for _ in 0..90 {
+            g.step(1.0 / 60.0);
+            match g.slicers.first() {
+                Some(s) => cut = s.cut,
+                None => {
+                    alive = false;
+                    break;
+                }
+            }
+        }
+        let stuck = g.slicers.first().is_some_and(|s| s.stuck.is_some());
+        let _ = alive;
+        (cut, stuck, count_box(&g, m, x0, x0 + 30, 4, 44, z0, z0 + thick))
+    };
+    // thin wood: the plasma bolt goes through (cuts a full slot) and flies on
+    let (cut, stuck, _) = shoot(PLASMA, WOOD, 2);
+    assert!(cut >= 30 && !stuck, "plasma cut through 10 cm of wood ({cut} cells)");
+    // thick concrete: spent part way in
+    let full = 30 * 40 * 40;
+    let (_, _, left) = shoot(PLASMA, CONCRETE, 40);
+    let gone = full - left;
+    assert!(gone > 0 && gone < 19 * 40, "plasma spent in thick concrete after {gone} cells");
+    // a disc sticks in concrete
+    let (_, stuck, _) = shoot(DISC, CONCRETE, 40);
+    assert!(stuck, "the disc sticks in concrete");
+    // a spear goes deeper into wood than concrete
+    let (_, _, lw) = shoot(SPEAR, WOOD, 40);
+    let (_, _, lc) = shoot(SPEAR, CONCRETE, 40);
+    let (sw, sc) = (full - lw, full - lc);
+    assert!(sw > sc, "spear: wood {sw} cells, concrete {sc}");
 }
