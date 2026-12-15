@@ -1364,11 +1364,16 @@ impl Water {
                 }
             }
         });
-        let p = &self.p[..n];
+        let (p, v, nbs) = (&self.p[..n], &self.v[..n], &self.nb[..n]);
         par_for(&mut self.gh[..n], |i, g| {
             let pi = p[i];
             let (cx, cy, cz) = pi.cell();
             g.n = 0;
+            // a lone fast drop (splash, spray) needs no wall ghosts: the sweep stops it at what it hits, and the 125
+            // cells around it in open air are mostly in generated pages that cost a page build each to read
+            if nbs[i].n < 3 && v[i].len_sq() > 6.0 {
+                return;
+            }
             let r2 = (H + 0.01) * (H + 0.01);
             let mut pc = crate::world::FsolidCache::default();
             for y in cy - 2..=cy + 2 {

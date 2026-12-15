@@ -132,10 +132,31 @@ struct GenCache {
     /// Unique per cache (never reused, unlike an address), for the per-thread last-page check.
     id: usize,
     shards: Vec<std::sync::Mutex<std::collections::HashMap<u64, Arc<[u8; PS3]>>>>,
+    /// Pages of one value throughout (open air, deep rock): only the value is kept, so far more of them stay known
+    /// (spray flying over a crater reads thousands of air pages a step; building each again cost 0.5 s a frame).
+    flat: Vec<std::sync::Mutex<std::collections::HashMap<u64, u8>>>,
+    /// One shared page per flat value.
+    flat_pages: std::sync::Mutex<std::collections::HashMap<u8, Arc<[u8; PS3]>>>,
 }
+
+impl GenCache {
+    fn new(id: usize) -> GenCache {
+        GenCache {
+            id,
+            shards: (0..GEN_SHARDS).map(|_| Default::default()).collect(),
+            flat: (0..GEN_SHARDS).map(|_| Default::default()).collect(),
+            flat_pages: Default::default(),
+        }
+    }
+    fn flat_page(&self, v: u8) -> Arc<[u8; PS3]> {
+        self.flat_pages.lock().unwrap().entry(v).or_insert_with(|| Arc::from(Box::new([v; PS3]))).clone()
+    }
+}
+/// Flat pages known per shard.
+const FLAT_CAP: usize = 1 << 15;
 const GEN_SHARDS: usize = 32;
-/// Pages per shard (32 × 128 pages × 4 KB = 16 MB a layer at most).
-const GEN_CAP: usize = 128;
+/// Pages per shard (32 × 256 pages × 4 KB = 32 MB a layer at most).
+const GEN_CAP: usize = 256;
 
 thread_local! {
     /// The last generated page this thread read (cache, page key, page): runs of reads in one page skip the lock.
@@ -161,7 +182,7 @@ const EMPTY: u64 = u64::MAX;
 impl Layer {
     pub fn new(def: Def) -> Layer {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-        let gen = Arc::new(GenCache { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), shards: (0..GEN_SHARDS).map(|_| Default::default()).collect() });
+        let gen = Arc::new(GenCache::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         Layer { def, gen, keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() }
     }
     /// The generated page with key `k` (a `Gen` default only), from the cache or made now.
@@ -177,20 +198,40 @@ impl Layer {
         }) {
             return p;
         }
-        let shard = &self.gen.shards[(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % GEN_SHARDS];
+        let si = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % GEN_SHARDS;
+        let shard = &self.gen.shards[si];
         let hit = shard.lock().unwrap().get(&k).cloned();
-        let p = match hit {
-            Some(p) => p,
-            None => {
+        let flat = if hit.is_none() { self.gen.flat[si].lock().unwrap().get(&k).copied() } else { None };
+        let p = match (hit, flat) {
+            (Some(p), _) => p,
+            (None, Some(v)) => self.gen.flat_page(v),
+            (None, None) => {
                 let mut p = Box::new([0u8; PS3]);
                 if let Def::Gen { page, .. } = &self.def {
                     let (x, y, z) = xyz(k as usize);
                     page((x, y, z), &mut p[..]);
                 }
+                let v0 = p[0];
+                if p.iter().all(|&v| v == v0) {
+                    let mut f = self.gen.flat[si].lock().unwrap();
+                    if f.len() >= FLAT_CAP {
+                        f.clear();
+                    }
+                    f.insert(k, v0);
+                    drop(f);
+                    let p = self.gen.flat_page(v0);
+                    GEN_LAST.with(|l| *l.borrow_mut() = (id, k, Some(p.clone())));
+                    return p;
+                }
                 let p: Arc<[u8; PS3]> = Arc::from(p);
                 let mut s = shard.lock().unwrap();
                 if s.len() >= GEN_CAP {
-                    s.clear();
+                    // drop an eighth, not the lot: emptying a shard made every page in use be built again at once
+                    // (a splash over a crater lake reads thousands of generated pages a step: 0.5 s a frame)
+                    let old: Vec<u64> = s.keys().take(GEN_CAP / 8).copied().collect();
+                    for k in old {
+                        s.remove(&k);
+                    }
                 }
                 s.insert(k, p.clone());
                 p
@@ -463,7 +504,7 @@ impl Layer {
     /// The generator changed (a scar, `terrain::Scar`): forget every generated page so the next read makes it anew.
     pub fn regen(&mut self) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 40);
-        self.gen = Arc::new(GenCache { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), shards: (0..GEN_SHARDS).map(|_| Default::default()).collect() });
+        self.gen = Arc::new(GenCache::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     }
     /// Drop every page (everything reads as the default again).
     pub fn clear(&mut self) {

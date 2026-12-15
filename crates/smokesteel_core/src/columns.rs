@@ -288,6 +288,8 @@ pub struct ColStats {
     pub set_cells: usize,
     /// Melt particles quenched by the liquid they fell into (lava into water).
     pub quenched: usize,
+    /// Particles thrown up out of the columns by blasts and impacts (`splash_cols`).
+    pub splashed: usize,
 }
 
 /// Every liquid column in the world.
@@ -472,6 +474,22 @@ impl Columns {
         let i = (((x - ox) / pg.s) as usize).min(pg.n - 1);
         let j = (((z - oz) / pg.s) as usize).min(pg.n - 1);
         Some((pg, i + pg.n * j))
+    }
+
+    /// Take up to `vol` m³ out of the column under (x, z) (a splash lifting it out); returns what was there to take.
+    /// Open lake water with no page over it is the reservoir: all of it.
+    pub fn take(&mut self, x: f32, z: f32, vol: f32) -> f32 {
+        let Some(&i) = self.map.get(&page_key(x, z)) else { return vol };
+        let pg = &mut self.pages[i];
+        let (ox, oz) = pg.origin();
+        let c = (((x - ox) / pg.s) as usize).min(pg.n - 1) + pg.n * (((z - oz) / pg.s) as usize).min(pg.n - 1);
+        let a = pg.s * pg.s;
+        let got = (pg.d[c] * a).min(vol).max(0.0);
+        pg.d[c] -= got / a;
+        pg.awake = true;
+        pg.still = 0;
+        pg.ver = pg.ver.wrapping_add(1);
+        got
     }
 
     /// Liquid surface over (x, z): (level, bed, kind, heat content). A page decides where it exists (dry there =
@@ -1497,6 +1515,61 @@ impl crate::game::Game {
                     self.fx.chunk(p, [0.86, 0.9, 0.95], dir.x, 0.2, dir.z, 1.6);
                 }
             }
+        }
+    }
+
+    /// A blast or impact at `p` (radius `r` m) on column or open liquid throws some of it up as particles: a crown
+    /// out of the middle, spray from the ring, each part by how close to the centre it was; they fall back in and join
+    /// the columns again (`absorb_particles`). The volume comes out of the columns, so nothing is made from nothing.
+    pub(crate) fn splash_cols(&mut self, p: V3, r: f32) {
+        /// Splash particles per blast at most, and the most liquid (m³) one particle stands for.
+        const MAX_N: usize = 400;
+        const MAX_MASS: f32 = 8.0;
+        /// Splash particles in flight at most over all blasts (a meteor shower on a lake: 100 blasts in 12 s).
+        const IN_FLIGHT: usize = 2500;
+        if self.cols.pages.is_empty() && self.outskirts.is_none() {
+            return;
+        }
+        let room = (crate::fluids::WMAX - crate::fluids::GRAIN_RESERVE).saturating_sub(self.water.n).min(IN_FLIGHT.saturating_sub(self.water.n));
+        let n = ((MAX_N as f32 * (r / 3.0).clamp(0.25, 1.0)) as usize).min(room);
+        let reach = r * 1.6;
+        let mut made = 0;
+        for _ in 0..n * 2 {
+            if made >= n {
+                break;
+            }
+            let rng = &mut self.fx.rng;
+            let (a, q) = (rng.f() * std::f32::consts::TAU, rng.f().sqrt());
+            let (x, z) = (p.x + a.cos() * q * reach, p.z + a.sin() * q * reach);
+            let Some((l, b, k, e)) = self.cols.surface(x, z) else { continue };
+            if l - b < 0.03 || (p.y - l).abs() > r + 0.5 {
+                continue;
+            }
+            // the world may already be there (a stale bed, a crater rim thrown up): no splash out of the ground
+            let sp = v3(x, l + 0.02, z);
+            let (cx, cy, cz) = sp.cell();
+            if self.world.fsolid(cx, cy, cz) {
+                continue;
+            }
+            let near = 1.0 - q;
+            let mass = 1.0 + (MAX_MASS - 1.0) * near;
+            if self.cols.take(x, z, PARTICLE_M3 * mass) < PARTICLE_M3 * 0.5 {
+                continue;
+            }
+            let rng = &mut self.fx.rng;
+            let push = (r / 3.0).sqrt().min(2.0);
+            let up = (2.0 + 9.0 * near * near + rng.f() * 2.0) * push;
+            let out = (1.5 + 5.0 * q * (1.0 - q) * 4.0 * 0.5 + rng.f()) * push;
+            let i = self.water.n;
+            self.water.add_kind(sp, v3(a.cos() * out, up, a.sin() * out), k, V3::ZERO);
+            if self.water.n > i {
+                self.water.mass[i] = mass;
+                self.water.temp[i] = e;
+                made += 1;
+            }
+        }
+        if made > 0 {
+            self.cols.stats.splashed += made as usize;
         }
     }
 

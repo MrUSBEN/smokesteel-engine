@@ -134,6 +134,7 @@ impl Ctx {
             "cols_lava" => g.cols.volume(Some(smokesteel_core::fluids::fluid::LAVA)) as f64,
             "cols_pages" => g.cols.pages.len() as f64,
             "cols_quenched" => g.cols.stats.quenched as f64,
+            "cols_splashed" => g.cols.stats.splashed as f64,
             "cols_awake" => g.cols.stats.awake as f64,
             "cols_ms" => g.cols.stats.ms as f64,
             "cols_geom_ms" => g.cols.stats.geom_ms as f64,

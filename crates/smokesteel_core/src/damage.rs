@@ -956,6 +956,7 @@ impl Game {
         self.fx.sparks(p, 40, 0xffe2a0, 8.0, V3::ZERO);
         self.smoke.blast(p, tl.r / 0.85, &mut self.fx.rng);
         self.push_fluids(p, tl.r * 3.0, 7.0);
+        self.splash_cols(p, tl.r * 2.0);
         for i in 0..36 {
             let a = i as f32 / 36.0 * std::f32::consts::TAU;
             let r = &mut self.fx.rng;
