@@ -368,6 +368,8 @@ pub struct Game {
     pub fire_big: bool,
     /// Spectacles running (`bigevent.rs`) and scar boxes (global cells) the renderer has not rebuilt yet.
     pub shows: Vec<crate::bigevent::Show>,
+    /// Fires a big event set in its burn ring, lit a few each step (finding each one's ground costs ~2 ms).
+    pub blast_fires: Vec<V3>,
     pub scar_boxes: Vec<([i32; 3], [i32; 3])>,
     pub fire_lights: Vec<(V3, f32)>,
     pub crackle_t: f32,
@@ -625,6 +627,7 @@ impl Game {
             fire_cols: Vec::new(),
             fire_big: false,
             shows: Vec::new(),
+            blast_fires: Vec::new(),
             scar_boxes: Vec::new(),
             fire_lights: Vec::new(),
             crackle_t: 0.0,

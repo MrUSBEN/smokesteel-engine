@@ -101,9 +101,12 @@ impl Game {
         if let Some((l, ..)) = self.cols.surface(at.x, at.z) {
             self.splash_cols(v3(at.x, l.max(y), at.z), k.crater_r.max(2.0));
         }
+        let t0 = std::time::Instant::now();
+        let mut split = [0.0f32; 4];
         if self.outskirts.is_some() {
-            self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump });
+            split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump });
         }
+        let t1 = std::time::Instant::now();
         // the blast wave: loose pieces in the levelled ring are gone with what they lay on, the rest are thrown
         let ids: Vec<(u32, V3)> = self.bodies.iter().map(|b| (b.id, b.pos)).collect();
         for (id, p) in ids {
@@ -136,19 +139,24 @@ impl Game {
             self.pl.v += dir * (14.0 * f) + v3(0.0, 4.0 * f, 0.0);
             self.hurt_player(if dp < k.kill_r { 1000.0 } else { 120.0 * f }, g);
         }
-        // fires in the burn ring, near the player only (far ones would be resolved as charred at once anyway)
+        // fires in the burn ring, near the player only (far ones would be resolved as charred at once anyway); lit
+        // over the next steps (`update_shows`), not all in this one
         let mut rng = Rng::new(self.tick ^ 0x5eed_b16e);
         let eye = self.eye();
         for _ in 0..k.fires {
             let a = rng.f() * std::f32::consts::TAU;
             let d = k.level_r + rng.f() * (k.burn_r - k.level_r);
             let p = g + v3(a.cos() * d, 30.0, a.sin() * d);
-            if eye.class(p) == crate::attention::Att::Far {
-                continue;
+            if eye.class(p) != crate::attention::Att::Far {
+                self.blast_fires.push(p);
             }
-            let top = self.top_of_column(p);
-            self.ignite_area(top - v3(0.0, 0.1, 0.0), 1.0);
         }
+        let t2 = std::time::Instant::now();
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1000.0;
+        let (scar, rest, all) = (ms(t0, t1), ms(t1, t2), ms(t0, t2));
+        self.events.log(self.now, "Big", "cost", g, || {
+            format!("{all:.1} ms: scar {scar:.1} (store {:.1}, columns {:.1}, cut {:.1}, {} cells), blast wave {rest:.1}", split[0], split[1], split[2], split[3] as u64)
+        });
         self.shows.push(Show { row: k.show, at: g, t: 0.0, boomed: false });
         let s = &SHOWS[k.show];
         self.flash.pos = g + v3(0.0, s.ball_r, 0.0);
@@ -160,9 +168,11 @@ impl Game {
     /// Write scar `sc` into the generator and cut it into what is already in memory: edited store chunks and world
     /// pages under it lose what stands above the new ground (or above the stump in the levelled ring); generated
     /// pages are made anew. The renderer takes `scar_boxes` to rebuild its meshes, tiles and far terrain there.
-    pub(crate) fn apply_scar(&mut self, sc: Scar) {
+    /// Returns ms spent on the store, the columns, the cut, and the cells cut.
+    pub(crate) fn apply_scar(&mut self, sc: Scar) -> [f32; 4] {
         use crate::store::{Chunk, SC};
-        let Some(os) = self.outskirts.as_mut() else { return };
+        let ta = std::time::Instant::now();
+        let Some(os) = self.outskirts.as_mut() else { return [0.0; 4] };
         os.store.terrain.add_scar(sc);
         let t = os.store.terrain.clone();
         let (lo, hi) = sc.cell_box();
@@ -176,7 +186,9 @@ impl Game {
         }
         self.world.mat.regen();
         self.world.shade.regen();
+        let tb = std::time::Instant::now();
         self.cols.scar(&self.world, lo, hi);
+        let tc = std::time::Instant::now();
         // pages in memory: cut per column
         let cs = crate::world::CS;
         let ids: Vec<usize> = self.world.mat.page_ids().filter(|&c| {
@@ -210,10 +222,24 @@ impl Game {
         }
         self.resolved.scar_cells += cut_n as u64;
         self.scar_boxes.push((lo, hi));
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1000.0;
+        [ms(ta, tb), ms(tb, tc), ms(tc, std::time::Instant::now()), cut_n as f32]
     }
 
     /// Run the spectacles: puffs owed by now along each one's recipe, the boom when its sound arrives.
     pub(crate) fn update_shows(&mut self, dt: f32) {
+        /// Time a step may spend lighting queued blast fires (ms).
+        const FIRE_MS: f32 = 2.0;
+        if !self.blast_fires.is_empty() {
+            let t0 = std::time::Instant::now();
+            while let Some(p) = self.blast_fires.pop() {
+                let top = self.top_of_column(p);
+                self.ignite_area(top - v3(0.0, 0.1, 0.0), 1.0);
+                if t0.elapsed().as_secs_f32() * 1000.0 > FIRE_MS {
+                    break;
+                }
+            }
+        }
         if self.shows.is_empty() {
             return;
         }
