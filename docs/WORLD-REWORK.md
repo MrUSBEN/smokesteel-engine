@@ -396,3 +396,47 @@ Open: pop-in after fast travel (not reproduced headless), spray cost on a lake u
 pieces burned by 30 cm zones (village-inferno 74/193 → 22/44 ms). Collapse detach on the pool, support checks never
 block. New: metal-bending warheads (one blast rule for all solid metal), the cutter, the blade launcher. A pool task
 panic no longer hangs the game. Open: street-fire's one-piece house collapse (122 ms worst: detach + mesh of 200k cells).
+
+## Round 5 plan (from play-test 4, 2026-12-15)
+Same rules as round 4. Evidence: user screenshots + run logs `084140` (19 min: floods, nuke, depots, blades) and
+`095111` (15 min: 3 nukes, 8 depots, meteors, floods, kiln and village with rockets), both on the 14:08 build.
+
+Findings (user + logs):
+- **Leftover water never sleeps.** After 16 floods, ~1140 particles stayed for the rest of the session at 9–10 ms a
+  tick, also 500 m away; that pushed frames over 16.7 ms, so 2 ticks ran a frame (~30 fps). Water was the top cost in
+  3113 of 4563 frames over 33 ms. Meteors on a lake: water 2400 particles, 20–25 ms.
+- **Clouds add up.** 3 nukes + 8 depots: GPU 42–45 ms, main+smoke pass 21 ms (screenshot 1).
+- **Stacked big events freeze.** Each depot after the first few: 620–725 ms frames, but HITCH accounts for ~10 ms
+  (the scar/carve work is untimed).
+- **Water look.** Waves break the surface into separate squares; floods look like dancing squares; white square
+  edges on settled water; foam reads as light-blue water; meteor impacts show no splash particles (fx knob throttled
+  to 0.15 by the frame drive, 1887 sparks dropped) and barely any waves.
+- **Breaking.** A kiln shot from far fell as one tube and stayed whole on landing (landing only cracks cells at the
+  contact point; nothing splits a big piece by its impact energy). Close-up breaking: remesh 82 ms, GPU 38 ms,
+  6.3 M tris. Target: break whole villages at 60 fps.
+- **Fast flight:** 64–80 chunks remeshed in one frame (200–280 ms).
+- **Blades:** plasma adds 1.5 m/s per cut step (pieces fly off); disc always drawn flat (`render.rs` uses a Y rotation
+  only); spear shaft is half length, so the point floats ahead of it.
+- **Log:** 36k `Fire/ignite` lines (7.5 MB); sum per second.
+- (Older log `034212`, build before the 11:29 splash/page-cache fix: water 230–280 ms with 24 particles; not seen on
+  the newer build. Recheck with the meteor-on-lake stress row.)
+
+**Steps** (commit after each; QA green; headless shots; F3 costs):
+1. **Quick fixes:** blade disc oriented to the aim (spins about its own normal), spear shaft full length, plasma push
+   one mass-scaled impulse per hit; fire events summed per second in the log.
+2. **Water sleeps and costs little:** resting particles join columns; settled columns sleep; far/unseen water
+   fast-forwards; meteor/blast spray on its own budget. Stress rows: 16 floods in a crater then fly 500 m away
+   (water ≤ 1 ms once settled), meteors on a lake (≤ 33 ms worst).
+3. **Water look as one continuous surface:** shared corner heights smoothed across columns (no squares), rendered
+   heights eased over time (no dancing), normals from the smoothed field; flow-driven scrolling noise normals
+   (two-phase flow map) showing direction; foam as its own white breakup texture from speed, steepness, shore and
+   impacts; ring ripples from impacts (visual only); find and fix the white edge squares. Headless before/after shots.
+4. **Clouds merge:** overlapping big clouds merge into one volume (kept energy/size), a shared march budget, lower
+   march resolution with many on screen, a governor knob. Stress row: 3 nukes + 8 depots (GPU ≤ 16 ms on a 4070).
+5. **Big events cost:** time scar/carve work in HITCH/F3; move it to the pool or spread it over frames; explosions
+   cheaper (meteors 12–16 ms) so effects are not starved; effects keep a floor.
+6. **Breaking by impact and cheap pieces:** a hard landing splits a big piece into a few big chunks by impact energy
+   and size (same `fracture`, `kmax` from energy; fewer, bigger far away); body remesh budgeted and spread; far pieces
+   drawn from coarse meshes; remesh cap while flying. Stress row: rockets through a village (≥ 60 fps avg, ≤ 33 ms
+   worst).
+7. **QA + docs:** chained stress rows above in full QA, PERFORMANCE round 5, HANDOFF.
