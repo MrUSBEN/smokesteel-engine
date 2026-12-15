@@ -760,12 +760,20 @@ impl Game {
             reactive[self.water.kind[i] as usize & 31] && self.water.conc[i] > 0.0
         });
         if off_any || react_any {
+            // bins only where this frame's particles are: a 50 m tower piece binned over its whole sphere was ~1 M
+            // inserts a frame (4 fps while a few drops of melt lay at its foot)
+            let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+            for s in 0..budget {
+                let p = self.water.p[(scan + s) % n];
+                lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+            }
             for (bi, b) in self.bodies.iter().enumerate() {
                 let r = b.rad + VS;
                 let f = |v: f32| (v * 2.0).floor() as i32;
-                for y in f(b.pos.y - r)..=f(b.pos.y + r) {
-                    for z in f(b.pos.z - r)..=f(b.pos.z + r) {
-                        for x in f(b.pos.x - r)..=f(b.pos.x + r) {
+                for y in f((b.pos.y - r).max(lo.y - 0.5))..=f((b.pos.y + r).min(hi.y + 0.5)) {
+                    for z in f((b.pos.z - r).max(lo.z - 0.5))..=f((b.pos.z + r).min(hi.z + 0.5)) {
+                        for x in f((b.pos.x - r).max(lo.x - 0.5))..=f((b.pos.x + r).min(hi.x + 0.5)) {
                             bins.entry((x, y, z)).or_default().push(bi);
                         }
                     }

@@ -16,7 +16,7 @@
 //! a fixed number of ticks later, more for a bigger box (`Game::stab_job`, `STAB_CELLS_PER_TICK`), so a check over a
 //! burning house does not stall a frame and replays stay the same.
 
-use crate::material::{class, material, MAX_SPAN};
+use crate::material::{class, material, INTACT_SPAN, MAX_SPAN};
 use crate::world::{idx, Def, Layer, World, NX, NY, NZ};
 
 const EDGE: [(i32, i32, i32); 12] = [
@@ -283,7 +283,7 @@ impl Stability {
                     if metal_only && mt.class & class::METAL == 0 {
                         return;
                     }
-                    let span = if intact[j] != 0 { MAX_SPAN } else { mt.span };
+                    let span = if intact[j] != 0 { if mt.class & class::METAL != 0 { MAX_SPAN } else { INTACT_SPAN.max(mt.span) } } else { mt.span };
                     if nd > span as usize || nd >= dist[j] as usize {
                         return;
                     }
@@ -296,7 +296,13 @@ impl Stability {
                 if d1 >= LEVELS {
                     continue;
                 }
-                relax(x, y - 1, z, d1, false, lv);
+                // metal hanging under metal is in tension (a cut mast leg hangs from its ring beams): free, like
+                // standing on something; anything else hanging costs a cell
+                if is_metal(sm) && y >= 1 && is_metal(mat[at(x, y - 1, z)]) {
+                    relax(x, y - 1, z, d, true, lv);
+                } else {
+                    relax(x, y - 1, z, d1, false, lv);
+                }
                 relax(x - 1, y, z, d1, false, lv);
                 relax(x + 1, y, z, d1, false, lv);
                 relax(x, y, z - 1, d1, false, lv);

@@ -1702,11 +1702,24 @@ impl Game {
                     }
                 }
             }
-            for k in 0..b.gm.len() {
-                if b.gm[k] == 0 {
+            // only the part of the body's grid box the fluid's box overlaps: a 50 m tower piece standing in 23 drops of
+            // melt walked its whole box (millions of cells, 225 ms a frame)
+            let (mut gl, mut gh) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+            for cx in [lo.x - m, hi.x + m] {
+                for cy in [lo.y - m, hi.y + m] {
+                    for cz in [lo.z - m, hi.z + m] {
+                        let q = b.to_grid(v3(cx, cy, cz));
+                        gl = v3(gl.x.min(q.x), gl.y.min(q.y), gl.z.min(q.z));
+                        gh = v3(gh.x.max(q.x), gh.y.max(q.y), gh.z.max(q.z));
+                    }
+                }
+            }
+            let rng = |a: f32, b2: f32, n: i32| (((a / VS).floor() as i32).clamp(0, n), ((b2 / VS).ceil() as i32 + 1).clamp(0, n));
+            let ((x0, x1), (y0, y1), (z0, z1)) = (rng(gl.x, gh.x, b.w), rng(gl.y, gh.y, b.h), rng(gl.z, gh.z, b.d));
+            for (x, y, z) in (y0..y1).flat_map(|y| (z0..z1).flat_map(move |z| (x0..x1).map(move |x| (x, y, z)))) {
+                if b.get(x, y, z) == 0 {
                     continue;
                 }
-                let (x, y, z) = b.cell_of(k);
                 for o in [0.15f32, 0.85] {
                     for oy in [0.15f32, 0.85] {
                         for oz in [0.15f32, 0.85] {

@@ -707,8 +707,11 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     smooth(th(pat(sf(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95)),
 ]);
 
-/// Largest span of any material; bounds how far a structural change can reach.
-pub const MAX_SPAN: u8 = 48;
+/// Largest span of any material; bounds how far a structural change can reach (intact generated metal: a 3 m ring
+/// beam between mast legs holds a cut leg).
+pub const MAX_SPAN: u8 = 64;
+/// Span of an intact generated cell that is not metal (what the builders keep their spans under).
+pub const INTACT_SPAN: u8 = 48;
 
 #[inline]
 pub fn material(id: u8) -> &'static Material {

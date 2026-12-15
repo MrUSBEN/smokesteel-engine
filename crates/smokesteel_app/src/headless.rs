@@ -405,6 +405,25 @@ impl Ctx {
                 g.pl.ground = true;
                 self.step(DT);
             }
+            "gslice" => {
+                // gslice Y X0 Z0 X1 Z1 [STEP]: log a map of solid cells at global height Y (big world): # solid, . air
+                let om = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
+                let vs = smokesteel_core::world::VS;
+                let st = f(6).unwrap_or(vs).max(vs);
+                let y = ((f(1)? - om.y) / vs).floor() as i32;
+                let mut z = f(3)?;
+                while z < f(5)? {
+                    let mut row = String::new();
+                    let mut x = f(2)?;
+                    while x < f(4)? {
+                        let (cx, cz) = (((x - om.x) / vs).floor() as i32, ((z - om.z) / vs).floor() as i32);
+                        row.push(if g.world.solid(cx, y, cz) { '#' } else { '.' });
+                        x += st;
+                    }
+                    self.log.push(format!("slice z {z:.2} {row}"));
+                    z += st;
+                }
+            }
             "geye" => {
                 // geye x y z: put the eye at global metres in the big world, flying (no fall)
                 let p = v3(f(1)?, f(2)?, f(3)?) - g.world_origin();

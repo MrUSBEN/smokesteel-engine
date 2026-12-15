@@ -973,6 +973,30 @@ fn wounded_people_limp_kneel_then_pass_out() {
     assert!(!g.chars[ci].beating, "dead");
 }
 
+/// Two steel posts tied by a beam at the top: cutting one post at its foot leaves it hanging from the beam (steel in
+/// tension), as a cut mast leg hangs from its ring beams, instead of the whole post dropping.
+#[test]
+fn a_cut_steel_post_hangs_from_its_beam() {
+    let mut g = game();
+    let (x0, z0) = (270, 100);
+    g.world.clear_box(x0 - 4, 4, z0 - 4, x0 + 50, 70, z0 + 8);
+    g.world.fill(x0, 4, z0, x0 + 3, 64, z0 + 3, STEEL_PLATE, None);
+    g.world.fill(x0 + 40, 4, z0, x0 + 43, 64, z0 + 3, STEEL_PLATE, None);
+    g.world.fill(x0, 60, z0, x0 + 43, 63, z0 + 3, STEEL_PLATE, None);
+    run(&mut g, 0.3);
+    let before = g.bodies.len();
+    for x in x0 + 40..x0 + 43 {
+        for z in z0..z0 + 3 {
+            for y in 8..10 {
+                g.world.clear_cell(idx(x, y, z));
+            }
+        }
+    }
+    run(&mut g, 0.5);
+    assert_eq!(g.bodies.len(), before, "nothing broke off");
+    assert!(count_box(&g, STEEL_PLATE, x0 + 40, x0 + 43, 10, 60, z0, z0 + 3) > 400, "the cut post still hangs");
+}
+
 /// A wall that loses its footing comes down as chunks about its material's `frag` size, not as one flat panel.
 #[test]
 fn a_falling_brick_wall_breaks_into_chunks() {
