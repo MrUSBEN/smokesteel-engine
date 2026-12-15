@@ -119,6 +119,17 @@ impl Game {
         !self.fires.is_empty() || self.bodies.iter().any(|b| !b.fire.is_empty())
     }
 
+    /// Columns that stopped smoking fade out.
+    fn fade_fire_cols(&mut self, tick: f32) {
+        let now = self.now;
+        for c in &mut self.fire_cols {
+            if now - c.seen > 0.5 {
+                c.rate *= 0.97f32.powf(tick * 30.0);
+            }
+        }
+        self.fire_cols.retain(|c| c.rate > 5.0);
+    }
+
     pub(crate) fn update_fires(&mut self, dt: f32) {
         self.fire_t += dt;
         if self.fire_t < FIRE_TICK {
@@ -129,6 +140,9 @@ impl Game {
         if !self.any_fire() {
             self.fire_lights.clear();
             self.fire_fx(&[]);
+            // the smoke columns of a fire that is out (or was resolved far away) still fade: they hung in the sky
+            // for good once the last burning cell was gone
+            self.fade_fire_cols(tick);
             return;
         }
         // flame points (where a burning voxel meets air) heat what is around them
@@ -312,14 +326,7 @@ impl Game {
                 self.emit_gas(p, s, l, PLUME_K);
             }
         }
-        // columns that stopped smoking fade out
-        let now = self.now;
-        for c in &mut self.fire_cols {
-            if now - c.seen > 0.5 {
-                c.rate *= 0.97f32.powf(tick * 30.0);
-            }
-        }
-        self.fire_cols.retain(|c| c.rate > 5.0);
+        self.fade_fire_cols(tick);
         for k in smothered {
             if self.fires.remove(&k).is_some() {
                 let mt = material(self.world.mat[k]);

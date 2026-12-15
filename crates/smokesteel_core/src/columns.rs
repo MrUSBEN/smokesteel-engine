@@ -1423,6 +1423,7 @@ impl crate::game::Game {
     pub(crate) fn update_cols(&mut self, dt: f32) {
         let edits = self.world.take_col_edits();
         self.cols.edits(&edits);
+        self.fluids_in_cols(dt);
         self.absorb_particles();
         if self.cols.idle() {
             self.cols.stats.ms = 0.0;
@@ -1459,6 +1460,45 @@ impl crate::game::Game {
         }
     }
 
+    /// Particles of another kind inside column or open water: lift by the liquid's density over theirs (Archimedes;
+    /// gravity is the particle step's), the liquid's drag (globules drift down or up slowly), and heat traded with the
+    /// liquid: hot ones quench (steam, hiss) and set where they come to rest, cold ones warm, melt or boil off, by
+    /// their own fluid rules. The liquid's own heat is not changed (a lake is far bigger than a pour).
+    fn fluids_in_cols(&mut self, dt: f32) {
+        /// Drag (1/s) of the liquid around a drop, and how fast its heat follows the liquid's (1/s).
+        const DRAG: f32 = 3.0;
+        const HEAT: f32 = 5.0;
+        let n = self.water.n;
+        if n == 0 || self.cols.pages.is_empty() && self.outskirts.is_none() {
+            return;
+        }
+        let drag = (-DRAG * dt).exp();
+        for i in 0..n {
+            let k = self.water.kind[i];
+            let p = self.water.p[i];
+            let Some((l, b, ck, ce)) = self.cols.surface(p.x, p.z) else { continue };
+            if ck == k || p.y >= l || p.y < b - 0.2 {
+                continue;
+            }
+            let (fd, fc) = (&FLUIDS[k as usize], &FLUIDS[ck as usize]);
+            let mut v = self.water.v[i] * drag;
+            v.y += 9.81 * (fc.dens / fd.dens.max(1.0)).min(6.0) * dt;
+            // a floater rests at the surface instead of jumping out of it
+            if fc.dens > fd.dens && p.y > l - 0.04 {
+                v.y = v.y.min(0.0);
+            }
+            self.water.v[i] = v;
+            let (tc, tp) = (col_temp(fc, ce), self.water.temp_of(i));
+            if (tc - tp).abs() > 0.5 {
+                if tp > fc.boil && self.water.quench.len() < 48 && (i + self.tick as usize) % 7 == 0 {
+                    self.water.quench.push(v3(p.x, l + 0.05, p.z));
+                    self.cols.stats.quenched += 1;
+                }
+                self.water.temp[i] += (tc - tp) * (HEAT * dt).min(1.0);
+            }
+        }
+    }
+
     /// Particles join the columns: ones that fall into column or open water deeper than a hand, and, once the pool
     /// is a quarter full in a big world, ones resting far from the player (so a flood never fills the pool and the
     /// particle gun always has room). Small pours near the player stay particles.
@@ -1482,26 +1522,12 @@ impl crate::game::Game {
             if col_ok(k) {
                 let p = self.water.p[i];
                 let surf = self.cols.surface(p.x, p.z);
-                // a melt that sets in the liquid it fell into (lava into water) stays a particle: the water quenches
-                // it (steam, hiss) and it sets where it lands, at the voxel scale, instead of joining the column and
-                // laying a column-sized slab on the bed
-                let fd = &FLUIDS[k as usize];
-                if let Some((l, b, ck, ce)) = surf {
-                    if ck != k && fd.freeze != 0 && fd.melt.is_finite() && col_temp(&FLUIDS[ck as usize], ce) < fd.melt {
-                        if p.y < l && p.y > b - 0.2 {
-                            if self.water.temp_of(i) > fd.melt - 1.0 {
-                                self.water.temp[i] = fd.melt - 40.0;
-                                self.water.v[i] = self.water.v[i] * 0.3;
-                                if self.water.quench.len() < 48 {
-                                    self.water.quench.push(v3(p.x, l + 0.05, p.z));
-                                }
-                                self.cols.stats.quenched += 1;
-                            }
-                        }
-                        i = (i + 1) % n;
-                        looked += 1;
-                        continue;
-                    }
+                // another kind in the liquid (honey, lava, snow, nitrogen in a lake) stays a particle: `fluids_in_cols`
+                // floats or sinks it and trades its heat; joining would lay it as a column-sized slab or lose it
+                if surf.is_some_and(|(l, b, ck, _)| ck != k && p.y < l && p.y > b - 0.2) {
+                    i = (i + 1) % n;
+                    looked += 1;
+                    continue;
                 }
                 let into = surf.is_some_and(|(l, b, _, _)| p.y < l - 0.03 && p.y > b - 0.2 && l - b.max(p.y - 1.0) > 0.12);
                 let rest = pressure && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > ABSORB_FAR_M * ABSORB_FAR_M;

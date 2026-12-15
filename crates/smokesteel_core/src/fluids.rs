@@ -495,6 +495,8 @@ fn sweep(w: &World, p: V3, d: V3) -> V3 {
 #[derive(Clone, Copy, Debug)]
 pub struct FluidDef {
     pub name: &'static str,
+    /// Density (kg/m³): what floats in what (a drop of another liquid in a lake or flood rises or sinks by it).
+    pub dens: f32,
     /// XSPH viscosity: how much a particle takes on its neighbours' velocity per substep (0.04 runny .. 0.8 paste).
     pub visc: f32,
     /// Yield speed (m/s): a supported particle moving slower than this stops dead (Bingham plastic). 0 = always
@@ -602,6 +604,7 @@ pub const NO_FLUID: u8 = 255;
 pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable::new([
     FluidDef {
         name: "Water",
+        dens: 1000.0,
         visc: 0.04,
         yield_v: 0.0,
         drag: 0.005,
@@ -628,6 +631,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Honey",
+        dens: 1420.0,
         visc: 0.6,
         yield_v: 0.012,
         drag: 0.2,
@@ -654,6 +658,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Tar",
+        dens: 1150.0,
         visc: 0.3,
         yield_v: 0.0,
         drag: 0.03,
@@ -680,6 +685,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Ice cream",
+        dens: 550.0,
         visc: 0.75,
         yield_v: 0.3,
         drag: 0.7,
@@ -722,6 +728,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Lava",
+        dens: 2600.0,
         visc: 0.5,
         yield_v: 0.02,
         drag: 0.3,
@@ -748,6 +755,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Molten metal",
+        dens: 7000.0,
         visc: 0.12,
         yield_v: 0.0,
         drag: 0.12,
@@ -774,6 +782,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Radioactive goo",
+        dens: 1300.0,
         visc: 0.25,
         yield_v: 0.0,
         drag: 0.05,
@@ -800,6 +809,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Sand",
+        dens: 1600.0,
         visc: 0.1,
         yield_v: 0.0,
         drag: 0.5,
@@ -827,6 +837,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     FluidDef {
         // glass past its melting point: thick, glowing orange, sets back into clear glass where it comes to rest
         name: "Molten glass",
+        dens: 2400.0,
         visc: 0.55,
         yield_v: 0.0,
         drag: 0.6,
@@ -854,6 +865,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     FluidDef {
         // masonry, stone boards and tile past their melting point: a thick glowing melt that sets into slag
         name: "Molten slag",
+        dens: 3000.0,
         visc: 0.6,
         yield_v: 0.015,
         drag: 0.5,
@@ -881,6 +893,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     FluidDef {
         // liquid nitrogen: runs like water at −196 °C, boils off what it touches, freezes the water it soaks
         name: "Liquid nitrogen",
+        dens: 808.0,
         visc: 0.03,
         yield_v: 0.0,
         drag: 0.05,
@@ -908,6 +921,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     FluidDef {
         // snowflakes: drift down slowly and settle as loose snow (grains)
         name: "Snow",
+        dens: 300.0,
         visc: 0.1,
         yield_v: 0.0,
         drag: 0.6,
@@ -936,6 +950,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     // through `react::REACTIONS`, and is spent into water as it works
     FluidDef {
         name: "Acid",
+        dens: 1840.0,
         visc: 0.04,
         yield_v: 0.0,
         drag: 0.005,
@@ -962,6 +977,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
     },
     FluidDef {
         name: "Molten copper",
+        dens: 8000.0,
         visc: 0.12,
         yield_v: 0.0,
         drag: 0.12,
@@ -2050,9 +2066,10 @@ pub static DEBUG: SystemDebug = SystemDebug {
 };
 
 /// Editable columns of `FLUIDS` (see `live`).
-pub static KNOBS: [crate::live::Knob<FluidDef>; 17] = {
+pub static KNOBS: [crate::live::Knob<FluidDef>; 18] = {
     use crate::live::Knob;
     [
+        Knob { name: "dens", get: |f| f.dens, set: |f, v| f.dens = v },
         Knob { name: "visc", get: |f| f.visc, set: |f, v| f.visc = v },
         Knob { name: "yield", get: |f| f.yield_v, set: |f, v| f.yield_v = v },
         Knob { name: "drag", get: |f| f.drag, set: |f, v| f.drag = v },

@@ -86,6 +86,7 @@ impl Ctx {
             "people" => g.chars.len() as f64,
             "ragdolls" => g.chars.iter().filter(|c| c.ragdoll).count() as f64,
             "water" => g.water.n as f64,
+            "water_y" => (0..g.water.n).map(|i| g.water.p[i].y as f64).sum::<f64>() / g.water.n.max(1) as f64 + g.world_origin().y as f64,
             "smoke" => g.smoke.live() as f64,
             "clouds" => g.clouds().len() as f64,
             "fires" => g.fires.len() as f64,
