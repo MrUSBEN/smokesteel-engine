@@ -695,6 +695,20 @@ impl Ctx {
                 let d = smokesteel_core::math::v3(f(5)?, f(6)?, f(7)?);
                 self.game.place_lamp(k, p, d, [1.0, 0.97, 0.92]);
             }
+            "blade" => {
+                // blade KIND x y z dx dy dz [hold]: launch blade KIND (row of SLICERS) from a point along a direction;
+                // with `hold` it hangs there (speed near 0, direction kept) for a shot of its look
+                let k = (f(1)? as usize).min(smokesteel_core::slicer::SLICERS.len() - 1);
+                let p = smokesteel_core::math::v3(f(2)?, f(3)?, f(4)?);
+                let d = smokesteel_core::math::v3(f(5)?, f(6)?, f(7)?);
+                self.game.launch_slicer(k, p, d);
+                if parts.get(8) == Some(&"hold") {
+                    if let Some(s) = self.game.slicers.last_mut() {
+                        s.v = d.norm() * 1e-3;
+                        s.stuck = Some(1e6);
+                    }
+                }
+            }
             "unlamp" => self.game.lamps.clear(),
             "person" => {
                 // person ROLE x z yaw: someone standing there (0 guard, 1 visitor), no route

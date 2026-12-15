@@ -46,6 +46,9 @@ pub const DISC: usize = 1;
 pub const SPEAR: usize = 2;
 
 /// Every blade is a row (the slicer's radial menu, in order).
+/// Speed (m/s) a cut gives a loose piece per cell cut away and per cell of the piece's mass.
+pub const CUT_PUSH: f32 = 4.0;
+
 pub static SLICERS: [SlicerKind; 3] = [
     SlicerKind { name: "Plasma slicer", speed: 70.0, grav: 0.0, life: 3.0, power: 90.0, half_w: 0.45, max_tier: 5, metal: 1.2, masonry: 1.0, soft: 1.5, glass: 2.0, plasma: true, stick_s: 0.0, flesh: 6.0, sever: 20.0, size: 0.9, spin: 0.0, col: 0x60d0ff, glow: 0x7fe0ff },
     SlicerKind { name: "Disc", speed: 32.0, grav: 1.5, life: 6.0, power: 45.0, half_w: 0.3, max_tier: 4, metal: 0.8, masonry: 0.7, soft: 1.5, glass: 2.0, plasma: false, stick_s: 20.0, flesh: 5.0, sever: 12.0, size: 0.6, spin: 40.0, col: 0xc8ccd0, glow: 0 },
@@ -166,9 +169,11 @@ impl Game {
                                 let o = crate::damage::CarveOpts { shell: 0.02, chunks: 0.3, ..Default::default() };
                                 let r = self.carve_body(bid, at, k.half_w.max(VS).min(0.12), crate::tools::SLICER, k.max_tier, &o);
                                 s.power -= c * r.n.max(1) as f32;
+                                // the cut pushes the piece by the momentum of what it cut away, not a fixed speed per step
+                                // (a long cut through a light piece used to add 1.5 m/s per step and fling it)
                                 if let Some(b) = self.body_mut(bid) {
                                     b.wake();
-                                    b.v += dir * 1.5;
+                                    b.v += dir * (CUT_PUSH * r.n.max(1) as f32 / b.m.max(1.0)).min(0.1);
                                 }
                             }
                             _ => {

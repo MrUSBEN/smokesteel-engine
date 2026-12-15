@@ -98,6 +98,9 @@ pub fn end(frames: u64) {
     }
 }
 
+/// Event kinds that can fire thousands of times a second: the run log sums them per second.
+const NOISY: [(&str, &str); 8] = [("Fire", "ignite"), ("Fire", "smothered"), ("Structure", "detach"), ("Gas", "burn"), ("Heat", "melt"), ("Fluids", "set"), ("Bodies", "settle"), ("Bodies", "impact")];
+
 /// Per-frame bookkeeping for the sampled lines.
 #[derive(Default)]
 pub struct Frames {
@@ -109,6 +112,9 @@ pub struct Frames {
     last_sample: Option<Instant>,
     last_report: Option<Instant>,
     ev_seq: u64,
+    /// Noisy event kinds summed per second: (sys, kind) -> (count, first position, last game time).
+    ev_sum: Vec<(&'static str, &'static str, u32, smokesteel_core::math::V3, f32)>,
+    ev_sum_at: Option<Instant>,
     moves: Option<u32>,
     level: Option<String>,
 }
@@ -137,9 +143,26 @@ impl Frames {
         let ev = &g.events;
         let fresh = (ev.seq.saturating_sub(self.ev_seq)) as usize;
         for e in ev.buf.iter().skip(ev.buf.len().saturating_sub(fresh)) {
+            // high-rate kinds (a burning village lights tens of thousands of cells) go out as one line a second
+            if NOISY.contains(&(e.sys, e.kind)) {
+                match self.ev_sum.iter_mut().find(|s| s.0 == e.sys && s.1 == e.kind) {
+                    Some(s) => {
+                        s.2 += e.n;
+                        s.4 = e.t;
+                    }
+                    None => self.ev_sum.push((e.sys, e.kind, e.n, e.p, e.t)),
+                }
+                continue;
+            }
             line("EVENT", format!("t {:.2} {}/{} {} @({:.1},{:.1},{:.1}){}", e.t, e.sys, e.kind, e.msg, e.p.x, e.p.y, e.p.z, if e.n > 1 { format!(" ×{}", e.n) } else { String::new() }));
         }
         self.ev_seq = ev.seq;
+        if self.ev_sum_at.map_or(true, |t| now.duration_since(t).as_secs_f32() >= 1.0) {
+            for (sys, kind, n, p, t) in self.ev_sum.drain(..) {
+                line("EVENT", format!("t {t:.2} {sys}/{kind} ×{n} in the last second (first @({:.1},{:.1},{:.1}))", p.x, p.y, p.z));
+            }
+            self.ev_sum_at = Some(now);
+        }
         // level changes
         let level = if g.outskirts.is_some() { "outskirts" } else if g.playing { "test room" } else { "menu" };
         if self.level.as_deref() != Some(level) {

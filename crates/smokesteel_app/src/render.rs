@@ -3173,18 +3173,21 @@ impl Renderer {
                 insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w * 2.4, 0.08, 0.3), rot, p - d * 0.1), hex(k.col), 1.0, hex(k.glow).map(|v| v * 1.2), NO_RECV));
                 draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
             } else if sl.kind == smokesteel_core::slicer::DISC {
+                // the disc lies in the plane of its flight and its level edge (tilts with the aim), spinning about its normal
                 let spin = if sl.stuck.is_none() { sl.age * k.spin } else { 0.0 };
-                let q = GQuat::from_rotation_y(spin);
+                let n = d.cross(e).normalize_or_zero();
+                let base = if n.length_squared() > 0.5 { GQuat::from_mat3(&glam::Mat3::from_cols(e, n, d)) } else { GQuat::IDENTITY };
+                let q = base * GQuat::from_rotation_y(spin);
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w, 0.012, k.half_w), q, p), hex(k.col), 1.0, [0.0; 3], NO_RECV));
                 insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.half_w * 0.35, 0.03, k.half_w * 0.35), q, p), hex(0x3a3f46), 1.0, [0.0; 3], NO_RECV));
                 draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 2 });
                 shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 2 });
             } else {
-                // a spear: its point at `p`, the shaft trailing behind
+                // a spear: its point at `p`, the shaft (unit cylinder, scaled to full length) running from the point's base back
                 let q = y_to(d);
                 let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.018, k.size * 0.5, 0.018), q, p - d * (k.size * 0.5 + 0.12)), hex(k.col), 1.0, [0.0; 3], NO_RECV));
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(0.018, k.size, 0.018), q, p - d * (k.size * 0.5 + 0.12)), hex(k.col), 1.0, [0.0; 3], NO_RECV));
                 draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
                 shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 1 });
                 let first = insts.len() as u32;
