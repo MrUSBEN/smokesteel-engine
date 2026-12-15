@@ -447,3 +447,24 @@ across pages, eased levels, flow-advected ripples, white foam texture, impact ri
 (group then combine; fewer light samples and coarser far steps in the march); 5 big-event fires spread over steps;
 6 impact breaking by energy, no empty clusters while streaming. Open: body remesh budget and coarse far piece
 meshes; meteor explosions 12–16 ms; the flicker and the kiln drop rechecked in play.
+
+## Round 6 plan (from play-test 5, 2026-12-15, user notes; not started)
+1. **Empty chunks while flying fast, after world edits.** Not at the start of a session; it begins after explosions
+   and water sims. Holes are bigger the farther away (smaller near a house), last under a second, then fill. User's
+   reading: the more the world is modified, the longer the state switch takes when moving fast between sky and
+   ground. Leads: edited clusters are `stale` in `lod.rs` (far rebuild waits until the camera nears the near edge,
+   then each build copies the cluster's edited store chunks plus a 2-chunk ring to the worker: more edits = slower
+   batches); check whether a cluster's far mesh is removed before the new level arrives (`lod_todo` loop: a `None`
+   mesh removes the old one), whether `near.dropped` / `region_changed` drop near meshes of edited clusters before the
+   far one is ready, and whether water column page meshes are involved. Reproduce headless: edit (blasts + floods)
+   around the village, then fly away/back fast at altitude, shots every few frames; count holes. Fix: never remove a
+   drawn mesh until its replacement is uploaded; edited far clusters rebuilt ahead (by predicted camera path) with
+   their edited chunks cached on the worker instead of re-sent.
+2. **Water surface still shows disjointed squares** (round 5 corner smoothing not enough in play; foam, ripples and
+   splash particles now look good). Check in play-like views (low angle, settled flood, moving flood) which squares:
+   page/column level steps (corner means only reach neighbours within one STEP: 0.5/1/4 m columns by distance meet at
+   LOD borders with different steps), bank quads, drawn-level easing per page, or the thickness pass. Option: render
+   the surface from a smoothed height texture sampled in the vertex shader (one continuous field, LOD-independent)
+   instead of per-page meshes.
+3. Open from round 5: body remesh budget when many pieces break at once, coarse meshes for far pieces, meteor
+   explosion cost 12-16 ms, kiln drop recheck in play.

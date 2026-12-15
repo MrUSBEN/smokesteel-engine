@@ -400,3 +400,5 @@ Stress (`--qa full --only stress`, RTX 4070, 1280×720):
   The user's flicker did not reproduce headless (fast low flight shots clean); recheck in play.
 - QA quick runs during another game on the GPU failed perf only (every scene 1.5–3× slower, room included); the
   final run with the GPU free passed in full.
+- Play-test 5 (user, same day): better overall; empty-chunk holes return after edits (explosions, water) while flying
+  fast, bigger with distance, sub-second; water squares still visible. Plan: WORLD-REWORK "Round 6 plan".
