@@ -716,6 +716,8 @@ fn crash_log() {
 
 fn main() {
     crash_log();
+    // a running game never waits on a late support check (core tests keep the fixed tick)
+    smokesteel_core::game::STAB_LATE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--qa") {
         qa::main(&args);

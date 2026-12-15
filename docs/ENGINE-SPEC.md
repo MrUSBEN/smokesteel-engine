@@ -206,7 +206,11 @@ resolved opaque scene (glass included), Beer–Lambert absorption (red first), b
 shadowed sun specular, foam on fast water; writes its own depth. Lone droplets draw smaller.
 Water gun (tool 8, $250): ~450 particles/s at ~11 m/s from the nozzle plus the player's velocity, pushes light loose bodies, hiss sound.
 
-**Liquid columns** (`columns.rs`, Built 2026-12-14, S2 round 4 step 1). Big amounts of liquid (radio floods, lakes a
+**Liquid columns** (`columns.rs`, Built 2026-12-14, S2 round 4 step 1; look and lava rule revised 2026-12-15: the
+surface mesh runs over the dry bank strip so the shore is where water meets the ground, quads steeper than ~0.35 are
+white water, thin water at the shore gets broken foam; under water is light blue, clear to ~40 m and darker with depth;
+a melt particle that would set in the liquid it falls into, lava into water, is not absorbed: it is quenched to just
+under its setting point, slowed, makes steam and a hiss and sets where it lands at 5 cm). Big amounts of liquid (radio floods, lakes a
 crater opens, lava flows, particles that come to rest far away or join a column) are shallow-water columns (virtual
 pipes, Mei et al. 2007): 16 m pages of 1, 4 or 16 m columns by distance to the player (volume kept when a page changes
 level), each column one depth, heat content and kind, flowing to its 4 neighbours over sills (walls crossing the line
@@ -1353,9 +1357,12 @@ looks is a table-driven **spectacle** of scripted puffs.
   and ground, glow from fire colour × heat². Near smoke is composited over them. Radio calls `Nuke` and `Fuel depot blast` (`Effect::Big`).
 - Cost: the nuke applies in ~70 ms of core time in a test, a 27 ms frame in the game; stress `nuke` 6.3 / 12.6 ms.
   Test `a_nuke_is_a_scar_in_the_generator_not_billions_of_cells`; QA `outskirts-nuke`.
+Aging (2026-12-15): a show's billows run on a motion time that saturates at ~25 s (25·(1−e^(−t/25))), so they settle
+instead of streaming through a fixed shape; the base surge spreads to 1.7× over ~45 s with its density divided by the spread²
+(same smoke, wider and thinner).
 
 ## [calls] Field radio and calls (Built 2026-12-13, S2b)
-Core `calls.rs` (`CALLS` table), tool 15 "Field radio" (`tools::RADIO`, Kind::Call, sandbox; in the backpack, Tab):
+Core `calls.rs` (`CALLS` table), tool 15 "Field radio" (`tools::RADIO`, Kind::Call, sandbox; in the backpack, Tab; its aim, `Game::call_aim`, is a voxel ray to 64 m then the terrain height field in 1 %-of-distance strides to 2 km, ≤ 4 ms):
 click calls in the picked event where you aim (up to 2 km); Q wheel picks, R cycles size S/M/L (area ×0.5/1/2,
 count likewise). Calls: artillery barrage (80 shells / 10 s, 30 m ring), meteor shower (100 / 12 s, 60 m), water flood
 (9000 particles / 13 s at an entry point), lava flood (4500), firestorm (60 small ignitions on surfaces / 3 s, 8 m),

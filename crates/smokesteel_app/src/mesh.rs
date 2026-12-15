@@ -375,13 +375,31 @@ pub fn mesh_hinge(h: &smokesteel_core::interact::Hinge) -> (MeshData, MeshData) 
     (o, g)
 }
 
-/// Mesh a loose body in its own space, centred on its centre of mass.
-pub fn mesh_body(b: &Body) -> (MeshData, MeshData) {
+/// One slab of a body's mesh: cells `a0..a1` along `axis` (0 x, 1 y, 2 z), the whole box across. Slabs of one body
+/// meshed apart and joined give the body's mesh (the mesher owns the faces of its own range, as chunks do); the first
+/// and last slab take the air margin a standalone grid needs.
+pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, MeshData) {
     let (mut o, mut g) = (MeshData::default(), MeshData::default());
     let get = |x: i32, y: i32, z: i32| b.get(x, y, z);
     let col = |x: i32, y: i32, z: i32, _m: u8| b.color(b.idx(x, y, z));
-    mesh_grid(&get, &col, 0, 0, 0, b.w, b.h, b.d, [-b.c.x, -b.c.y, -b.c.z], false, &mut o, &mut g, None);
+    let n = [b.w, b.h, b.d][axis];
+    let mut lo = [-1, -1, -1];
+    let mut hi = [b.w + 1, b.h + 1, b.d + 1];
+    lo[axis] = if a0 <= 0 { -1 } else { a0 };
+    hi[axis] = if a1 >= n { n + 1 } else { a1 };
+    mesh_grid_ex(&get, false, &col, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], [-b.c.x, -b.c.y, -b.c.z], false, &mut o, &mut g, None);
     (o, g)
+}
+
+/// Join meshes (indices shifted).
+pub fn join(parts: Vec<MeshData>) -> MeshData {
+    let mut m = MeshData::default();
+    for p in parts {
+        let base = m.verts.len() as u32;
+        m.verts.extend(p.verts);
+        m.idx.extend(p.idx.into_iter().map(|i| i + base));
+    }
+    m
 }
 
 /// Mesh one character part in its own frame (pivot at the origin). Tissue ids are not world materials, so every

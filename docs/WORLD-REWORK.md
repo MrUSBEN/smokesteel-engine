@@ -379,3 +379,9 @@ and acid simmer for minutes.
 6. **Finish.** Docs, full QA, shots, exe to `dist/`, commits; no push.
 After step 6: glass seen through glass (`[gaps]` has the plan; user 2026-12-14: "should not be too complex", check how
 Blender (Eevee) and other engines layer transparent surfaces before building it).
+
+**Play-test 2 fixes (2026-12-15).** Water look (bank strip, white steep runs, shore foam, light-blue clear under water),
+lava quenching in water as particles, explosion clouds that settle and thin, and the stutter (radio aim) fixed; perf:
+real parallel body meshing, batched far rescans, late-landing support checks (PERFORMANCE "Fixes round 2"). Still open
+for round 4's budgets: flood-lava particle water (10 ms), the 160k-cell collapse detach (85 ms), village-inferno heat
+(70 ms avg, 122 ms thermal ticks, fire in 250–380k cells).

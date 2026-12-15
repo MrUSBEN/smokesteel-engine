@@ -351,3 +351,21 @@ its cost), meteors worst 40.7 (one LOD rebuild), flood-lava 32.6 (regression sta
 showed 150–225 ms `render record` frames while flying (many window refreshes) and after a nuke; not reproduced headless or
 in `--selftest fly` (hidden 2560x1369 window, 57 m/s, 4800 to refresh: no hitch). Record is now split (lights / build /
 upload / encode) in F3's worst frame, headless bench and the dev log's HITCH lines, to name the part next time.
+
+**Fixes round 2 (2026-12-15, after user play 2):** the stutter was the Field radio: its aim ring cast a 2 km voxel ray a
+frame (100–155 ms aimed at the sky, the 200–240 ms `record build` HITCH lines). Now voxels to 64 m then the terrain
+height field (`aimtime`: ≤ 4 ms any way). Old lava-into-lake path wrote one column-sized basalt slab per particle (400
+in a 400-particle pour); now quenched as particles (0 slabs). Body meshing: `par_for` is serial under 512 items, so the
+"parallel" body mesh ran on one thread: now `par_each`, big bodies in slabs of 150k cells, new pieces under a 1.2 M
+cell budget a frame (village inferno 340 → 46 ms worst body mesh). Far-terrain rescans batched 8 a frame on the pool
+(meteors worst 44.9 → 19.4). Big-world support checks land when their worker is done (frames waited 50–220 ms).
+Stress (`--qa full --only stress`, RTX 4070, 1280×720):
+| Row | Avg / worst ms | Notes |
+|---|---|---|
+| rpg-house | 18.7 / 28.6 | ok |
+| street-fire | 32.8 / 183.6 | ok vs baseline; spike = 160k-cell collapse detach (stability 85 ms) |
+| flood-lava | 32.1 / 45.0 | FAIL: water particles 10.4 + cols 4.0 ms (open) |
+| meteors | 11.5 / 19.4 | ok (was 13.0 / 37.2) |
+| village-inferno | 70.1 / 161.2 | heat 14 + therm 11; one 122 ms thermal tick; 250–380k burning cells |
+| others | | barrage, junkyard, flood-water, nuke ok; notes rows within 13–18 ms avg |
+

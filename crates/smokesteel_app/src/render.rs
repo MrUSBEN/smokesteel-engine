@@ -55,6 +55,12 @@ const MARK_FRAMES: u64 = 8;
 /// Loose pieces that already have a mesh re-meshed a frame (nearest first), and their cells (the first always
 /// goes); new pieces always mesh.
 const BODY_MESH_N: usize = 16;
+/// Far-terrain column rescans a frame (in parallel on the pool).
+const TOPS_PER_FRAME: usize = 8;
+/// Grid cells per slab task when a big body is meshed in parallel pieces.
+const BODY_SLAB_CELLS: usize = 150_000;
+/// Grid cells of new pieces (no mesh yet) meshed a frame.
+const BODY_NEW_CELLS: f32 = 1_200_000.0;
 /// Grid cells (a piece's whole box, what its mesh walks) of stale pieces re-meshed per frame.
 const BODY_MESH_CELLS: f32 = 600_000.0;
 /// Edited store columns nearer the camera than this (m) wait to be rescanned for the far terrain.
@@ -2047,20 +2053,28 @@ impl Renderer {
         if !self.tops_todo.is_empty() {
             // columns near the camera wait: there the near meshes and ground tiles hide the far terrain, and a
             // rescan through a burning house cost 2-9 ms a frame (each column walks its cells down to the ground)
-            let t = std::time::Instant::now();
+            // far ones a batch a frame, rescanned in parallel on the pool: one rescan walks a whole column chunk
+            // down through the store cell by cell (20-40 ms after a crater: the meteor-shower spikes)
             let g = os.to_global(game.cam_pos);
             let span = smokesteel_core::store::SC as f32 * VS;
             let mut keep = Vec::new();
+            let mut batch = Vec::new();
             let mut near_n = 0;
             while let Some(c) = self.tops_todo.pop() {
                 let (dx, dz) = ((c.0 as f32 + 0.5) * span - g.x, (c.1 as f32 + 0.5) * span - g.z);
                 let near = dx * dx + dz * dz < TOPS_NEAR_M * TOPS_NEAR_M;
-                if near || t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                if near || batch.len() >= TOPS_PER_FRAME {
                     near_n += near as usize;
                     keep.push(c);
                     continue;
                 }
-                let v = crate::far::column_tops(&os.store, c.0, c.1);
+                batch.push(c);
+            }
+            let mut res: Vec<Option<std::sync::Arc<[(f32, u8)]>>> = (0..batch.len()).map(|_| None).collect();
+            let store = &os.store;
+            smokesteel_core::pool::par_each(&mut res, |i, out| *out = Some(crate::far::column_tops(store, batch[i].0, batch[i].1)));
+            for (c, v) in batch.into_iter().zip(res) {
+                let Some(v) = v else { continue };
                 if v.iter().any(|e| !e.0.is_nan()) || self.far_tops.contains_key(&c) {
                     self.far_tops.insert(c, v);
                     self.far_force = true;
@@ -2470,17 +2484,42 @@ impl Renderer {
         let mut pick: Vec<usize> = Vec::new();
         for &(had, _, i) in &todo {
             let m = game.bodies[i].gm.len() as f32;
-            if had && (pick.len() >= BODY_MESH_N || cells > 0.0 && cells + m > BODY_MESH_CELLS) {
+            // new pieces (no mesh yet) first, under their own larger budget: a collapse that cuts 60 pieces (4.7 M
+            // grid cells) at once meshed 110 ms and uploaded 44 ms in one frame; the rest show a frame or two later
+            let budget = if had { BODY_MESH_CELLS } else { BODY_NEW_CELLS };
+            if had && pick.len() >= BODY_MESH_N || cells > 0.0 && cells + m > budget {
                 self.stats.bodies_waiting += 1;
                 continue;
             }
             cells += m;
             pick.push(i);
         }
-        let mut meshes: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..pick.len()).map(|_| None).collect();
-        smokesteel_core::pool::par_for(&mut meshes, |k, out| {
-            *out = Some(mesh::mesh_body(&game.bodies[pick[k]]));
+        // one task per body, big bodies cut into slabs along their longest side (a collapsing house section is
+        // millions of grid cells: 150 ms on one thread); `par_each` is parallel from two tasks up
+        let mut tasks: Vec<(usize, usize, i32, i32)> = Vec::new();
+        for (k, &i) in pick.iter().enumerate() {
+            let b = &game.bodies[i];
+            let dims = [b.w, b.h, b.d];
+            let axis = (0..3).max_by_key(|&a| dims[a]).unwrap_or(1);
+            let slabs = ((b.gm.len() / BODY_SLAB_CELLS) + 1).min(dims[axis].max(1) as usize / 4 + 1).max(1);
+            let step = (dims[axis] as usize).div_ceil(slabs) as i32;
+            for s in 0..slabs as i32 {
+                tasks.push((k, axis, s * step, ((s + 1) * step).min(dims[axis])));
+            }
+        }
+        let mut parts: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..tasks.len()).map(|_| None).collect();
+        smokesteel_core::pool::par_each(&mut parts, |t, out| {
+            let (k, axis, a0, a1) = tasks[t];
+            *out = Some(mesh::mesh_body_slab(&game.bodies[pick[k]], axis, a0, a1));
         });
+        let mut joined: Vec<(Vec<mesh::MeshData>, Vec<mesh::MeshData>)> = (0..pick.len()).map(|_| (Vec::new(), Vec::new())).collect();
+        for (t, m) in parts.into_iter().enumerate() {
+            if let Some((o, g)) = m {
+                joined[tasks[t].0].0.push(o);
+                joined[tasks[t].0].1.push(g);
+            }
+        }
+        let meshes: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = joined.into_iter().map(|(o, g)| Some((mesh::join(o), mesh::join(g)))).collect();
         for (k, m) in meshes.into_iter().enumerate() {
             let Some((o, gl)) = m else { continue };
             let b = &game.bodies[pick[k]];

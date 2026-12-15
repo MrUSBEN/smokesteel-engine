@@ -163,7 +163,30 @@ const STAB_EXTRA_MAX: u64 = 15;
 pub(crate) struct StabJob {
     due: u64,
     rx: std::sync::mpsc::Receiver<(Stability, Vec<Vec<usize>>)>,
+    got: Option<(Stability, Vec<Vec<usize>>)>,
 }
+
+impl StabJob {
+    /// Whether the worker is done (takes its result if it is).
+    fn ready(&mut self) -> bool {
+        if self.got.is_none() {
+            if let Ok(v) = self.rx.try_recv() {
+                self.got = Some(v);
+            }
+        }
+        self.got.is_some()
+    }
+    fn wait(self) -> Option<(Stability, Vec<Vec<usize>>)> {
+        self.got.or_else(|| self.rx.recv().ok())
+    }
+}
+
+/// Whether a big-world support check may land late (set by the app: a game running against the clock; tests step
+/// faster than the worker and keep the fixed tick).
+pub static STAB_LATE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ticks a big-world support check may land after its tick while its worker is still running (then the frame waits).
+pub const STAB_LATE_MAX: u64 = 90;
 
 /// Per-system timings of the last `Game::step` in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1259,7 +1282,14 @@ impl Game {
         // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
         let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
         if self.stab_job.as_ref().is_some_and(|j| self.tick >= j.due) {
-            self.land_stability();
+            // in the big world a check still running at its tick lands when it is done (a few frames on) instead of
+            // the frame waiting for it: a burning street's checks waited 50-220 ms; rooms keep the fixed tick so
+            // replays stay the same (up to `STAB_LATE_MAX` ticks late, then it waits)
+            let (big, tick) = (self.outskirts.is_some() && STAB_LATE_OK.load(std::sync::atomic::Ordering::Relaxed), self.tick);
+            let late = big && self.stab_job.as_mut().is_some_and(|j| tick < j.due + STAB_LATE_MAX && !j.ready());
+            if !late {
+                self.land_stability();
+            }
         }
         // (not on a frame the gas ticked: two heavy passes in one frame are a stutter)
         if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && !self.is_frozen(sys::STRUCTURE) {
@@ -1508,7 +1538,7 @@ impl Game {
         // a big box lands later (a tick per `STAB_CELLS_PER_TICK`), so the main thread does not wait on the worker;
         // still a fixed number of ticks, so replays stay the same
         let extra = ((cells / STAB_CELLS_PER_TICK) as u64).min(STAB_EXTRA_MAX);
-        self.stab_job = Some(StabJob { due: self.tick + STAB_DELAY + extra, rx });
+        self.stab_job = Some(StabJob { due: self.tick + STAB_DELAY + extra, rx, got: None });
         work
     }
 
@@ -1516,7 +1546,7 @@ impl Game {
     /// was taken are left out (their own edits queued a new check).
     pub(crate) fn land_stability(&mut self) {
         let Some(job) = self.stab_job.take() else { return };
-        let Ok((stab, comps)) = job.rx.recv() else { return };
+        let Some((stab, comps)) = job.wait() else { return };
         self.stab = stab;
         for mut c in comps {
             c.retain(|&i| self.world.mat[i] != 0);
