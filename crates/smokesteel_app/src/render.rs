@@ -960,6 +960,9 @@ pub struct Renderer {
     add: wgpu::RenderPipeline,
     /// Soft smoke puffs (rocket trails, far blast clouds): alpha sprites, depth-tested.
     p_puff: wgpu::RenderPipeline,
+    /// Near flame cards on burning surfaces (additive, depth-tested).
+    p_flame: wgpu::RenderPipeline,
+    tmp_flames: Vec<smokesteel_core::fire::FlameSpot>,
     flat: wgpu::RenderPipeline,
     tint: wgpu::RenderPipeline,
     /// Debug-layer instances to draw this frame (filled by the app's `dbgview`).
@@ -1341,6 +1344,7 @@ impl Renderer {
         });
         let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
         let p_puff = make("vs_puff", "fs_puff", true, alpha, false, wgpu::CompareFunction::LessEqual, None);
+        let p_flame = make("vs_flame", "fs_flame", true, Some(additive), false, wgpu::CompareFunction::LessEqual, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
         let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
         let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
@@ -1762,6 +1766,8 @@ impl Renderer {
             glass_back,
             add,
             p_puff,
+            p_flame,
+            tmp_flames: Vec::new(),
             flat,
             tint,
             debug: Vec::new(),
@@ -3480,6 +3486,27 @@ impl Renderer {
             sprites.extend(ps.into_iter().map(|(_, s)| s));
             (start, sprites.len() as u32 - start)
         };
+        // near flames: cards on the burning faces near the camera, faded out by `FLAME_NEAR_M` where the plume's
+        // flame tongues take over
+        let flame_range = {
+            // where the flames stand changes at the fire tick (0.1 s): found every 3rd frame (they move by noise)
+            if self.frame_no % 3 == 0 || self.tmp_flames.is_empty() {
+                game.flame_spots(&mut self.tmp_flames);
+            }
+            let cam = game.cam_pos;
+            let start = sprites.len() as u32;
+            let far = smokesteel_core::fire::FLAME_NEAR_M;
+            for f in &self.tmp_flames {
+                let d = f.at.dist_sq(cam).sqrt();
+                let fade = 1.0 - ((d - far * 0.55) / (far * 0.45)).clamp(0.0, 1.0);
+                if fade > 0.01 {
+                    // col.y: the wall's facing angle, or -1000 for a card turned to the camera (floors, tops)
+                    let yaw = if f.n.y > 0.5 { -1000.0 } else { f.n.z.atan2(f.n.x) };
+                    sprites.push(SpriteInst { center: [f.at.x, f.at.y, f.at.z, f.h], col: [f.w, yaw, f.k, fade] });
+                }
+            }
+            (start, sprites.len() as u32 - start)
+        };
         draws.extend(decal_draw);
         // glass: world then bodies
         for i in 0..self.chunks.len() {
@@ -4103,6 +4130,13 @@ impl Renderer {
                 pass.set_vertex_buffer(1, self.sprite_buf.slice(..));
                 pass.set_index_buffer(self.quad.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.quad.count, 0, puff_range.0..puff_range.0 + puff_range.1);
+            }
+            if flame_range.1 > 0 {
+                pass.set_pipeline(&self.p_flame);
+                pass.set_vertex_buffer(0, self.quad.vbuf.slice(..));
+                pass.set_vertex_buffer(1, self.sprite_buf.slice(..));
+                pass.set_index_buffer(self.quad.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.quad.count, 0, flame_range.0..flame_range.0 + flame_range.1);
             }
             draw_list(&mut pass, &rest[n_before_smoke..]);
         }

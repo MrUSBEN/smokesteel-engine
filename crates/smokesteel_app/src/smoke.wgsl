@@ -331,7 +331,10 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                     let fq = (wp - lean) * vec3<f32>(1.6, 0.55, 1.6) - vec3<f32>(0.0, time * 1.6, 0.0);
                     let fl = vnoise(fq) * 0.7 + vnoise(fq * 2.7 + vec3<f32>(3.1, 1.7, 5.3)) * 0.3;
                     let cut = 0.55 + 0.3 * yy;
-                    tongue = smoothstep(cut, cut + 0.06, fl) * core * 1.6;
+                    // up close the flame cards on the burning faces (`fs_flame`) carry the flames: the column's
+                    // coarse tongues fade in past ~15 m so the two never double up
+                    let near = smoothstep(12.0, 30.0, length(wp - g.cam_pos.xyz));
+                    tongue = smoothstep(cut, cut + 0.06, fl) * core * 1.6 * near;
                 }
                 let col = mix(vec3<f32>(1.0, 0.62, 0.22), c.c1.rgb * vec3<f32>(0.85, 0.32, 0.12), yy);
                 emit += s * (col * sh.z * hot * tongue * 16.0 + c.c1.rgb * hot * 0.02 * core * (1.0 - yy) * (1.0 - yy) * sh.x / tot);

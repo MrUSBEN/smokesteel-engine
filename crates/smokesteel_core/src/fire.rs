@@ -1206,3 +1206,126 @@ pub static DEBUG: SystemDebug = SystemDebug {
     ],
     inspect: dbg_inspect,
 };
+
+/// Near flames (drawn as flame cards on burning surfaces): nothing past this (m) from the camera.
+pub const FLAME_NEAR_M: f32 = 40.0;
+/// At most this many flame cards a frame (nearest first).
+pub const FLAME_CARDS: usize = 480;
+/// Burning faces are merged into one card per bin of this size (m); about 2 in 3 bins show one (a sheet of evenly
+/// spaced cards read as a tiled wall of flame).
+const FLAME_BIN: f32 = 0.5;
+
+/// One flame card: where it stands (on the burning face), the face's outward normal (a card on a wall lies along
+/// the wall; one on a floor or top turns to the camera), its height and width (m) and its strength (0..1).
+#[derive(Clone, Copy, Debug)]
+pub struct FlameSpot {
+    pub at: V3,
+    pub n: V3,
+    pub h: f32,
+    pub w: f32,
+    pub k: f32,
+}
+
+impl Game {
+    /// Flame cards for the burning surfaces near the camera: world fire cells, block fires' burning faces and
+    /// loose pieces' fire cells, merged per 30 cm bin (a bigger bin of fire is a taller flame), nearest
+    /// `FLAME_CARDS`. No sim state: the look only (the plume's flame tongues carry fires past `FLAME_NEAR_M`).
+    pub fn flame_spots(&self, out: &mut Vec<FlameSpot>) {
+        out.clear();
+        let cam = self.cam_pos;
+        let far2 = FLAME_NEAR_M * FLAME_NEAR_M;
+        // (sum of positions, sum of normals, weight) per bin and facing (up / ±x / ±z)
+        type Bins = HashMap<(i32, i32, i32, u8), (V3, V3, f32)>;
+        let mut bins: Bins = HashMap::new();
+        let add = |p: V3, n: V3, k: f32, bins: &mut Bins| {
+            if p.dist_sq(cam) > far2 {
+                return;
+            }
+            let face = if n.y > 0.5 { 0 } else if n.x.abs() > n.z.abs() { 1 + (n.x > 0.0) as u8 } else { 3 + (n.z > 0.0) as u8 };
+            // a wall's fire is binned twice as tall: one flame runs up it, not a stack of rows
+            let by = if face == 0 { FLAME_BIN } else { FLAME_BIN * 2.0 };
+            let key = ((p.x / FLAME_BIN).floor() as i32, (p.y / by).floor() as i32, (p.z / FLAME_BIN).floor() as i32, face);
+            let e = bins.entry(key).or_insert((V3::ZERO, V3::ZERO, 0.0));
+            e.0 = e.0 + p * k;
+            e.1 = e.1 + n * k;
+            e.2 += k;
+        };
+        // the face a burning world cell burns on: the first open side (up first)
+        let open = |x: i32, y: i32, z: i32| -> Option<(i32, i32, i32)> {
+            crate::blockfire::DIRS[..5].iter().copied().find(|&(dx, dy, dz)| self.world.get(x + dx, y + dy, z + dz) == 0)
+        };
+        let half = VS * 0.5;
+        for &k in self.fires.keys() {
+            let (x, y, z) = xyz(k);
+            let c = center(x, y, z);
+            if c.dist_sq(cam) > far2 {
+                continue;
+            }
+            if let Some((dx, dy, dz)) = open(x, y, z) {
+                let n = v3(dx as f32, dy as f32, dz as f32);
+                add(c + n * half, n, 1.0, &mut bins);
+            }
+        }
+        let reach = FLAME_NEAR_M + crate::blockfire::B as f32 * VS;
+        for (&bk, b) in &self.blocks.on {
+            if crate::blockfire::bcentre(bk).dist_sq(cam) > reach * reach {
+                continue;
+            }
+            // the involved share of the surface burns (it grows from where it lit); a dying fire burns lower
+            let n = ((b.surf.len() as f32 * b.inv).ceil() as usize).min(b.surf.len());
+            let k = (b.fuel / b.total.max(1e-3)).sqrt().clamp(0.3, 1.0);
+            // a sample of its faces stands for all (a 1 m block holds up to ~2400; the bins only need where): every
+            // `step`-th, weighted by `step` (walking all of them was 1-3 ms a frame in a village inferno)
+            let step = (n / 48).max(1);
+            let k = k * step as f32;
+            for &(i, d) in b.surf[..n].iter().step_by(step) {
+                if d == 5 {
+                    continue;
+                }
+                let (x, y, z) = xyz(i);
+                let (dx, dy, dz) = crate::blockfire::DIRS[d as usize];
+                let n = v3(dx as f32, dy as f32, dz as f32);
+                add(center(x, y, z) + n * half, n, k, &mut bins);
+            }
+        }
+        for b in &self.bodies {
+            if b.fire.is_empty() || b.pos.dist_sq(cam) > (FLAME_NEAR_M + b.rad).powi(2) {
+                continue;
+            }
+            for &k in b.fire.keys() {
+                let (x, y, z) = b.cell_of(k);
+                let Some(&(dx, dy, dz)) = crate::blockfire::DIRS[..5].iter().find(|&&(dx, dy, dz)| b.get(x + dx, y + dy, z + dz) == 0) else {
+                    continue;
+                };
+                let n = b.q.rot(v3(dx as f32, dy as f32, dz as f32));
+                add(b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)) + n * half, n, 1.0, &mut bins);
+            }
+        }
+        let mut v: Vec<(f32, FlameSpot)> = bins
+            .into_iter()
+            .filter_map(|(key, (s, ns, n))| {
+                // which bins flame is fixed per bin (no flicker); a lone small fire always shows
+                let hsh = (key.0.wrapping_mul(73856093) ^ key.1.wrapping_mul(19349663) ^ key.2.wrapping_mul(83492791)) as u32;
+                if n > 6.0 && (hsh.wrapping_mul(2654435761) >> 24) > 170 {
+                    return None;
+                }
+                // jittered along the face by the bin's hash, so the cards do not line up in a grid
+                let j = ((hsh >> 8) & 255) as f32 / 255.0 - 0.5;
+                let jy = ((hsh >> 16) & 255) as f32 / 255.0 - 0.5;
+                let at = s * (1.0 / n) + if key.3 == 0 { v3(j, 0.0, jy) * (FLAME_BIN * 0.5) } else if key.3 <= 2 { v3(0.0, jy * 0.3, j * FLAME_BIN * 0.5) } else { v3(j * FLAME_BIN * 0.5, jy * 0.3, 0.0) };
+                let nl = ns.dist_sq(V3::ZERO).sqrt();
+                let nrm = if nl > 1e-4 { ns * (1.0 / nl) } else { v3(0.0, 1.0, 0.0) };
+                // a lone burning cell: a 30 cm lick; a full 50 cm bin of faces (~100): a ~1.5 m flame
+                let r = n.sqrt();
+                let tall = if key.3 == 0 { 1.0 } else { 1.4 };
+                let spot = FlameSpot { at, n: nrm, h: (0.25 + r * 0.13).min(1.6) * tall, w: (0.18 + r * 0.035).min(0.55), k: (0.4 + r * 0.06).min(1.0) };
+                Some((at.dist_sq(cam), spot))
+            })
+            .collect();
+        if v.len() > FLAME_CARDS {
+            v.select_nth_unstable_by(FLAME_CARDS, |a, b| a.0.total_cmp(&b.0));
+            v.truncate(FLAME_CARDS);
+        }
+        out.extend(v.into_iter().map(|(_, s)| s));
+    }
+}

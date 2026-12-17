@@ -955,6 +955,80 @@ fn fs_puff(i: POut) -> @location(0) vec4<f32> {
     return vec4<f32>(c, clamp(i.col.a * dens, 0.0, 1.0));
 }
 
+// ---------------- near flames (fire.rs `flame_spots`) ----------------
+// One card per burning patch near the camera, standing on the burning face and turned to the camera about the
+// vertical, or, on a wall, lying along the wall just off it (a camera-turned card cut through the wall at a slant:
+// hard lines up close). Instance: centre = base (xyz), height (w); col = width, wall facing angle (-1000: turn to
+// the camera), strength, distance fade. The shape is all
+// noise rising through the card (no sim): licking tongues, a blue-white root, yellow core, orange-red tips.
+struct FlOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) col: vec4<f32>,
+    @location(2) seed: vec2<f32>,
+};
+
+@vertex
+fn vs_flame(v: SIn) -> FlOut {
+    var o: FlOut;
+    let base = v.center.xyz;
+    let h = v.center.w;
+    let to_cam = g.cam_pos.xyz - base;
+    var right = vec3<f32>(-to_cam.z, 0.0, to_cam.x);
+    let rl = length(right);
+    right = select(g.cam_right.xyz, right / max(rl, 1e-4), rl > 1e-3);
+    var back = normalize(vec3<f32>(to_cam.x, 0.0, to_cam.z) + vec3<f32>(1e-4, 0.0, 0.0));
+    var off = 0.06 * h;
+    var k = 1.0;
+    if (v.col.y > -100.0) {
+        // on a wall: along it, 4 cm out; seen edge-on it fades rather than showing as a line
+        back = vec3<f32>(cos(v.col.y), 0.0, sin(v.col.y));
+        right = vec3<f32>(-back.z, 0.0, back.x);
+        off = 0.04;
+        k = smoothstep(0.08, 0.4, abs(dot(back, normalize(to_cam))));
+    }
+    // the card starts a little below the face (the flame grows out of the surface, not off its edge); one turned to
+    // the camera leans toward it so a flame on a floor seen from above still shows its height
+    let y = (v.corner.y * 0.5 + 0.5);
+    let wp = base + right * (v.corner.x * v.col.x) + vec3<f32>(0.0, (y * 1.1 - 0.1) * h, 0.0) + back * off;
+    o.clip = g.view_proj * vec4<f32>(wp, 1.0);
+    o.uv = vec2<f32>(v.corner.x, y * 1.1 - 0.1);
+    o.col = vec4<f32>(v.col.xyz, v.col.w * k);
+    o.seed = vec2<f32>(dh21(floor(base.xz * 13.0) + vec2<f32>(base.y * 7.0, 0.0)), dh21(floor(base.zx * 11.0) + vec2<f32>(3.0, base.y)));
+    return o;
+}
+
+@fragment
+fn fs_flame(i: FlOut) -> @location(0) vec4<f32> {
+    let t = g.smoke_max.w;
+    let y = max(i.uv.y, 0.0);
+    let s = i.seed * 40.0;
+    // rising noise: two octaves scrolling up at different rates, stretched tall
+    let q = vec2<f32>(i.uv.x * 1.7 + s.x, y * 1.6 - t * 2.3 + s.y);
+    let n1 = dnoise(q * vec2<f32>(2.0, 1.0));
+    let n2 = dnoise(q * vec2<f32>(4.5, 2.2) + vec2<f32>(5.2, -t * 1.4));
+    let n = n1 * 0.65 + n2 * 0.35;
+    // sideways sway grows with height; the body narrows to a tip and is cut by the noise into tongues
+    let sway = (dnoise(vec2<f32>(s.x + y * 0.8, t * 1.3)) - 0.5) * 0.7 * y;
+    let x = abs(i.uv.x - sway);
+    // (at most 0.85 of the card's half width, so no tongue is cut by the card's side)
+    let body = (1.0 - y * 0.85) * (0.42 + 0.43 * n);
+    let shape = smoothstep(body, body * 0.35, x) * smoothstep(0.95, 0.3, y + (1.0 - n) * 0.7);
+    let root = smoothstep(-0.1, 0.06, i.uv.y);
+    let a = shape * root * i.col.z * i.col.w;
+    if (a <= 0.003) {
+        discard;
+    }
+    // colour by how hot this point is: core and base hot, edges and tips cooler
+    let heat = clamp(shape * (1.05 - y * 1.0), 0.0, 1.0);
+    var c = mix(vec3<f32>(0.75, 0.12, 0.02), vec3<f32>(1.0, 0.42, 0.08), smoothstep(0.1, 0.5, heat));
+    c = mix(c, vec3<f32>(1.0, 0.78, 0.4), smoothstep(0.55, 0.95, heat));
+    // a thin blue root where the flame meets its fuel
+    // (floors and tops only: on a wall the root sits on the flame below and whitens its tip)
+    c = mix(c, vec3<f32>(0.35, 0.45, 1.0), smoothstep(0.12, 0.0, y) * 0.4 * (1.0 - x) * select(1.0, 0.0, i.col.y > -100.0));
+    return vec4<f32>(c * a * 1.3, 0.0);
+}
+
 // ---------------- shadow ----------------
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {

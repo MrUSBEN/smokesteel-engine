@@ -2939,3 +2939,30 @@ fn big_brick_piece_breaks_when_it_lands_hard_and_a_brick_does_not() {
     let (_, small) = drop(10, 10, 14.0);
     assert!(small > 0.8, "small chunk broke up (largest {:.0} %)", small * 100.0);
 }
+
+/// Near flames are the look of whatever burns, from the burning cells alone: a lit wall near the camera gives flame
+/// cards on its open face, lying along the wall; nothing once the camera is far away.
+#[test]
+fn burning_wall_gives_flame_cards_on_its_face_near_the_camera() {
+    let mut g = game();
+    for y in 4..30 {
+        for z in 40..60 {
+            g.world.set(300, y, z, WOOD);
+        }
+    }
+    g.heat_world(idx(300, 5, 50), 1.0e6, 400.0);
+    run(&mut g, 6.0);
+    assert!(!g.burning_cells().is_empty(), "it burns");
+    g.cam_pos = v3(14.0, 0.8, 2.5);
+    let mut spots = Vec::new();
+    g.flame_spots(&mut spots);
+    assert!(!spots.is_empty(), "flames near the camera");
+    for s in &spots {
+        assert!((s.at.x - 15.025).abs() < 0.3, "on the wall's faces: {:?}", s.at);
+        assert!(s.h > 0.1 && s.h < 2.5 && s.k > 0.0, "{s:?}");
+    }
+    assert!(spots.iter().any(|s| s.n.x.abs() > 0.5), "a card on a side face lies along it");
+    g.cam_pos = v3(200.0, 0.8, 2.5);
+    g.flame_spots(&mut spots);
+    assert!(spots.is_empty(), "none past FLAME_NEAR_M");
+}
