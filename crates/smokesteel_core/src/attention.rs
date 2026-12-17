@@ -37,8 +37,9 @@ pub struct Eye {
     pub big: bool,
     /// Full-sim bubble radius (m): `NEAR_M`, shrunk by the governor's `far_levels` under load.
     pub near: f32,
-    /// The bulk switch (round 4 step 4): past a load threshold everything beyond `HIDE_M` fast-forwards, in view
-    /// or not.
+    /// The bulk switch (round 4 step 4; changed 2026-12-17): past a load threshold fires end sooner
+    /// (`fireclock::BULK_LIFE`). It never fast-forwards what is in view: speeding up visible things (smoke, flames,
+    /// debris) looks wrong, so only hidden state is ever sped up.
     pub bulk: bool,
 }
 
@@ -74,9 +75,6 @@ impl Eye {
         }
         if d2 < HIDE_M * HIDE_M {
             return Att::View;
-        }
-        if self.bulk {
-            return Att::Hidden;
         }
         let d = d2.sqrt();
         if (dx * self.dir.0 + dz * self.dir.1) / d < VIEW_COS {
@@ -126,7 +124,7 @@ pub const FAR_FIRES_PER_TICK: usize = 4000;
 /// Far loose pieces dropped and settled per tick.
 pub const FAR_PIECES_PER_TICK: usize = 4;
 /// Far warm cells let go per thermal tick.
-pub const FAR_HEAT_PER_TICK: usize = 20_000;
+pub const FAR_HEAT_PER_TICK: usize = 60_000;
 
 /// A cheap stand-in for a far fire being resolved: a smoke column puffing at `p` until `t` runs out.
 #[derive(Clone, Copy, Debug)]
@@ -147,11 +145,11 @@ mod tests {
     use crate::math::v3;
 
     #[test]
-    fn bulk_fast_forwards_what_is_in_view_and_a_smaller_bubble_resolves_more() {
+    fn bulk_never_fast_forwards_what_is_in_view_and_a_smaller_bubble_resolves_more() {
         let e = Eye::new(v3(0.0, 2.0, 0.0), v3(0.0, 0.0, -1.0), true);
         assert_eq!(e.class(v3(0.0, 0.0, -30.0)), Att::View);
         let b = e.with(NEAR_M, true);
-        assert_eq!(b.class(v3(0.0, 0.0, -30.0)), Att::Hidden, "in view past HIDE_M fast-forwards in bulk");
+        assert_eq!(b.class(v3(0.0, 0.0, -30.0)), Att::View, "in view stays at its pace in bulk");
         assert_eq!(b.class(v3(0.0, 0.0, -10.0)), Att::View, "right beside the player stays at its pace");
         assert_eq!(e.with(40.0, false).class(v3(0.0, 0.0, -60.0)), Att::Far);
     }

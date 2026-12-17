@@ -22,6 +22,7 @@ pub mod character;
 pub mod damage;
 pub mod demos;
 pub mod fire;
+pub mod fireclock;
 pub mod fluids;
 pub mod fx;
 pub mod gore;

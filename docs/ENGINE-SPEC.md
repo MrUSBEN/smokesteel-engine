@@ -194,6 +194,11 @@ Particle smoke in the sim (`fluids.rs`), each puff has a motion kind:
   orbit a ring vortex around the plume and are pulled together → a small mushroom / wide rising cloud; 22·scale stem puffs rise as a
   column under it.
 - **Drift** (muzzle, dust, fuses): slow lift with drag.
+- **One cloud per place** (2026-12-17): a blast within (both radii) × 1.6 + `MERGE_GAP` 2 m of a live plume younger than
+  `MERGE_AGE` 5 s joins it (radius to the summed volume up to `MERGE_R_MAX` 9 m, heat added, its life renewed) and only
+  tops its puffs up to what one blast of that size has; a plume slot that must be reused first lets its puffs go as
+  drift (they used to fly to the new blast: the "zooming diagonal clouds" of a far barrage). Past `PUFF_NEAR_M` a blast
+  uses a quarter of the puffs at 1.6× size.
 Puffs inside solids float out; alpha fades in fast and out with age.
 Rendering (`smoke_vol.rs` + `smoke.wgsl`): each frame the puffs are splatted into a 10 cm grid over the room (160×40×160): extinction
 from the puff's opacity (τ = −ln(1−a), kernel (1−d²/r²)², small puffs spread to ≥12 cm keeping their mass) and albedo; every filled voxel
@@ -249,6 +254,14 @@ columns, crown from the middle, spray from the ring, ≤ 2500 in flight). Mesh: 
 35 cm of each other; a dry column gets a bank quad only where its ground is above the water line; water flowing over a
 drop in the ground is drawn as a falling white sheet; films under 8 mm are not drawn and pages of only shallow water
 soak it away (0.5 mm/s under 3 cm). Edits under a page rescan only the columns they touch (`geom_rect`).
+Surface sheet (2026-12-17, play-test 5 "disjointed squares"): `cols.rs` `page_mesh` is one continuous grid per page at
+`spacing` by distance (0.5 m under 48 m, 1 m under 120, 2 m under 260, then 4 m), independent of column size; each
+vertex is a bilinear blend of the four nearest column centres across page borders (`sample`; wet ones within `SPLIT`
+0.8 m of the heaviest), depth fading with the wet share (edges thin out, no squares); edges toward a coarser page sit on
+its edge line (no cracks); two smoothing passes over inner vertices; cells across a level jump (roof water beside
+ground water) are not drawn; foam from speed and slope. A page rebuilds when it or a neighbour changes or eases.
+Particles in a big world join the columns once settled when more than `ABSORB_CROWD` 1500 exist (past 1.5 m from the
+player): moving water stays particles.
 Not yet: spans (a flooded basement under a dry floor), currents pushing bodies.
 
 ## [fluids] Fluid kinds (Built, Tested)
@@ -490,6 +503,17 @@ reactions every 0.35 s. Hot fluids (lava, molten metal) burn people through the 
   lava/slag set in ~10 s and go dark at ~30 s; 25 particles of liquid nitrogen boil off in ~20 s.
 - Lava (1200 °C) ignites wood but cannot melt steel (1480 °C). Ignition by contact uses the face temperature (`surface_temp`:
   fluid film and half cell in series), not the cell average: a 5 cm wood cell barely warms, its face reaches the lava's heat.
+**Fire clock** (`fireclock.rs`, 2026-12-17, user: fire is a blast's decoration, not a minutes-long sim): burning cells
+belong to 2 m zones; a zone lit beside a live or spent zone takes its start time, so a whole connected fire runs on one
+clock. A zone lives `LIFE_MIN` 10 s to `LIFE_MAX` 20 s by its peak burning-cell count (full at `ZONE_FULL` 1500); in
+its last `FADE` 35 % it stops spreading, burns its fuel up to 4× faster and shows fewer flames; at the end what still
+burns is charred black, put out and cooled under its ignition point. Spent zones stay known `SPENT_KEEP` 30 s (no
+relighting from leftover heat), and their cells under `GLOW_FROM` 480 °C leave the heat list in the far-heat pass.
+Pieces use the zone they are in. The bulk switch shortens lives (`BULK_LIFE` 0.6) instead of fast-forwarding what is
+in view. Burning cells are not conducted by the heat step (the fire holds them and passes heat as flame).
+**Open sky** (2026-12-17): a small fire's exhaust under open sky (every cell clear for `OPEN_SKY_M` 8 m) is not put
+in the gas grid (its smoke is the `fire_fx` puffs); under a roof or in a room it is (smothering, filling the room).
+Gas gathers warmth from at most `GATHER_MAX` 40k hot cells (and burning cells) a tick, in turn, each weighted.
 Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours toward `FLAME_T` 500 °C (`SPREAD_UP`
 160, `SPREAD_SIDE` 60, `SPREAD_DOWN` 4 K/s on steel), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 %
 and do not spread) and is gone when its fuel is spent; a cell that burns out lights the flammable cells it lays bare (the char front moves into
@@ -1327,11 +1351,17 @@ splitting it needs a new design), coarse 20 cm fire/heat cells, plane-cut brush,
 flashes merged per tick), governor knobs still unwired (`far_levels`, `zone_size`).
 
 ## [attention] Attention: what the player can see decides what runs (Built 2026-12-14, S2a)
+Decision (user, 2026-12-17): **sim layer vs visual layer.** Every system's sim is coarse, can be fast-forwarded,
+resolved, ended early or switched off; what the player sees always runs at real speed and only reads the sim.
+Fast-forward shortens lifetimes and speeds hidden state (fuel, cooling, settling), never the motion of anything visible
+(smoke drifts at its own speed and disperses sooner). Layers nothing visible needs (heat, warm air, gas) run only where
+something needs them. Effects of one kind close together share one grid or cloud (merge, never overlap).
 Decision (user, 2026-12-14): no full sims in the background, and no slow ones either (slow only hangs longer). Far
 events are **resolved** to their end result at once and free their resources; hidden ones **fast-forward**; work near
 the player has **hard budgets**, and work over budget is finished in one step or turned into an effect, never queued.
 - **Classes** (core `attention.rs`, `Eye`): *View* (inside `NEAR_M` 80 m and in front, `VIEW_COS` −0.2), *Hidden* (behind
-  the camera and past `HIDE_M` 18 m), *Far* (past 80 m). `Eye::rate`: Hidden runs ×`FF` 4.
+  the camera and past `HIDE_M` 18 m), *Far* (past 80 m). `Eye::rate`: Hidden runs ×`FF` 4 (only what is behind the camera; since 2026-12-17
+the bulk switch no longer makes in-view things Hidden, it shortens fire lives).
 - **Round 4 step 4 (2026-12-14):** the governor's `far_levels` knob shrinks the bubble to as little as 40 m
   (`Eye::near`). **Bulk switch** (`Game::bulk`): burning cells past `BULK_ON` 3× the fire budget (or hot cells 6× the
   heat budget) fast-forward everything past `HIDE_M`, in view or not, until under `BULK_OFF` 1.5×. **Hot-cell

@@ -556,6 +556,11 @@ impl Ctx {
             }
             "down" => g.mouse_down(f(1)? as u8),
             "up" => g.mouse_up(f(1)? as u8),
+            // `flyspeed X`: fly on at X m/s (round 6: holes while flying fast over edited ground)
+            "flyspeed" => {
+                g.pl.fly = true;
+                g.pl.fly_speed = f(1)?;
+            }
             "key" => {
                 let k = parts.get(1).and_then(|s| parse_key(s)).ok_or("bad key")?;
                 let s = f(2)?;

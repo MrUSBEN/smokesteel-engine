@@ -13,6 +13,11 @@ pub const SMAX: usize = 2600;
 /// Live blast plumes at once.
 const PMAX: usize = 8;
 const NO_PLUME: u8 = 255;
+/// A blast joins a live plume younger than this (s) when within (both radii) x 1.6 + `MERGE_GAP` m of it.
+pub const MERGE_AGE: f32 = 5.0;
+pub const MERGE_GAP: f32 = 2.0;
+/// Largest radius a merged plume grows to (m); past it a new blast starts its own cloud.
+pub const MERGE_R_MAX: f32 = 9.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SmokeKind {
@@ -162,16 +167,54 @@ impl Smoke {
         self.plumes.iter_mut().for_each(|p| p.alive = false);
     }
 
-    /// Explosion smoke: a dense ball of puffs riding a new plume, plus a trailing stem that rises behind it.
+    /// Explosion smoke: a dense ball of puffs riding a plume, plus a trailing stem that rises behind it.
     /// `scale` ~1 for a pipe bomb.
+    ///
+    /// One cloud per place (coarse sim, rich looks): a blast inside or beside a live young plume joins it (the
+    /// plume grows to the summed volume and gets the new heat) and only tops its puffs up, so a barrage makes a few
+    /// big rolling clouds instead of dozens of overlapping ones fighting for the puff pool. Far from the camera the
+    /// ball is made of fewer, bigger puffs (same look at that distance, a quarter of the slots). A plume slot that
+    /// must be reused first lets its puffs go (they drift on as leftovers instead of flying to the new blast).
     pub fn blast(&mut self, p: V3, scale: f32, rng: &mut Rng) {
-        let slot = (0..PMAX).find(|&k| !self.plumes[k].alive).unwrap_or_else(|| {
-            // reuse the oldest
-            (0..PMAX).max_by(|&a, &b| self.plumes[a].age.total_cmp(&self.plumes[b].age)).unwrap_or(0)
-        });
         let r0 = 0.45 * scale;
-        self.plumes[slot] = Plume { p: p + v3(0.0, 0.15, 0.0), v: v3(0.0, 0.6, 0.0), heat: 1.0, r: r0, age: 0.0, life: 7.5, alive: true };
-        let cap = (70.0 * scale) as usize;
+        // join a live plume close by
+        let join = (0..PMAX)
+            .filter(|&k| {
+                let pl = &self.plumes[k];
+                pl.alive && pl.age < MERGE_AGE && (pl.p - p).len() < (pl.r + r0) * 1.6 + MERGE_GAP
+            })
+            .min_by(|&a, &b| (self.plumes[a].p - p).len_sq().total_cmp(&(self.plumes[b].p - p).len_sq()));
+        let slot = if let Some(k) = join {
+            let pl = &mut self.plumes[k];
+            let (v0, v1) = (pl.r.powi(3), r0.powi(3) * 2.0);
+            let w = v1 / (v0 + v1);
+            pl.p = pl.p + (p + v3(0.0, 0.15, 0.0) - pl.p) * w;
+            pl.r = (v0 + v1).cbrt().min(MERGE_R_MAX);
+            pl.heat = (pl.heat + 1.0).min(1.6);
+            pl.v.y = pl.v.y.max(0.6);
+            // a fed cloud lives on from now
+            pl.age = (pl.age - 1.5).max(0.0);
+            k
+        } else {
+            let k = (0..PMAX).find(|&k| !self.plumes[k].alive).unwrap_or_else(|| {
+                (0..PMAX).max_by(|&a, &b| self.plumes[a].age.total_cmp(&self.plumes[b].age)).unwrap_or(0)
+            });
+            if self.plumes[k].alive {
+                self.release_plume(k);
+            }
+            self.plumes[k] = Plume { p: p + v3(0.0, 0.15, 0.0), v: v3(0.0, 0.6, 0.0), heat: 1.0, r: r0, age: 0.0, life: 7.5, alive: true };
+            k
+        };
+        // far: fewer, bigger puffs
+        let far = self.open_sides && (p - self.ear).len_sq() > PUFF_NEAR_M * PUFF_NEAR_M;
+        let (share, big) = if far { (0.25, 1.6) } else { (1.0, 1.0) };
+        let mut cap = (70.0 * scale * share) as usize;
+        if join.is_some() {
+            // top up: a merged cloud keeps at most what one blast of its size would have
+            let have = (0..SMAX).filter(|&i| self.life[i] > 0.0 && self.plume[i] == slot as u8).count();
+            let want = (70.0 * (self.plumes[slot].r / 0.45) * share) as usize;
+            cap = cap.min(want.saturating_sub(have)).max(cap / 4);
+        }
         for _ in 0..cap {
             // uniform-ish in a ball
             let d = loop {
@@ -182,20 +225,34 @@ impl Smoke {
                 }
             };
             let g = 0.22 + rng.f() * 0.22;
-            let s0 = (0.3 + rng.f() * 0.25) * scale;
-            let s1 = (1.0 + rng.f() * 0.6) * scale;
+            let s0 = (0.3 + rng.f() * 0.25) * scale * big;
+            let s1 = (1.0 + rng.f() * 0.6) * scale * big;
             let life = 7.0 + rng.f() * 3.5;
-            let i = self.spawn(p + d * (r0 * 0.8), d * (1.4 * scale), [g, g * 0.97, g * 0.94], 0.85, s0, s1, life, 0.0);
+            let at = if join.is_some() { p + d * (r0 * 0.8) * 0.5 + (self.plumes[slot].p - p) * 0.3 } else { p + d * (r0 * 0.8) };
+            let i = self.spawn(at, d * (1.4 * scale), [g, g * 0.97, g * 0.94], 0.85, s0, s1, life, 0.0);
             self.motion[i] = Motion::Blast;
             self.plume[i] = slot as u8;
         }
-        let stem = (22.0 * scale) as usize;
+        let stem = (22.0 * scale * share) as usize;
         for k in 0..stem {
             let g = 0.3 + rng.f() * 0.15;
             let q = p + v3(rng.r(0.15), k as f32 / stem as f32 * 0.25, rng.r(0.15));
-            let i = self.spawn(q, v3(rng.r(0.15), 0.3 + rng.f() * 0.4, rng.r(0.15)), [g, g, g * 0.97], 0.55, 0.3 * scale, 0.8 * scale, 4.0 + rng.f() * 2.0, 0.25);
+            let i = self.spawn(q, v3(rng.r(0.15), 0.3 + rng.f() * 0.4, rng.r(0.15)), [g, g, g * 0.97], 0.55, 0.3 * scale * big, 0.8 * scale * big, 4.0 + rng.f() * 2.0, 0.25);
             self.motion[i] = Motion::Column;
         }
+    }
+
+    /// Let a plume's puffs go before its slot is reused: they drift on where they are.
+    fn release_plume(&mut self, k: usize) {
+        for i in 0..SMAX {
+            if self.plume[i] == k as u8 {
+                self.plume[i] = NO_PLUME;
+                if self.motion[i] == Motion::Blast {
+                    self.motion[i] = Motion::Drift;
+                }
+            }
+        }
+        self.plumes[k].alive = false;
     }
 
     /// A spectacle puff: moves at `v`, damped by `drag` (share lost a second), growing `s0` → `s1` over `life`.

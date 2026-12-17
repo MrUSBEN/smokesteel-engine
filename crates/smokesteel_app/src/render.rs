@@ -1003,6 +1003,8 @@ pub struct Renderer {
     /// Drawn (eased) levels per column page, and when they were last eased.
     col_shown: std::collections::HashMap<(i32, i32), crate::cols::Shown>,
     col_shown_t: Option<std::time::Instant>,
+    /// Column pages whose drawn levels are still easing (their and their neighbours' sheets rebuild each frame).
+    col_ease: std::collections::HashSet<(i32, i32)>,
     p_csdepth: wgpu::RenderPipeline,
     p_csthick: wgpu::RenderPipeline,
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
@@ -1683,6 +1685,7 @@ impl Renderer {
             col_meshes: std::collections::HashMap::new(),
             col_shown: std::collections::HashMap::new(),
             col_shown_t: None,
+            col_ease: std::collections::HashSet::new(),
             p_csdepth,
             p_csthick,
             far_done: None,
@@ -3306,30 +3309,65 @@ impl Renderer {
             let now = std::time::Instant::now();
             let dt = self.col_shown_t.map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
             self.col_shown_t = Some(now);
-            let mut todo: Vec<(f32, usize)> = Vec::new();
+            let mut todo: Vec<(f32, usize, u32)> = Vec::new();
             let mut live = std::collections::HashSet::new();
-            for (i, pg) in game.cols.pages.iter().enumerate() {
-                live.insert(pg.key);
+            let dist = |pg: &smokesteel_core::columns::Page| {
                 let (ox, oz) = pg.origin();
-                let d = (ox + 8.0 - cam.x).hypot(oz + 8.0 - cam.z);
+                (ox + 8.0 - cam.x).hypot(oz + 8.0 - cam.z)
+            };
+            for pg in game.cols.pages.iter() {
+                live.insert(pg.key);
+                let d = dist(pg);
                 if d > COL_DRAW_M {
                     continue;
                 }
                 // drawn levels ease toward the simulated ones (near pages only: far away the steps are below a pixel)
                 let easing = self.col_shown.entry(pg.key).or_default().ease(pg, if d < 120.0 { dt } else { 1.0 });
-                if easing || self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != pg.ver) {
-                    todo.push((d, i));
+                if easing {
+                    self.col_ease.insert(pg.key);
+                } else {
+                    self.col_ease.remove(&pg.key);
+                }
+            }
+            // a page's sheet reads its neighbours (blend across the border, edge stitching): it is made again when
+            // its own or a neighbour's surface or drawn levels changed, or its grid spacing did
+            for (i, pg) in game.cols.pages.iter().enumerate() {
+                let d = dist(pg);
+                if d > COL_DRAW_M {
+                    continue;
+                }
+                let mut sig = (crate::cols::spacing(d).to_bits()).wrapping_mul(2654435761);
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let k = (pg.key.0 + dx, pg.key.1 + dz);
+                        if let Some(o) = game.cols.page_at(k.0 as f32 * 16.0 + 1.0, k.1 as f32 * 16.0 + 1.0) {
+                            sig = sig.rotate_left(5) ^ o.ver ^ (crate::cols::spacing(dist(o)).to_bits() >> 16);
+                            if self.col_ease.contains(&o.key) {
+                                sig = sig.wrapping_add(self.frame_no as u32);
+                            }
+                        }
+                    }
+                }
+                if self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != sig) {
+                    todo.push((d, i, sig));
                 }
             }
             self.col_meshes.retain(|k, _| live.contains(k));
             self.col_shown.retain(|k, _| live.contains(k));
+            self.col_ease.retain(|k| live.contains(k));
             todo.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let empty = crate::cols::Shown::default();
-            for (_, i) in todo.into_iter().take(COL_MESHES_PER_FRAME) {
+            let shown_map = &self.col_shown;
+            let shown = |p: &smokesteel_core::columns::Page, c: usize| shown_map.get(&p.key).and_then(|s| s.lv.get(c).copied()).unwrap_or_else(|| p.level(c));
+            let cols = &game.cols;
+            let h_of = |k: (i32, i32)| cols.page_at(k.0 as f32 * 16.0 + 1.0, k.1 as f32 * 16.0 + 1.0).map_or(0.0, |o| crate::cols::spacing(dist(o)));
+            let mut made: Vec<((i32, i32), u32, crate::mesh::MeshData)> = Vec::new();
+            for (d, i, sig) in todo.into_iter().take(COL_MESHES_PER_FRAME) {
                 let pg = &game.cols.pages[i];
-                let m = crate::cols::page_mesh(pg, self.col_shown.get(&pg.key).unwrap_or(&empty), &game.cols);
+                made.push((pg.key, sig, crate::cols::page_mesh(pg, &shown, cols, crate::cols::spacing(d), &h_of)));
+            }
+            for (k, sig, m) in made {
                 let gm = self.upload(&m);
-                self.col_meshes.insert(pg.key, (pg.ver, gm));
+                self.col_meshes.insert(k, (sig, gm));
             }
         }
         let t_b3 = std::time::Instant::now();

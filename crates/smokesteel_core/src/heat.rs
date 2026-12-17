@@ -51,8 +51,11 @@ pub enum Heated {
 /// Hot cells farther than this from the camera draw no glow cube.
 const GLOW_FAR_M: f32 = 120.0;
 
+/// Temperature (°C) things start to glow at.
+pub const GLOW_FROM: f32 = 480.0;
+
 pub fn glow_of_temp(t: f32) -> f32 {
-    ((t - 480.0) / 1000.0).clamp(0.0, 1.0)
+    ((t - GLOW_FROM) / 1000.0).clamp(0.0, 1.0)
 }
 
 /// Glow colour for glow level t (0..1).
@@ -253,7 +256,7 @@ impl Game {
             self.world.mark_dirty(x, y, z);
         }
         let mut out = Heated::Nothing;
-        if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) {
+        if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) && !self.fire_clock.spent(crate::probe::cell_pos(k), self.now, 1.0) {
             self.fires.insert(k, mt.fuel);
             self.events.log(self.now, "Fire", "ignite", crate::probe::cell_pos(k), || format!("{} caught fire at {t:.0} °C", mt.name));
             out = Heated::Ignited;

@@ -150,6 +150,8 @@ pub struct Pop {
 /// at most).
 /// Seconds of wait before the next support check per column the last one covered (deterministic: work, not time).
 const STAB_GAP: f32 = 4e-6;
+/// Most unsupported cells broken off per tick in a big world (`Game::drain_detach`).
+pub const DETACH_CELLS: usize = 150_000;
 /// Sim ticks between taking a support check's copy of the world and applying what it found (the solve runs on a
 /// worker meanwhile; applied on exactly this tick whatever the worker's speed, so replays match).
 pub const STAB_DELAY: u64 = 6;
@@ -289,6 +291,8 @@ pub struct Game {
     pub fire_ear: V3,
     /// The contact pass of the last thermal tick, still to run (it runs a frame after the rest: see `update_thermal`).
     pub(crate) contact_due: bool,
+    /// Unsupported components waiting to break off (`drain_detach`).
+    pub detach_q: std::collections::VecDeque<Vec<usize>>,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
@@ -365,6 +369,8 @@ pub struct Game {
     pub plumes: Vec<crate::attention::Plume>,
     /// Smoke columns of a big near fire (its smoke skips the gas grid), and whether the fire counts as big now.
     pub fire_cols: Vec<crate::fire::FireCol>,
+    /// Every fire ends 10–20 s after it started (`fireclock.rs`).
+    pub fire_clock: crate::fireclock::FireClock,
     pub fire_big: bool,
     /// Spectacles running (`bigevent.rs`) and scar boxes (global cells) the renderer has not rebuilt yet.
     pub shows: Vec<crate::bigevent::Show>,
@@ -625,6 +631,8 @@ impl Game {
             resolved: Default::default(),
             plumes: Vec::new(),
             fire_cols: Vec::new(),
+            fire_clock: Default::default(),
+            detach_q: Default::default(),
             fire_big: false,
             shows: Vec::new(),
             blast_fires: Vec::new(),
@@ -1312,6 +1320,9 @@ impl Game {
             }
         }
         self.stab_t += dt;
+        if !self.detach_q.is_empty() {
+            self.drain_detach();
+        }
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
         // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
         let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
@@ -1584,14 +1595,28 @@ impl Game {
         let Some(job) = self.stab_job.take() else { return };
         let Some((stab, comps)) = job.wait() else { return };
         self.stab = stab;
-        for mut c in comps {
+        self.detach_q.extend(comps);
+        self.drain_detach();
+    }
+
+    /// Break off queued unsupported components. In a big world at most `DETACH_CELLS` cells a tick (at least one
+    /// component): a burning street's collapse handed over 600k cells at once, a 45 ms frame; split over a few ticks
+    /// it is not seen (a piece falls a frame or two later). Rooms break everything at once (tests, replays).
+    pub(crate) fn drain_detach(&mut self) {
+        let budget = if self.outskirts.is_some() { DETACH_CELLS } else { usize::MAX };
+        let mut done = 0usize;
+        while let Some(mut c) = self.detach_q.pop_front() {
             c.retain(|&i| self.world.mat[i] != 0);
             // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
             // forming against; the cast rule lifts it out whole once it has set
             if c.is_empty() || c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
                 continue;
             }
+            done += c.len();
             self.detach_component(c);
+            if done >= budget {
+                break;
+            }
         }
     }
 

@@ -71,6 +71,8 @@ const BUDGET: usize = 4000;
 /// Burning cells past which a fire's smoke goes to plume clouds instead of the gas grid (and back under `OFF`).
 pub const BIG_FIRE_ON: usize = 6000;
 pub const BIG_FIRE_OFF: usize = 4000;
+/// Height (m) over a fire's exhaust that must be clear, every cell, for open sky (the exhaust is then not simulated).
+pub const OPEN_SKY_M: f32 = 8.0;
 /// Plume column size (m).
 pub const FIRE_COL_M: f32 = 6.0;
 /// Flames farther than this (m) from the ear make no sound.
@@ -151,6 +153,7 @@ impl Game {
         let mut flames: Vec<V3> = Vec::new();
         self.burn_world(tick, &mut flames);
         self.burn_bodies(tick, &mut flames);
+        self.fire_clock.end_tick(self.now);
         self.flames_heat(tick, &flames);
         self.fire_fx(&flames);
     }
@@ -193,6 +196,8 @@ impl Game {
             self.fires.keys().copied().collect()
         };
         let base = (n as f32 / BUDGET as f32).max(1.0);
+        let life_scale = if self.bulk { crate::fireclock::BULK_LIFE } else { 1.0 };
+        let mut spent: Vec<usize> = Vec::new();
         let mut hidden = 0u32;
         let mut out: Vec<usize> = Vec::new();
         let mut heat: Vec<(usize, f32)> = Vec::new();
@@ -215,6 +220,12 @@ impl Game {
             if att == Att::Hidden {
                 hidden += 1;
             }
+            let ph = self.fire_clock.phase(center(x, y, z), self.now, base, life_scale);
+            if ph.out {
+                // time is up: charred and out, cooled under its ignition point so leftover heat cannot relight it
+                spent.push(k);
+                continue;
+            }
             let scale = base * Eye::rate(att);
             let mut air = None;
             let mut near: [(usize, f32); 6] = [(0, 0.0); 6];
@@ -230,7 +241,7 @@ impl Game {
                         air = Some((dx, dy, dz));
                     }
                 } else {
-                    near[nn] = (j, spread_ha(dy) * scale);
+                    near[nn] = (j, spread_ha(dy) * scale * ph.spread);
                     nn += 1;
                 }
             }
@@ -243,7 +254,7 @@ impl Game {
             for e in &mut near[..nn] {
                 e.1 *= o2;
             }
-            let burn = if air.is_some() { tick * scale * o2 } else { tick * scale * SMOULDER };
+            let burn = if air.is_some() { tick * scale * o2 } else { tick * scale * SMOULDER } * ph.burn;
             if let Some((dx, dy, dz)) = air {
                 let p = center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * VS;
                 let f = tick * scale * o2;
@@ -259,8 +270,11 @@ impl Game {
                 heat.extend_from_slice(&near[..nn]);
             }
             if let Some((dx, dy, dz)) = air {
-                let p = center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * (VS * 0.6);
-                flames.push(p);
+                // a dying fire shows fewer flames (a fixed share per cell, so the same ones stay lit)
+                if ph.show >= 1.0 || crate::world::hash(x, y, z) < ph.show {
+                    let p = center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * (VS * 0.6);
+                    flames.push(p);
+                }
             }
             // char toward black as the fuel goes
             let ch = ((1.0 - left.max(0.0) / mt.fuel.max(0.1)) * 15.0).round().clamp(0.0, 15.0) as u8;
@@ -285,6 +299,9 @@ impl Game {
         self.resolved.hidden_fires = hidden;
         for k in out {
             self.fires.remove(&k);
+        }
+        for k in spent {
+            self.put_out_world(k);
         }
         for (j, sc) in scorch {
             self.scorch_world(j, sc);
@@ -324,7 +341,20 @@ impl Game {
                 }
             }
         } else {
-            for (p, s, l) in exhaust {
+            // only gas that matters goes to the grid (user, 2026-12-17): under open sky a fire's exhaust just leaves
+            // (its smoke is drawn by `fire_fx` puffs), so the 20 cm grid is not grown for it; in a room or under a
+            // roof it fills the space, smothers the fire and chokes people, so it is simulated
+            let mut open: HashMap<(i32, i32, i32), bool> = HashMap::new();
+            let keep: Vec<(V3, u8, f32)> = exhaust
+                .into_iter()
+                .filter(|&(p, s, _)| {
+                    let (x, y, z) = p.cell();
+                    let w = &self.world;
+                    let sky = *open.entry((x >> 4, y >> 4, z >> 4)).or_insert_with(|| (1..=(OPEN_SKY_M / VS) as i32).all(|h| !w.fsolid(x, y + h, z)));
+                    !sky || s == crate::gas::gas::CO
+                })
+                .collect();
+            for (p, s, l) in keep {
                 self.emit_gas(p, s, l, PLUME_K);
             }
         }
@@ -395,6 +425,22 @@ impl Game {
         }
     }
 
+    /// A burning world voxel whose fire clock ran out: charred black, out, and cooled under its ignition point.
+    fn put_out_world(&mut self, k: usize) {
+        if self.fires.remove(&k).is_none() {
+            return;
+        }
+        let mt = material(self.world.mat[k]);
+        if self.world.mat[k] != 0 && self.world.burn[k] < 15 {
+            self.world.burn[k] = 15;
+            let (x, y, z) = xyz(k);
+            self.world.mark_dirty(x, y, z);
+        }
+        if let Some(e) = self.heat.get_mut(&k) {
+            *e = e.min(mt.ignite * 0.8);
+        }
+    }
+
     /// A world voxel's fuel is spent: it crumbles to ash and smoke, and whatever it held up is checked.
     fn burn_out_world(&mut self, k: usize) {
         let (x, y, z) = xyz(k);
@@ -441,12 +487,27 @@ impl Game {
             if self.bodies[bi].fire.is_empty() {
                 continue;
             }
+            // the fire clock of where the piece is (a piece falling off a burning house shares the house's clock)
+            let life_scale = if self.bulk { crate::fireclock::BULK_LIFE } else { 1.0 };
+            let ph = self.fire_clock.phase(self.bodies[bi].pos, now, self.bodies[bi].fire.len() as f32, life_scale);
+            if ph.out {
+                let b = &mut self.bodies[bi];
+                for k in b.fire.keys().copied().collect::<Vec<_>>() {
+                    if b.gb[k] < 12 {
+                        b.gb[k] = 12;
+                    }
+                }
+                b.fire.clear();
+                b.zones = None;
+                b.rev = b.rev.wrapping_add(1);
+                continue;
+            }
             // big burning pieces burn by zones (`burnzone`): one step per zone instead of per cell
             if self.bodies[bi].zones.is_none() && self.bodies[bi].fire.len() > crate::burnzone::ZONE_ON {
                 crate::burnzone::zone_body(&mut self.bodies[bi], amb);
             }
             if self.bodies[bi].zones.is_some() {
-                let tz = tick0 * Eye::rate(eye.class(self.bodies[bi].pos));
+                let tz = tick0 * Eye::rate(eye.class(self.bodies[bi].pos)) * ph.burn;
                 let gas = &self.gas;
                 let zt = crate::burnzone::tick_zones(&mut self.bodies[bi], tz, amb, &|p| gas.intake_air(p));
                 world_heat.extend_from_slice(&zt.flames);
@@ -456,7 +517,7 @@ impl Game {
                 }
                 continue;
             }
-            let tick = tick0 * stride as f32 * Eye::rate(eye.class(self.bodies[bi].pos));
+            let tick = tick0 * stride as f32 * Eye::rate(eye.class(self.bodies[bi].pos)) * ph.burn;
             let b = &mut self.bodies[bi];
             let keys: Vec<usize> = b.fire.keys().copied().filter(|&k| stride == 1 || (k + phase) % stride == 0).collect();
             let mut heat: Vec<(usize, f32)> = Vec::new();
@@ -481,7 +542,7 @@ impl Game {
                             air = Some(v3(dx as f32, dy as f32, dz as f32));
                         }
                     } else {
-                        heat.push((b.idx(nx, ny, nz), spread_ha(wdy)));
+                        heat.push((b.idx(nx, ny, nz), spread_ha(wdy) * ph.spread));
                     }
                 }
                 let ch0 = (((1.0 - (b.fire.get(&k).copied().unwrap_or(0.0) - tick).max(0.0) / mt.fuel.max(0.1)) * 15.0).round().clamp(0.0, 15.0) as u8) / 3 * 3;
@@ -502,7 +563,7 @@ impl Game {
                 }
                 let burn = if air.is_some() { tick } else { tick * SMOULDER };
                 let left = b.fire.get(&k).copied().unwrap_or(0.0) - burn;
-                if let Some(a) = air {
+                if let Some(a) = air.filter(|_| ph.show >= 1.0 || crate::world::hash(x, y, z) < ph.show) {
                     let p = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS) + a * (VS * 0.6));
                     flames.push(p);
                     world_heat.push(p);

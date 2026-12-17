@@ -316,11 +316,11 @@ impl Game {
     /// fires are resolved.
     fn resolve_far_heat(&mut self) {
         let eye = self.eye();
-        if !eye.big || self.heat.is_empty() {
+        if self.heat.is_empty() || !eye.big && self.fire_clock.zones.is_empty() {
             return;
         }
         let amb = self.ambient;
-        let (w, fires) = (&self.world, &self.fires);
+        let (w, fires, clock, now) = (&self.world, &self.fires, &self.fire_clock, self.now);
         // aftermath: over the hot-cell budget, lukewarm cells (under `AFTER_K` off the world temperature, not burning)
         // past `HIDE_M` are let go too, in the same coarse pass: what a burnt-out street leaves cools at once instead
         // of stepping hundreds of thousands of barely warm cells
@@ -332,7 +332,10 @@ impl Game {
             .filter(|(&k, &e)| {
                 let (x, y, z) = xyz(k);
                 let p = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
-                eye.class(p) == crate::attention::Att::Far || after && eye.d2(p) > hide2 && (e - amb).abs() < AFTER_K
+                // a fire whose time is up leaves no heat to step (2026-12-17): its cells cool at once, unless they
+                // glow or are part-melted (checked below); the char shows what happened
+                eye.big && (eye.class(p) == crate::attention::Att::Far || after && eye.d2(p) > hide2 && (e - amb).abs() < AFTER_K)
+                    || !clock.zones.is_empty() && clock.spent(p, now, 1.0) && e < crate::heat::GLOW_FROM
             })
             .filter(|(&k, &e)| {
                 let m = w.mat[k];
@@ -565,6 +568,11 @@ impl Game {
         let keys: Vec<(usize, f32, f32)> = heat
             .iter()
             .filter_map(|(&k, &e)| {
+                // a burning cell is the fire's: it is held at its ignition point and passes its heat on as flame
+                // (`fire.rs`), so conducting it as well was the same heat twice and most of a big fire's heat step
+                if fires.contains_key(&k) {
+                    return None;
+                }
                 let (s, due) = heat_stride_m(k, me, big, n, near, mul);
                 due.then_some((k, e, dt * s as f32))
             })

@@ -1459,6 +1459,9 @@ pub const PARTICLE_M3: f32 = VS * VS * VS;
 const ABSORB_SCAN: usize = 1500;
 /// A resting particle this far (m) from the player joins the columns once the pool is a quarter full (big worlds).
 const ABSORB_FAR_M: f32 = 15.0;
+/// Past this many particles (a crowd: a body of water, not a jet), resting ones farther than `ABSORB_NEAR_M` join too.
+const ABSORB_CROWD: usize = 1500;
+const ABSORB_NEAR_M: f32 = 1.5;
 
 impl crate::game::Game {
     /// Water and lava columns: take the world's edits, let particles join, step, then do what the step asked for
@@ -1647,6 +1650,9 @@ impl crate::game::Game {
             return;
         }
         let pressure = big && n > crate::fluids::WMAX / 4;
+        // a crowd of particles is a body of water: settled ones join the columns right beside the player too
+        // (2026-12-17: moving water stays particles, still water is the cheap sheet; 10k poured particles cost ~12 ms)
+        let crowd = big && n > ABSORB_CROWD;
         let me = self.pl.p;
         let start = self.water.scan2 % n.max(1);
         let mut i = start;
@@ -1667,7 +1673,7 @@ impl crate::game::Game {
                 let into = surf.is_some_and(|(l, b, _, _)| p.y < l - 0.03 && p.y > b - 0.2 && l - b.max(p.y - 1.0) > 0.12);
                 // resting particles past arm's length always join in a big world (a few hundred left round a crater stayed
                 // particles for good while the pool was under a quarter full); under pressure the near ones go too
-                let far = if pressure { ABSORB_FAR_M * 0.5 } else { ABSORB_FAR_M };
+                let far = if crowd { ABSORB_NEAR_M } else if pressure { ABSORB_FAR_M * 0.5 } else { ABSORB_FAR_M };
                 let rest = big && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > far * far;
                 if into || rest {
                     taken.push(i);

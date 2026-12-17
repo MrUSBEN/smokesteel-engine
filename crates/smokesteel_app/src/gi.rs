@@ -362,9 +362,16 @@ impl Gi {
     /// ping-pong texture).
     fn encode_shift(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
         let Some(dg) = self.gpu_shift.take() else { return };
-        for t in [&self.occ, &self.emi] {
-            Self::copy_shifted(enc, t, &self.scratch, dg, 1);
-            Self::copy_shifted(enc, &self.scratch, t, [0; 3], 1);
+        let dims_i = [GX as i32, GY as i32, GZ as i32];
+        if (0..3).any(|a| dg[a].abs() >= dims_i[a]) {
+            // moved farther than the grid (a teleport): nothing overlaps; the copy would leave the old place's
+            // occupancy in it (ghost shadows over the new ground until the chunks re-uploaded): upload the cleared grid
+            self.upload_box(queue, [0; 3], [GX, GY, GZ]);
+        } else {
+            for t in [&self.occ, &self.emi] {
+                Self::copy_shifted(enc, t, &self.scratch, dg, 1);
+                Self::copy_shifted(enc, &self.scratch, t, [0; 3], 1);
+            }
         }
         let (src, dst) = (self.cur, 1 - self.cur);
         // cells new to the grid start empty (weight 0: the shader lights them with open sky until traced), not with

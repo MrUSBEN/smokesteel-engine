@@ -17,7 +17,7 @@ use smokesteel_core::columns::{col_glow, Columns, Page, FILM};
 const FOAM_V: f32 = 2.5;
 /// Thinnest water (m) drawn.
 const SHOW: f32 = 0.008;
-/// Columns whose levels differ by more than this (m) are not smoothed together: a drop, drawn as a falling sheet.
+/// Drawn levels this far (m) from the simulated ones jump instead of easing (a column that filled or emptied).
 const STEP: f32 = 0.35;
 /// How fast drawn levels follow the simulated ones (1/s).
 const EASE: f32 = 7.0;
@@ -61,7 +61,7 @@ impl Shown {
     }
 }
 
-/// What a corner needs from one column: drawn level, depth, foam, flow (m/s x, z).
+/// What a surface point carries: level, depth, foam, flow (m/s x, z), look code.
 #[derive(Clone, Copy)]
 struct Col {
     lv: f32,
@@ -69,6 +69,7 @@ struct Col {
     foam: f32,
     vx: f32,
     vz: f32,
+    cd: f32,
 }
 
 /// Flow velocity (m/s) through column `c` of `pg`: the mean of its two faces' flows on each axis over the face area.
@@ -81,141 +82,201 @@ fn flow(pg: &Page, c: usize) -> (f32, f32) {
     ((qx / a).clamp(-6.0, 6.0), (qz / a).clamp(-6.0, 6.0))
 }
 
-/// Surface mesh of one page (global metres); empty if nothing in it is wet. `shown` are its drawn levels; columns past
-/// its border are read from `cols` (their simulated levels).
+/// Surface grid spacing (m) for a page whose centre is `d` m from the camera: fine near, coarser away (like the
+/// ground's tiles), independent of the simulation's column size.
+pub fn spacing(d: f32) -> f32 {
+    if d < 48.0 {
+        0.5
+    } else if d < 120.0 {
+        1.0
+    } else if d < 260.0 {
+        2.0
+    } else {
+        4.0
+    }
+}
+
+/// Levels further apart than this (m) are not blended into one surface point (a roof edge, a crater lip): the
+/// point takes the level that weighs most, and the quad between the two levels is a steep white sheet.
+const SPLIT: f32 = 0.8;
+
+/// The liquid surface at global (x, z): a bilinear blend of the four nearest column centres (across page borders,
+/// whatever their size), wet ones only; depth fades with the wet share, so an edge thins to nothing instead of ending
+/// in a column's square. `None` where nothing near is wet.
+fn sample(cols: &Columns, shown: &dyn Fn(&Page, usize) -> f32, x: f32, z: f32) -> Option<Col> {
+    let pg = cols.page_at(x, z)?;
+    let (ox, oz) = pg.origin();
+    let s = pg.s;
+    let (u, v) = ((x - ox) / s - 0.5, (z - oz) / s - 0.5);
+    let (i0, j0) = (u.floor(), v.floor());
+    let (fu, fv) = (u - i0, v - j0);
+    let mut c: [(f32, Option<Col>); 4] = [(0.0, None); 4];
+    for (q, (a, b)) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+        let w = (if a > 0.5 { fu } else { 1.0 - fu }) * (if b > 0.5 { fv } else { 1.0 - fv });
+        let (cx, cz) = (ox + (i0 + a + 0.5) * s, oz + (j0 + b + 0.5) * s);
+        let col = cols.column_at(cx, cz).and_then(|(op, oc)| {
+            (op.d[oc] > FILM.max(SHOW)).then(|| {
+                let (vx, vz) = flow(op, oc);
+                Col { lv: shown(op, oc), d: op.d[oc], foam: (op.speed[oc] / FOAM_V).clamp(0.0, 1.0), vx, vz, cd: code(op.kind[oc], op.e[oc]) }
+            })
+        });
+        c[q] = (w, col);
+    }
+    // the level that weighs most leads; wet columns far off it are left out
+    let lead = c.iter().filter_map(|(w, k)| k.map(|k| (*w, k))).max_by(|a, b| a.0.total_cmp(&b.0))?.1;
+    let (mut sum, mut wsum) = (Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, cd: lead.cd }, 0.0f32);
+    for (w, k) in c.iter() {
+        if let Some(k) = k {
+            if (k.lv - lead.lv).abs() < SPLIT {
+                sum.lv += k.lv * w;
+                sum.d += k.d * w;
+                sum.foam += k.foam * w;
+                sum.vx += k.vx * w;
+                sum.vz += k.vz * w;
+                wsum += w;
+            }
+        }
+    }
+    let wsum = wsum.max(1e-4);
+    // depth by the wet share of all four (the edge thins out); the rest averaged over the wet ones
+    let share = wsum.min(1.0);
+    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd })
+}
+
+/// Surface mesh of one page (global metres); empty if nothing in or right beside it is wet.
 ///
-/// Each wet column is a quad whose corners are the mean of the wet columns around them within `STEP` of its own
-/// level (smooth across a pond or down a gentle run, never a slanted curtain across a roof edge or a crater lip). A dry
-/// column beside water whose ground is above the water line gets a quad too: the surface runs on under the bank and
-/// the terrain's depth test cuts it, so the shoreline is where the water meets the ground, not the columns' squares.
-/// Where water flows over a drop in the ground (a roof edge, a crater wall, a step) a falling sheet is drawn from its
-/// level down to what is below, as white water.
-pub fn page_mesh(pg: &Page, shown: &Shown, cols: &Columns) -> MeshData {
-    let n = pg.n;
+/// One continuous sheet (2026-12-17, play-test 5: the old quad per column showed disjointed squares): a regular
+/// grid at spacing `h` (by distance, `spacing`) whose heights come from `sample`, a smooth blend over column
+/// centres that reads across page borders, so pages of different column sizes and grid spacings meet without steps.
+/// Along an edge whose neighbour page is drawn coarser (`h_of`), the in-between vertices sit on the neighbour's
+/// edge line (no cracks). Foam comes from speed and from the surface's slope, so water pouring over a drop is a
+/// steep white sheet. A grid cell is drawn when any corner is wet; dry corners carry the nearest wet one's level
+/// with no depth (the shore fades; where the ground rises the terrain cuts the surface).
+pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns, h: f32, h_of: &dyn Fn((i32, i32)) -> f32) -> MeshData {
     let mut m = MeshData::default();
-    // a film thinner than `SHOW` is not drawn (what a flood leaves soaking away showed as speckled patches)
-    let wet = |c: usize| pg.d[c] > FILM.max(SHOW);
-    if !(0..n * n).any(wet) {
+    // nothing wet in the page or within a column of it
+    if !pg.d.iter().any(|&d| d > FILM.max(SHOW)) {
         return m;
     }
     let (ox, oz) = pg.origin();
-    let s = pg.s;
-    let lv = |c: usize| if shown.lv.len() == n * n { shown.lv[c] } else { pg.level(c) };
-    let at = |i: i32, j: i32| (i >= 0 && j >= 0 && i < n as i32 && j < n as i32).then(|| i as usize + n * j as usize);
-    // foam of a column: how fast it runs, or how steep the surface is round it
-    let foam_of = |c: usize| -> f32 {
-        let (i, j) = ((c % n) as i32, (c / n) as i32);
-        let mut slope = 0.0f32;
-        for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            if let Some(o) = at(i + di, j + dj) {
-                let dl = (lv(o) - lv(c)).abs();
-                if wet(o) && dl < STEP {
-                    slope = slope.max(dl / s);
-                }
-            }
-        }
-        ((pg.speed[c] / FOAM_V).max((slope - 0.35) / 0.6)).clamp(0.0, 1.0)
-    };
-    // column (i, j) of this page's grid, also past its border (then read from whatever page holds that point)
-    let col = |i: i32, j: i32| -> Option<Col> {
-        if let Some(c) = at(i, j) {
-            if !wet(c) {
-                return None;
-            }
-            let (vx, vz) = flow(pg, c);
-            return Some(Col { lv: lv(c), d: pg.d[c], foam: foam_of(c), vx, vz });
-        }
-        let (x, z) = (ox + (i as f32 + 0.5) * s, oz + (j as f32 + 0.5) * s);
-        let (op, oc) = cols.column_at(x, z)?;
-        if op.d[oc] <= FILM.max(SHOW) {
-            return None;
-        }
-        let (vx, vz) = flow(op, oc);
-        Some(Col { lv: op.level(oc), d: op.d[oc], foam: (op.speed[oc] / FOAM_V).clamp(0.0, 1.0), vx, vz })
-    };
-    // corner (a, b) seen from a column at level `own`: the mean of the wet columns touching it within `STEP`
-    let corner = |a: usize, b: usize, own: f32| -> Option<Col> {
-        let mut sum = Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0 };
-        let mut cnt = 0.0f32;
-        for (x, z) in [(a as i32 - 1, b as i32 - 1), (a as i32, b as i32 - 1), (a as i32 - 1, b as i32), (a as i32, b as i32)] {
-            if let Some(k) = col(x, z) {
-                if (k.lv - own).abs() < STEP {
-                    sum.lv += k.lv;
-                    sum.d += k.d;
-                    sum.foam += k.foam;
-                    sum.vx += k.vx;
-                    sum.vz += k.vz;
-                    cnt += 1.0;
-                }
-            }
-        }
-        (cnt > 0.0).then(|| Col { lv: sum.lv / cnt, d: sum.d / cnt, foam: sum.foam / cnt, vx: sum.vx / cnt, vz: sum.vz / cnt })
-    };
-    let vert = |m: &mut MeshData, p: [f32; 3], k: &Col, cd: f32| {
-        m.verts.push(Vertex { pos: p, nrm: [k.foam, cd, k.d], col: [k.vx, k.vz, 0.0, 1.0], surf: 0.0 });
-    };
-    let tri = |m: &mut MeshData, b: u32| m.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-    for j in 0..n {
-        for i in 0..n {
-            let c = i + n * j;
-            let corners = [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)];
-            let pos = |q: usize, y: f32| [ox + corners[q].0 as f32 * s, y, oz + corners[q].1 as f32 * s];
-            if wet(c) {
-                let own = lv(c);
-                let cd = code(pg.kind[c], pg.e[c]);
-                let (vx, vz) = flow(pg, c);
-                let me = Col { lv: own, d: pg.d[c], foam: foam_of(c), vx, vz };
-                let b = m.verts.len() as u32;
-                for q in 0..4 {
-                    let k = corner(corners[q].0, corners[q].1, own).unwrap_or(me);
-                    vert(&mut m, pos(q, k.lv), &k, cd);
-                }
-                tri(&mut m, b);
-                // falls over the edges it flows across: +x / -x / +z / -z faces with flow out and a drop beyond
-                for (di, dj, q) in [(1i32, 0i32, pg.qx[c]), (-1, 0, if i > 0 { -pg.qx[c - 1] } else { 0.0 }), (0, 1, pg.qz[c]), (0, -1, if j > 0 { -pg.qz[c - n] } else { 0.0 })] {
-                    let Some(o) = at(i as i32 + di, j as i32 + dj) else { continue };
-                    let below = if wet(o) { lv(o) } else { pg.bed[o] };
-                    if q <= 1e-4 || own - below < STEP || pg.bed[c] - pg.bed[o] < STEP {
-                        continue;
-                    }
-                    // the edge shared with `o`, a little out from it so the sheet hangs clear of the lip
-                    let (ex0, ez0, ex1, ez1) = match (di, dj) {
-                        (1, 0) => ((i + 1) as f32, j as f32, (i + 1) as f32, (j + 1) as f32),
-                        (-1, 0) => (i as f32, j as f32, i as f32, (j + 1) as f32),
-                        (0, 1) => (i as f32, (j + 1) as f32, (i + 1) as f32, (j + 1) as f32),
-                        _ => (i as f32, j as f32, (i + 1) as f32, j as f32),
-                    };
-                    let out = (di as f32 * 0.06, dj as f32 * 0.06);
-                    let (ax, az, bx, bz) = (ox + ex0 * s + out.0, oz + ez0 * s + out.1, ox + ex1 * s + out.0, oz + ez1 * s + out.1);
-                    let fall = Col { lv: own, d: (q / s).clamp(0.02, 0.3), foam: 1.0, vx: 0.0, vz: -3.0 };
-                    let b = m.verts.len() as u32;
-                    for p in [[ax, own, az], [bx, own, bz], [bx, below, bz], [ax, below, az]] {
-                        vert(&mut m, p, &fall, cd);
-                    }
-                    tri(&mut m, b);
-                }
+    let n = (16.0 / h).round() as usize;
+    let h = 16.0 / n as f32;
+    let nv = n + 1;
+    // neighbour spacing toward -x, +x, -z, +z (coarser than ours: stitch to it)
+    let k = pg.key;
+    let hn = [h_of((k.0 - 1, k.1)), h_of((k.0 + 1, k.1)), h_of((k.0, k.1 - 1)), h_of((k.0, k.1 + 1))];
+    let at = |x: f32, z: f32| sample(cols, shown, x, z);
+    let mut grid: Vec<Option<Col>> = Vec::with_capacity(nv * nv);
+    for j in 0..nv {
+        for i in 0..nv {
+            let (x, z) = (ox + i as f32 * h, oz + j as f32 * h);
+            // on an edge toward a coarser page: on that page's edge line between its two vertices
+            let edge = if i == 0 && hn[0] > h * 1.5 {
+                Some((hn[0], false))
+            } else if i == n && hn[1] > h * 1.5 {
+                Some((hn[1], false))
+            } else if j == 0 && hn[2] > h * 1.5 {
+                Some((hn[2], true))
+            } else if j == n && hn[3] > h * 1.5 {
+                Some((hn[3], true))
             } else {
-                // bank: ground above the water line of a wet neighbour (cut by the terrain where it rises)
-                let mut lvl: Option<(f32, usize)> = None;
-                for (di, dj) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                    if let Some(o) = at(i as i32 + di, j as i32 + dj) {
-                        if wet(o) && pg.bed[c] > lv(o) - 0.02 && pg.bed[c] < lv(o) + STEP {
-                            lvl = Some((lv(o), o));
-                            break;
+                None
+            };
+            let v = match edge {
+                Some((hc, along_x)) => {
+                    let t = if along_x { x - ox } else { z - oz };
+                    let a = (t / hc).floor() * hc;
+                    let f = (t - a) / hc;
+                    if f < 1e-3 {
+                        at(x, z)
+                    } else {
+                        let (pa, pb) = if along_x { ((ox + a, z), (ox + a + hc, z)) } else { ((x, oz + a), (x, oz + a + hc)) };
+                        match (at(pa.0, pa.1), at(pb.0, pb.1)) {
+                            (Some(p), Some(q)) => Some(Col { lv: p.lv + (q.lv - p.lv) * f, d: p.d + (q.d - p.d) * f, foam: p.foam + (q.foam - p.foam) * f, vx: p.vx + (q.vx - p.vx) * f, vz: p.vz + (q.vz - p.vz) * f, cd: p.cd }),
+                            (Some(p), None) | (None, Some(p)) => Some(Col { d: 0.0, ..p }),
+                            (None, None) => None,
                         }
                     }
                 }
-                let Some((l, o)) = lvl else { continue };
-                let cd = code(pg.kind[o], pg.e[o]);
-                // past the water's edge the corners carry the shore's values (depth fades to nothing: calm at the bank)
-                let edge = Col { lv: l, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0 };
-                let b = m.verts.len() as u32;
-                for q in 0..4 {
-                    let k = corner(corners[q].0, corners[q].1, l).unwrap_or(edge);
-                    vert(&mut m, pos(q, k.lv), &k, cd);
-                }
-                tri(&mut m, b);
+                None => at(x, z),
+            };
+            grid.push(v);
+        }
+    }
+    if grid.iter().all(|g| g.is_none()) {
+        return m;
+    }
+    // dry vertices beside wet ones: the nearest wet neighbour's level, no depth
+    let mut fill = grid.clone();
+    for j in 0..nv {
+        for i in 0..nv {
+            if grid[i + nv * j].is_some() {
+                continue;
             }
+            let mut best: Option<Col> = None;
+            for (di, dj) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+                let (a, b) = (i as i32 + di, j as i32 + dj);
+                if a >= 0 && b >= 0 && (a as usize) < nv && (b as usize) < nv {
+                    if let Some(c) = grid[a as usize + nv * b as usize] {
+                        if best.is_none_or(|bb| c.d > bb.d) {
+                            best = Some(c);
+                        }
+                    }
+                }
+            }
+            fill[i + nv * j] = best.map(|c| Col { d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, ..c });
+        }
+    }
+    // two smoothing passes over inner vertices (borders stay exact, so neighbouring pages still meet): a surging
+    // inflow's column-to-column jumps showed as crumpled shards; smoothed it rolls
+    for _ in 0..2 {
+        let prev = fill.clone();
+        for j in 1..n {
+            for i in 1..n {
+                let Some(c) = prev[i + nv * j] else { continue };
+                let (mut sum, mut cnt) = (c.lv * 2.0, 2.0f32);
+                for (a, b) in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+                    if let Some(o) = prev[a + nv * b] {
+                        if (o.lv - c.lv).abs() < SPLIT {
+                            sum += o.lv;
+                            cnt += 1.0;
+                        }
+                    }
+                }
+                if let Some(f) = fill[i + nv * j].as_mut() {
+                    f.lv = sum / cnt;
+                }
+            }
+        }
+    }
+    // vertices (slope foam from the neighbours' levels)
+    let mut vid = vec![u32::MAX; nv * nv];
+    for j in 0..nv {
+        for i in 0..nv {
+            let Some(c) = fill[i + nv * j] else { continue };
+            let lvl = |a: usize, b: usize| fill[a + nv * b].map_or(c.lv, |q| q.lv);
+            let sx = (lvl((i + 1).min(n), j) - lvl(i.saturating_sub(1), j)).abs() / (2.0 * h);
+            let sz = (lvl(i, (j + 1).min(n)) - lvl(i, j.saturating_sub(1))).abs() / (2.0 * h);
+            let foam = c.foam.max(((sx.max(sz) - 0.35) / 0.6).clamp(0.0, 1.0));
+            vid[i + nv * j] = m.verts.len() as u32;
+            m.verts.push(Vertex { pos: [ox + i as f32 * h, c.lv, oz + j as f32 * h], nrm: [foam, c.cd, c.d], col: [c.vx, c.vz, 0.0, 1.0], surf: 0.0 });
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let q = [i + nv * j, i + nv * (j + 1), i + 1 + nv * (j + 1), i + 1 + nv * j];
+            // drawn if a corner is truly wet (not only filled)
+            if !q.iter().any(|&v| grid[v].is_some_and(|c| c.d > 0.0)) || q.iter().any(|&v| vid[v] == u32::MAX) {
+                continue;
+            }
+            // a cell across a level jump (water on a roof beside water on the ground) is not drawn: a slanted
+            // curtain between the two showed as spikes
+            let lv = q.map(|v| fill[v].map_or(0.0, |c| c.lv));
+            if lv.iter().copied().fold(f32::MIN, f32::max) - lv.iter().copied().fold(f32::MAX, f32::min) > SPLIT {
+                continue;
+            }
+            let [a, b, c, d] = q.map(|v| vid[v]);
+            m.idx.extend_from_slice(&[a, b, c, a, c, d]);
         }
     }
     m

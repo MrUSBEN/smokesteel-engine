@@ -51,6 +51,8 @@ pub const GAS_TICK: f32 = 0.1;
 /// Cells stepped in a tick past which the grid steps every other tick with the double step (a burning street steps
 /// ~290k cells: 40 ms a tick).
 pub const GAS_HEAVY: usize = 150_000;
+/// Most hot cells (and, apart, burning cells) whose warmth goes into the air in one gas tick; past it they take turns.
+pub const GATHER_MAX: usize = 40_000;
 /// How fast warm gas rises (m/s per kelvin above the world temperature): a 250 K plume climbs about 1.5 m/s.
 const BUOY: f32 = 0.006;
 /// Turbulent mixing in warm air (share exchanged per face per tick per kelvin): a flame's plume pulls fresh air in
@@ -1234,7 +1236,12 @@ impl Game {
         let amb = self.ambient;
         let lowest = GASES.iter().filter(|g| g.burn_t > 0.0).map(|g| g.burn_t).fold(f32::INFINITY, f32::min);
         // the hot list split over the pool (each part sums into its own maps, merged after: same totals any split)
-        let cells: Vec<(usize, f32)> = self.heat.iter().map(|(&k, &e)| (k, e)).collect();
+        // sampled over big lists (2026-12-17): at most `GATHER_MAX` hot cells a tick, in turn, each counting for the
+        // ones skipped (warm air is a smooth field; a burning street walked ~500k cells every gas tick)
+        let s = self.heat.len().div_ceil(GATHER_MAX).max(1);
+        let ph = self.gas.roll as usize % s;
+        let cells: Vec<(usize, f32)> = self.heat.iter().skip(ph).step_by(s).map(|(&k, &e)| (k, e)).collect();
+        let wk = s as f32;
         const PARTS: usize = 16;
         let per = cells.len().div_ceil(PARTS).max(1);
         let mut parts: Vec<(CellMap<f32>, CellMap<f32>)> = (0..PARTS).map(|_| Default::default()).collect();
@@ -1254,7 +1261,7 @@ impl Game {
                 if t - amb >= 60.0 {
                     let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
                     if grid.has(x, y, z) {
-                        *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02;
+                        *add.entry(gidx(x, y, z)).or_insert(0.0) += (t - amb) * 0.02 * wk;
                     }
                 }
                 if t >= lowest {
@@ -1276,11 +1283,13 @@ impl Game {
             }
         }
         let pilot = lowest.is_finite();
-        for &k in self.fires.keys() {
+        let sf = self.fires.len().div_ceil(GATHER_MAX).max(1);
+        let wf = sf as f32;
+        for &k in self.fires.keys().skip(self.gas.roll as usize % sf).step_by(sf) {
             let c = crate::probe::cell_pos(k);
             let (x, y, z) = gcell(c + v3(0.0, VS, 0.0));
             if self.gas.has(x, y, z) {
-                *add.entry(gidx(x, y, z)).or_insert(0.0) += 40.0;
+                *add.entry(gidx(x, y, z)).or_insert(0.0) += 40.0 * wf;
             }
             if pilot {
                 let (x, y, z) = gcell(c);
