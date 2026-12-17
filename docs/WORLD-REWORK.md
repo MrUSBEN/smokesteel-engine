@@ -671,3 +671,20 @@ level, burning flag. The material table rules apply per block with block-scaled 
   bubble mesh covers whole 1 m block groups so the swap is per group, not per cell).
 - Many small wounds = many bubbles: closed by age under a budget (oldest first), so cost tracks what is happening.
 - Tests that reach into `gm`/`gs` of pieces need the bubble API; every existing behaviour test must stay green.
+
+### Round 11 progress (2026-12-17)
+Agreed: rounds 11 and 12 back to back, one play-test at the end, then draw-call merging.
+Built (steps 1–2, `blocks.rs`; pieces over `BLOCKS_FROM` = 24k grid cells; small pieces keep the exact cell path):
+- Mass, centre, inertia in one pass; contact samples from 25 cm blocks (`refresh_blocks`).
+- Fracture on the grid (`fracture_grid`): owner per block, per-cell ragged cracks only in blocks beside another
+  chunk, chunks joined by blocks; `cut_parts` copies parts grid to grid (no `Cell` lists). Used by impact breaks,
+  break-offs of big components (one body, then broken) and split (exact hybrid flood: full blocks are one node).
+- Break-off reads and clears world cells a page at a time (generated pages went through a shared cache per cell).
+- Body mesher walks only blocks that can hold surface (same triangles; a quad diagonal may flip). Fog occupancy
+  stamps only a piece's shell.
+- Chimney repro (two heavy missiles, 45 m chimney; noisy, another game was running): fracture 120 → ~10 ms, impact
+  break 153 → ~18–28 ms, refresh 12 → ~4 ms, break-off 80 → ~40 ms, fog body stamps 23–91 → ~0 ms; worst sim step
+  245 → ~40–60 ms.
+Left in round 11: break-off still copies ~2M world cells (40 ms: round 12's world shells remove it), world chunk
+re-mesh after a big break-off (~30 ms), split ~20 ms, body re-mesh of new big pieces (~20 ms, pooled), cold cells and
+bubbles, resting shells instead of the settle bake, meshes per block group.
