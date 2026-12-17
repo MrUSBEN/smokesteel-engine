@@ -1,6 +1,6 @@
 //! Big pieces' 25 cm block paths (`blocks.rs`) against the exact per-cell answers.
 
-use smokesteel_core::blocks::{components, fracture_grid, summarise, BK};
+use smokesteel_core::blocks::{components, fracture_grid, still_one, summarise, BK};
 use smokesteel_core::math::Rng;
 use smokesteel_core::world::VS;
 
@@ -158,4 +158,45 @@ fn block_fracture_keeps_every_cell_once() {
         }
     }
     assert!(owner.values().any(|s| s.len() > 1), "a crack runs through a block, not only along block faces");
+}
+
+#[test]
+fn a_small_carve_is_shown_one_piece_locally_and_a_cut_through_is_not() {
+    let (w, h, d) = (60, 50, 50);
+    let mut g = vec![1u8; (w * h * d) as usize];
+    let at = |x: i32, y: i32, z: i32| (x + w * (z + d * y)) as usize;
+    let n18: Vec<(i32, i32, i32)> = {
+        let mut v = vec![(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
+        for a in -1..=1i32 {
+            for b in -1..=1i32 {
+                for c in -1..=1i32 {
+                    if a.abs() + b.abs() + c.abs() == 2 {
+                        v.push((a, b, c));
+                    }
+                }
+            }
+        }
+        v
+    };
+    let before = summarise(&g, w, h, d).blocks;
+    let metal = |_m: u8| false;
+    // a notch in the middle of a face
+    for y in 20..26 {
+        for z in 0..4 {
+            for x in 20..30 {
+                g[at(x, y, z)] = 0;
+            }
+        }
+    }
+    assert!(still_one(&g, w, h, d, &before, &metal, &n18));
+    assert_eq!(components(&g, w, h, d, &metal, &n18).len(), 1);
+    // a cut right through
+    let mut g2 = vec![1u8; (w * h * d) as usize];
+    for y in 0..h {
+        for z in 0..d {
+            g2[at(31, y, z)] = 0;
+        }
+    }
+    assert!(!still_one(&g2, w, h, d, &before, &metal, &n18));
+    assert_eq!(components(&g2, w, h, d, &metal, &n18).len(), 2);
 }

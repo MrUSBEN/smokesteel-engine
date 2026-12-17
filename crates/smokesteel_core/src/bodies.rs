@@ -416,27 +416,41 @@ impl Game {
     /// `w`; the kept part stays (the others' cells cleared). Returns the new bodies' ids. No list of cells is made: a
     /// fallen chimney is ~2M cells (copying them through `Cell`s was most of a 30 ms break).
     pub(crate) fn cut_parts(&mut self, idx: usize, part: &[u32], n: usize, keep: Option<u32>, v: V3, w: V3) -> Vec<u32> {
+        let _tdbg = crate::bodies::Tdbg::new("cut_parts");
         let (bw, bh, bd, f) = {
             let b = &self.bodies[idx];
             (b.w, b.h, b.d, Frame { pos: b.pos, q: b.q, c: b.c })
         };
+        // each part's box: a slab of rows per task, then merged
+        let rows = 8i32;
+        let mut boxes: Vec<(Vec<[i32; 3]>, Vec<[i32; 3]>)> = (0..(bh + rows - 1) / rows).map(|_| (vec![[i32::MAX; 3]; n], vec![[i32::MIN; 3]; n])).collect();
+        crate::pool::par_each(&mut boxes, |t, (lo, hi)| {
+            for y in t as i32 * rows..((t as i32 + 1) * rows).min(bh) {
+                for z in 0..bd {
+                    let row = (bw * (z + bd * y)) as usize;
+                    for x in 0..bw {
+                        let p = part[row + x as usize];
+                        if p == NO_PART || Some(p) == keep {
+                            continue;
+                        }
+                        let (l, h) = (&mut lo[p as usize], &mut hi[p as usize]);
+                        l[0] = l[0].min(x);
+                        l[1] = l[1].min(y);
+                        l[2] = l[2].min(z);
+                        h[0] = h[0].max(x);
+                        h[1] = h[1].max(y);
+                        h[2] = h[2].max(z);
+                    }
+                }
+            }
+        });
         let mut lo = vec![[i32::MAX; 3]; n];
         let mut hi = vec![[i32::MIN; 3]; n];
-        for y in 0..bh {
-            for z in 0..bd {
-                let row = (bw * (z + bd * y)) as usize;
-                for x in 0..bw {
-                    let p = part[row + x as usize];
-                    if p == NO_PART || Some(p) == keep {
-                        continue;
-                    }
-                    let (l, h) = (&mut lo[p as usize], &mut hi[p as usize]);
-                    l[0] = l[0].min(x);
-                    l[1] = l[1].min(y);
-                    l[2] = l[2].min(z);
-                    h[0] = h[0].max(x);
-                    h[1] = h[1].max(y);
-                    h[2] = h[2].max(z);
+        for (bl, bh_) in &boxes {
+            for p in 0..n {
+                for a in 0..3 {
+                    lo[p][a] = lo[p][a].min(bl[p][a]);
+                    hi[p][a] = hi[p][a].max(bh_[p][a]);
                 }
             }
         }
@@ -451,27 +465,40 @@ impl Game {
             })
             .collect();
         {
-            let b = &mut self.bodies[idx];
-            for y in 0..bh {
-                for z in 0..bd {
-                    let row = (bw * (z + bd * y)) as usize;
-                    for x in 0..bw {
-                        let k = row + x as usize;
-                        let p = part[k];
-                        if p == NO_PART || Some(p) == keep {
-                            continue;
+            // a part per task copies its own cells from inside its box; then the parent's moved cells clear
+            let b = &self.bodies[idx];
+            crate::pool::par_each(&mut grids, |p, g| {
+                let Some(g) = g.as_mut() else { return };
+                let l = lo[p];
+                for y in l[1]..l[1] + g.h {
+                    for z in l[2]..l[2] + g.d {
+                        let row = (bw * (z + bd * y)) as usize;
+                        let grow = (g.w * ((z - l[2]) + g.d * (y - l[1]))) as usize;
+                        for x in l[0]..l[0] + g.w {
+                            let k = row + x as usize;
+                            if part[k] != p as u32 {
+                                continue;
+                            }
+                            let j = grow + (x - l[0]) as usize;
+                            g.gm[j] = b.gm[k];
+                            g.gs[j] = b.gs[k];
+                            g.gc[j] = b.gc[k];
+                            g.gb[j] = b.gb[k];
                         }
-                        let Some(g) = grids[p as usize].as_mut() else { continue };
-                        let l = lo[p as usize];
-                        let j = ((x - l[0]) + g.w * ((z - l[2]) + g.d * (y - l[1]))) as usize;
-                        g.gm[j] = b.gm[k];
-                        g.gs[j] = b.gs[k];
-                        g.gc[j] = b.gc[k];
-                        g.gb[j] = b.gb[k];
-                        b.gm[k] = 0;
                     }
                 }
-            }
+            });
+        }
+        {
+            let b = &mut self.bodies[idx];
+            let mut chunks: Vec<(&mut [u8], &[u32])> = b.gm.chunks_mut(1 << 16).zip(part.chunks(1 << 16)).collect();
+            crate::pool::par_each(&mut chunks, |_, (gm, pt)| {
+                for (m, &p) in gm.iter_mut().zip(pt.iter()) {
+                    if p != NO_PART && Some(p) != keep {
+                        *m = 0;
+                    }
+                }
+            });
             // heat and fire move with their cells (the maps are small next to the grid)
             let local = |k: usize, l: [i32; 3], g: &Grids| {
                 let (x, y, z) = ((k as i32) % bw, (k as i32) / (bw * bd), ((k as i32) / bw) % bd);
@@ -648,7 +675,14 @@ impl Game {
         let comps = if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
             let b = &self.bodies[idx];
             let n18: Vec<_> = nb18().collect();
-            crate::blocks::components(&b.gm, b.w, b.h, b.d, &|m| material(m).class & class::METAL != 0, &n18)
+            let metal = |m: u8| material(m).class & class::METAL != 0;
+            if b.blk.as_deref().is_some_and(|bl| crate::blocks::still_one(&b.gm, b.w, b.h, b.d, bl, &metal, &n18)) {
+                // still one piece: a carve only changes its mass and shape
+                self.refresh_body(idx);
+                return;
+            }
+            let _t = crate::bodies::Tdbg::new("split_flood");
+            crate::blocks::components(&b.gm, b.w, b.h, b.d, &metal, &n18)
         } else {
             let b = &self.bodies[idx];
             let mut seen = vec![false; b.gm.len()];
@@ -1220,7 +1254,9 @@ impl Game {
             let r = &mut self.fx.rng;
             seeds.push([x as f32 + r.r(0.5), y as f32 + r.r(0.5), z as f32 + r.r(0.5)]);
         }
+        let t = crate::bodies::Tdbg::new("fracture_grid");
         let (part, np) = crate::blocks::fracture_grid(&b.gm, b.w, b.h, b.d, &seeds, fr);
+        drop(t);
         if np < 2 {
             return None;
         }
@@ -1389,7 +1425,33 @@ impl Game {
         let _tdbg = crate::bodies::Tdbg::new("detach");
         // page by page (each page found once for all its cells: a chimney breaking off is ~1.9M cells, read cell by
         // cell through the page table and the generator cache it took 30 ms and clearing them 23 ms), then by index
-        c.sort_unstable_by_key(|&i| (crate::world::page_of(i), i));
+        let t = Tdbg::new("det_sort");
+        {
+            // bucket by page (the flood visits neighbours, so a page repeats in long stretches), sort each bucket
+            // on the pool, pages in order
+            let mut at: HashMap<u64, usize> = HashMap::new();
+            let mut buckets: Vec<(u64, Vec<usize>)> = Vec::new();
+            let mut last = (u64::MAX, 0usize);
+            for &i in &c {
+                let p = crate::world::page_of(i);
+                if p != last.0 {
+                    let n = buckets.len();
+                    let b = *at.entry(p).or_insert_with(|| {
+                        buckets.push((p, Vec::new()));
+                        n
+                    });
+                    last = (p, b);
+                }
+                buckets[last.1].1.push(i);
+            }
+            buckets.sort_unstable_by_key(|b| b.0);
+            crate::pool::par_each(&mut buckets, |_, b| b.1.sort_unstable());
+            c.clear();
+            for (_, b) in buckets {
+                c.extend_from_slice(&b);
+            }
+        }
+        drop(t);
         if let Some(&k0) = c.first() {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
@@ -1404,6 +1466,7 @@ impl Game {
         }
         // read on the pool, a run (page) at a time; grains never ride along in a rigid piece: they stay voxels and
         // fall by the grain rule (m 0 here)
+        let t = Tdbg::new("det_read");
         let mut read: Vec<Vec<Cell>> = vec![Vec::new(); runs.len()];
         {
             let w = &self.world;
@@ -1432,8 +1495,10 @@ impl Game {
                     return;
                 };
                 let ri = runs.partition_point(|&(_, b)| b <= r);
-                let (x, y, z) = xyz(i);
-                if let Some(cl) = read[ri].iter_mut().find(|cl| (cl.i, cl.j, cl.k) == (x, y, z)) {
+                // a run's cells keep the run's (index) order
+                let run = &mut read[ri];
+                if let Ok(p) = run.binary_search_by_key(&i, |cl| crate::world::idx(cl.i, cl.j, cl.k)) {
+                    let cl = &mut run[p];
                     if let Some(h) = heat {
                         cl.heat = h;
                     }
@@ -1449,6 +1514,8 @@ impl Game {
                 put(i, None, Some(v));
             }
         }
+        drop(t);
+        let t = Tdbg::new("det_clear");
         // grains left behind wake (they may fall now)
         for &(a, b) in &runs {
             let pm = self.world.mat.page_ref(c[a]);
@@ -1509,8 +1576,11 @@ impl Game {
         if cells.len() < crate::blocks::BLOCKS_FROM {
             cells.sort_unstable_by_key(|c| crate::world::idx(c.i, c.j, c.k));
         }
+        drop(t);
+        let t = Tdbg::new("det_dirty");
         let at: Vec<(i32, i32, i32)> = cells.iter().map(|c| (c.i, c.j, c.k)).collect();
         self.world.mark_dirty_many(&at);
+        drop(t);
         if cells.is_empty() {
             return;
         }
@@ -1631,6 +1701,18 @@ pub const SETTLE_NEAR_M: f32 = 3.0;
 pub const PIECE_SOFT_CAP: usize = 160;
 /// Most pieces baked per settle pass (each re-meshes a few world chunks).
 const SETTLE_PER_PASS: usize = 6;
+/// Big resting pieces (with 25 cm blocks) kept as sleeping shells instead of being written back into the world:
+/// a shell costs nothing while it rests (it is drawn from its mesh and only read when something touches it), where
+/// writing a fallen chimney back cost ~10 ms and a re-mesh of every world chunk it covers (~30 ms). Past this many,
+/// the farthest bake as before.
+pub const MAX_SHELLS: usize = 24;
+
+impl Body {
+    /// A big piece of rubble at rest: kept as it is (see `MAX_SHELLS`).
+    pub fn is_shell(&self) -> bool {
+        self.blk.is_some() && self.debris && self.sleep && self.fire.is_empty()
+    }
+}
 
 impl Game {
     /// Resting rubble settles back into the world (level L3: costs nothing until it is hit again). A piece qualifies
@@ -1645,10 +1727,12 @@ impl Game {
         let over = force || self.bodies.len() > cap;
         let held = self.held.as_ref().map(|h| h.body);
         let me = self.pl.p;
+        let shells_full = force || self.bodies.iter().filter(|b| b.is_shell()).count() > MAX_SHELLS;
         let mut cand: Vec<(f32, u32)> = self
             .bodies
             .iter()
             .filter(|b| b.debris && b.sleep && b.fire.is_empty() && Some(b.id) != held)
+            .filter(|b| b.blk.is_none() || shells_full)
             .filter_map(|b| {
                 let d = b.pos.dist(me);
                 if d < SETTLE_NEAR_M + b.rad {
@@ -1697,7 +1781,7 @@ impl Game {
         let mut cand: Vec<(f32, u32)> = self
             .bodies
             .iter()
-            .filter(|b| Some(b.id) != held)
+            .filter(|b| Some(b.id) != held && !b.is_shell())
             .filter_map(|b| match eye.class(b.pos) {
                 Att::Far if !b.sleep || !b.fire.is_empty() || b.debris && b.still > 2.0 => Some((eye.d2(b.pos), b.id)),
                 Att::Hidden if b.debris && b.sleep && b.fire.is_empty() && b.still > 0.5 => Some((eye.d2(b.pos), b.id)),
@@ -1755,14 +1839,15 @@ impl Game {
             self.bodies[bi].pos.y -= gap as f32 * VS;
         }
         let debris = self.bodies[bi].debris;
-        if debris && self.bake_body(id) {
+        let shell = self.bodies[bi].blk.is_some() && self.bodies.iter().filter(|b| b.is_shell()).count() < MAX_SHELLS;
+        if debris && !shell && self.bake_body(id) {
             self.resolved.pieces += 1;
             return;
         }
         if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
             b.sleep = true;
             b.rest = b.rest.max(30);
-            if debris {
+            if debris && !shell {
                 // nothing under it to settle on (a very long fall): try again next pass
                 b.still = 0.0;
             }

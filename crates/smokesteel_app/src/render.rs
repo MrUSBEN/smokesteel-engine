@@ -2508,9 +2508,11 @@ impl Renderer {
             let list = game.world.take_dirty();
             let view = self.to_view(&list);
             self.pending.retain(|c| !view.contains(c));
+            let t = smokesteel_core::bodies::Tdbg::new("gi_fog_changed");
             self.gi.chunks_changed(&self.queue, &game.world, &view);
             self.fog.chunks_changed(&self.queue, &game.world, &view);
             self.lshadow.chunks_changed(&view);
+            drop(t);
             tick(2, &mut sp);
             // big world: the changes go to the store now, and the store chunks they touch re-mesh
             if let Some(os) = game.outskirts.as_mut() {
@@ -2528,6 +2530,7 @@ impl Renderer {
                             keys.push(k);
                         }
                     }
+                    let _t = smokesteel_core::bodies::Tdbg::new("near_changed");
                     near.changed(&keys, false);
                     near.changed(&mat, true);
                 }

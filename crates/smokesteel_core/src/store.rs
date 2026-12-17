@@ -219,6 +219,7 @@ impl Store {
     /// everything drawn from the store sees an edit the frame it happens. Returns the store chunks whose material
     /// changed (also queued in `saved`, for the far LOD).
     pub fn write_through(&mut self, w: &World, list: &[usize]) -> Vec<Key> {
+        let _tdbg = crate::bodies::Tdbg::new("store_write");
         use world::CS;
         // world chunks grouped by the store chunk they sit in: each store chunk is read, compared and rebuilt once
         let mut groups: Vec<(Key, Vec<usize>)> = Vec::new();
@@ -278,15 +279,24 @@ impl Store {
             let (cx, cy, cz) = world::chunk_xyz(ci);
             let (lo, hi) = ([cx * CS, cy * CS, cz * CS], [cx * CS + CS, cy * CS + CS, cz * CS + CS]);
             let own = w.mat.has_page(ci);
+            // a world chunk is one page of each layer: held once, not looked up per cell
+            let i0 = idx(lo[0], lo[1], lo[2]);
+            let (pm, pc, pb) = (w.mat.page_ref(i0), w.crack.page_ref(i0), w.burn.page_ref(i0));
             let (mut diff_m, mut diff_k) = (false, false);
+            let marks_clear = mk.is_none() && matches!(pc, world::PageRef::Const(0)) && matches!(pb, world::PageRef::Const(0));
             for y in lo[1]..hi[1] {
                 for z in lo[2]..hi[2] {
                     for x in lo[0]..hi[0] {
                         let wi = idx(x, y, z);
-                        let l = li(x, y, z);
-                        diff_m |= own && cur.get(x - ko[0], y - ko[1], z - ko[2]) != w.mat[wi];
-                        let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[l], m.burn[l]));
-                        diff_k |= c0 != w.crack[wi] || b0 != w.burn[wi];
+                        diff_m |= own && cur.get(x - ko[0], y - ko[1], z - ko[2]) != pm.cell(wi);
+                        if !marks_clear {
+                            let l = li(x, y, z);
+                            let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[l], m.burn[l]));
+                            diff_k |= c0 != pc.cell(wi) || b0 != pb.cell(wi);
+                        }
+                    }
+                    if diff_m && (diff_k || marks_clear) {
+                        break;
                     }
                 }
             }
@@ -295,7 +305,7 @@ impl Store {
                 for y in lo[1]..hi[1] {
                     for z in lo[2]..hi[2] {
                         for x in lo[0]..hi[0] {
-                            v[li(x, y, z)] = w.mat[idx(x, y, z)];
+                            v[li(x, y, z)] = pm.cell(idx(x, y, z));
                         }
                     }
                 }
@@ -309,8 +319,8 @@ impl Store {
                     for z in lo[2]..hi[2] {
                         for x in lo[0]..hi[0] {
                             let wi = idx(x, y, z);
-                            cr[li(x, y, z)] = w.crack[wi];
-                            bu[li(x, y, z)] = w.burn[wi];
+                            cr[li(x, y, z)] = pc.cell(wi);
+                            bu[li(x, y, z)] = pb.cell(wi);
                         }
                     }
                 }

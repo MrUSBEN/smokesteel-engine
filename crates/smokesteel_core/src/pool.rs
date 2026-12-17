@@ -84,15 +84,21 @@ pub fn serial_here() {
 /// Run chunks of generation `g` until none are left.
 fn claim(sh: &Shared, g: u64) {
     loop {
-        let c = sh.ctr.load(Ordering::Acquire);
+        let c = sh.ctr.load(Ordering::SeqCst);
         if c >> 32 != g {
             return;
         }
         let k = (c & 0xffff_ffff) as usize;
-        if k >= sh.total.load(Ordering::Acquire) {
+        let total = sh.total.load(Ordering::SeqCst);
+        if total == 0 {
+            // a run being published (`Pool::run`): its total comes right after its generation
+            std::hint::spin_loop();
+            continue;
+        }
+        if k >= total {
             return;
         }
-        if sh.ctr.compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if sh.ctr.compare_exchange_weak(c, c + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             continue;
         }
         // SAFETY: a claimed chunk of the live generation keeps the job alive until `done` counts it
@@ -145,16 +151,21 @@ impl Pool {
             return;
         }
         let sh = self.sh;
-        // SAFETY: the previous generation is finished (done == total), so no worker reads `job` now; the lifetime is
+        // Publish order matters: a worker still in `claim` for the last run holds that run's counter word, and a total
+        // raised before the new generation is stored let it win a chunk of the new run with the old word (a chunk run
+        // twice at once: two tasks pushing into one Vec, 2026-12-17). So: total to 0 (any late claim stops), the job,
+        // the new generation, and only then the total.
+        sh.total.store(0, Ordering::SeqCst);
+        // SAFETY: the previous generation is finished (done == total), so no worker runs `job` now; the lifetime is
         // erased but the pointer is only used until this call returns.
         unsafe {
             let p: Job = std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f as *const _);
             *sh.job.get() = Some(p);
         }
-        sh.total.store(chunks, Ordering::Release);
-        sh.done.store(0, Ordering::Release);
-        let g = (sh.ctr.load(Ordering::Acquire) >> 32) + 1;
-        sh.ctr.store(g << 32, Ordering::Release);
+        sh.done.store(0, Ordering::SeqCst);
+        let g = (sh.ctr.load(Ordering::SeqCst) >> 32) + 1;
+        sh.ctr.store(g << 32, Ordering::SeqCst);
+        sh.total.store(chunks, Ordering::SeqCst);
         {
             let _l = sh.m.lock().unwrap();
             sh.cv.notify_all();
@@ -198,4 +209,25 @@ pub fn par_for<T: Send>(out: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
             f(i, unsafe { &mut *p.add(i) });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Back-to-back small runs: every item runs exactly once per run (a late worker of one run once took a chunk of
+    /// the next, running it twice at once).
+    #[test]
+    fn every_item_runs_once_in_back_to_back_runs() {
+        for r in 0..20_000 {
+            let n = 2 + r % 9;
+            let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+            let mut items: Vec<usize> = (0..n).collect();
+            super::par_each(&mut items, |i, v| {
+                assert_eq!(i, *v);
+                hits[i].fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(hits.iter().all(|h| h.load(Ordering::SeqCst) == 1), "run {r}: {:?}", hits);
+        }
+    }
 }

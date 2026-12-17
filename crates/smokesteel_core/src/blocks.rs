@@ -103,52 +103,84 @@ pub fn summarise(gm: &[u8], w: i32, h: i32, d: i32) -> Summary {
     let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
     let nb = (nx * ny * nz) as usize;
     let mut bl = Blocks { nx, ny, nz, fill: vec![0; nb], lo: vec![[4; 3]; nb], hi: vec![[0; 3]; nb] };
-    let mut mats = [0u32; 256];
-    let (mut n, mut s, mut ss) = (0usize, [0f64; 3], [0f64; 3]);
     let bxs: Vec<(i32, u8)> = (0..w).map(|x| (x / BK, (x % BK) as u8)).collect();
-    for y in 0..h {
-        let (by, ly) = (y / BK, (y % BK) as u8);
-        let yc = y as f64 + 0.5;
-        for z in 0..d {
-            let (bz, lz) = (z / BK, (z % BK) as u8);
-            let zc = z as f64 + 0.5;
-            let row = (w * (z + d * y)) as usize;
-            let brow = (nx * (bz + nz * by)) as usize;
-            // per row: count and x sums here, y and z sums once per row
-            let (mut rn, mut rx, mut rxx) = (0usize, 0f64, 0f64);
-            for x in 0..w {
-                let m = gm[row + x as usize];
-                if m == 0 {
-                    continue;
+    // a layer of blocks per task (its own slice of the block arrays and its own sums), summed in order after
+    struct Part<'a> {
+        fill: &'a mut [u8],
+        lo: &'a mut [[u8; 3]],
+        hi: &'a mut [[u8; 3]],
+        n: usize,
+        s: [f64; 3],
+        ss: [f64; 3],
+        mats: Box<[u32; 256]>,
+    }
+    let per = (nx * nz) as usize;
+    let mut parts: Vec<Part> = bl
+        .fill
+        .chunks_mut(per)
+        .zip(bl.lo.chunks_mut(per))
+        .zip(bl.hi.chunks_mut(per))
+        .map(|((fill, lo), hi)| Part { fill, lo, hi, n: 0, s: [0.0; 3], ss: [0.0; 3], mats: Box::new([0; 256]) })
+        .collect();
+    crate::pool::par_each(&mut parts, |by, pt| {
+        let by = by as i32;
+        for y in by * BK..((by + 1) * BK).min(h) {
+            let ly = (y % BK) as u8;
+            let yc = y as f64 + 0.5;
+            for z in 0..d {
+                let (bz, lz) = (z / BK, (z % BK) as u8);
+                let zc = z as f64 + 0.5;
+                let row = (w * (z + d * y)) as usize;
+                let brow = (nx * bz) as usize;
+                // per row: count and x sums here, y and z sums once per row
+                let (mut rn, mut rx, mut rxx) = (0usize, 0f64, 0f64);
+                for x in 0..w {
+                    let m = gm[row + x as usize];
+                    if m == 0 {
+                        continue;
+                    }
+                    pt.mats[m as usize] += 1;
+                    rn += 1;
+                    let xc = x as f64 + 0.5;
+                    rx += xc;
+                    rxx += xc * xc;
+                    let (bx, lx) = bxs[x as usize];
+                    let bi = brow + bx as usize;
+                    pt.fill[bi] += 1;
+                    let (lo, hi) = (&mut pt.lo[bi], &mut pt.hi[bi]);
+                    lo[0] = lo[0].min(lx);
+                    hi[0] = hi[0].max(lx);
+                    lo[1] = lo[1].min(ly);
+                    hi[1] = hi[1].max(ly);
+                    lo[2] = lo[2].min(lz);
+                    hi[2] = hi[2].max(lz);
                 }
-                mats[m as usize] += 1;
-                rn += 1;
-                let xc = x as f64 + 0.5;
-                rx += xc;
-                rxx += xc * xc;
-                let (bx, lx) = bxs[x as usize];
-                let bi = brow + bx as usize;
-                bl.fill[bi] += 1;
-                let (lo, hi) = (&mut bl.lo[bi], &mut bl.hi[bi]);
-                lo[0] = lo[0].min(lx);
-                hi[0] = hi[0].max(lx);
-                lo[1] = lo[1].min(ly);
-                hi[1] = hi[1].max(ly);
-                lo[2] = lo[2].min(lz);
-                hi[2] = hi[2].max(lz);
-            }
-            if rn > 0 {
-                let r = rn as f64;
-                n += rn;
-                s[0] += rx;
-                ss[0] += rxx;
-                s[1] += yc * r;
-                ss[1] += yc * yc * r;
-                s[2] += zc * r;
-                ss[2] += zc * zc * r;
+                if rn > 0 {
+                    let r = rn as f64;
+                    pt.n += rn;
+                    pt.s[0] += rx;
+                    pt.ss[0] += rxx;
+                    pt.s[1] += yc * r;
+                    pt.ss[1] += yc * yc * r;
+                    pt.s[2] += zc * r;
+                    pt.ss[2] += zc * zc * r;
+                }
             }
         }
+    });
+    let mut mats = [0u32; 256];
+    let (mut n, mut s, mut ss) = (0usize, [0f64; 3], [0f64; 3]);
+    for pt in &parts {
+        n += pt.n;
+        for a in 0..3 {
+            s[a] += pt.s[a];
+            ss[a] += pt.ss[a];
+        }
+        for (m, c) in mats.iter_mut().zip(pt.mats.iter()) {
+            *m += c;
+        }
     }
+    drop(parts);
     Summary { n, s, ss, mats, blocks: bl }
 }
 
@@ -237,15 +269,25 @@ pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: 
     let bidx = |x: i32, y: i32, z: i32| (x + nx * (z + nz * y)) as usize;
     let cidx = |x: i32, y: i32, z: i32| (x + w * (z + d * y)) as usize;
     let inb = |x: i32, y: i32, z: i32| x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
+    let layer = (BK * w * d) as usize;
+    let per_layer = (nx * nz) as usize;
+    // fill per block, a layer of blocks per task (a layer's cells are one run of the grid)
     let mut fill = vec![0u8; nb];
-    for y in 0..h {
-        for z in 0..d {
-            for x in 0..w {
-                if gm[cidx(x, y, z)] != 0 {
-                    fill[bidx(x / BK, y / BK, z / BK)] += 1;
+    {
+        let mut jobs: Vec<&mut [u8]> = fill.chunks_mut(per_layer).collect();
+        crate::pool::par_each(&mut jobs, |by, f| {
+            let by = by as i32;
+            for y in by * BK..((by + 1) * BK).min(h) {
+                for z in 0..d {
+                    let row = cidx(0, y, z);
+                    for x in 0..w {
+                        if gm[row + x as usize] != 0 {
+                            f[((x / BK) + nx * (z / BK)) as usize] += 1;
+                        }
+                    }
                 }
             }
-        }
+        });
     }
     let dist = |x: f32, y: f32, z: f32, si: usize, j: f32| {
         let s = seeds[si];
@@ -277,13 +319,21 @@ pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: 
         }
     }
     // cell owners: the block's, except in blocks beside another owner's block (26 around), where each cell takes its
-    // nearest among those owners with the per-cell jitter (the ragged crack); nodes are (block, owner) pairs
+    // nearest among those owners with the per-cell jitter (the ragged crack); nodes are (block, owner) pairs, numbered
+    // per layer of blocks first (one task each), then offset
+    struct Layer<'a> {
+        part: &'a mut [u32],
+        owner: Vec<u32>,
+        cells: Vec<u32>,
+        bnodes: Vec<(u32, u32)>,
+    }
     let mut part = vec![NONE; gm.len()];
-    let mut bnodes: Vec<(u32, u32)> = vec![(0, 0); nb];
-    let mut node_owner: Vec<u32> = Vec::new();
-    let mut node_cells: Vec<u32> = Vec::new();
-    let mut near: Vec<u32> = Vec::with_capacity(8);
-    for by in 0..ny {
+    let mut layers: Vec<Layer> = part.chunks_mut(layer).map(|p| Layer { part: p, owner: Vec::new(), cells: Vec::new(), bnodes: vec![(0, 0); per_layer] }).collect();
+    crate::pool::par_each(&mut layers, |by, l| {
+        let by = by as i32;
+        let base = cidx(0, by * BK, 0);
+        let mut near: Vec<u32> = Vec::with_capacity(8);
+        let mut local: Vec<u32> = Vec::with_capacity(8);
         for bz in 0..nz {
             for bx in 0..nx {
                 let b = bidx(bx, by, bz);
@@ -304,8 +354,8 @@ pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: 
                         }
                     }
                 }
-                let first = node_owner.len() as u32;
-                let mut local: Vec<u32> = Vec::with_capacity(near.len());
+                let first = l.owner.len() as u32;
+                local.clear();
                 for y in by * BK..((by + 1) * BK).min(h) {
                     for z in bz * BK..((bz + 1) * BK).min(d) {
                         for x in bx * BK..((bx + 1) * BK).min(w) {
@@ -323,20 +373,31 @@ pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: 
                                 Some(li) => li,
                                 None => {
                                     local.push(o);
-                                    node_owner.push(o);
-                                    node_cells.push(0);
+                                    l.owner.push(o);
+                                    l.cells.push(0);
                                     local.len() - 1
                                 }
                             };
                             let node = first + li as u32;
-                            node_cells[node as usize] += 1;
-                            part[k] = node;
+                            l.cells[node as usize] += 1;
+                            l.part[k - base] = node;
                         }
                     }
                 }
-                bnodes[b] = (first, local.len() as u32);
+                l.bnodes[(bx + nx * bz) as usize] = (first, local.len() as u32);
             }
         }
+    });
+    let mut node_owner: Vec<u32> = Vec::new();
+    let mut node_cells: Vec<u32> = Vec::new();
+    let mut bnodes: Vec<(u32, u32)> = Vec::with_capacity(nb);
+    let mut offs: Vec<u32> = Vec::with_capacity(layers.len());
+    for l in &layers {
+        let off = node_owner.len() as u32;
+        offs.push(off);
+        node_owner.extend_from_slice(&l.owner);
+        node_cells.extend_from_slice(&l.cells);
+        bnodes.extend(l.bnodes.iter().map(|&(f, n)| (f + off, n)));
     }
     let nn = node_owner.len();
     let mut parent: Vec<u32> = (0..nn as u32).collect();
@@ -407,20 +468,27 @@ pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: 
             }
         }
     }
-    // number the parts 0.. in grid order
+    // number the parts 0.. in node order (grid order of their first block), then every cell from its node
     let mut slot = vec![NONE; nn];
+    let mut part_of = vec![NONE; nn];
     let mut n = 0u32;
-    for k in 0..part.len() {
-        if part[k] == NONE {
-            continue;
-        }
-        let r = find(&mut parent, part[k]) as usize;
+    for a in 0..nn as u32 {
+        let r = find(&mut parent, a) as usize;
         if slot[r] == NONE {
             slot[r] = n;
             n += 1;
         }
-        part[k] = slot[r];
+        part_of[a as usize] = slot[r];
     }
+    crate::pool::par_each(&mut layers, |by, l| {
+        let off = offs[by];
+        for p in l.part.iter_mut() {
+            if *p != NONE {
+                *p = part_of[(*p + off) as usize];
+            }
+        }
+    });
+    drop(layers);
     (part, n as usize)
 }
 
@@ -433,6 +501,88 @@ pub fn parts_of(comps: &[Vec<usize>], len: usize) -> Vec<u32> {
         }
     }
     part
+}
+
+/// Whether a big piece is still in one part after cells changed in some of its blocks, without flooding all of it.
+/// `before` is its block summary from before the change; the blocks whose fill or extent differ now are the changed
+/// region. A path between two cells that crossed the changed region enters and leaves it through the 25 cm layer
+/// around it, so if every solid cell in that region and layer still joins up inside them (the same neighbour rule
+/// as `components`), so does the piece. `false` means "not shown here" (flood it all), never "split".
+pub fn still_one(gm: &[u8], w: i32, h: i32, d: i32, before: &Blocks, metal: &dyn Fn(u8) -> bool, n18: &[(i32, i32, i32)]) -> bool {
+    let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
+    if (nx, ny, nz) != (before.nx, before.ny, before.nz) {
+        return false;
+    }
+    let cidx = |x: i32, y: i32, z: i32| (x + w * (z + d * y)) as usize;
+    // the changed blocks' box (fill and extent now against before)
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    let now = summarise(gm, w, h, d).blocks;
+    let (fill, elo, ehi) = (&now.fill, &now.lo, &now.hi);
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = before.idx(bx, by, bz);
+                let same = fill[b] == before.fill[b] && (fill[b] == 0 || (elo[b] == before.lo[b] && ehi[b] == before.hi[b]));
+                if !same {
+                    for (a, v) in [bx, by, bz].into_iter().enumerate() {
+                        lo[a] = lo[a].min(v);
+                        hi[a] = hi[a].max(v);
+                    }
+                }
+            }
+        }
+    }
+    if lo[0] > hi[0] {
+        // nothing changed since the summary (it was made after the change): this cannot tell
+        return false;
+    }
+    // the region plus one block around it, in cells
+    let (x0, y0, z0) = ((lo[0] - 1).max(0) * BK, (lo[1] - 1).max(0) * BK, (lo[2] - 1).max(0) * BK);
+    let (x1, y1, z1) = (((hi[0] + 2) * BK).min(w), ((hi[1] + 2) * BK).min(h), ((hi[2] + 2) * BK).min(d));
+    let (sx, sy, sz) = (x1 - x0, y1 - y0, z1 - z0);
+    if (sx * sy * sz) as usize > gm.len() / 4 {
+        // most of the piece changed: the full flood is no dearer
+        return false;
+    }
+    let lidx = |x: i32, y: i32, z: i32| ((x - x0) + sx * ((z - z0) + sz * (y - y0))) as usize;
+    let mut seen = vec![false; (sx * sy * sz) as usize];
+    let mut total = 0usize;
+    let mut start = None;
+    for y in y0..y1 {
+        for z in z0..z1 {
+            for x in x0..x1 {
+                if gm[cidx(x, y, z)] != 0 {
+                    total += 1;
+                    start.get_or_insert((x, y, z));
+                }
+            }
+        }
+    }
+    let Some(s0) = start else { return false };
+    let mut st = vec![s0];
+    seen[lidx(s0.0, s0.1, s0.2)] = true;
+    let mut reached = 1usize;
+    while let Some((x, y, z)) = st.pop() {
+        let met = metal(gm[cidx(x, y, z)]);
+        for &(dx, dy, dz) in n18 {
+            let face = dx.abs() + dy.abs() + dz.abs() == 1;
+            if !face && !met {
+                continue;
+            }
+            let (a, b, c) = (x + dx, y + dy, z + dz);
+            if a < x0 || b < y0 || c < z0 || a >= x1 || b >= y1 || c >= z1 {
+                continue;
+            }
+            let m = gm[cidx(a, b, c)];
+            let l = lidx(a, b, c);
+            if m != 0 && !seen[l] && (face || metal(m)) {
+                seen[l] = true;
+                reached += 1;
+                st.push((a, b, c));
+            }
+        }
+    }
+    reached == total
 }
 
 /// Connected parts of a big piece's cells (the rule of `split_body`: faces, and edges between metal cells), exact,
