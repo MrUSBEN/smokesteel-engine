@@ -1,7 +1,6 @@
 //! Big pieces' 25 cm block paths (`blocks.rs`) against the exact per-cell answers.
 
-use smokesteel_core::blocks::{components, fracture, summarise, BK};
-use smokesteel_core::bodies::Cell;
+use smokesteel_core::blocks::{components, fracture_grid, summarise, BK};
 use smokesteel_core::math::Rng;
 use smokesteel_core::world::VS;
 
@@ -127,37 +126,35 @@ fn block_components_match_the_cell_flood() {
 fn block_fracture_keeps_every_cell_once() {
     let (w, h, d) = (37, 41, 23);
     let g = shape(w, h, d);
-    let mut cells = Vec::new();
-    for y in 0..h {
-        for z in 0..d {
-            for x in 0..w {
-                let m = g[(x + w * (z + d * y)) as usize];
-                if m != 0 {
-                    cells.push(Cell { i: x, j: y, k: z, m, s: 0, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
-                }
-            }
-        }
-    }
-    let n = cells.len();
+    let n = g.iter().filter(|&&m| m != 0).count();
     let mut rng = Rng::new(3);
     let seeds: Vec<[f32; 3]> = (0..6)
-        .map(|_| {
-            let c = &cells[(rng.f() * n as f32) as usize % n];
-            [c.i as f32, c.j as f32, c.k as f32]
+        .map(|_| loop {
+            let k = (rng.f() * g.len() as f32) as usize % g.len();
+            if g[k] != 0 {
+                let k = k as i32;
+                break [(k % w) as f32, (k / (w * d)) as f32, ((k / w) % d) as f32];
+            }
         })
         .collect();
-    let parts = fracture(cells, &seeds, 6.0);
-    assert!(parts.len() >= 4, "breaks into several: {}", parts.len());
-    let mut all: Vec<(i32, i32, i32)> = parts.iter().flatten().map(|c| (c.i, c.j, c.k)).collect();
-    all.sort_unstable();
-    all.dedup();
-    assert_eq!(all.len(), n, "every cell exactly once");
-    assert!(parts.iter().all(|p| p.len() >= 3), "no crumbs");
+    let (part, np) = fracture_grid(&g, w, h, d, &seeds, 6.0);
+    assert!(np >= 4, "breaks into several: {np}");
+    for (k, &p) in part.iter().enumerate() {
+        assert_eq!(p == u32::MAX, g[k] == 0, "a part for every solid cell, none for air");
+        assert!(p == u32::MAX || (p as usize) < np);
+    }
+    let mut size = vec![0usize; np];
+    for &p in part.iter().filter(|&&p| p != u32::MAX) {
+        size[p as usize] += 1;
+    }
+    assert_eq!(size.iter().sum::<usize>(), n);
+    assert!(size.iter().all(|&s| s >= 3), "no crumbs: {size:?}");
     // the cracks are ragged: some 25 cm block holds cells of two parts
     let mut owner = std::collections::HashMap::new();
-    for (pi, p) in parts.iter().enumerate() {
-        for c in p {
-            owner.entry((c.i / BK, c.j / BK, c.k / BK)).or_insert_with(std::collections::HashSet::new).insert(pi);
+    for (k, &p) in part.iter().enumerate() {
+        if p != u32::MAX {
+            let k = k as i32;
+            owner.entry(((k % w) / BK, (k / (w * d)) / BK, ((k / w) % d) / BK)).or_insert_with(std::collections::HashSet::new).insert(p);
         }
     }
     assert!(owner.values().any(|s| s.len() > 1), "a crack runs through a block, not only along block faces");

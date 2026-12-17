@@ -76,21 +76,20 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
     if (0..3).any(|a| c[a] + r < 0.0 || c[a] - r >= [NX, NY, NZ][a] as f32) {
         return Stamp { pose: pose_of(b), rev: b.rev, lo: [i32::MAX; 3], hi: [i32::MIN; 3], cells: Vec::new(), at: 0 };
     }
-    let mut cells: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let turned = b.q.w.abs() < 0.9999;
     let offs: &[(f32, f32, f32)] = if turned {
         &[(0.5, 0.5, 0.5), (0.15, 0.15, 0.15), (0.85, 0.15, 0.15), (0.15, 0.85, 0.15), (0.85, 0.85, 0.15), (0.15, 0.15, 0.85), (0.85, 0.15, 0.85), (0.15, 0.85, 0.85), (0.85, 0.85, 0.85)]
     } else {
         &[(0.5, 0.5, 0.5)]
     };
+    // only the piece's shell: a cell with every face neighbour solid is inside it, where no light reaches (a fallen
+    // chimney is ~2M cells; stamping each with 9 samples into a map was 70-90 ms); a big piece with a current block
+    // summary also skips its buried 25 cm blocks without looking at their cells
+    let keep = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| (bl, bl.surface_blocks(b.w, b.h, b.d)));
+    let mut cells: Vec<(u32, u8)> = Vec::new();
     let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
-    for k in 0..b.gm.len() {
-        let m = b.gm[k];
-        if m == 0 {
-            continue;
-        }
+    let mut stamp = |lx: i32, ly: i32, lz: i32, m: u8, cells: &mut Vec<(u32, u8)>| {
         let o = occ_of(m);
-        let (lx, ly, lz) = b.cell_of(k);
         for &(a, c, d) in offs {
             let p = b.to_world(v3((lx as f32 + a) * vs, (ly as f32 + c) * vs, (lz as f32 + d) * vs));
             // cells of the view volume (its corner `o` in the world)
@@ -99,15 +98,54 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
             if x < 0 || y < 0 || z < 0 || x >= NX || y >= NY || z >= NZ {
                 continue;
             }
-            let e = cells.entry((x + NX * (z + NZ * y)) as u32).or_insert(0);
-            *e = (*e).max(o);
+            cells.push(((x + NX * (z + NZ * y)) as u32, o));
             for (a, v) in [x, y, z].into_iter().enumerate() {
                 lo[a] = lo[a].min(v);
                 hi[a] = hi[a].max(v);
             }
         }
+    };
+    let inner = |x: i32, y: i32, z: i32| b.get(x + 1, y, z) != 0 && b.get(x - 1, y, z) != 0 && b.get(x, y + 1, z) != 0 && b.get(x, y - 1, z) != 0 && b.get(x, y, z + 1) != 0 && b.get(x, y, z - 1) != 0;
+    match &keep {
+        Some((bl, sb)) => {
+            use smokesteel_core::blocks::BK;
+            for by in 0..bl.ny {
+                for bz in 0..bl.nz {
+                    for bx in 0..bl.nx {
+                        if !sb[bl.idx(bx, by, bz)] || bl.fill[bl.idx(bx, by, bz)] == 0 {
+                            continue;
+                        }
+                        for y in by * BK..((by + 1) * BK).min(b.h) {
+                            for z in bz * BK..((bz + 1) * BK).min(b.d) {
+                                for x in bx * BK..((bx + 1) * BK).min(b.w) {
+                                    let m = b.gm[b.idx(x, y, z)];
+                                    if m != 0 && !inner(x, y, z) {
+                                        stamp(x, y, z, m, &mut cells);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            for k in 0..b.gm.len() {
+                let m = b.gm[k];
+                if m == 0 {
+                    continue;
+                }
+                let (lx, ly, lz) = b.cell_of(k);
+                if !inner(lx, ly, lz) {
+                    stamp(lx, ly, lz, m, &mut cells);
+                }
+            }
+        }
     }
-    Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells: cells.into_iter().collect(), at: 0 }
+    // one entry per world cell, the most opaque
+    cells.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    cells.dedup_by_key(|c| c.0);
+    Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells, at: 0 }
 }
 
 fn pose_of(b: &Body) -> [f32; 7] {

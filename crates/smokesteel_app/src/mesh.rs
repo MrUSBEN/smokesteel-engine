@@ -387,7 +387,46 @@ pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, Mes
     let mut hi = [b.w + 1, b.h + 1, b.d + 1];
     lo[axis] = if a0 <= 0 { -1 } else { a0 };
     hi[axis] = if a1 >= n { n + 1 } else { a1 };
-    mesh_grid_ex(&get, false, &col, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], [-b.c.x, -b.c.y, -b.c.z], false, &mut o, &mut g, None);
+    let off = [-b.c.x, -b.c.y, -b.c.z];
+    // a big piece with a current block summary: only runs of blocks that can hold surface are walked (a fallen
+    // chimney's box is mostly air inside and solid wall; walking all of it was 20-25 ms a mesh)
+    if let Some(bl) = b.blk.as_deref().filter(|_| b.blk_rev == b.rev) {
+        use smokesteel_core::blocks::BK;
+        let keep = bl.surface_blocks(b.w, b.h, b.d);
+        let dims = [b.w, b.h, b.d];
+        for by in 0..bl.ny {
+            for bz in 0..bl.nz {
+                let mut bx = 0;
+                while bx < bl.nx {
+                    if !keep[bl.idx(bx, by, bz)] {
+                        bx += 1;
+                        continue;
+                    }
+                    let bx0 = bx;
+                    while bx < bl.nx && keep[bl.idx(bx, by, bz)] {
+                        bx += 1;
+                    }
+                    let mut l = [bx0 * BK, by * BK, bz * BK];
+                    let mut h = [(bx * BK).min(b.w), ((by + 1) * BK).min(b.h), ((bz + 1) * BK).min(b.d)];
+                    for a in 0..3 {
+                        if l[a] == 0 {
+                            l[a] = -1;
+                        }
+                        if h[a] == dims[a] {
+                            h[a] = dims[a] + 1;
+                        }
+                    }
+                    l[axis] = l[axis].max(lo[axis]);
+                    h[axis] = h[axis].min(hi[axis]);
+                    if l[axis] < h[axis] {
+                        mesh_grid_ex(&get, false, &col, l[0], l[1], l[2], h[0], h[1], h[2], off, false, &mut o, &mut g, None);
+                    }
+                }
+            }
+        }
+        return (o, g);
+    }
+    mesh_grid_ex(&get, false, &col, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], off, false, &mut o, &mut g, None);
     (o, g)
 }
 
@@ -511,4 +550,110 @@ pub fn quad() -> MeshData {
     let mut m = MeshData::default();
     push_quad(&mut m, [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], [0.0, 0.0, 1.0]);
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smokesteel_core::bodies::{Cell, WORLD_FRAME};
+    use smokesteel_core::game::Game;
+
+    /// The block-skipping body mesh is the same mesh as the full walk (same triangles), cubes and surfaces both.
+    #[test]
+    fn big_body_mesh_by_blocks_matches_the_full_walk() {
+        let mut g = Game::new_with(1, false);
+        let mut cells = Vec::new();
+        // a hollow tower with a bite and a lump: 34x60x30 box, over `BLOCKS_FROM` cells
+        for y in 0..60 {
+            for z in 0..30 {
+                for x in 0..34 {
+                    let wall = x < 4 || z < 4 || x >= 30 || z >= 26;
+                    let bite = y > 20 && y < 33 && x < 4 && z > 8 && z < 17;
+                    if wall && !bite || (x > 12 && x < 18 && y < 9 && z > 10 && z < 20) {
+                        cells.push(Cell { i: x + 400, j: y + 10, k: z + 300, m: if (x + y) % 9 == 0 { 3 } else { 2 }, s: 128, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
+                    }
+                }
+            }
+        }
+        let id = g.build_body(&cells, WORLD_FRAME, None, None).unwrap();
+        let b = g.body(id).unwrap();
+        assert!(b.blk.is_some() && b.blk_rev == b.rev, "a big piece has a current block summary");
+        for style in [0u8, 1, 2] {
+            crate::pmesh::set_style(style);
+            let (o1, g1) = mesh_body_slab(b, 1, 0, b.h);
+            let mut nb = Body { blk: None, ..clone_body(b) };
+            nb.blk_rev = 0;
+            let (o2, g2) = mesh_body_slab(&nb, 1, 0, nb.h);
+            let tris = |m: &MeshData| {
+                let mut t: Vec<[[i32; 3]; 3]> = m
+                    .idx
+                    .chunks(3)
+                    .map(|c| {
+                        let mut v = [0, 1, 2].map(|k| m.verts[c[k] as usize].pos.map(|p| (p * 4096.0).round() as i32));
+                        v.sort();
+                        v
+                    })
+                    .collect();
+                t.sort();
+                t
+            };
+            assert!(!o2.idx.is_empty(), "style {style}: something meshed");
+            // the same surface: same vertices and triangle count; a surface quad may be split along its other
+            // diagonal where a box edge passes (16 of ~25k here), nothing else
+            let (t1, t2) = (tris(&o1), tris(&o2));
+            let verts = |t: &Vec<[[i32; 3]; 3]>| {
+                let mut v: Vec<[i32; 3]> = t.iter().flatten().copied().collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            assert_eq!(t1.len(), t2.len(), "style {style}: triangle count");
+            assert_eq!(verts(&t1), verts(&t2), "style {style}: same vertices");
+            let s2: std::collections::HashSet<_> = t2.iter().collect();
+            let differ = t1.iter().filter(|t| !s2.contains(t)).count();
+            assert!(differ * 200 < t1.len(), "style {style}: {differ} of {} triangles differ", t1.len());
+            assert_eq!(tris(&g1), tris(&g2), "style {style}: same glass triangles");
+        }
+    }
+
+    fn clone_body(b: &Body) -> Body {
+        Body {
+            id: b.id,
+            w: b.w,
+            h: b.h,
+            d: b.d,
+            gm: b.gm.clone(),
+            gs: b.gs.clone(),
+            gc: b.gc.clone(),
+            gb: b.gb.clone(),
+            c: b.c,
+            pos: b.pos,
+            q: b.q,
+            v: b.v,
+            wv: b.wv,
+            sleep: b.sleep,
+            rest: b.rest,
+            age: b.age,
+            snd: b.snd,
+            bump: b.bump,
+            m: b.m,
+            rad: b.rad,
+            rho: b.rho,
+            inv: b.inv,
+            samp: b.samp.clone(),
+            bsamp: b.bsamp.clone(),
+            heat: b.heat.clone(),
+            fire: b.fire.clone(),
+            zones: None,
+            ash: Vec::new(),
+            ash_t: 0.0,
+            rev: b.rev,
+            hits: b.hits,
+            e: b.e,
+            debris: b.debris,
+            still: b.still,
+            blk: None,
+            blk_rev: 0,
+        }
+    }
 }

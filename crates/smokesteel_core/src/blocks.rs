@@ -6,7 +6,6 @@
 //! Small pieces (under `BLOCKS_FROM` grid cells) keep the exact per-cell path: their cost was never the problem and
 //! their contact samples must follow single cells (a tomato is a handful of voxels).
 
-use crate::bodies::Cell;
 use crate::math::{v3, V3};
 use crate::world::VS;
 
@@ -42,6 +41,47 @@ impl Blocks {
         } else {
             self.fill[self.idx(x, y, z)]
         }
+    }
+    /// Cells a block can hold (fewer at the grid's far edges), for a grid of `w`×`h`×`d` cells.
+    pub fn cap(&self, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> u8 {
+        (BK.min(w - x * BK) * BK.min(h - y * BK) * BK.min(d - z * BK)) as u8
+    }
+    /// Blocks that can hold surface: all but those with nothing solid within one block around them and those buried
+    /// (full, with every block around them full). A mesher walks only these.
+    pub fn surface_blocks(&self, w: i32, h: i32, d: i32) -> Vec<bool> {
+        let mut full = vec![false; self.fill.len()];
+        for y in 0..self.ny {
+            for z in 0..self.nz {
+                for x in 0..self.nx {
+                    let i = self.idx(x, y, z);
+                    full[i] = self.fill[i] > 0 && self.fill[i] == self.cap(x, y, z, w, h, d);
+                }
+            }
+        }
+        let mut out = vec![false; self.fill.len()];
+        for y in 0..self.ny {
+            for z in 0..self.nz {
+                for x in 0..self.nx {
+                    let (mut any, mut all) = (false, true);
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                let (a, b, c) = (x + dx, y + dy, z + dz);
+                                if a < 0 || b < 0 || c < 0 || a >= self.nx || b >= self.ny || c >= self.nz {
+                                    all = false;
+                                    continue;
+                                }
+                                let j = self.idx(a, b, c);
+                                any |= self.fill[j] > 0;
+                                all &= full[j];
+                            }
+                        }
+                    }
+                    out[self.idx(x, y, z)] = any && !all;
+                }
+            }
+        }
+        out
     }
     pub fn solid_blocks(&self) -> usize {
         self.fill.iter().filter(|&&f| f > 0).count()
@@ -185,68 +225,69 @@ pub fn samples(b: &Blocks, c: V3) -> Vec<V3> {
     out
 }
 
-/// Fracture of a big piece (see `bodies::fracture` for the rule): every block goes to its nearest seed (distance
-/// jittered per block), and only blocks next to a block of another seed decide cell by cell with the per-cell jitter,
-/// so the crack faces stay as ragged as before while the interior is decided 125 cells at a time. Chunks are joined
-/// by blocks (two blocks of one chunk that share a face hold together). Crumbs (under 3 cells) join a neighbour.
-pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>> {
-    let n = cells.len();
-    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
-    for c in &cells {
-        for (a, v) in [c.i, c.j, c.k].into_iter().enumerate() {
-            lo[a] = lo[a].min(v);
-            hi[a] = hi[a].max(v);
-        }
-    }
-    let (nx, ny, nz) = ((hi[0] - lo[0]) / BK + 1, (hi[1] - lo[1]) / BK + 1, (hi[2] - lo[2]) / BK + 1);
+/// Fracture of a big piece's grid (see `bodies::fracture` for the rule): every block goes to its nearest seed
+/// (distance jittered per block), and only blocks beside a block of another seed decide cell by cell with the
+/// per-cell jitter, so the crack faces stay as ragged as before while the interior is decided 125 cells at a time.
+/// Chunks hold together by blocks (two blocks of one chunk that share a face). Crumbs (under 3 cells) join a
+/// neighbour. Seeds are in grid cells. Returns a part per grid cell (`u32::MAX` empty) and the number of parts.
+pub fn fracture_grid(gm: &[u8], w: i32, h: i32, d: i32, seeds: &[[f32; 3]], fr: f32) -> (Vec<u32>, usize) {
+    const NONE: u32 = u32::MAX;
+    let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
     let nb = (nx * ny * nz) as usize;
     let bidx = |x: i32, y: i32, z: i32| (x + nx * (z + nz * y)) as usize;
-    let bof = |c: &Cell| bidx((c.i - lo[0]) / BK, (c.j - lo[1]) / BK, (c.k - lo[2]) / BK);
-    // cells grouped by block (counting sort)
-    let mut start = vec![0u32; nb + 1];
-    for c in &cells {
-        start[bof(c) + 1] += 1;
-    }
-    for i in 0..nb {
-        start[i + 1] += start[i];
-    }
-    let mut fillp = start.clone();
-    let mut order = vec![0u32; n];
-    for (ci, c) in cells.iter().enumerate() {
-        let b = bof(c);
-        order[fillp[b] as usize] = ci as u32;
-        fillp[b] += 1;
+    let cidx = |x: i32, y: i32, z: i32| (x + w * (z + d * y)) as usize;
+    let inb = |x: i32, y: i32, z: i32| x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
+    let mut fill = vec![0u8; nb];
+    for y in 0..h {
+        for z in 0..d {
+            for x in 0..w {
+                if gm[cidx(x, y, z)] != 0 {
+                    fill[bidx(x / BK, y / BK, z / BK)] += 1;
+                }
+            }
+        }
     }
     let dist = |x: f32, y: f32, z: f32, si: usize, j: f32| {
         let s = seeds[si];
         ((x - s[0]).powi(2) + (y - s[1]).powi(2) + (z - s[2]).powi(2)).sqrt() + j * (((si * 7 + 3) % 5) as f32 / 4.0)
     };
+    let nearest = |x: f32, y: f32, z: f32, j: f32, among: &mut dyn Iterator<Item = u32>| -> u32 {
+        let mut best = (f32::MAX, 0u32);
+        for si in among {
+            let dd = dist(x, y, z, si as usize, j);
+            if dd < best.0 {
+                best = (dd, si);
+            }
+        }
+        best.1
+    };
     // block owner: nearest seed to the block's centre
-    const NONE: u16 = u16::MAX;
     let mut bown = vec![NONE; nb];
     for by in 0..ny {
         for bz in 0..nz {
             for bx in 0..nx {
                 let b = bidx(bx, by, bz);
-                if start[b] == start[b + 1] {
+                if fill[b] == 0 {
                     continue;
                 }
-                let (x, y, z) = ((lo[0] + bx * BK) as f32 + 2.5, (lo[1] + by * BK) as f32 + 2.5, (lo[2] + bz * BK) as f32 + 2.5);
+                let (x, y, z) = ((bx * BK) as f32 + 2.0, (by * BK) as f32 + 2.0, (bz * BK) as f32 + 2.0);
                 let j = crate::world::hash(bx, by, bz) * fr * 0.9;
-                bown[b] = (0..seeds.len()).min_by(|&a, &c| dist(x, y, z, a, j).total_cmp(&dist(x, y, z, c, j))).unwrap() as u16;
+                bown[b] = nearest(x, y, z, j, &mut (0..seeds.len() as u32));
             }
         }
     }
-    // cell owners: the block's, except in blocks touching another owner's block (26 around), where each cell takes its
-    // nearest among those owners with the per-cell jitter (the ragged crack)
-    let mut owner = vec![0u16; n];
-    let mut near: Vec<u16> = Vec::with_capacity(8);
+    // cell owners: the block's, except in blocks beside another owner's block (26 around), where each cell takes its
+    // nearest among those owners with the per-cell jitter (the ragged crack); nodes are (block, owner) pairs
+    let mut part = vec![NONE; gm.len()];
+    let mut bnodes: Vec<(u32, u32)> = vec![(0, 0); nb];
+    let mut node_owner: Vec<u32> = Vec::new();
+    let mut node_cells: Vec<u32> = Vec::new();
+    let mut near: Vec<u32> = Vec::with_capacity(8);
     for by in 0..ny {
         for bz in 0..nz {
             for bx in 0..nx {
                 let b = bidx(bx, by, bz);
-                let (s0, s1) = (start[b] as usize, start[b + 1] as usize);
-                if s0 == s1 {
+                if fill[b] == 0 {
                     continue;
                 }
                 near.clear();
@@ -254,56 +295,48 @@ pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>>
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         for dx in -1..=1 {
-                            let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                            if x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz {
-                                continue;
-                            }
-                            let o = bown[bidx(x, y, z)];
-                            if o != NONE && !near.contains(&o) {
-                                near.push(o);
+                            if inb(bx + dx, by + dy, bz + dz) {
+                                let o = bown[bidx(bx + dx, by + dy, bz + dz)];
+                                if o != NONE && !near.contains(&o) {
+                                    near.push(o);
+                                }
                             }
                         }
                     }
                 }
-                for &ci in &order[s0..s1] {
-                    let ci = ci as usize;
-                    owner[ci] = if near.len() == 1 {
-                        near[0]
-                    } else {
-                        let c = &cells[ci];
-                        let j = crate::world::hash(c.i, c.j, c.k) * fr * 0.9;
-                        let (x, y, z) = (c.i as f32, c.j as f32, c.k as f32);
-                        *near.iter().min_by(|&&a, &&b| dist(x, y, z, a as usize, j).total_cmp(&dist(x, y, z, b as usize, j))).unwrap()
-                    };
+                let first = node_owner.len() as u32;
+                let mut local: Vec<u32> = Vec::with_capacity(near.len());
+                for y in by * BK..((by + 1) * BK).min(h) {
+                    for z in bz * BK..((bz + 1) * BK).min(d) {
+                        for x in bx * BK..((bx + 1) * BK).min(w) {
+                            let k = cidx(x, y, z);
+                            if gm[k] == 0 {
+                                continue;
+                            }
+                            let o = if near.len() == 1 {
+                                near[0]
+                            } else {
+                                let j = crate::world::hash(x, y, z) * fr * 0.9;
+                                nearest(x as f32, y as f32, z as f32, j, &mut near.iter().copied())
+                            };
+                            let li = match local.iter().position(|&t| t == o) {
+                                Some(li) => li,
+                                None => {
+                                    local.push(o);
+                                    node_owner.push(o);
+                                    node_cells.push(0);
+                                    local.len() - 1
+                                }
+                            };
+                            let node = first + li as u32;
+                            node_cells[node as usize] += 1;
+                            part[k] = node;
+                        }
+                    }
                 }
+                bnodes[b] = (first, local.len() as u32);
             }
         }
-    }
-    // nodes: (block, owner) pairs; union-find joins a node with the same owner's node in each face-neighbour block
-    let mut node_of_cell = vec![0u32; n];
-    let mut bnodes: Vec<(u32, u32)> = vec![(0, 0); nb]; // first node, count
-    let mut node_owner: Vec<u16> = Vec::new();
-    let mut node_cells: Vec<u32> = Vec::new();
-    let mut tmp: Vec<u16> = Vec::with_capacity(8);
-    for b in 0..nb {
-        let (s0, s1) = (start[b] as usize, start[b + 1] as usize);
-        let first = node_owner.len() as u32;
-        tmp.clear();
-        for &ci in &order[s0..s1] {
-            let o = owner[ci as usize];
-            let k = match tmp.iter().position(|&t| t == o) {
-                Some(k) => k,
-                None => {
-                    tmp.push(o);
-                    node_owner.push(o);
-                    node_cells.push(0);
-                    tmp.len() - 1
-                }
-            };
-            node_of_cell[ci as usize] = first + k as u32;
-            node_cells[first as usize + k] += 1;
-        }
-        bnodes[b] = (first, tmp.len() as u32);
     }
     let nn = node_owner.len();
     let mut parent: Vec<u32> = (0..nn as u32).collect();
@@ -320,11 +353,10 @@ pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>>
             for bx in 0..nx {
                 let b = bidx(bx, by, bz);
                 for (dx, dy, dz) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
-                    let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                    if x >= nx || y >= ny || z >= nz {
+                    if !inb(bx + dx, by + dy, bz + dz) {
                         continue;
                     }
-                    let o = bidx(x, y, z);
+                    let o = bidx(bx + dx, by + dy, bz + dz);
                     for a in nodes_in(b) {
                         for c in nodes_in(o) {
                             if node_owner[a as usize] == node_owner[c as usize] {
@@ -339,28 +371,26 @@ pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>>
             }
         }
     }
-    // part size; crumbs (under 3 cells) join a part in a face-neighbour block or their own block
     let mut size = vec![0u32; nn];
     for a in 0..nn as u32 {
         let r = find(&mut parent, a);
         size[r as usize] += node_cells[a as usize];
     }
+    // crumbs (under 3 cells) join a part in their own or a face-neighbour block
     for by in 0..ny {
         for bz in 0..nz {
             for bx in 0..nx {
-                let b = bidx(bx, by, bz);
-                for a in nodes_in(b) {
+                for a in nodes_in(bidx(bx, by, bz)) {
                     let ra = find(&mut parent, a);
                     if size[ra as usize] >= 3 {
                         continue;
                     }
                     let mut to = None;
                     'f: for (dx, dy, dz) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
-                        let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                        if x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz {
+                        if !inb(bx + dx, by + dy, bz + dz) {
                             continue;
                         }
-                        for c in nodes_in(bidx(x, y, z)) {
+                        for c in nodes_in(bidx(bx + dx, by + dy, bz + dz)) {
                             let rc = find(&mut parent, c);
                             if rc != ra && size[rc as usize] >= 3 {
                                 to = Some(rc);
@@ -377,17 +407,32 @@ pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>>
             }
         }
     }
-    let mut slot = vec![u32::MAX; nn];
-    let mut parts: Vec<Vec<Cell>> = Vec::new();
-    for (ci, c) in cells.into_iter().enumerate() {
-        let r = find(&mut parent, node_of_cell[ci]) as usize;
-        if slot[r] == u32::MAX {
-            slot[r] = parts.len() as u32;
-            parts.push(Vec::with_capacity(size[r] as usize));
+    // number the parts 0.. in grid order
+    let mut slot = vec![NONE; nn];
+    let mut n = 0u32;
+    for k in 0..part.len() {
+        if part[k] == NONE {
+            continue;
         }
-        parts[slot[r] as usize].push(c);
+        let r = find(&mut parent, part[k]) as usize;
+        if slot[r] == NONE {
+            slot[r] = n;
+            n += 1;
+        }
+        part[k] = slot[r];
     }
-    parts
+    (part, n as usize)
+}
+
+/// Parts per cell from lists of cell indices (`components`' shape), numbered by list.
+pub fn parts_of(comps: &[Vec<usize>], len: usize) -> Vec<u32> {
+    let mut part = vec![u32::MAX; len];
+    for (p, c) in comps.iter().enumerate() {
+        for &k in c {
+            part[k] = p as u32;
+        }
+    }
+    part
 }
 
 /// Connected parts of a big piece's cells (the rule of `split_body`: faces, and edges between metal cells), exact,

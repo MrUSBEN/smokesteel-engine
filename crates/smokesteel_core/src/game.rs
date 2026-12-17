@@ -1562,6 +1562,7 @@ impl Game {
     /// returns how many columns they cover.
     fn launch_stability(&mut self) -> f32 {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
+        let _tl = crate::bodies::Tdbg::new("stab_launch");
         let mut work = 0.0;
         // only the stored pages are copied here; the worker generates the rest and solves
         let mut cells = 0usize;
@@ -1595,7 +1596,9 @@ impl Game {
     /// was taken are left out (their own edits queued a new check).
     pub(crate) fn land_stability(&mut self) {
         let Some(job) = self.stab_job.take() else { return };
+        let tw = crate::bodies::Tdbg::new("stab_wait");
         let Some((stab, comps)) = job.wait() else { return };
+        drop(tw);
         self.stab = stab;
         self.detach_q.extend(comps);
         self.drain_detach();
