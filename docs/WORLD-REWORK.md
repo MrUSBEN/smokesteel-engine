@@ -616,3 +616,58 @@ chimney repro: `impact_damage` 113 ms on a 1.9 M-cell piece (fracture up to ~33 
 
 Open: underwater look not reaching a deep pit's bottom (not reproduced: the eye counts as dry below a column's bed);
 ice look not checked headlessly (nitrogen vapour hid it).
+
+## Round 11 plan: mesh-first solids (proposed 2026-12-17, waiting for the user's OK)
+User (2026-12-17): "normally everything stays a solid 3d mesh rather than a dense voxel grid and only when forces
+act on it does the voxel engine get used on that particular area/part of the mesh", and "coarse for everything big,
+taxing or huge; high detail only on demand". Today a resting piece's smooth look is a shader over its full 5 cm
+grid: a fallen chimney holds ~1.9 M cells and every system that touches it walks them (chimney repro, round 10:
+impact 113 ms, settle 52 ms, mesh 30–66 ms, stability 95–107 ms).
+
+### The rule
+- **At rest, a solid is a shell**: its mesh (what you see) + a coarse block grid (what the sims read). No 5 cm grid is
+  walked, ever, while it rests or falls whole.
+- **Forces open a bubble**: a hit, cut, blast or tool turns only the touched region (≤ ~2–4 m) into 5 cm cells. The
+  existing voxel rules run there unchanged (carve, crack, char, melt, cast, fracture faces).
+- **A settled bubble closes**: re-meshed once into the shell (marks kept as vertex colour / mask), cells dropped.
+  Budget: N open bubbles near the player; oldest close first.
+- **Breaking happens on blocks**: support, fracture, splitting and contact run on the block grid; a new piece gets the
+  parent's mesh cut along block boundaries plus a bubble on the fresh break faces only (rough edges up close).
+
+### Blocks (25 cm = 5³ cells)
+Per block: fill (0..125 cells), main material, mass, strength (min over the block), heat (one value), char/crack
+level, burning flag. The material table rules apply per block with block-scaled numbers (same rows, no new rules).
+- Mass, inertia, contact samples: from blocks (samples on surface blocks only, as `samp`/`bsamp` now).
+- Heat and fire: per block (burnzone is already 30 cm; heat contact goes per block).
+- Impact damage: the hit block opens a bubble; `impact_fracture` splits by Voronoi over block centres.
+- Support (`stability.rs`): the same flood on blocks: 64–125× fewer nodes.
+- Settling: a resting piece stays a static shell (collision from blocks, drawn from its mesh), never written back
+  into the 5 cm store; touching it wakes it. Replaces `settle_rubble`'s bake.
+
+### Where 5 cm cells come from when a bubble opens
+- Phase A (round 11): each shell keeps its 5 cm cells **cold**: compressed per block (run-length; most blocks are
+  full or empty and cost 1 byte), never walked by a sim. A bubble decompresses only its blocks. Exact, simple,
+  and memory falls ~10–50× (most of a chimney is full blocks).
+- Phase B (round 12): cold cells dropped for generator-made solids (the generator rebuilds them) and for settled
+  bubbles (re-voxelised from the shell mesh + block material). The world store's edited 5 cm pages get the same
+  treatment: settled edits close into shells.
+
+### Meshing
+- A shell's mesh is built once (off-thread, from its cells, the current mesher + smoothing) when it is made, then only
+  when a bubble closes on it, and only for the closed region's sub-mesh (shells are meshed per 1 m block group).
+- Far shells (> ~60 m): mesh from blocks only (cheap, smoothed, noise shading), as far terrain already does.
+
+### Order of work
+1. `Blocks` on `Body` (built alongside the grid; tests that block mass/inertia match cells).
+2. Sims to blocks: impact fracture, heat contact, support/detach, contact samples. Chimney repro target: no step
+   over 8 ms from pieces.
+3. Cold cells + bubbles on pieces (carve/cut/fire open them; close after `BUBBLE_REST_S`).
+4. Resting shells instead of the bake (`settle_rubble`), collision from blocks.
+5. Meshes per block group, rebuilt only for closed bubbles.
+6. Round 12: world store edits close into shells; generator solids drop cold cells; vegetation on the same shell rule.
+
+### Risks
+- Seams/pops when a bubble opens or closes: the shell mesh and bubble mesh must agree at the bubble's edge (the
+  bubble mesh covers whole 1 m block groups so the swap is per group, not per cell).
+- Many small wounds = many bubbles: closed by age under a budget (oldest first), so cost tracks what is happening.
+- Tests that reach into `gm`/`gs` of pieces need the bubble API; every existing behaviour test must stay green.
