@@ -86,6 +86,8 @@ pub struct Body {
     /// Seconds asleep since it last moved (a wake that leaves it calm — an edit or fire beside it — keeps the count, so
     /// rubble beside a burning house still settles).
     pub still: f32,
+    /// 25 cm block summary of a big piece (`blocks.rs`), rebuilt with its mass; `None` for small pieces.
+    pub blk: Option<Box<crate::blocks::Blocks>>,
 }
 
 impl Body {
@@ -285,6 +287,7 @@ impl Game {
 
     /// Turn cells into a new body whatever its size (spawned objects: a tomato is a handful of voxels).
     pub fn build_body(&mut self, cells: &[Cell], f: Frame, v: Option<V3>, w: Option<V3>) -> Option<u32> {
+        let _tdbg = crate::bodies::Tdbg::new("build_body");
         let n = cells.len();
         if n == 0 {
             return None;
@@ -348,6 +351,7 @@ impl Game {
             debris: false,
             still: 0.0,
             e: 0.2,
+            blk: None,
         };
         b.heat.reserve(cells.iter().filter(|c| !c.heat.is_nan()).count());
         b.fire.reserve(cells.iter().filter(|c| c.fire > 0.0).count());
@@ -389,7 +393,13 @@ impl Game {
 
     /// Recompute mass, centre, inertia and contact samples after the voxels changed. Removes empty bodies.
     pub fn refresh_body(&mut self, idx: usize) {
+        let _tdbg = crate::bodies::Tdbg::new("refresh_body");
+        if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
+            self.refresh_blocks(idx);
+            return;
+        }
         let b = &mut self.bodies[idx];
+        b.blk = None;
         let (w, h, d) = (b.w, b.h, b.d);
         let (mut n, mut sx, mut sy, mut sz) = (0usize, 0f64, 0f64, 0f64);
         for y in 0..h {
@@ -454,6 +464,42 @@ impl Game {
         b.rev += 1;
     }
 
+    /// `refresh_body` for a big piece: one pass over its cells for count, centre, inertia and materials, then contact
+    /// samples from its 25 cm blocks (`blocks.rs`); the per-cell face walk was 4-13 ms a call on a fallen chimney.
+    fn refresh_blocks(&mut self, idx: usize) {
+        let b = &mut self.bodies[idx];
+        let sm = crate::blocks::summarise(&b.gm, b.w, b.h, b.d);
+        if sm.n == 0 {
+            let id = b.id;
+            self.remove_body(id);
+            return;
+        }
+        let (mut es, mut rs) = (0.0f64, 0.0f64);
+        for (m, &c) in sm.mats.iter().enumerate() {
+            if c > 0 {
+                es += material(m as u8).bounce as f64 * c as f64;
+                rs += material(m as u8).density as f64 * c as f64;
+            }
+        }
+        let n = sm.n;
+        b.e = (es / n as f64) as f32;
+        b.rho = (rs / n as f64) as f32;
+        let cn = sm.centre();
+        b.pos += b.q.rot(cn - b.c);
+        b.c = cn;
+        b.m = n as f32;
+        let mo = sm.moments();
+        let e = n as f32 * VS * VS / 6.0;
+        b.inv = [1.0 / (mo[1] + mo[2] + e), 1.0 / (mo[0] + mo[2] + e), 1.0 / (mo[0] + mo[1] + e)];
+        b.rad = sm.radius(cn) + 0.5 * VS;
+        let smp = crate::blocks::samples(&sm.blocks, cn);
+        let step = (smp.len().div_ceil(380)).max(1);
+        b.samp = smp.into_iter().step_by(step).collect();
+        b.bsamp = spread_pick(&b.samp, PIECE_SAMPLES);
+        b.blk = Some(Box::new(sm.blocks));
+        b.rev += 1;
+    }
+
     pub fn remove_body(&mut self, id: u32) {
         if let Some(i) = self.body_index(id) {
             self.bodies.remove(i);
@@ -475,10 +521,17 @@ impl Game {
 
     /// Split a carved body into its connected pieces (metal also connects across edges).
     pub fn split_body(&mut self, id: u32) {
-        let Some(idx) = self.body_index(id) else { return };
+        let _tdbg = crate::bodies::Tdbg::new("split");
+        let Some(idx) = self.body_index(id) else {
+            return;
+        };
         // a zoned fire goes back to cells first, so every part keeps burning where it did
         crate::burnzone::unzone(&mut self.bodies[idx]);
-        let comps = {
+        let comps = if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
+            let b = &self.bodies[idx];
+            let n18: Vec<_> = nb18().collect();
+            crate::blocks::components(&b.gm, b.w, b.h, b.d, &|m| material(m).class & class::METAL != 0, &n18)
+        } else {
             let b = &self.bodies[idx];
             let mut seen = vec![false; b.gm.len()];
             let mut comps: Vec<Vec<usize>> = Vec::new();
@@ -522,15 +575,17 @@ impl Game {
             };
             for c in comps.iter().skip(1) {
                 // making a body may drop others (the body cap): find this one again each time
-                let Some(idx) = self.body_index(id) else { break };
+                let Some(idx) = self.body_index(id) else {
+                    break;
+                };
                 let cells: Vec<Cell> = {
                     let b = &mut self.bodies[idx];
                     let cells = c
                         .iter()
                         .map(|&k| {
                             let (i, j, kk) = b.cell_of(k);
-                            let heat = b.heat.remove(&k).unwrap_or(f32::NAN);
-                            let fire = b.fire.remove(&k).unwrap_or(0.0);
+                            let heat = if b.heat.is_empty() { f32::NAN } else { b.heat.remove(&k).unwrap_or(f32::NAN) };
+                            let fire = if b.fire.is_empty() { 0.0 } else { b.fire.remove(&k).unwrap_or(0.0) };
                             Cell { i, j, k: kk, m: b.gm[k], s: b.gs[k], cr: b.gc[k], bu: b.gb[k], heat, fire }
                         })
                         .collect();
@@ -561,7 +616,9 @@ impl Game {
 
     /// A piece bursts into chips (effects) and is gone: a crumb of rubble, or a small piece over the awake cap.
     pub(crate) fn crumble_body(&mut self, id: u32) {
-        let Some(idx) = self.body_index(id) else { return };
+        let Some(idx) = self.body_index(id) else {
+            return;
+        };
         let b = &self.bodies[idx];
         let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
             .filter(|&k| b.gm[k] != 0)
@@ -811,7 +868,9 @@ impl Game {
         // a strike can shatter or split bodies: find both again by id each time
         let (ida, idb) = (self.bodies[ai].id, self.bodies[bi].id);
         for (p, n, s) in strikes {
-            let Some(ai) = self.body_index(ida) else { break };
+            let Some(ai) = self.body_index(ida) else {
+                break;
+            };
             let other = self.body_index(idb);
             self.impact_damage(ai, p, n, s, other);
         }
@@ -822,6 +881,7 @@ impl Game {
     /// hit's energy against each side's material `impact_j` decides what gives, and the material decides how
     /// (glass shatters, sheet metal dents, anything else breaks off in pieces).
     pub(crate) fn impact_damage(&mut self, bi: usize, p: V3, n: V3, speed: f32, other: Option<usize>) {
+        let _tdbg = crate::bodies::Tdbg::new("impact_damage");
         let now = self.now;
         if now - self.bodies[bi].bump < IMPACT_GAP {
             return;
@@ -875,6 +935,7 @@ impl Game {
     /// over (at most the distance cap, `fracture_max`), so a far tower falling as one block lands as a few big
     /// blocks and a pebble never breaks; each piece may break again where it lands, on its own energy.
     fn impact_fracture(&mut self, bi: usize, e: f32) -> bool {
+        let _tdbg = crate::bodies::Tdbg::new("impact_fracture");
         /// Cracking energy per cross-section cell, in `impact_j`, and the smallest piece that breaks across (cells).
         const CRACK_K: f32 = 0.25;
         const MIN_CELLS: f32 = 1500.0;
@@ -886,8 +947,12 @@ impl Game {
         // the piece's own material: the commonest brittle one
         let mut count = [0u32; 256];
         for &m in &b.gm {
-            if m != 0 && material(m).frag > 0 {
-                count[m as usize] += 1;
+            count[m as usize] += 1;
+        }
+        count[0] = 0;
+        for (m, c) in count.iter_mut().enumerate() {
+            if *c > 0 && material(m as u8).frag == 0 {
+                *c = 0;
             }
         }
         let (m, c) = count.iter().enumerate().max_by_key(|x| *x.1).map(|(m, c)| (m as u8, *c)).unwrap();
@@ -916,8 +981,8 @@ impl Game {
                 continue;
             }
             let (i, j, kk) = b.cell_of(s);
-            let heat = b.heat.remove(&s).unwrap_or(f32::NAN);
-            let fire = b.fire.remove(&s).unwrap_or(0.0);
+            let heat = if b.heat.is_empty() { f32::NAN } else { b.heat.remove(&s).unwrap_or(f32::NAN) };
+            let fire = if b.fire.is_empty() { 0.0 } else { b.fire.remove(&s).unwrap_or(0.0) };
             cells.push(Cell { i, j, k: kk, m: b.gm[s], s: b.gs[s], cr: b.gc[s], bu: b.gb[s], heat, fire });
         }
         let pieces = fracture(cells, k, &mut self.fx.rng);
@@ -1102,64 +1167,128 @@ impl Game {
 
     /// Unsupported world component -> loose body (thrown outward by a recent blast).
     pub fn detach_component(&mut self, mut c: Vec<usize>) {
-        // in index order (a support check hands them over in flood order, which hops between chunks on every cell and
-        // missed the dirty-chunk ring: most of 45 ms for a house breaking off whole)
-        c.sort_unstable();
+        let _tdbg = crate::bodies::Tdbg::new("detach");
+        // page by page (each page found once for all its cells: a chimney breaking off is ~1.9M cells, read cell by
+        // cell through the page table and the generator cache it took 30 ms and clearing them 23 ms), then by index
+        c.sort_unstable_by_key(|&i| (crate::world::page_of(i), i));
         if let Some(&k0) = c.first() {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
         }
-        // read the cells on the pool (a house breaking off whole is 160-200k cells: 29 ms on one thread), then clear
-        // them from the world here
-        let mut read = vec![Cell { i: 0, j: 0, k: 0, m: 0, s: 0, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 }; c.len()];
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut s0 = 0;
+        for n in 1..=c.len() {
+            if n == c.len() || crate::world::page_of(c[n]) != crate::world::page_of(c[s0]) {
+                runs.push((s0, n));
+                s0 = n;
+            }
+        }
+        // read on the pool, a run (page) at a time; grains never ride along in a rigid piece: they stay voxels and
+        // fall by the grain rule (m 0 here)
+        let mut read: Vec<Vec<Cell>> = vec![Vec::new(); runs.len()];
         {
-            let (w, heat, fires) = (&self.world, &self.heat, &self.fires);
-            let hot = !heat.is_empty();
-            let lit = !fires.is_empty();
-            crate::pool::par_for(&mut read, |n, out| {
-                let i = c[n];
-                let m = w.mat[i];
-                // grains never ride along in a rigid piece: they stay voxels and fall by the grain rule (m 0 here)
-                if m == 0 || material(m).class & class::GRAIN != 0 {
-                    return;
+            let w = &self.world;
+            let c = &c;
+            let runs = &runs;
+            crate::pool::par_for(&mut read, |r, out| {
+                let (a, b) = runs[r];
+                let (pm, ps, pc, pb) = (w.mat.page_ref(c[a]), w.shade.page_ref(c[a]), w.crack.page_ref(c[a]), w.burn.page_ref(c[a]));
+                out.reserve(b - a);
+                for &i in &c[a..b] {
+                    let m = pm.cell(i);
+                    if m == 0 || material(m).class & class::GRAIN != 0 {
+                        continue;
+                    }
+                    let (x, y, z) = xyz(i);
+                    out.push(Cell { i: x, j: y, k: z, m, s: ps.cell(i), cr: pc.cell(i), bu: pb.cell(i), heat: f32::NAN, fire: 0.0 });
                 }
-                let (x, y, z) = xyz(i);
-                *out = Cell {
-                    i: x,
-                    j: y,
-                    k: z,
-                    m,
-                    s: w.shade[i],
-                    cr: w.crack[i],
-                    bu: w.burn[i],
-                    heat: if hot { heat.get(&i).copied().unwrap_or(f32::NAN) } else { f32::NAN },
-                    fire: if lit { fires.get(&i).copied().unwrap_or(0.0) } else { 0.0 },
-                };
             });
         }
-        let mut cells = Vec::with_capacity(c.len());
-        for (n, cell) in read.into_iter().enumerate() {
-            let i = c[n];
-            if cell.m == 0 {
-                if self.world.mat[i] != 0 {
-                    self.world.grain_wake.push(i);
+        // heat and fire of the component's cells: each map's keys looked up in the (page, index)-sorted component,
+        // then in its run's cells (a hashed lookup per cell was most of the read for a chimney)
+        {
+            let key = |i: usize| (crate::world::page_of(i), i);
+            let mut put = |i: usize, heat: Option<f32>, fire: Option<f32>| {
+                let Ok(r) = c.binary_search_by_key(&key(i), |&j| key(j)) else {
+                    return;
+                };
+                let ri = runs.partition_point(|&(_, b)| b <= r);
+                let (x, y, z) = xyz(i);
+                if let Some(cl) = read[ri].iter_mut().find(|cl| (cl.i, cl.j, cl.k) == (x, y, z)) {
+                    if let Some(h) = heat {
+                        cl.heat = h;
+                    }
+                    if let Some(f) = fire {
+                        cl.fire = f;
+                    }
                 }
+            };
+            for (&i, &v) in self.heat.iter() {
+                put(i, Some(v), None);
+            }
+            for (&i, &v) in self.fires.iter() {
+                put(i, None, Some(v));
+            }
+        }
+        // grains left behind wake (they may fall now)
+        for &(a, b) in &runs {
+            let pm = self.world.mat.page_ref(c[a]);
+            let grains: Vec<usize> = c[a..b]
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let m = pm.cell(i);
+                    m != 0 && material(m).class & class::GRAIN != 0
+                })
+                .collect();
+            drop(pm);
+            self.world.grain_wake.extend(grains);
+        }
+        // clear them from the world, a page at a time
+        let mut cells: Vec<Cell> = Vec::with_capacity(c.len());
+        for (r, out) in read.into_iter().enumerate() {
+            if out.is_empty() {
                 continue;
             }
-            if self.world.owner[i] != 0 {
-                self.sheet_loss(i);
+            let i0 = c[runs[r].0];
+            let owned = !matches!(self.world.owner.page_ref(i0), crate::world::PageRef::Const(0));
+            if owned {
+                for cell in &out {
+                    let i = crate::world::idx(cell.i, cell.j, cell.k);
+                    if self.world.owner[i] != 0 {
+                        self.sheet_loss(i);
+                    }
+                }
             }
-            self.world.mat[i] = 0;
-            if cell.cr != 0 {
-                self.world.crack[i] = 0;
+            {
+                let pg = self.world.mat.page_mut(i0);
+                for cell in &out {
+                    pg[crate::world::offset_of(crate::world::idx(cell.i, cell.j, cell.k))] = 0;
+                }
             }
-            if cell.bu != 0 {
-                self.world.burn[i] = 0;
+            if out.iter().any(|c| c.cr != 0) {
+                let pg = self.world.crack.page_mut(i0);
+                for cell in out.iter().filter(|c| c.cr != 0) {
+                    pg[crate::world::offset_of(crate::world::idx(cell.i, cell.j, cell.k))] = 0;
+                }
             }
-            if !cell.heat.is_nan() {
-                self.heat.remove(&i);
+            if out.iter().any(|c| c.bu != 0) {
+                let pg = self.world.burn.page_mut(i0);
+                for cell in out.iter().filter(|c| c.bu != 0) {
+                    pg[crate::world::offset_of(crate::world::idx(cell.i, cell.j, cell.k))] = 0;
+                }
             }
-            cells.push(cell);
+            if !self.heat.is_empty() {
+                for cell in out.iter().filter(|c| !c.heat.is_nan()) {
+                    self.heat.remove(&crate::world::idx(cell.i, cell.j, cell.k));
+                }
+            }
+            cells.extend(out);
+        }
+        // a small component keeps index order (its fracture seeds are picked by position in the list, so pieces come
+        // out as they always did); a big one stays in page order (sorting ~2M cells again costs more than it is worth)
+        if cells.len() < crate::blocks::BLOCKS_FROM {
+            cells.sort_unstable_by_key(|c| crate::world::idx(c.i, c.j, c.k));
         }
         let at: Vec<(i32, i32, i32)> = cells.iter().map(|c| (c.i, c.j, c.k)).collect();
         self.world.mark_dirty_many(&at);
@@ -1204,7 +1333,9 @@ impl Game {
 
     /// The push a piece gets from a blast in the last half second (away from it, falling off with distance).
     fn blast_push(&mut self, cells: &[Cell]) -> (Option<V3>, Option<V3>) {
-        let Some((bp, bt, br)) = self.last_boom else { return (None, None) };
+        let Some((bp, bt, br)) = self.last_boom else {
+            return (None, None);
+        };
         if self.now - bt >= 0.5 {
             return (None, None);
         }
@@ -1333,7 +1464,9 @@ impl Game {
 
     /// Put a piece's fire out (charred), drop it straight down onto the world and settle it (rubble) or let it rest.
     pub(crate) fn drop_and_settle(&mut self, id: u32) {
-        let Some(bi) = self.bodies.iter().position(|b| b.id == id) else { return };
+        let Some(bi) = self.bodies.iter().position(|b| b.id == id) else {
+            return;
+        };
         {
             let b = &mut self.bodies[bi];
             if !b.fire.is_empty() {
@@ -1388,6 +1521,7 @@ impl Game {
     /// Write a resting piece into the world and remove it. False (and nothing changes) when it does not rest on the
     /// world.
     pub(crate) fn bake_body(&mut self, id: u32) -> bool {
+        let _tdbg = crate::bodies::Tdbg::new("bake");
         let Some(b) = self.body(id) else { return false };
         let out = body_cells(b);
         // rests on the world: some baked cell sits right above solid world that is not part of this piece
@@ -1498,6 +1632,7 @@ pub const FRACTURE_NEAR_M: f32 = 30.0;
 pub const FRACTURE_FAR_M: f32 = 150.0;
 
 fn fracture(cells: Vec<Cell>, kmax: usize, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
+    let _tdbg = crate::bodies::Tdbg::new("fracture");
     let fr = cells.iter().map(|c| material(c.m).frag).max().unwrap_or(0) as f32;
     let n = cells.len();
     if kmax < 2 || fr < 1.0 || (n as f32) < fr * fr * fr * 1.5 {
@@ -1521,6 +1656,9 @@ fn fracture(cells: Vec<Cell>, kmax: usize, rng: &mut crate::math::Rng) -> Vec<Ve
             [c.i as f32 + rng.r(0.5), c.j as f32 + rng.r(0.5), c.k as f32 + rng.r(0.5)]
         })
         .collect();
+    if n >= crate::blocks::BLOCKS_FROM {
+        return crate::blocks::fracture(cells, &seeds, fr);
+    }
     let mut owner = vec![0usize; n];
     for (ci, c) in cells.iter().enumerate() {
         let j = crate::world::hash(c.i, c.j, c.k) * fr * 0.9;
@@ -1663,3 +1801,24 @@ pub static DEBUG: SystemDebug = SystemDebug {
     ],
     inspect: dbg_inspect,
 };
+
+/// Timing of whole-piece work, printed (over 2 ms) when `SMOKESTEEL_TDBG` is set: round 11 measures what big pieces
+/// cost with it (`TDBG name ms` lines in a headless run).
+pub struct Tdbg(&'static str, std::time::Instant);
+fn tdbg_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SMOKESTEEL_TDBG").is_some())
+}
+impl Tdbg {
+    pub fn new(n: &'static str) -> Self {
+        Tdbg(n, std::time::Instant::now())
+    }
+}
+impl Drop for Tdbg {
+    fn drop(&mut self) {
+        let ms = self.1.elapsed().as_secs_f32() * 1000.0;
+        if ms > 2.0 && tdbg_on() {
+            println!("TDBG {} {:.1} ms", self.0, ms);
+        }
+    }
+}

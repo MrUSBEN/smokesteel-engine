@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod attention;
 pub mod bigevent;
+pub mod blocks;
 pub mod bodies;
 pub mod burnzone;
 pub mod calls;

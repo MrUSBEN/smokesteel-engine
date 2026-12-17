@@ -1,0 +1,534 @@
+//! Coarse blocks of a loose piece (WORLD-REWORK "Round 11 plan": mesh-first solids). A big piece's whole-piece work
+//! (mass, centre, inertia, contact samples, fracture) runs on 25 cm blocks (5³ cells) instead of every 5 cm cell:
+//! a fallen chimney is ~15k blocks, not ~1.9M cells. The 5 cm cells stay for the look and for local work (carving,
+//! char, cracks), which only ever touches a few blocks.
+//!
+//! Small pieces (under `BLOCKS_FROM` grid cells) keep the exact per-cell path: their cost was never the problem and
+//! their contact samples must follow single cells (a tomato is a handful of voxels).
+
+use crate::bodies::Cell;
+use crate::math::{v3, V3};
+use crate::world::VS;
+
+const NB6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
+
+/// Cells per block edge (25 cm).
+pub const BK: i32 = 5;
+/// Pieces whose grid box holds at least this many cells use blocks.
+pub const BLOCKS_FROM: usize = 24_000;
+
+/// Fill and filled extent of each block of a piece's grid. Index `x + nx*(z + nz*y)` like the cells.
+#[derive(Clone, Debug, Default)]
+pub struct Blocks {
+    pub nx: i32,
+    pub ny: i32,
+    pub nz: i32,
+    /// Solid cells in the block (0..=125).
+    pub fill: Vec<u8>,
+    /// Filled cells' extent inside the block (0..=4 per axis, x y z), valid where `fill > 0`.
+    pub lo: Vec<[u8; 3]>,
+    pub hi: Vec<[u8; 3]>,
+}
+
+impl Blocks {
+    #[inline]
+    pub fn idx(&self, x: i32, y: i32, z: i32) -> usize {
+        (x + self.nx * (z + self.nz * y)) as usize
+    }
+    #[inline]
+    pub fn fill_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        if x < 0 || y < 0 || z < 0 || x >= self.nx || y >= self.ny || z >= self.nz {
+            0
+        } else {
+            self.fill[self.idx(x, y, z)]
+        }
+    }
+    pub fn solid_blocks(&self) -> usize {
+        self.fill.iter().filter(|&&f| f > 0).count()
+    }
+}
+
+/// One pass over a piece's material grid: cell count, coordinate sums (for centre and inertia), cells per material
+/// and the block summary.
+pub struct Summary {
+    pub n: usize,
+    /// Sums of cell centres (in cells: x + 0.5) and of their squares, per axis.
+    pub s: [f64; 3],
+    pub ss: [f64; 3],
+    pub mats: [u32; 256],
+    pub blocks: Blocks,
+}
+
+pub fn summarise(gm: &[u8], w: i32, h: i32, d: i32) -> Summary {
+    let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
+    let nb = (nx * ny * nz) as usize;
+    let mut bl = Blocks { nx, ny, nz, fill: vec![0; nb], lo: vec![[4; 3]; nb], hi: vec![[0; 3]; nb] };
+    let mut mats = [0u32; 256];
+    let (mut n, mut s, mut ss) = (0usize, [0f64; 3], [0f64; 3]);
+    let bxs: Vec<(i32, u8)> = (0..w).map(|x| (x / BK, (x % BK) as u8)).collect();
+    for y in 0..h {
+        let (by, ly) = (y / BK, (y % BK) as u8);
+        let yc = y as f64 + 0.5;
+        for z in 0..d {
+            let (bz, lz) = (z / BK, (z % BK) as u8);
+            let zc = z as f64 + 0.5;
+            let row = (w * (z + d * y)) as usize;
+            let brow = (nx * (bz + nz * by)) as usize;
+            // per row: count and x sums here, y and z sums once per row
+            let (mut rn, mut rx, mut rxx) = (0usize, 0f64, 0f64);
+            for x in 0..w {
+                let m = gm[row + x as usize];
+                if m == 0 {
+                    continue;
+                }
+                mats[m as usize] += 1;
+                rn += 1;
+                let xc = x as f64 + 0.5;
+                rx += xc;
+                rxx += xc * xc;
+                let (bx, lx) = bxs[x as usize];
+                let bi = brow + bx as usize;
+                bl.fill[bi] += 1;
+                let (lo, hi) = (&mut bl.lo[bi], &mut bl.hi[bi]);
+                lo[0] = lo[0].min(lx);
+                hi[0] = hi[0].max(lx);
+                lo[1] = lo[1].min(ly);
+                hi[1] = hi[1].max(ly);
+                lo[2] = lo[2].min(lz);
+                hi[2] = hi[2].max(lz);
+            }
+            if rn > 0 {
+                let r = rn as f64;
+                n += rn;
+                s[0] += rx;
+                ss[0] += rxx;
+                s[1] += yc * r;
+                ss[1] += yc * yc * r;
+                s[2] += zc * r;
+                ss[2] += zc * zc * r;
+            }
+        }
+    }
+    Summary { n, s, ss, mats, blocks: bl }
+}
+
+impl Summary {
+    /// Centre of mass in grid space (metres).
+    pub fn centre(&self) -> V3 {
+        let n = self.n.max(1) as f64;
+        v3((self.s[0] / n) as f32 * VS, (self.s[1] / n) as f32 * VS, (self.s[2] / n) as f32 * VS)
+    }
+    /// Second moments about the centre per axis (Σ (a - c)², m²), exact over the cells.
+    pub fn moments(&self) -> [f32; 3] {
+        let n = self.n.max(1) as f64;
+        let v = VS as f64;
+        [0, 1, 2].map(|a| ((self.ss[a] - self.s[a] * self.s[a] / n) * v * v).max(0.0) as f32)
+    }
+    /// Farthest filled cell corner from `c` (m), from the blocks' filled extents.
+    pub fn radius(&self, c: V3) -> f32 {
+        let b = &self.blocks;
+        let mut r2 = 0f32;
+        for by in 0..b.ny {
+            for bz in 0..b.nz {
+                for bx in 0..b.nx {
+                    let i = b.idx(bx, by, bz);
+                    if b.fill[i] == 0 {
+                        continue;
+                    }
+                    let (lo, hi) = (b.lo[i], b.hi[i]);
+                    let o = [bx * BK, by * BK, bz * BK];
+                    let mut d2 = 0.0;
+                    for a in 0..3 {
+                        let p0 = (o[a] + lo[a] as i32) as f32 * VS - [c.x, c.y, c.z][a];
+                        let p1 = (o[a] + hi[a] as i32 + 1) as f32 * VS - [c.x, c.y, c.z][a];
+                        d2 += p0.abs().max(p1.abs()).powi(2);
+                    }
+                    r2 = r2.max(d2);
+                }
+            }
+        }
+        r2.sqrt()
+    }
+}
+
+/// Contact samples of a big piece, relative to its centre `c` (grid metres): one per open block face, on the face of
+/// the block's outermost filled cells (so a piece resting on the ground touches it at its real lowest cells), at the
+/// middle of the block's filled extent across the face. A face is open where the next block is empty (or out of the
+/// grid) or where the block's own cells stop short of the face (its surface runs inside it).
+pub fn samples(b: &Blocks, c: V3) -> Vec<V3> {
+    const DIRS: [(usize, i32); 6] = [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)];
+    let mut out = Vec::new();
+    for by in 0..b.ny {
+        for bz in 0..b.nz {
+            for bx in 0..b.nx {
+                let i = b.idx(bx, by, bz);
+                if b.fill[i] == 0 {
+                    continue;
+                }
+                let (lo, hi) = (b.lo[i], b.hi[i]);
+                let o = [bx * BK, by * BK, bz * BK];
+                let mid = [0, 1, 2].map(|a| (o[a] as f32 + (lo[a] as f32 + hi[a] as f32 + 1.0) * 0.5) * VS);
+                for (a, s) in DIRS {
+                    let mut nb = [bx, by, bz];
+                    nb[a] += s;
+                    let inner = if s > 0 { hi[a] < (BK - 1) as u8 } else { lo[a] > 0 };
+                    if !inner && b.fill_at(nb[0], nb[1], nb[2]) != 0 {
+                        continue;
+                    }
+                    let mut p = mid;
+                    p[a] = if s > 0 { (o[a] + hi[a] as i32) as f32 * VS + 0.95 * VS } else { (o[a] + lo[a] as i32) as f32 * VS + 0.05 * VS };
+                    out.push(v3(p[0] - c.x, p[1] - c.y, p[2] - c.z));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fracture of a big piece (see `bodies::fracture` for the rule): every block goes to its nearest seed (distance
+/// jittered per block), and only blocks next to a block of another seed decide cell by cell with the per-cell jitter,
+/// so the crack faces stay as ragged as before while the interior is decided 125 cells at a time. Chunks are joined
+/// by blocks (two blocks of one chunk that share a face hold together). Crumbs (under 3 cells) join a neighbour.
+pub fn fracture(cells: Vec<Cell>, seeds: &[[f32; 3]], fr: f32) -> Vec<Vec<Cell>> {
+    let n = cells.len();
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for c in &cells {
+        for (a, v) in [c.i, c.j, c.k].into_iter().enumerate() {
+            lo[a] = lo[a].min(v);
+            hi[a] = hi[a].max(v);
+        }
+    }
+    let (nx, ny, nz) = ((hi[0] - lo[0]) / BK + 1, (hi[1] - lo[1]) / BK + 1, (hi[2] - lo[2]) / BK + 1);
+    let nb = (nx * ny * nz) as usize;
+    let bidx = |x: i32, y: i32, z: i32| (x + nx * (z + nz * y)) as usize;
+    let bof = |c: &Cell| bidx((c.i - lo[0]) / BK, (c.j - lo[1]) / BK, (c.k - lo[2]) / BK);
+    // cells grouped by block (counting sort)
+    let mut start = vec![0u32; nb + 1];
+    for c in &cells {
+        start[bof(c) + 1] += 1;
+    }
+    for i in 0..nb {
+        start[i + 1] += start[i];
+    }
+    let mut fillp = start.clone();
+    let mut order = vec![0u32; n];
+    for (ci, c) in cells.iter().enumerate() {
+        let b = bof(c);
+        order[fillp[b] as usize] = ci as u32;
+        fillp[b] += 1;
+    }
+    let dist = |x: f32, y: f32, z: f32, si: usize, j: f32| {
+        let s = seeds[si];
+        ((x - s[0]).powi(2) + (y - s[1]).powi(2) + (z - s[2]).powi(2)).sqrt() + j * (((si * 7 + 3) % 5) as f32 / 4.0)
+    };
+    // block owner: nearest seed to the block's centre
+    const NONE: u16 = u16::MAX;
+    let mut bown = vec![NONE; nb];
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = bidx(bx, by, bz);
+                if start[b] == start[b + 1] {
+                    continue;
+                }
+                let (x, y, z) = ((lo[0] + bx * BK) as f32 + 2.5, (lo[1] + by * BK) as f32 + 2.5, (lo[2] + bz * BK) as f32 + 2.5);
+                let j = crate::world::hash(bx, by, bz) * fr * 0.9;
+                bown[b] = (0..seeds.len()).min_by(|&a, &c| dist(x, y, z, a, j).total_cmp(&dist(x, y, z, c, j))).unwrap() as u16;
+            }
+        }
+    }
+    // cell owners: the block's, except in blocks touching another owner's block (26 around), where each cell takes its
+    // nearest among those owners with the per-cell jitter (the ragged crack)
+    let mut owner = vec![0u16; n];
+    let mut near: Vec<u16> = Vec::with_capacity(8);
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = bidx(bx, by, bz);
+                let (s0, s1) = (start[b] as usize, start[b + 1] as usize);
+                if s0 == s1 {
+                    continue;
+                }
+                near.clear();
+                near.push(bown[b]);
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                            if x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz {
+                                continue;
+                            }
+                            let o = bown[bidx(x, y, z)];
+                            if o != NONE && !near.contains(&o) {
+                                near.push(o);
+                            }
+                        }
+                    }
+                }
+                for &ci in &order[s0..s1] {
+                    let ci = ci as usize;
+                    owner[ci] = if near.len() == 1 {
+                        near[0]
+                    } else {
+                        let c = &cells[ci];
+                        let j = crate::world::hash(c.i, c.j, c.k) * fr * 0.9;
+                        let (x, y, z) = (c.i as f32, c.j as f32, c.k as f32);
+                        *near.iter().min_by(|&&a, &&b| dist(x, y, z, a as usize, j).total_cmp(&dist(x, y, z, b as usize, j))).unwrap()
+                    };
+                }
+            }
+        }
+    }
+    // nodes: (block, owner) pairs; union-find joins a node with the same owner's node in each face-neighbour block
+    let mut node_of_cell = vec![0u32; n];
+    let mut bnodes: Vec<(u32, u32)> = vec![(0, 0); nb]; // first node, count
+    let mut node_owner: Vec<u16> = Vec::new();
+    let mut node_cells: Vec<u32> = Vec::new();
+    let mut tmp: Vec<u16> = Vec::with_capacity(8);
+    for b in 0..nb {
+        let (s0, s1) = (start[b] as usize, start[b + 1] as usize);
+        let first = node_owner.len() as u32;
+        tmp.clear();
+        for &ci in &order[s0..s1] {
+            let o = owner[ci as usize];
+            let k = match tmp.iter().position(|&t| t == o) {
+                Some(k) => k,
+                None => {
+                    tmp.push(o);
+                    node_owner.push(o);
+                    node_cells.push(0);
+                    tmp.len() - 1
+                }
+            };
+            node_of_cell[ci as usize] = first + k as u32;
+            node_cells[first as usize + k] += 1;
+        }
+        bnodes[b] = (first, tmp.len() as u32);
+    }
+    let nn = node_owner.len();
+    let mut parent: Vec<u32> = (0..nn as u32).collect();
+    fn find(p: &mut [u32], mut a: u32) -> u32 {
+        while p[a as usize] != a {
+            p[a as usize] = p[p[a as usize] as usize];
+            a = p[a as usize];
+        }
+        a
+    }
+    let nodes_in = |b: usize| bnodes[b].0..bnodes[b].0 + bnodes[b].1;
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = bidx(bx, by, bz);
+                for (dx, dy, dz) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+                    let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                    if x >= nx || y >= ny || z >= nz {
+                        continue;
+                    }
+                    let o = bidx(x, y, z);
+                    for a in nodes_in(b) {
+                        for c in nodes_in(o) {
+                            if node_owner[a as usize] == node_owner[c as usize] {
+                                let (ra, rc) = (find(&mut parent, a), find(&mut parent, c));
+                                if ra != rc {
+                                    parent[ra as usize] = rc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // part size; crumbs (under 3 cells) join a part in a face-neighbour block or their own block
+    let mut size = vec![0u32; nn];
+    for a in 0..nn as u32 {
+        let r = find(&mut parent, a);
+        size[r as usize] += node_cells[a as usize];
+    }
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = bidx(bx, by, bz);
+                for a in nodes_in(b) {
+                    let ra = find(&mut parent, a);
+                    if size[ra as usize] >= 3 {
+                        continue;
+                    }
+                    let mut to = None;
+                    'f: for (dx, dy, dz) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                        let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                        if x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz {
+                            continue;
+                        }
+                        for c in nodes_in(bidx(x, y, z)) {
+                            let rc = find(&mut parent, c);
+                            if rc != ra && size[rc as usize] >= 3 {
+                                to = Some(rc);
+                                break 'f;
+                            }
+                        }
+                    }
+                    if let Some(t) = to {
+                        size[t as usize] += size[ra as usize];
+                        size[ra as usize] = 0;
+                        parent[ra as usize] = t;
+                    }
+                }
+            }
+        }
+    }
+    let mut slot = vec![u32::MAX; nn];
+    let mut parts: Vec<Vec<Cell>> = Vec::new();
+    for (ci, c) in cells.into_iter().enumerate() {
+        let r = find(&mut parent, node_of_cell[ci]) as usize;
+        if slot[r] == u32::MAX {
+            slot[r] = parts.len() as u32;
+            parts.push(Vec::with_capacity(size[r] as usize));
+        }
+        parts[slot[r] as usize].push(c);
+    }
+    parts
+}
+
+/// Connected parts of a big piece's cells (the rule of `split_body`: faces, and edges between metal cells), exact,
+/// but a full block (every cell solid, no metal) is visited as one node: inside it all its cells connect, and it meets
+/// a full neighbour block across the whole face. Cells are walked one by one only in part-filled blocks and blocks
+/// holding metal. Returns cell indices per part.
+pub fn components(gm: &[u8], w: i32, h: i32, d: i32, metal: &dyn Fn(u8) -> bool, n18: &[(i32, i32, i32)]) -> Vec<Vec<usize>> {
+    let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
+    let nb = (nx * ny * nz) as usize;
+    let bidx = |x: i32, y: i32, z: i32| (x + nx * (z + nz * y)) as usize;
+    let cidx = |x: i32, y: i32, z: i32| (x + w * (z + d * y)) as usize;
+    let mut fill = vec![0u8; nb];
+    let mut has_metal = vec![false; nb];
+    let mut is_metal = [false; 256];
+    let mut known = [false; 256];
+    for y in 0..h {
+        for z in 0..d {
+            for x in 0..w {
+                let m = gm[cidx(x, y, z)];
+                if m != 0 {
+                    if !known[m as usize] {
+                        known[m as usize] = true;
+                        is_metal[m as usize] = metal(m);
+                    }
+                    let b = bidx(x / BK, y / BK, z / BK);
+                    fill[b] += 1;
+                    has_metal[b] |= is_metal[m as usize];
+                }
+            }
+        }
+    }
+    let cap = |bx: i32, by: i32, bz: i32| (BK.min(w - bx * BK) * BK.min(h - by * BK) * BK.min(d - bz * BK)) as u8;
+    let mut full = vec![false; nb];
+    for by in 0..ny {
+        for bz in 0..nz {
+            for bx in 0..nx {
+                let b = bidx(bx, by, bz);
+                full[b] = fill[b] > 0 && fill[b] == cap(bx, by, bz) && !has_metal[b];
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Node {
+        Blk(i32, i32, i32),
+        Cell(i32, i32, i32),
+    }
+    let mut seen_b = vec![false; nb];
+    let mut seen_c = vec![false; gm.len()];
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    let mut st: Vec<Node> = Vec::new();
+    let inside = |x: i32, y: i32, z: i32| x >= 0 && y >= 0 && z >= 0 && x < w && y < h && z < d;
+    for s in 0..gm.len() {
+        if gm[s] == 0 || seen_c[s] {
+            continue;
+        }
+        let (sx, sy, sz) = ((s as i32) % w, (s as i32) / (w * d), ((s as i32) / w) % d);
+        let sb = bidx(sx / BK, sy / BK, sz / BK);
+        if full[sb] && seen_b[sb] {
+            continue;
+        }
+        let mut c: Vec<usize> = Vec::new();
+        // visit a cell: into its full block, or itself
+        macro_rules! reach {
+            ($x:expr, $y:expr, $z:expr) => {{
+                let (x, y, z) = ($x, $y, $z);
+                let (bx, by, bz) = (x / BK, y / BK, z / BK);
+                let b = bidx(bx, by, bz);
+                if full[b] {
+                    if !seen_b[b] {
+                        seen_b[b] = true;
+                        st.push(Node::Blk(bx, by, bz));
+                    }
+                } else {
+                    let k = cidx(x, y, z);
+                    if !seen_c[k] {
+                        seen_c[k] = true;
+                        st.push(Node::Cell(x, y, z));
+                    }
+                }
+            }};
+        }
+        reach!(sx, sy, sz);
+        while let Some(n) = st.pop() {
+            match n {
+                Node::Cell(x, y, z) => {
+                    let k = cidx(x, y, z);
+                    c.push(k);
+                    let met = is_metal[gm[k] as usize];
+                    let nbs: &[(i32, i32, i32)] = if met { n18 } else { &NB6 };
+                    for &(dx, dy, dz) in nbs {
+                        let (x2, y2, z2) = (x + dx, y + dy, z + dz);
+                        if !inside(x2, y2, z2) {
+                            continue;
+                        }
+                        let j = cidx(x2, y2, z2);
+                        let face = dx.abs() + dy.abs() + dz.abs() == 1;
+                        if gm[j] != 0 && (face || is_metal[gm[j] as usize]) {
+                            reach!(x2, y2, z2);
+                        }
+                    }
+                }
+                Node::Blk(bx, by, bz) => {
+                    let (x0, y0, z0) = (bx * BK, by * BK, bz * BK);
+                    for y in y0..y0 + BK.min(h - y0) {
+                        for z in z0..z0 + BK.min(d - z0) {
+                            for x in x0..x0 + BK.min(w - x0) {
+                                c.push(cidx(x, y, z));
+                            }
+                        }
+                    }
+                    // across each face: a full neighbour block at once, else the solid cells on the shared face
+                    for (a, s) in [(0usize, 1i32), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)] {
+                        let mut nbk = [bx, by, bz];
+                        nbk[a] += s;
+                        if nbk[0] < 0 || nbk[1] < 0 || nbk[2] < 0 || nbk[0] >= nx || nbk[1] >= ny || nbk[2] >= nz {
+                            continue;
+                        }
+                        let o = [x0, y0, z0];
+                        let lim = [BK.min(w - x0), BK.min(h - y0), BK.min(d - z0)];
+                        let plane = if s > 0 { o[a] + lim[a] } else { o[a] - 1 };
+                        let (u, v) = match a {
+                            0 => (1, 2),
+                            1 => (0, 2),
+                            _ => (0, 1),
+                        };
+                        for pu in o[u]..o[u] + lim[u] {
+                            for pv in o[v]..o[v] + lim[v] {
+                                let mut p = [0i32; 3];
+                                p[a] = plane;
+                                p[u] = pu;
+                                p[v] = pv;
+                                if inside(p[0], p[1], p[2]) && gm[cidx(p[0], p[1], p[2])] != 0 {
+                                    reach!(p[0], p[1], p[2]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        comps.push(c);
+    }
+    comps
+}

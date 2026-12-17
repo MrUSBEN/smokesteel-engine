@@ -88,7 +88,23 @@ pub enum PageRef<'a> {
     Gen(Arc<[u8; PS3]>),
 }
 
+/// The page key of cell `i` (cells of one page share it): sort by it to walk many cells page by page.
+#[inline]
+pub fn page_of(i: usize) -> u64 {
+    page_key(i)
+}
+/// Cell `i`'s offset inside its page.
+#[inline]
+pub fn offset_of(i: usize) -> usize {
+    page_off(i)
+}
+
 impl PageRef<'_> {
+    /// Cell `i` of this page.
+    #[inline]
+    pub fn cell(&self, i: usize) -> u8 {
+        self.at(page_off(i))
+    }
     #[inline]
     fn at(&self, o: usize) -> u8 {
         match self {
