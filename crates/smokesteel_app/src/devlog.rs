@@ -138,7 +138,7 @@ impl Frames {
     }
 
     /// After each rendered frame. `dt` real frame time (ms), `report` the F3 report (built only when due).
-    pub fn frame(&mut self, g: &mut smokesteel_core::Game, r: &crate::render::RenderStats, tris: usize, lod: (usize, usize), dt: f32, split: (f32, f32, f32), report: &mut dyn FnMut() -> Vec<String>) {
+    pub fn frame(&mut self, g: &mut smokesteel_core::Game, r: &crate::render::RenderStats, tris: usize, lod: (usize, usize), dt: f32, split: (f32, f32, f32, f32), report: &mut dyn FnMut() -> Vec<String>) {
         if !on() {
             return;
         }
@@ -194,18 +194,29 @@ impl Frames {
             }
         }
         // hitches (skip the first frames: loading and the GI bake)
-        if dt > HITCH_MS && self.n > 30 {
+        // one frame end to end: the gap before it (OS, event loop) plus its own work (round 8: `dt`, start to start,
+        // paired the last frame's work with this frame's split and left 25+ ms unaccounted)
+        let span = split.3 + split.0 + split.1 + split.2;
+        if span > HITCH_MS && self.n > 30 {
             let mut sys: Vec<(&str, f32)> = g.prof.rows().into_iter().filter(|r| r.1 > 1.0).collect();
             sys.sort_by(|a, b| b.1.total_cmp(&a.1));
             let sys: Vec<String> = sys.iter().take(5).map(|(n, ms)| format!("{n} {ms:.1}")).collect();
             line(
                 "HITCH",
                 format!(
-                    "{dt:.1} ms (step {:.1} / sync {:.1} / render {:.1}) · systems [{}] · renderer shift {:.1} stream {:.1} far {:.1} · chunks remeshed {} · record lights {:.1} build {:.1} [near {:.1} lod {:.1} things {:.1} cols {:.1} rest {:.1}] upload {:.1} encode {:.1} · wait {:.1} hud {:.1} present {:.1}",
+                    "{span:.1} ms (outside {:.1} / step {:.1} / sync {:.1} / render {:.1}) · systems [{}] · sync [stream {:.1} ground {:.1} lod {:.1} · mesh {:.1} vol {:.1} boxes {:.1} bodies {:.1}] · renderer shift {:.1} stream {:.1} far {:.1} · chunks remeshed {} · record lights {:.1} build {:.1} [near {:.1} lod {:.1} things {:.1} cols {:.1} rest {:.1}] upload {:.1} encode {:.1} · wait {:.1} hud {:.1} present {:.1}",
+                    split.3,
                     split.0,
                     split.1,
                     split.2,
                     sys.join(", "),
+                    r.stream_parts[0],
+                    r.stream_parts[1],
+                    r.stream_parts[2],
+                    r.sync_parts[1],
+                    r.sync_parts[2],
+                    r.sync_parts[3],
+                    r.sync_parts[4],
                     r.load_ms[0],
                     r.load_ms[1],
                     r.load_ms[2],

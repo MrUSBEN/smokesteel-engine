@@ -239,11 +239,10 @@ impl Ground {
             self.last = Some((cam, o));
         }
         let mut out = Vec::new();
+        // a received tile stays in flight until the renderer has uploaded it (`uploaded`): an old tile is only
+        // dropped once what replaces it is on the GPU, never in between (round 8: square holes while moving)
         while let Ok(v) = self.rx.try_recv() {
             self.busy = false;
-            for b in &v {
-                self.in_flight.remove(&b.key);
-            }
             out.extend(v);
         }
         if !self.busy {
@@ -259,7 +258,11 @@ impl Ground {
                     if self.urgent.contains(&k) {
                         d -= 1e6;
                     } else if self.built.contains_key(&k) {
-                        d += 1e5;
+                        // stale (the ground changed under it): behind missing tiles at the same distance, but never
+                        // starved by them while flying fast; one under the camera goes first (an old surface left
+                        // over a crater is a ceiling seen from below)
+                        let inside = cam[0] >= f[0] as f32 * VS && cam[0] < f[2] as f32 * VS && cam[2] >= f[1] as f32 * VS && cam[2] < f[3] as f32 * VS;
+                        d = if inside { d - 1e5 } else { d * 2.0 + tile_m(k.0) };
                     }
                     (d, k)
                 })
@@ -286,14 +289,22 @@ impl Ground {
                 }
             }
         }
-        let changed = !out.is_empty() || moved;
-        for b in &out {
-            self.built.insert(b.key, b.y);
-        }
-        if changed {
+        if moved {
             self.update_draw();
         }
         out
+    }
+
+    /// The renderer uploaded these tiles (an empty mesh counts): they replace what they cover from now on.
+    pub fn uploaded(&mut self, done: &[(TKey, (f32, f32))]) {
+        if done.is_empty() {
+            return;
+        }
+        for &(k, y) in done {
+            self.in_flight.remove(&k);
+            self.built.insert(k, y);
+        }
+        self.update_draw();
     }
 
     /// Draw the wanted tiles that are built; keep an old tile until everything replacing it is built, then drop it.

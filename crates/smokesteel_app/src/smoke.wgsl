@@ -312,7 +312,19 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
             tsun += s * (exp(-od * 0.035 * 1.2) + 0.35 * exp(-od * 0.035 * 0.25));
             // the fireball glows (white-hot core, orange edge), the stem's foot glows over the ground fires
             let hot = select(0.6 * c.b.z * smoothstep(0.15, 0.0, p.y / max(c.a.x, 1.0)), c.b.x * c.b.x, c.p.w < 0.5);
-            emit += s * c.c1.rgb * (sh.z * hot * mix(6.0, 30.0, sh.z * hot) + hot * 0.4 * sh.x / tot);
+            if (c.p.w < 0.5) {
+                emit += s * c.c1.rgb * (sh.z * hot * mix(6.0, 30.0, sh.z * hot) + hot * 0.4 * sh.x / tot);
+            } else {
+                // a fire column's foot: flame tongues where the (already sampled) billow noise peaks, more of them
+                // low down, yellow-white at the base going deep orange-red as they rise; the smoke above is only
+                // lit from below. (Was one even orange glow over the whole foot: a flat blob.)
+                let yy = clamp(p.y / max(c.a.x * 0.15, 1.0), 0.0, 1.0);
+                let rr = length(p.xz) / max(c.a.y, 1.0);
+                let core = smoothstep(0.8, 0.15, rr + yy * 0.35);
+                let tongue = smoothstep(0.58, 0.82, nz + (1.0 - yy) * 0.18) * core;
+                let col = mix(vec3<f32>(1.0, 0.52, 0.16), c.c1.rgb * vec3<f32>(0.9, 0.38, 0.2), yy);
+                emit += s * (col * sh.z * hot * tongue * 12.0 + c.c1.rgb * hot * 0.06 * core * (1.0 - yy) * sh.x / tot);
+            }
             low += s * clamp(1.0 - p.y / max(c.a.x, 1.0), 0.0, 1.0);
         }
         if (any) {

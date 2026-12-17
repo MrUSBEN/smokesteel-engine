@@ -70,6 +70,14 @@ struct Col {
     vx: f32,
     vz: f32,
     cd: f32,
+    /// Floor under the water (m): level − depth. Levels over one floor are one body of water, however rough.
+    fl: f32,
+}
+
+/// One body of water: levels close, or the same floor under them (a surging flood is steep but continuous; only
+/// water on a roof beside water on the ground splits).
+fn same_body(a: &Col, b: &Col) -> bool {
+    (a.lv - b.lv).abs() < SPLIT || (a.fl - b.fl).abs() < SPLIT
 }
 
 /// Flow velocity (m/s) through column `c` of `pg`: the mean of its two faces' flows on each axis over the face area.
@@ -117,17 +125,18 @@ fn sample(cols: &Columns, shown: &dyn Fn(&Page, usize) -> f32, x: f32, z: f32) -
         let col = cols.column_at(cx, cz).and_then(|(op, oc)| {
             (op.d[oc] > FILM.max(SHOW)).then(|| {
                 let (vx, vz) = flow(op, oc);
-                Col { lv: shown(op, oc), d: op.d[oc], foam: (op.speed[oc] / FOAM_V).clamp(0.0, 1.0), vx, vz, cd: code(op.kind[oc], op.e[oc]) }
+                Col { lv: shown(op, oc), d: op.d[oc], foam: (op.speed[oc] / FOAM_V).clamp(0.0, 1.0), vx, vz, cd: code(op.kind[oc], op.e[oc]), fl: shown(op, oc) - op.d[oc] }
             })
         });
         c[q] = (w, col);
     }
     // the level that weighs most leads; wet columns far off it are left out
     let lead = c.iter().filter_map(|(w, k)| k.map(|k| (*w, k))).max_by(|a, b| a.0.total_cmp(&b.0))?.1;
-    let (mut sum, mut wsum) = (Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, cd: lead.cd }, 0.0f32);
+    let (mut sum, mut wsum) = (Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, cd: lead.cd, fl: 0.0 }, 0.0f32);
     for (w, k) in c.iter() {
         if let Some(k) = k {
-            if (k.lv - lead.lv).abs() < SPLIT {
+            if same_body(k, &lead) {
+                sum.fl += k.fl * w;
                 sum.lv += k.lv * w;
                 sum.d += k.d * w;
                 sum.foam += k.foam * w;
@@ -140,7 +149,7 @@ fn sample(cols: &Columns, shown: &dyn Fn(&Page, usize) -> f32, x: f32, z: f32) -
     let wsum = wsum.max(1e-4);
     // depth by the wet share of all four (the edge thins out); the rest averaged over the wet ones
     let share = wsum.min(1.0);
-    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd })
+    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd, fl: sum.fl / wsum })
 }
 
 /// Surface mesh of one page (global metres); empty if nothing in or right beside it is wet.
@@ -192,7 +201,7 @@ pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns,
                     } else {
                         let (pa, pb) = if along_x { ((ox + a, z), (ox + a + hc, z)) } else { ((x, oz + a), (x, oz + a + hc)) };
                         match (at(pa.0, pa.1), at(pb.0, pb.1)) {
-                            (Some(p), Some(q)) => Some(Col { lv: p.lv + (q.lv - p.lv) * f, d: p.d + (q.d - p.d) * f, foam: p.foam + (q.foam - p.foam) * f, vx: p.vx + (q.vx - p.vx) * f, vz: p.vz + (q.vz - p.vz) * f, cd: p.cd }),
+                            (Some(p), Some(q)) => Some(Col { lv: p.lv + (q.lv - p.lv) * f, d: p.d + (q.d - p.d) * f, foam: p.foam + (q.foam - p.foam) * f, vx: p.vx + (q.vx - p.vx) * f, vz: p.vz + (q.vz - p.vz) * f, cd: p.cd, fl: p.fl + (q.fl - p.fl) * f }),
                             (Some(p), None) | (None, Some(p)) => Some(Col { d: 0.0, ..p }),
                             (None, None) => None,
                         }
@@ -229,7 +238,7 @@ pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns,
     }
     // two smoothing passes over inner vertices (borders stay exact, so neighbouring pages still meet): a surging
     // inflow's column-to-column jumps showed as crumpled shards; smoothed it rolls
-    for _ in 0..2 {
+    for _ in 0..3 {
         let prev = fill.clone();
         for j in 1..n {
             for i in 1..n {
@@ -237,9 +246,11 @@ pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns,
                 let (mut sum, mut cnt) = (c.lv * 2.0, 2.0f32);
                 for (a, b) in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
                     if let Some(o) = prev[a + nv * b] {
-                        if (o.lv - c.lv).abs() < SPLIT {
-                            sum += o.lv;
-                            cnt += 1.0;
+                        if same_body(&o, &c) {
+                            // a steep neighbour (surge front) pulls harder: the shard flattens into a rolling slope
+                            let w = 1.0 + ((o.lv - c.lv).abs() / h - 0.5).clamp(0.0, 2.0);
+                            sum += o.lv * w;
+                            cnt += w;
                         }
                     }
                 }
@@ -271,8 +282,11 @@ pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns,
             }
             // a cell across a level jump (water on a roof beside water on the ground) is not drawn: a slanted
             // curtain between the two showed as spikes
-            let lv = q.map(|v| fill[v].map_or(0.0, |c| c.lv));
-            if lv.iter().copied().fold(f32::MIN, f32::max) - lv.iter().copied().fold(f32::MAX, f32::min) > SPLIT {
+            // (one body of water — the same floor under rough levels — is never split: a flood surge stays one sheet,
+            // steep and foamy, instead of falling apart into squares)
+            let cs = q.map(|v| fill[v]);
+            let split = cs.iter().flatten().any(|a| cs.iter().flatten().any(|b| !same_body(a, b)));
+            if split {
                 continue;
             }
             let [a, b, c, d] = q.map(|v| vid[v]);

@@ -429,3 +429,14 @@ barrage 14.8/20.0 · city-flood 12.7/19.7 · flood-call 18.0/28.6 · flood-lava 
 junkyard 13.6/30.2 · lava-call 18.0/27.8 · meteors 11.5/17.5 · nuke 7.3/15.3 · rpg-house 15.6/26.0 ·
 street-fire 16.0/26.9 · tall-hit 8.2/17.4 · village-inferno 14.0/37.1 · wreckage-walk 9.2/17.4.
 Block fires: the inferno's fire+heat step 5.2 -> ~0.8 ms, hot cells 134k -> ~4.6k, fine burning cells 250k -> 0.
+
+### Round 8, play-test 6 fixes (2026-12-17, same machine; avg / worst ms)
+barrage 15.3/25.1 · city-flood 13.0/22.4 · flood-call 17.3/30.3 · flood-lava 23.5/30.1 · flood-water 19.5/30.7 ·
+junkyard 13.7/33.0 · lava-call 17.8/25.6 · meteors 11.6/15.0 · nuke 7.2/12.5 · rpg-house 15.1/25.0 ·
+street-fire 16.3/32.0 · tall-hit 8.2/21.0 · village-inferno 13.5/30.3 · wreckage-walk 9.1/19.8. Every row's worst
+is under 33 ms. Main-thread streaming spikes after a nuke + barrage, flying through at 300 m/s (headless): near
+`changed` 20 ms for 823 keys (list scans, now sets), cluster content 51 ms in one frame (now on the pool, 96 a frame),
+far column rescan 28-40 ms (walked ~2000 cells per column through a crater; now jumps unedited chunks): worst 52.9 ->
+20.2 ms. Flood-water step 7.6 -> 3.0 ms: in a crowd, calm spreading particles (< 1.5 m/s, not falling) join the
+columns, 250 a tick at most. Play log HITCH lines now time one frame end to end (`outside` gap + step/sync/render) and
+split sync (stream/ground/lod/mesh/vol/boxes/bodies); the old `dt` paired the previous frame's work with this split.

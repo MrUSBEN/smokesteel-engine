@@ -2049,8 +2049,14 @@ impl Renderer {
             self.ground_mesh.remove(&k);
         }
         self.ground_todo.extend(done);
+        // oldest (and within a batch nearest) first: a tile waiting here keeps the one it replaces drawn
         let t = std::time::Instant::now();
-        while let Some(b) = self.ground_todo.pop() {
+        let mut n = 0;
+        let mut up = Vec::new();
+        let mut todo = std::mem::take(&mut self.ground_todo);
+        while n < todo.len() {
+            let b = &todo[n];
+            n += 1;
             match self.upload(&b.mesh) {
                 Some(m) => {
                     self.ground_mesh.insert(b.key, (m, b.y));
@@ -2059,8 +2065,17 @@ impl Renderer {
                     self.ground_mesh.remove(&b.key);
                 }
             }
+            up.push((b.key, b.y));
             if t.elapsed().as_secs_f32() * 1e3 > 2.0 {
                 break;
+            }
+        }
+        todo.drain(..n);
+        self.ground_todo = todo;
+        if let Some(g) = self.ground.as_mut() {
+            g.uploaded(&up);
+            for k in std::mem::take(&mut g.dropped) {
+                self.ground_mesh.remove(&k);
             }
         }
     }

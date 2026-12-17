@@ -510,3 +510,30 @@ Not done: collapse support on 1 m blocks. With fire no longer collapsing houses 
 26 ms); a support rewrite waits for a scenario that needs it. Heat at 5 cm stays for tools, blasts and lava (on
 demand); fire heat lives in its block. Still over target: the water rows (flood-water 26/36, flood-lava 21/34) and
 the inferno's 37 ms worst. The fire column's orange glow is a flat blob (look, pre-existing).
+
+## Round 8: play-test 6 (user, 2026-12-17)
+
+User: much faster; water squares remain in the most turbulent spots; empty cells rarer but not gone (they show for
+1-2 s after dropping down from 600 m/s flight over a much-edited map); once stood under a grass "ceiling"; fire looks
+like a flat glow. Done:
+
+- **Ground tiles: never nothing.** A tile counts as built only once uploaded (`Ground::uploaded`); old tiles are
+  dropped only then. Before, a tile counted on arrival from the worker, its parent was dropped, and the upload queue
+  (LIFO, 2 ms a frame) starved its oldest entries: square holes for seconds while moving. Uploads now go oldest first.
+- **Stale ground over craters.** Tiles changed under them (edits, scars) rebuilt only after every missing tile, so at
+  speed never; the old surface stayed over a crater (the ceiling). Now stale tiles rank at 2x distance, and one under
+  the camera goes first. A/B: the old build draws the pre-nuke surface over the crater.
+- **Water sheet: one body never splits.** Columns over the same floor blend and stay one sheet however steep (a
+  surge is steep and foamy, not torn into squares); only water at different floors (roof vs ground) splits. Three
+  smoothing passes, steep neighbours pull harder.
+- **Fire column look, no added cost.** The glow at a fire column's foot was one even orange band over the plume's
+  whole width. Now flame tongues follow the billow noise the shader already samples, narrow to the core, yellow at
+  the base going deep orange-red up; the smoke above is only lit from below.
+- **Streaming spikes** (see PERFORMANCE round 8): near `changed` sets, pooled bounded cluster content, far column walk
+  skips unedited chunks.
+- **Flood particles join the columns sooner** in a crowd (calm, not falling); a bounded handover a tick.
+- **Play log:** HITCH lines time one frame end to end and split sync, so the next log names the stage.
+
+Open: speed-adaptive streaming (not built: the fixes above may be enough; check the next play log), render
+recording ~1800 draws (12-18 ms record in the RPG and village shots), flood-lava avg 23.5 ms, the underwater view
+(headless cannot get the eye under: the player floats), the kiln drop (play).

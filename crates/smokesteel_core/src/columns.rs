@@ -1457,6 +1457,8 @@ fn receive(pg: &mut Page, c: usize, kind: u8, dd: f32, e: f32, ambient: f32, ev:
 pub const PARTICLE_M3: f32 = VS * VS * VS;
 /// Particles looked at per step for joining columns (round robin over the pool).
 const ABSORB_SCAN: usize = 1500;
+/// Particles joining the columns in one tick, at most.
+const ABSORB_PER_TICK: usize = 250;
 /// A resting particle this far (m) from the player joins the columns once the pool is a quarter full (big worlds).
 const ABSORB_FAR_M: f32 = 15.0;
 /// Past this many particles (a crowd: a body of water, not a jet), resting ones farther than `ABSORB_NEAR_M` join too.
@@ -1674,9 +1676,19 @@ impl crate::game::Game {
                 // resting particles past arm's length always join in a big world (a few hundred left round a crater stayed
                 // particles for good while the pool was under a quarter full); under pressure the near ones go too
                 let far = if crowd { ABSORB_NEAR_M } else if pressure { ABSORB_FAR_M * 0.5 } else { ABSORB_FAR_M };
-                let rest = big && self.water.v[i].len_sq() < 0.04 && p.dist_sq(me) > far * far;
+                // in a crowd, water spreading over the ground (slow, not falling) is a flood the columns carry with its
+                // flow and foam; only falling or fast water stays particles (round 8: 10k poured particles kept
+                // solving at ~7 ms while they crept outward)
+                let v = self.water.v[i];
+                let calm = if crowd { v.len_sq() < 2.25 && v.y.abs() < 0.6 } else { v.len_sq() < 0.04 };
+                let rest = big && calm && p.dist_sq(me) > far * far;
                 if into || rest {
                     taken.push(i);
+                    // a bounded handover a tick (each joins the column grid: a whole flood at once was a 17 ms step)
+                    if taken.len() >= ABSORB_PER_TICK {
+                        i = (i + 1) % n;
+                        break;
+                    }
                 }
             }
             i = (i + 1) % n;

@@ -25,6 +25,8 @@ const LEAVE: f32 = 6.0;
 const PAD: i32 = 2;
 /// Chunks meshed per worker batch when nothing urgent waits.
 const BATCH: usize = 48;
+/// New clusters whose content is worked out in one frame (on the pool).
+const NEW_PER_FRAME: usize = 96;
 /// Delay before the chunks around a changed one re-mesh for their sky light.
 const RELIGHT: Duration = Duration::from_millis(400);
 
@@ -105,6 +107,12 @@ impl Near {
     /// Store chunks whose cells or marks changed (mesh them first; `mat` = material changed, so the sky light of
     /// the chunks around changes too).
     pub fn changed(&mut self, keys: &[Key], mat: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        // membership by set (round 8: list scans made this quadratic, 20 ms for 823 keys after a nuke)
+        let mut urg: HashSet<Key> = self.urgent.iter().copied().collect();
+        let mut lat: HashSet<Key> = self.later.iter().map(|e| e.1).collect();
         for &k in keys {
             let c = cluster_of(k);
             if let Some(v) = self.known.get_mut(&c) {
@@ -118,7 +126,7 @@ impl Near {
                     self.undone += 1;
                 }
             }
-            if !self.urgent.contains(&k) {
+            if urg.insert(k) {
                 self.urgent.push(k);
             }
             if mat {
@@ -128,7 +136,7 @@ impl Near {
                     for dz in -1..=1 {
                         for dx in -1..=1 {
                             let n = (k.0 + dx, k.1 + dy, k.2 + dz);
-                            if n != k && !self.later.iter().any(|e| e.1 == n) {
+                            if n != k && lat.insert(n) {
                                 self.later.push((t, n));
                             }
                         }
@@ -242,18 +250,37 @@ impl Near {
             let s = CLC as f32 * VS;
             let r = ((FINE_REACH + AHEAD) / s).ceil() as i32 + 1;
             let c0 = [0, 1, 2].map(|k| (cam[k] / s).floor() as i32);
+            let mut new_c: Vec<(f32, CKey)> = Vec::new();
             for y in -r..=r {
                 for z in -r..=r {
                     for x in -r..=r {
                         let c = (c0[0] + x, c0[1] + y, c0[2] + z);
-                        if self.clusters.contains_key(&c) || dist(c, cam) > FINE_REACH + AHEAD {
+                        let d = dist(c, cam);
+                        if self.clusters.contains_key(&c) || d > FINE_REACH + AHEAD {
                             continue;
                         }
-                        let keys = self.known.entry(c).or_insert_with(|| content(store, c)).clone();
-                        self.undone += keys.iter().filter(|k| !self.done.contains(k)).count();
-                        self.clusters.insert(c, Cl { keys, inside: false, on: false });
+                        new_c.push((d, c));
                     }
                 }
+            }
+            // what a new cluster holds, worked out on the pool, nearest first and a bounded number a frame (round 8:
+            // after a scar cleared them, 51 ms in one frame); the rest are picked up by the next frames' scans
+            new_c.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let need: Vec<CKey> = new_c.iter().map(|e| e.1).filter(|c| !self.known.contains_key(c)).collect();
+            let capped = need.len() > NEW_PER_FRAME;
+            let need = &need[..need.len().min(NEW_PER_FRAME)];
+            let mut res: Vec<Vec<Key>> = vec![Vec::new(); need.len()];
+            smokesteel_core::pool::par_each(&mut res, |i, out| *out = content(store, need[i]));
+            for (c, v) in need.iter().zip(res) {
+                self.known.insert(*c, v);
+            }
+            for (_, c) in new_c {
+                let Some(keys) = self.known.get(&c).cloned() else { continue };
+                self.undone += keys.iter().filter(|k| !self.done.contains(k)).count();
+                self.clusters.insert(c, Cl { keys, inside: false, on: false });
+            }
+            if capped {
+                self.tracked_at = None;
             }
             let far: Vec<CKey> = self.clusters.keys().copied().filter(|&c| dist(c, cam) > FINE_REACH + DROP).collect();
             for c in far {

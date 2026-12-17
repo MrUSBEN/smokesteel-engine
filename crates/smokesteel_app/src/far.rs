@@ -86,8 +86,15 @@ pub fn column_tops(store: &smokesteel_core::store::Store, kx: i32, kz: i32) -> s
             let hc = (h / VS).floor() as i32;
             let y0 = ((hi + 1) * SC).max(hc + 2);
             let y1 = lo * SC - 64;
+            // the generator's own ground top here (a scar may have cut it lower): an unedited chunk above it holds
+            // no ground, so the walk jumps it (round 8: a nuke crater made each column walk ~2000 cells, 40 ms)
+            let gtop = (t.scar_cut(wx, wz, h).map_or(h, |c| c.min(h)) / VS).floor() as i32 + 1;
             let mut y = y0;
             while y >= y1 {
+                if y > gtop && !store.edited.contains_key(&(kx, y.div_euclid(SC), kz)) {
+                    y = gtop.max(y.div_euclid(SC) * SC - 1);
+                    continue;
+                }
                 let m = store.cell(cx, y, cz);
                 if m != 0 && smokesteel_core::material::material(m).smooth {
                     break;

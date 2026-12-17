@@ -99,6 +99,8 @@ struct State {
     tick_ms: f32,
     /// When the last frame's work ended: the gap to the next frame is time outside the frame.
     work_end: Instant,
+    /// Gap (ms) between the last frame's end and this frame's start (OS, event loop).
+    last_outside: f32,
     quit: bool,
     fps_t: f32,
     fps_n: u32,
@@ -251,6 +253,7 @@ impl State {
         let work = now.elapsed().as_secs_f32() * 1000.0;
         // outside the frame: from the end of the last frame's work to the start of this one
         let outside = (now - self.work_end).as_secs_f32() * 1000.0;
+        self.last_outside = outside;
         self.work_end = Instant::now();
         // effect knobs follow the real frame: CPU work or the GPU frame, whichever is longer
         let gpu = self.renderer.stats.gpu.map_or(0.0, |g| g.busy);
@@ -260,7 +263,7 @@ impl State {
             let dbg = &self.debug;
             let lod = self.renderer.lod_counts();
             let tris = self.renderer.triangle_count() as usize;
-            self.devlog.frame(&mut self.game, &self.renderer.stats, tris, lod, real * 1000.0, (t_step, t_sync - t_step, work - t_sync), &mut || dbg.report(&counts));
+            self.devlog.frame(&mut self.game, &self.renderer.stats, tris, lod, real * 1000.0, (t_step, t_sync - t_step, work - t_sync, self.last_outside), &mut || dbg.report(&counts));
         }
         self.fps_t += raw;
         self.fps_n += 1;
@@ -530,6 +533,7 @@ impl ApplicationHandler for App {
             clock: Default::default(),
             tick_ms: 0.0,
             work_end: Instant::now(),
+            last_outside: 0.0,
             quit: false,
             fps_t: 0.0,
             fps_n: 0,
