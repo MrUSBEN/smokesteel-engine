@@ -453,3 +453,14 @@ re-mesh marked per page, fires/heat dropped in one pass). Kiln: fog occupancy re
 frame (24-46 ms), now 120k body cells a frame stalest first. Crater lake: 18 deep pages never slept (float noise on
 25 m columns and a fixed 1e-5 m3 lake-face test), ~7-10 ms a step for good; now sleep. Level-0 water columns 0.5 ->
 1 m. Settled pages are no longer made coarser when the player leaves (coming back set a still lake running).
+
+## Round 11 (2026-12-17): big pieces on 25 cm blocks; stress rows re-baselined
+Chimney repro (two heavy missiles into a 45 m chimney, ~2M-cell pieces): worst sim step 245 → ~50 ms (fracture
+120 → 3, impact break 153 → ≤ 13, refresh 12 → ~4, break-off 80 → ~27, split ≤ 7 unless it truly splits ~20, fog
+body stamps 23–91 → ~0, store write-through 32 → 15 ms). Big resting pieces stay shells (no bake + world re-mesh).
+Stress rows now start with `ready` (frames until the window, ground, LOD and near meshes have loaded): they had been
+timing the load's tail (~3.7 ms window + ~2.5 ms LOD a frame; lava flood 23.5 → 16.1 ms avg at the same scene).
+Baselines (1280x720, RTX 4070, avg / worst ms): barrage 12.1/34.1, city-flood 6.6/11.7, flood-call 10.1/17.7,
+flood-lava 16.1/20.5, flood-water 13.2/18.9, junkyard 7.0/9.9, lava-call 9.3/11.9, meteors 7.7/9.6, nuke 6.2/12.1,
+rpg-house 11.5/24.1, street-fire 11.9/26.8, tall-hit 5.6/7.8, village-inferno 15.5/35.8, wreckage-walk 10.3/33.1.
+Over 33 ms worst: barrage, village-inferno (one spike each).
