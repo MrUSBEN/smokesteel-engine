@@ -464,3 +464,7 @@ Baselines (1280x720, RTX 4070, avg / worst ms): barrage 12.1/34.1, city-flood 6.
 flood-lava 16.1/20.5, flood-water 13.2/18.9, junkyard 7.0/9.9, lava-call 9.3/11.9, meteors 7.7/9.6, nuke 6.2/12.1,
 rpg-house 11.5/24.1, street-fire 11.9/26.8, tall-hit 5.6/7.8, village-inferno 15.5/35.8, wreckage-walk 10.3/33.1.
 Over 33 ms worst: barrage, village-inferno (one spike each).
+Step 5 (meshes per group, fog stamps, scar re-mesh): rockets into chimney rubble: piece meshing 329 → 242 ms over
+the run, after-hit 40-frame averages 26.0/22.6/22.1 → 23.5/20.9/17.6 ms; fog stamping 30 → 0–3 ms a frame. Stress:
+wreckage-walk 10.1/18.9 (worst was 33.1), nuke 5.6/8.7 (was 12.1), the rest within noise. Still heavy after a hit:
+render CPU ~10 ms and sim ~6 ms a frame with the debris and smoke (not piece meshing).

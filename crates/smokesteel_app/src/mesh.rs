@@ -17,7 +17,7 @@ pub struct Vertex {
     pub surf: f32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeshData {
     pub verts: Vec<Vertex>,
     pub idx: Vec<u32>,
@@ -379,31 +379,100 @@ pub fn mesh_hinge(h: &smokesteel_core::interact::Hinge) -> (MeshData, MeshData) 
 /// meshed apart and joined give the body's mesh (the mesher owns the faces of its own range, as chunks do); the first
 /// and last slab take the air margin a standalone grid needs.
 pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, MeshData) {
+    let mut lo = [0, 0, 0];
+    let mut hi = [b.w, b.h, b.d];
+    lo[axis] = a0;
+    hi[axis] = a1;
+    let keep = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| bl.surface_blocks(b.w, b.h, b.d));
+    mesh_body_box(b, lo, hi, keep.as_deref(), [-b.c.x, -b.c.y, -b.c.z])
+}
+
+/// Cells a side of a big piece's mesh group (1 m): its mesh is kept per group and a change re-meshes only the groups
+/// whose cells changed (`group_hash`), joined again (`render.rs`).
+pub const GROUP: i32 = 20;
+
+/// Groups along x, y, z for a `w`×`h`×`d` grid.
+pub fn group_dims(w: i32, h: i32, d: i32) -> [i32; 3] {
+    [w, h, d].map(|n| (n + GROUP - 1) / GROUP)
+}
+
+/// Pages a big piece's mesh is drawn in (along its longest side): a change re-joins and uploads only its page.
+pub const PAGES: i32 = 8;
+
+/// Page count and the page of group `g` for group dims `gd`.
+pub fn page_of(gd: [i32; 3], g: [i32; 3]) -> (usize, usize) {
+    let a = (0..3).max_by_key(|&a| gd[a]).unwrap_or(1);
+    let np = PAGES.min(gd[a]).max(1);
+    (np as usize, (g[a] * np / gd[a].max(1)) as usize)
+}
+
+/// Hash of every cell group `g`'s mesh reads (its cells and two around: faces, corner shade and surface normals):
+/// the same hash, the same mesh. A warm piece only.
+pub fn group_hash(b: &Body, g: [i32; 3]) -> u64 {
+    let dims = [b.w, b.h, b.d];
+    let lo: [i32; 3] = [0, 1, 2].map(|a| (g[a] * GROUP - 2).max(0));
+    let hi: [i32; 3] = [0, 1, 2].map(|a| ((g[a] + 1) * GROUP + 2).min(dims[a]));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if lo.iter().zip(hi.iter()).any(|(l, h)| l >= h) {
+        return h;
+    }
+    let n = (hi[0] - lo[0]) as usize;
+    for y in lo[1]..hi[1] {
+        for z in lo[2]..hi[2] {
+            let k0 = b.idx(lo[0], y, z);
+            for k in k0..k0 + n {
+                let v = b.gm[k] as u64 | (b.gs[k] as u64) << 8 | (b.gc[k] as u64) << 16 | (b.gb[k] as u64) << 24;
+                h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+/// Mesh group `g` of a big piece in grid space (no centre offset: the join adds it, so a piece whose centre moved
+/// keeps its group meshes). `keep` is the piece's `surface_blocks`, when current.
+pub fn mesh_body_group(b: &Body, g: [i32; 3], keep: Option<&[bool]>) -> (MeshData, MeshData) {
+    let dims = [b.w, b.h, b.d];
+    let lo: [i32; 3] = [0, 1, 2].map(|a| g[a] * GROUP);
+    let hi: [i32; 3] = [0, 1, 2].map(|a| ((g[a] + 1) * GROUP).min(dims[a]));
+    mesh_body_box(b, lo, hi, keep, [0.0; 3])
+}
+
+/// Mesh cells `lo..hi` of a piece's grid, offset by `off` (metres). The mesher owns the faces of its own range, so
+/// boxes that tile the grid join into the whole mesh; boxes at the grid's sides take the air margin past them.
+pub fn mesh_body_box(b: &Body, lo: [i32; 3], hi: [i32; 3], keep: Option<&[bool]>, off: [f32; 3]) -> (MeshData, MeshData) {
     let (mut o, mut g) = (MeshData::default(), MeshData::default());
     let get = |x: i32, y: i32, z: i32| b.get(x, y, z);
     let col = |x: i32, y: i32, z: i32, _m: u8| b.color(b.idx(x, y, z));
-    let n = [b.w, b.h, b.d][axis];
-    let mut lo = [-1, -1, -1];
-    let mut hi = [b.w + 1, b.h + 1, b.d + 1];
-    lo[axis] = if a0 <= 0 { -1 } else { a0 };
-    hi[axis] = if a1 >= n { n + 1 } else { a1 };
-    let off = [-b.c.x, -b.c.y, -b.c.z];
+    let dims = [b.w, b.h, b.d];
+    let mut l0 = lo;
+    let mut h0 = hi;
+    for a in 0..3 {
+        if lo[a] <= 0 {
+            l0[a] = -1;
+        }
+        if hi[a] >= dims[a] {
+            h0[a] = dims[a] + 1;
+        }
+    }
     // a big piece with a current block summary: only runs of blocks that can hold surface are walked (a fallen
     // chimney's box is mostly air inside and solid wall; walking all of it was 20-25 ms a mesh)
-    if let Some(bl) = b.blk.as_deref().filter(|_| b.blk_rev == b.rev) {
+    if let (Some(bl), Some(keep)) = (b.blk.as_deref().filter(|_| b.blk_rev == b.rev), keep) {
         use smokesteel_core::blocks::BK;
-        let keep = bl.surface_blocks(b.w, b.h, b.d);
-        let dims = [b.w, b.h, b.d];
-        for by in 0..bl.ny {
-            for bz in 0..bl.nz {
-                let mut bx = 0;
-                while bx < bl.nx {
+        let b0: [i32; 3] = [0, 1, 2].map(|a| lo[a].max(0) / BK);
+        let b1: [i32; 3] = [0, 1, 2].map(|a| (hi[a].min(dims[a]) + BK - 1) / BK);
+        let bn = [bl.nx, bl.ny, bl.nz];
+        let b1: [i32; 3] = [0, 1, 2].map(|a| b1[a].min(bn[a]));
+        for by in b0[1]..b1[1] {
+            for bz in b0[2]..b1[2] {
+                let mut bx = b0[0];
+                while bx < b1[0] {
                     if !keep[bl.idx(bx, by, bz)] {
                         bx += 1;
                         continue;
                     }
                     let bx0 = bx;
-                    while bx < bl.nx && keep[bl.idx(bx, by, bz)] {
+                    while bx < b1[0] && keep[bl.idx(bx, by, bz)] {
                         bx += 1;
                     }
                     let mut l = [bx0 * BK, by * BK, bz * BK];
@@ -415,10 +484,10 @@ pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, Mes
                         if h[a] == dims[a] {
                             h[a] = dims[a] + 1;
                         }
+                        l[a] = l[a].max(l0[a]);
+                        h[a] = h[a].min(h0[a]);
                     }
-                    l[axis] = l[axis].max(lo[axis]);
-                    h[axis] = h[axis].min(hi[axis]);
-                    if l[axis] < h[axis] {
+                    if (0..3).all(|a| l[a] < h[a]) {
                         mesh_grid_ex(&get, false, &col, l[0], l[1], l[2], h[0], h[1], h[2], off, false, &mut o, &mut g, None);
                     }
                 }
@@ -426,8 +495,21 @@ pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, Mes
         }
         return (o, g);
     }
-    mesh_grid_ex(&get, false, &col, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], off, false, &mut o, &mut g, None);
+    mesh_grid_ex(&get, false, &col, l0[0], l0[1], l0[2], h0[0], h0[1], h0[2], off, false, &mut o, &mut g, None);
     (o, g)
+}
+
+/// Join meshes moved by `off` (metres).
+pub fn join_moved(parts: &[&MeshData], off: [f32; 3]) -> MeshData {
+    let mut m = MeshData::default();
+    m.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());
+    m.idx.reserve(parts.iter().map(|p| p.idx.len()).sum());
+    for p in parts {
+        let base = m.verts.len() as u32;
+        m.verts.extend(p.verts.iter().map(|v| Vertex { pos: [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]], ..*v }));
+        m.idx.extend(p.idx.iter().map(|i| i + base));
+    }
+    m
 }
 
 /// Join meshes (indices shifted).
@@ -614,6 +696,91 @@ mod tests {
             assert!(differ * 200 < t1.len(), "style {style}: {differ} of {} triangles differ", t1.len());
             assert_eq!(tris(&g1), tris(&g2), "style {style}: same glass triangles");
         }
+    }
+
+    /// A big piece meshed by groups joins into its whole mesh, and after a carve, re-meshing only the groups whose
+    /// hash changed gives the same mesh as re-meshing all of them.
+    #[test]
+    fn big_body_groups_join_into_the_whole_mesh_and_rebuild_only_what_changed() {
+        let mut g = Game::new_with(1, false);
+        let mut cells = Vec::new();
+        for y in 0..64 {
+            for z in 0..30 {
+                for x in 0..44 {
+                    let wall = x < 4 || z < 4 || x >= 40 || z >= 26;
+                    if wall || y < 3 {
+                        cells.push(Cell { i: x + 400, j: y + 10, k: z + 300, m: if (x + y) % 9 == 0 { 3 } else { 2 }, s: (x * 7 % 13) as u8, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
+                    }
+                }
+            }
+        }
+        let id = g.build_body(&cells, WORLD_FRAME, None, None).unwrap();
+        let tris = |m: &MeshData| {
+            let mut t: Vec<[[i32; 3]; 3]> = m
+                .idx
+                .chunks(3)
+                .map(|c| {
+                    let mut v = [0, 1, 2].map(|k| m.verts[c[k] as usize].pos.map(|p| (p * 4096.0).round() as i32));
+                    v.sort();
+                    v
+                })
+                .collect();
+            t.sort();
+            t
+        };
+        let groups = |b: &Body| -> (Vec<u64>, Vec<(MeshData, MeshData)>) {
+            let gd = group_dims(b.w, b.h, b.d);
+            let keep = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| bl.surface_blocks(b.w, b.h, b.d));
+            let mut hs = Vec::new();
+            let mut ms = Vec::new();
+            for gy in 0..gd[1] {
+                for gz in 0..gd[2] {
+                    for gx in 0..gd[0] {
+                        hs.push(group_hash(b, [gx, gy, gz]));
+                        ms.push(mesh_body_group(b, [gx, gy, gz], keep.as_deref()));
+                    }
+                }
+            }
+            (hs, ms)
+        };
+        let whole = |gm: &[(MeshData, MeshData)], b: &Body| {
+            let off = [-b.c.x, -b.c.y, -b.c.z];
+            join_moved(&gm.iter().map(|m| &m.0).collect::<Vec<_>>(), off)
+        };
+        crate::pmesh::set_style(0);
+        let b = g.body(id).unwrap();
+        let (h0, m0) = groups(b);
+        let (full, _) = mesh_body_slab(b, 1, 0, b.h);
+        // cube style: faces cut at group edges are the same faces
+        assert_eq!(tris(&whole(&m0, b)), tris(&full), "groups join into the whole mesh");
+        // carve a hole through one wall: the centre of mass moves, a few groups change
+        {
+            let b = g.body_mut(id).unwrap();
+            for y in 26..36 {
+                for z in 10..19 {
+                    for x in 0..4 {
+                        let k = b.idx(x, y, z);
+                        b.gm[k] = 0;
+                    }
+                }
+            }
+            let k = b.idx(41, 50, 27);
+            b.gs[k] ^= 0x55;
+        }
+        let bi = g.bodies.iter().position(|b| b.id == id).unwrap();
+        g.refresh_body(bi);
+        let b = g.body(id).unwrap();
+        assert_eq!((b.w, b.h, b.d), (44, 64, 30), "same grid after a small carve");
+        let (h1, m1) = groups(b);
+        let changed: Vec<usize> = (0..h1.len()).filter(|&i| h0[i] != h1[i]).collect();
+        assert!(!changed.is_empty() && changed.len() * 3 < h1.len(), "{} of {} groups changed", changed.len(), h1.len());
+        let mut kept = m0;
+        for &i in &changed {
+            kept[i] = (m1[i].0.clone(), m1[i].1.clone());
+        }
+        assert_eq!(tris(&whole(&kept, b)), tris(&whole(&m1, b)), "rebuilding only changed groups gives the same mesh");
+        let (full, _) = mesh_body_slab(b, 1, 0, b.h);
+        assert_eq!(tris(&whole(&kept, b)), tris(&full), "and the same as meshing the piece whole");
     }
 
     fn clone_body(b: &Body) -> Body {

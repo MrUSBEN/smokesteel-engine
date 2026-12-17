@@ -28,6 +28,9 @@ pub type CKey = (i32, i32, i32);
 
 /// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
+/// Clusters a worker batch rebuilds after a change, and for level changes.
+const STALE_BATCH: usize = 16;
+const LEVEL_BATCH: usize = 32;
 /// Changed clusters nearer than `FINE_REACH` less this (m) keep their old far mesh until the camera comes this close
 /// to the edge.
 const STALE_MARGIN_M: f32 = 10.0;
@@ -183,7 +186,10 @@ impl Lod {
             }
             if !want.is_empty() || !self.forget.is_empty() {
                 want.sort_by(|a, b| a.0.total_cmp(&b.0));
-                want.truncate(96);
+                // small batches so a change (a big-event scar) waits at most one short batch: changed clusters go on
+                // their own (round 11: 96 a batch took 0.3-0.7 s, and a scar's houses stood that long behind it)
+                let changed = want.iter().take_while(|w| w.0 < -1e4).count();
+                want.truncate(if changed > 0 { changed.min(STALE_BATCH) } else { LEVEL_BATCH });
                 let mut edited = HashMap::new();
                 for &(_, c, _) in &want {
                     self.stale.remove(&c);
@@ -238,8 +244,10 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         }
         occ.forget(&req.forget);
         let view = Store { terrain: terrain.clone(), edited: req.edited, saved: Vec::new(), marks: Default::default() };
-        // reduce the chunks not cached yet, in parallel
+        // reduce the chunks not cached yet, in parallel (a set: a batch's rings hold ~20k keys, a list scan was quadratic)
+        let tn = std::time::Instant::now();
         let mut need: Vec<Key> = Vec::new();
+        let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
         // a cluster's own chunks and the ring around it (its mesh reads a margin past its edge, so neighbouring
         // clusters and the voxel window join without a seam)
         for &(c, _) in &req.builds {
@@ -247,7 +255,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
                 for z in -1..=CL {
                     for x in -1..=CL {
                         let k = (c.0 * CL + x, c.1 * CL + y, c.2 * CL + z);
-                        if !cache.contains_key(&k) && !need.contains(&k) {
+                        if !cache.contains_key(&k) && seen.insert(k) {
                             need.push(k);
                         }
                     }
@@ -255,6 +263,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
             }
         }
         let t0 = std::time::Instant::now();
+        let need_n = need.len();
         let grids = par_map(threads, &need, |&k| reduce(&view, k));
         for (k, g) in need.into_iter().zip(grids) {
             cache.insert(k, g);
@@ -267,7 +276,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
         *LAST.lock().unwrap() = ([ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now())], built.len());
         if std::env::var("LODLOG").is_ok() {
-            eprintln!("LODBATCH {:?} verts {}", *LAST.lock().unwrap(), built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
+            eprintln!("LODBATCH {:?} need {:.1} ms ({} chunks) verts {}", *LAST.lock().unwrap(), ms(tn, t0), need_n, built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
         }
         if tx.send(built).is_err() {
             return;

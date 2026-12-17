@@ -632,16 +632,29 @@ impl Ctx {
                 let max = (parts.get(1).and_then(|v| v.parse::<f32>().ok()).unwrap_or(20.0) / DT) as usize;
                 let mut n = 0;
                 let mut calm = 0;
+                // last frame each queue was busy, and its largest length: window chunks, ground tiles, far LOD, near
+                let mut last = [0usize; 4];
+                let mut most = [0usize; 4];
                 while n < max {
                     self.frame_once();
                     n += 1;
-                    let busy = self.r.stats.stream.0 > 0 || self.r.ground_counts().1 > 0 || self.r.lod_counts().1 > 0 || self.r.near_pending() > 0;
-                    calm = if busy { 0 } else { calm + 1 };
+                    let q = [self.r.stats.stream.0, self.r.ground_counts().1, self.r.lod_counts().1, self.r.near_pending()];
+                    for i in 0..4 {
+                        if q[i] > 0 {
+                            last[i] = n;
+                            most[i] = most[i].max(q[i]);
+                        }
+                    }
+                    calm = if q.iter().any(|&v| v > 0) { 0 } else { calm + 1 };
                     if calm >= 10 {
                         break;
                     }
                 }
-                self.log.push(format!("ready after {n} frames{}", if calm >= 10 { "" } else { " (still loading)" }));
+                self.log.push(format!(
+                    "ready after {n} frames{} (busy until frame / most queued: window {}/{}, ground {}/{}, lod {}/{}, near {}/{})",
+                    if calm >= 10 { "" } else { " (still loading)" },
+                    last[0], most[0], last[1], most[1], last[2], most[2], last[3], most[3]
+                ));
             }
             "money" => g.money = f(1)? as i64,
             "burn" => g.debug_fires.push((v3(f(1)?, f(2)?, f(3)?), f(4)?)),

@@ -109,6 +109,18 @@ struct GpuChunk {
     glass: Option<GpuMesh>,
 }
 
+/// A big piece's mesh kept per 1 m group (`mesh::GROUP`), in grid space, with each group's cell hash: the next
+/// re-mesh rebuilds only the groups whose hash changed. Kept while the piece keeps changing (`GROUP_KEEP_FRAMES`).
+struct BodyGroups {
+    dims: [i32; 3],
+    hash: Vec<u64>,
+    mesh: Vec<(mesh::MeshData, mesh::MeshData)>,
+    at: u64,
+}
+
+/// Frames a big piece's group meshes are kept after its last re-mesh (about 10 s).
+const GROUP_KEEP_FRAMES: u64 = 600;
+
 struct GpuBody {
     rev: u32,
     /// Mass (voxels) and frame when meshed: a piece whose shape is the same (only burn or crack marks changed) is
@@ -117,6 +129,9 @@ struct GpuBody {
     at: u64,
     opaque: Option<GpuMesh>,
     glass: Option<GpuMesh>,
+    /// A big piece meshed by groups: its mesh in pages (`mesh::page_of`), in grid space (the draw moves it by the
+    /// centre of mass, so a carve that moves the centre leaves the other pages as they are).
+    pages: Vec<(Option<GpuMesh>, Option<GpuMesh>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,6 +171,8 @@ enum MeshRef {
     ChunkGlass(usize),
     BodyOpaque(u32),
     BodyGlass(u32),
+    /// Page of a big piece's mesh (`GpuBody::pages`): id, page, glass.
+    BodyPage(u32, u16, bool),
     /// Character part (character id, part index).
     CharPart(u32, usize),
     /// A hinged part (door, lid) while it swings, by hinge index.
@@ -1059,6 +1076,7 @@ pub struct Renderer {
     tops_near_only: bool,
     far_force: bool,
     bodies: HashMap<u32, GpuBody>,
+    body_groups: HashMap<u32, BodyGroups>,
     /// Character part meshes by (character id, part index), remeshed when the part's `rev` changes.
     parts: HashMap<(u32, usize), GpuBody>,
     /// Swinging hinged parts by hinge index, remeshed when the hinge's `rev` changes.
@@ -1725,6 +1743,7 @@ impl Renderer {
             tops_near_only: false,
             far_force: false,
             bodies: HashMap::new(),
+            body_groups: HashMap::new(),
             parts: HashMap::new(),
             hinges: HashMap::new(),
             prims,
@@ -2144,11 +2163,37 @@ impl Renderer {
         let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
         // big-event scars (`terrain::Scar`): the generator changed over a whole area: everything built from it there
         // is rebuilt (near meshes, far LOD clusters, ground tiles, the far terrain)
-        for (lo, hi) in std::mem::take(&mut game.scar_boxes) {
+        let scars = std::mem::take(&mut game.scar_boxes);
+        let rings = if scars.is_empty() { Vec::new() } else { os.store.terrain.scars() };
+        // a footprint (global metres) wholly inside a levelled ring holds no more than stumps: its old meshes go at
+        // once rather than standing until the rebuild lands
+        let levelled = |x0: f32, z0: f32, x1: f32, z1: f32| rings.iter().any(|sc| [(x0, z0), (x1, z0), (x0, z1), (x1, z1)].iter().all(|&(x, z)| sc.dist(x, z) < sc.level_r));
+        for (lo, hi) in scars {
             // (occupancy is cheap to make again: dropped whole)
             self.occ.clear();
             near.region_changed(lo, hi);
             lod.region_changed(lo, hi);
+            let cs = crate::lod::CLC as f32 * smokesteel_core::world::VS;
+            let gone: Vec<crate::lod::CKey> = self.lod_mesh.keys().chain(self.lod_old.keys()).copied().filter(|c| levelled(c.0 as f32 * cs, c.2 as f32 * cs, (c.0 + 1) as f32 * cs, (c.2 + 1) as f32 * cs)).collect();
+            for c in gone {
+                self.lod_mesh.remove(&c);
+                self.lod_old.remove(&c);
+                self.lod_born.remove(&c);
+                self.lod_lv.remove(&c);
+            }
+            let ks = smokesteel_core::store::SC as f32 * smokesteel_core::world::VS;
+            near.dropped.retain(|k| {
+                if levelled(k.0 as f32 * ks, k.2 as f32 * ks, (k.0 + 1) as f32 * ks, (k.2 + 1) as f32 * ks) {
+                    self.near_mesh.remove(k);
+                    if self.near_cpu.remove(k).is_some() {
+                        self.near_hot.insert(*k, None);
+                        self.near_cl_dirty.insert(near_group(*k), std::time::Instant::now());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             if let Some(gr) = self.ground.as_mut() {
                 gr.region_changed([lo[0], lo[2]], [hi[0], hi[2]]);
             }
@@ -2183,7 +2228,8 @@ impl Renderer {
             }
         }
         let done = lod.step(&mut os.store, cam);
-        self.lod_todo.extend(done);
+        // (popped from the back: the newest batch's nearest first)
+        self.lod_todo.extend(done.into_iter().rev());
         let t = std::time::Instant::now();
         while let Some(b) = self.lod_todo.pop() {
             // a new level cross-fades with what was there (dithered, both drawn) instead of popping; a rebuild after
@@ -2558,7 +2604,9 @@ impl Renderer {
             // their grid box, which is what a mesh walks (a 60x85x38 burning wall: ~6 ms a mesh, re-meshed every tick)
             // far pieces wait longer still (a char mark 60 m off is a few pixels): up to 8x past 40 m
             let far = (b.pos.dist(game.cam_pos) / 40.0).powi(2).clamp(1.0, 8.0) as u64;
-            let wait = MARK_FRAMES * (1 + b.grid_len() as u64 / 20_000) * far;
+            // (a piece meshed by groups re-meshes only what changed: no wait for its size)
+            let grouped = self.body_groups.get(&b.id).is_some_and(|e| e.dims == [b.w, b.h, b.d]);
+            let wait = MARK_FRAMES * (if grouped { 1 } else { 1 + b.grid_len() as u64 / 20_000 }) * far;
             let small = have.map_or(false, |g| (g.m - b.m).abs() < g.m.max(1.0) * 0.1);
             let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m && !small || frame >= g.at + wait));
             if stale {
@@ -2570,7 +2618,10 @@ impl Renderer {
         let mut cells = 0.0f32;
         let mut pick: Vec<usize> = Vec::new();
         for &(had, _, i) in &todo {
-            let m = game.bodies[i].grid_len() as f32;
+            let b = &game.bodies[i];
+            // a piece with group meshes costs a hash pass and what changed
+            let grouped = self.body_groups.get(&b.id).is_some_and(|e| e.dims == [b.w, b.h, b.d]);
+            let m = b.grid_len() as f32 / if grouped { 8.0 } else { 1.0 };
             // new pieces (no mesh yet) first, under their own larger budget: a collapse that cuts 60 pieces (4.7 M
             // grid cells) at once meshed 110 ms and uploaded 44 ms in one frame; the rest show a frame or two later
             let budget = if had { BODY_MESH_CELLS } else { BODY_NEW_CELLS };
@@ -2581,12 +2632,61 @@ impl Renderer {
             cells += m;
             pick.push(i);
         }
-        // one task per body, big bodies cut into slabs along their longest side (a collapsing house section is
-        // millions of grid cells: 150 ms on one thread); `par_each` is parallel from two tasks up
-        let mut tasks: Vec<(usize, usize, i32, i32)> = Vec::new();
+        // big pieces mesh by 1 m groups: hash every group, re-mesh those that changed (all of them the first time);
+        // the rest one task per body, cut into slabs along their longest side (a collapsing house section is millions
+        // of grid cells: 150 ms on one thread); `par_each` is parallel from two tasks up
+        let grouped: Vec<bool> = pick.iter().map(|&i| {
+            let b = &game.bodies[i];
+            b.grid_len() >= smokesteel_core::blocks::BLOCKS_FROM && !b.is_cold()
+        }).collect();
+        let mut hjobs: Vec<(usize, [i32; 3])> = Vec::new();
+        for (k, &i) in pick.iter().enumerate() {
+            if grouped[k] {
+                let b = &game.bodies[i];
+                let gd = mesh::group_dims(b.w, b.h, b.d);
+                for gy in 0..gd[1] {
+                    for gz in 0..gd[2] {
+                        for gx in 0..gd[0] {
+                            hjobs.push((k, [gx, gy, gz]));
+                        }
+                    }
+                }
+            }
+        }
+        let _t = smokesteel_core::bodies::Tdbg::new("bm_hash");
+        let mut hashes: Vec<u64> = vec![0; hjobs.len()];
+        smokesteel_core::pool::par_each(&mut hashes, |j, h| {
+            let (k, g) = hjobs[j];
+            *h = mesh::group_hash(&game.bodies[pick[k]], g);
+        });
+        enum Task {
+            Slab(usize, usize, i32, i32),
+            Group(usize, [i32; 3], usize),
+        }
+        let mut tasks: Vec<Task> = Vec::new();
+        let mut keeps: Vec<Option<Vec<bool>>> = (0..pick.len()).map(|_| None).collect();
+        let mut gchanged: Vec<Vec<usize>> = (0..pick.len()).map(|_| Vec::new()).collect();
+        let mut gfresh: Vec<bool> = vec![true; pick.len()];
+        let mut j = 0;
         for (k, &i) in pick.iter().enumerate() {
             let b = &game.bodies[i];
             let dims = [b.w, b.h, b.d];
+            if grouped[k] {
+                keeps[k] = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| bl.surface_blocks(b.w, b.h, b.d));
+                let gd = mesh::group_dims(b.w, b.h, b.d);
+                let n = (gd[0] * gd[1] * gd[2]) as usize;
+                let old = self.body_groups.get(&b.id).filter(|e| e.dims == dims);
+                for gi in 0..n {
+                    if old.map_or(true, |e| e.hash[gi] != hashes[j + gi]) {
+                        tasks.push(Task::Group(k, hjobs[j + gi].1, gi));
+                        gchanged[k].push(gi);
+                    }
+                }
+                gfresh[k] = old.is_none();
+
+                j += n;
+                continue;
+            }
             let axis = (0..3).max_by_key(|&a| dims[a]).unwrap_or(1);
             let slabs = ((b.grid_len() / BODY_SLAB_CELLS) + 1).min(dims[axis].max(1) as usize / 4 + 1).max(1);
             let step = (dims[axis] as usize).div_ceil(slabs) as i32;
@@ -2596,29 +2696,113 @@ impl Renderer {
                 if s > 0 && s * step >= dims[axis] {
                     break;
                 }
-                tasks.push((k, axis, s * step, ((s + 1) * step).min(dims[axis])));
+                tasks.push(Task::Slab(k, axis, s * step, ((s + 1) * step).min(dims[axis])));
             }
         }
+        drop(_t);
+        let _t = smokesteel_core::bodies::Tdbg::new("bm_mesh");
         let mut parts: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..tasks.len()).map(|_| None).collect();
         smokesteel_core::pool::par_each(&mut parts, |t, out| {
-            let (k, axis, a0, a1) = tasks[t];
-            *out = Some(mesh::mesh_body_slab(&game.bodies[pick[k]], axis, a0, a1));
+            *out = Some(match tasks[t] {
+                Task::Slab(k, axis, a0, a1) => mesh::mesh_body_slab(&game.bodies[pick[k]], axis, a0, a1),
+                Task::Group(k, g, _) => mesh::mesh_body_group(&game.bodies[pick[k]], g, keeps[k].as_deref()),
+            });
         });
         let mut joined: Vec<(Vec<mesh::MeshData>, Vec<mesh::MeshData>)> = (0..pick.len()).map(|_| (Vec::new(), Vec::new())).collect();
+        // group results into each piece's kept groups (new or same-size), the hashes with them
+        let mut j = 0;
+        for (k, &i) in pick.iter().enumerate() {
+            if !grouped[k] {
+                continue;
+            }
+            let b = &game.bodies[i];
+            let dims = [b.w, b.h, b.d];
+            let gd = mesh::group_dims(b.w, b.h, b.d);
+            let n = (gd[0] * gd[1] * gd[2]) as usize;
+            let e = self.body_groups.entry(b.id).or_insert_with(|| BodyGroups { dims, hash: Vec::new(), mesh: Vec::new(), at: frame });
+            if e.dims != dims || e.hash.len() != n {
+                *e = BodyGroups { dims, hash: vec![0; n], mesh: (0..n).map(|_| Default::default()).collect(), at: frame };
+            }
+            e.hash.copy_from_slice(&hashes[j..j + n]);
+            e.at = frame;
+            j += n;
+        }
         for (t, m) in parts.into_iter().enumerate() {
-            if let Some((o, g)) = m {
-                joined[tasks[t].0].0.push(o);
-                joined[tasks[t].0].1.push(g);
+            let Some((o, g)) = m else { continue };
+            match tasks[t] {
+                Task::Slab(k, ..) => {
+                    joined[k].0.push(o);
+                    joined[k].1.push(g);
+                }
+                Task::Group(k, _, gi) => {
+                    if let Some(e) = self.body_groups.get_mut(&game.bodies[pick[k]].id) {
+                        e.mesh[gi] = (o, g);
+                    }
+                }
             }
         }
-        let meshes: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = joined.into_iter().map(|(o, g)| Some((mesh::join(o), mesh::join(g)))).collect();
-        for (k, m) in meshes.into_iter().enumerate() {
-            let Some((o, gl)) = m else { continue };
+        drop(_t);
+        let _t = smokesteel_core::bodies::Tdbg::new("bm_join");
+        // slab pieces: their joined mesh; grouped ones: the pages their changed groups are in (all when new)
+        enum Out {
+            Whole(mesh::MeshData, mesh::MeshData),
+            Pages(usize, Vec<(usize, mesh::MeshData, mesh::MeshData)>),
+        }
+        let mut outs: Vec<Option<Out>> = Vec::with_capacity(pick.len());
+        for (k, (o, g)) in joined.into_iter().enumerate() {
             let b = &game.bodies[pick[k]];
-            let gb = GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl) };
+            if !grouped[k] {
+                outs.push(Some(Out::Whole(mesh::join(o), mesh::join(g))));
+                continue;
+            }
+            let Some(e) = self.body_groups.get(&b.id) else {
+                outs.push(None);
+                continue;
+            };
+            let gd = mesh::group_dims(b.w, b.h, b.d);
+            let np = mesh::page_of(gd, [0; 3]).0;
+            let have = self.bodies.get(&b.id).is_some_and(|gb| gb.pages.len() == np);
+            let mut dirty = vec![gfresh[k] || !have; np];
+            let gxyz = |gi: usize| {
+                let gi = gi as i32;
+                [gi % gd[0], gi / (gd[0] * gd[2]), (gi / gd[0]) % gd[2]]
+            };
+            for &gi in &gchanged[k] {
+                dirty[mesh::page_of(gd, gxyz(gi)).1] = true;
+            }
+            let mut pages = Vec::new();
+            for p in 0..np {
+                if !dirty[p] {
+                    continue;
+                }
+                let inp = |gi: &usize| mesh::page_of(gd, gxyz(*gi)).1 == p;
+                let os: Vec<&mesh::MeshData> = (0..e.mesh.len()).filter(inp).map(|gi| &e.mesh[gi].0).filter(|m| !m.idx.is_empty()).collect();
+                let gs: Vec<&mesh::MeshData> = (0..e.mesh.len()).filter(inp).map(|gi| &e.mesh[gi].1).filter(|m| !m.idx.is_empty()).collect();
+                pages.push((p, mesh::join_moved(&os, [0.0; 3]), mesh::join_moved(&gs, [0.0; 3])));
+            }
+            outs.push(Some(Out::Pages(np, pages)));
+        }
+        drop(_t);
+        let _t = smokesteel_core::bodies::Tdbg::new("bm_upload");
+        for (k, m) in outs.into_iter().enumerate() {
+            let Some(m) = m else { continue };
+            let b = &game.bodies[pick[k]];
+            let gb = match m {
+                Out::Whole(o, gl) => GpuBody { rev: b.rev, m: b.m, at: frame, opaque: self.upload(&o), glass: self.upload(&gl), pages: Vec::new() },
+                Out::Pages(np, new) => {
+                    let mut pages = self.bodies.remove(&b.id).map(|gb| gb.pages).filter(|p| p.len() == np).unwrap_or_else(|| (0..np).map(|_| (None, None)).collect());
+                    for (p, o, gl) in new {
+                        pages[p] = (self.upload(&o), self.upload(&gl));
+                    }
+                    GpuBody { rev: b.rev, m: b.m, at: frame, opaque: None, glass: None, pages }
+                }
+            };
             self.bodies.insert(b.id, gb);
             self.stats.bodies_remeshed += 1;
         }
+        drop(_t);
+        // group meshes go with their piece, when it goes cold, or after a while unchanged
+        self.body_groups.retain(|id, e| seen.contains(id) && frame < e.at + GROUP_KEEP_FRAMES && game.bodies.iter().any(|b| b.id == *id && !b.is_cold()));
         self.bodies.retain(|id, _| seen.contains(id));
         let mut seen_p = std::collections::HashSet::new();
         for c in game.chars.iter() {
@@ -2630,7 +2814,7 @@ impl Renderer {
                 let stale = self.parts.get(&(c.id, i)).map_or(true, |g| g.rev != p.rev);
                 if stale {
                     let o = mesh::mesh_part(p);
-                    self.parts.insert((c.id, i), GpuBody { rev: p.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: None });
+                    self.parts.insert((c.id, i), GpuBody { rev: p.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: None, pages: Vec::new() });
                     self.stats.bodies_remeshed += 1;
                 }
             }
@@ -2639,7 +2823,7 @@ impl Renderer {
         for (k, h) in game.hinges.iter().enumerate() {
             if h.moving && self.hinges.get(&k).map_or(true, |g| g.rev != h.rev) {
                 let (o, gl) = mesh::mesh_hinge(h);
-                self.hinges.insert(k, GpuBody { rev: h.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: self.upload(&gl) });
+                self.hinges.insert(k, GpuBody { rev: h.rev, m: 0.0, at: 0, opaque: self.upload(&o), glass: self.upload(&gl), pages: Vec::new() });
                 self.stats.bodies_remeshed += 1;
             }
         }
@@ -2656,6 +2840,7 @@ impl Renderer {
             MeshRef::ChunkGlass(i) => self.chunks[i].glass.as_ref(),
             MeshRef::BodyOpaque(id) => self.bodies.get(&id).and_then(|b| b.opaque.as_ref()),
             MeshRef::BodyGlass(id) => self.bodies.get(&id).and_then(|b| b.glass.as_ref()),
+            MeshRef::BodyPage(id, p, gl) => self.bodies.get(&id).and_then(|b| b.pages.get(p as usize)).and_then(|pg| if gl { pg.1.as_ref() } else { pg.0.as_ref() }),
             MeshRef::CharPart(c, i) => self.parts.get(&(c, i)).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
@@ -3032,6 +3217,21 @@ impl Renderer {
         self.stats.build_parts[1] = (t_b1 - t_build).as_secs_f32() * 1e3 - self.stats.build_parts[0];
         for b in &game.bodies {
             let first = insts.len() as u32;
+            if let Some(gb) = self.bodies.get(&b.id).filter(|gb| !gb.pages.is_empty()) {
+                // paged: grid-space meshes moved by the centre of mass
+                let m = Mat4::from_rotation_translation(gq(b.q), gv(b.pos)) * Mat4::from_translation(Vec3::new(-b.c.x, -b.c.y, -b.c.z));
+                insts.push(inst(m, [1.0; 3], 1.0, [0.0; 3], RECV));
+                for (p, (o, gl)) in gb.pages.iter().enumerate() {
+                    if o.is_some() {
+                        draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::BodyPage(b.id, p as u16, false), first, count: 1 });
+                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::BodyPage(b.id, p as u16, false), first, count: 1 });
+                    }
+                    if gl.is_some() {
+                        body_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::BodyPage(b.id, p as u16, true), first, count: 1 });
+                    }
+                }
+                continue;
+            }
             insts.push(inst(Mat4::from_rotation_translation(gq(b.q), gv(b.pos)), [1.0; 3], 1.0, [0.0; 3], RECV));
             if let Some(gb) = self.bodies.get(&b.id) {
                 if gb.opaque.is_some() {

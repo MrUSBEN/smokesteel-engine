@@ -701,5 +701,15 @@ only when one of its surface samples has hot world within reach, a blast flash o
 heats. Freeze 1–4 ms, thaw about the same, on the pool. Not done as planned: a bubble thaws the whole piece, not only
 the touched blocks (about 45 functions walk the grids directly; block-local bubbles need them on a block API: round 12
 work alongside world shells).
-Left in round 11: break-off still copies ~2M world cells (~27 ms: round 12's world shells remove it), body re-mesh of
-new big pieces (~20 ms, pooled), meshes per block group.
+Step 5 (same day), meshes per group: a big piece's mesh is kept per 1 m group (20 cells, `mesh::GROUP`) with a hash
+of each group's cells and a 2-cell margin; a re-mesh hashes every group (~3 ms on the pool for a chimney piece) and
+re-meshes only those whose hash changed (a rocket into rubble: 1–13 of ~360). Group meshes are in grid space and the
+piece is drawn in up to 8 pages along its longest side (`mesh::PAGES`), the centre of mass in the draw's transform:
+a change re-joins and uploads only its pages, and a carve that moves the centre touches none of the others. Group
+meshes stay on the CPU only for pieces re-meshed in the last ~10 s (cold pieces drop them). With it: fog stamps of
+moving pieces on the pool, merged dirty boxes and at most every 3 frames for a piece that only moved (rubble pushed
+by a hit was 30 ms a frame of stamping); big-event scars hide far LOD and near meshes wholly inside the levelled ring
+at once and send changed clusters to the LOD worker in batches of 16 (a fuel-depot blast's houses stood ~60 frames
+behind 96-cluster batches; flat on the first frame now, the ring's edge within ~20).
+Left for round 12: break-off still copies ~2M world cells (~27 ms: world shells remove it); first mesh of a new big
+piece ~20 ms (pooled).

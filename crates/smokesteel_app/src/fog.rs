@@ -65,6 +65,8 @@ struct Stamp {
 /// took 24-46 ms (2026-12-17, play-test 7); moving pieces now catch up over a few frames, stalest first (the
 /// occupancy only shades fog and lamp shadows).
 const BODY_STAMP_CELLS: usize = 120_000;
+/// Frames between stamps of a piece that moved without changing.
+const MOVE_STAMP_FRAMES: u32 = 3;
 
 /// A body's world cells: each voxel's centre and, for a turned body, its corners too, so a tilted plate stays
 /// closed instead of leaving pinholes between the sampled centres.
@@ -86,9 +88,7 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
     // chimney is ~2M cells; stamping each with 9 samples into a map was 70-90 ms); a big piece with a current block
     // summary also skips its buried 25 cm blocks without looking at their cells
     let keep = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| (bl, bl.surface_blocks(b.w, b.h, b.d)));
-    let mut cells: Vec<(u32, u8)> = Vec::new();
-    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
-    let mut stamp = |lx: i32, ly: i32, lz: i32, m: u8, cells: &mut Vec<(u32, u8)>| {
+    let stamp = |lx: i32, ly: i32, lz: i32, m: u8, cells: &mut Vec<(u32, u8)>| {
         let o = occ_of(m);
         for &(a, c, d) in offs {
             let p = b.to_world(v3((lx as f32 + a) * vs, (ly as f32 + c) * vs, (lz as f32 + d) * vs));
@@ -99,28 +99,29 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
                 continue;
             }
             cells.push(((x + NX * (z + NZ * y)) as u32, o));
-            for (a, v) in [x, y, z].into_iter().enumerate() {
-                lo[a] = lo[a].min(v);
-                hi[a] = hi[a].max(v);
-            }
         }
     };
     let inner = |x: i32, y: i32, z: i32| b.get(x + 1, y, z) != 0 && b.get(x - 1, y, z) != 0 && b.get(x, y + 1, z) != 0 && b.get(x, y - 1, z) != 0 && b.get(x, y, z + 1) != 0 && b.get(x, y, z - 1) != 0;
-    match &keep {
-        Some((bl, sb)) => {
-            use smokesteel_core::blocks::BK;
-            for by in 0..bl.ny {
-                for bz in 0..bl.nz {
-                    for bx in 0..bl.nx {
-                        if !sb[bl.idx(bx, by, bz)] || bl.fill[bl.idx(bx, by, bz)] == 0 {
-                            continue;
-                        }
-                        for y in by * BK..((by + 1) * BK).min(b.h) {
-                            for z in bz * BK..((bz + 1) * BK).min(b.d) {
-                                for x in bx * BK..((bx + 1) * BK).min(b.w) {
-                                    let m = b.get(x, y, z);
-                                    if m != 0 && !inner(x, y, z) {
-                                        stamp(x, y, z, m, &mut cells);
+    // the cells of one layer of the grid, `y0..y1` (a big piece's layers on the pool: a chimney piece stamped 35 ms
+    // on one thread)
+    let layer = |y0: i32, y1: i32| -> Vec<(u32, u8)> {
+        let mut cells = Vec::new();
+        match &keep {
+            Some((bl, sb)) => {
+                use smokesteel_core::blocks::BK;
+                for by in y0 / BK..(y1 + BK - 1) / BK {
+                    for bz in 0..bl.nz {
+                        for bx in 0..bl.nx {
+                            if !sb[bl.idx(bx, by, bz)] || bl.fill[bl.idx(bx, by, bz)] == 0 {
+                                continue;
+                            }
+                            for y in by * BK..((by + 1) * BK).min(b.h) {
+                                for z in bz * BK..((bz + 1) * BK).min(b.d) {
+                                    for x in bx * BK..((bx + 1) * BK).min(b.w) {
+                                        let m = b.get(x, y, z);
+                                        if m != 0 && !inner(x, y, z) {
+                                            stamp(x, y, z, m, &mut cells);
+                                        }
                                     }
                                 }
                             }
@@ -128,23 +129,55 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
                     }
                 }
             }
-        }
-        None => {
-            for k in 0..b.grid_len() {
-                let (lx, ly, lz) = b.cell_of(k);
-                let m = b.get(lx, ly, lz);
-                if m == 0 {
-                    continue;
-                }
-                if !inner(lx, ly, lz) {
-                    stamp(lx, ly, lz, m, &mut cells);
+            None => {
+                for y in y0..y1 {
+                    for z in 0..b.d {
+                        for x in 0..b.w {
+                            let m = b.get(x, y, z);
+                            if m != 0 && !inner(x, y, z) {
+                                stamp(x, y, z, m, &mut cells);
+                            }
+                        }
+                    }
                 }
             }
         }
+        cells
+    };
+    let mut cells: Vec<(u32, u8)> = if b.grid_len() >= smokesteel_core::blocks::BLOCKS_FROM {
+        use smokesteel_core::blocks::BK;
+        let n = (b.h + BK - 1) / BK;
+        let mut parts: Vec<Vec<(u32, u8)>> = (0..n).map(|_| Vec::new()).collect();
+        smokesteel_core::pool::par_each(&mut parts, |i, out| *out = layer(i as i32 * BK, ((i as i32 + 1) * BK).min(b.h)));
+        // one entry per world cell, the most opaque: sorted in buckets of the index range, in parallel
+        let all: Vec<(u32, u8)> = parts.concat();
+        let nb = 16usize;
+        let span = (NX * NY * NZ) as usize / nb + 1;
+        let mut buckets: Vec<Vec<(u32, u8)>> = (0..nb).map(|_| Vec::new()).collect();
+        for c in all {
+            buckets[c.0 as usize / span].push(c);
+        }
+        smokesteel_core::pool::par_each(&mut buckets, |_, v| {
+            v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            v.dedup_by_key(|c| c.0);
+        });
+        buckets.concat()
+    } else {
+        let mut v = layer(0, b.h);
+        v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        v.dedup_by_key(|c| c.0);
+        v
+    };
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for &(i, _) in &cells {
+        let i = i as i32;
+        let (x, z, y) = (i % NX, (i / NX) % NZ, i / (NX * NZ));
+        for (a, v) in [x, y, z].into_iter().enumerate() {
+            lo[a] = lo[a].min(v);
+            hi[a] = hi[a].max(v);
+        }
     }
-    // one entry per world cell, the most opaque
-    cells.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    cells.dedup_by_key(|c| c.0);
+    cells.shrink_to_fit();
     Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells, at: 0 }
 }
 
@@ -352,8 +385,12 @@ impl Fog {
             seen.insert(b.id);
             let pose = pose_of(b);
             let st = self.stamped.get(&b.id);
+            // a piece that only moved (same cells) is stamped again at most every `MOVE_STAMP_FRAMES` frames: fog
+            // occupancy a frame or two behind a tumbling piece is not seen, re-stamping rubble every frame was 30 ms
             let same = st.map_or(false, |st| {
-                st.rev == b.rev && (0..3).all(|a| (st.pose[a] - pose[a]).abs() < 0.01) && (3..7).all(|a| (st.pose[a] - pose[a]).abs() < 0.004)
+                st.rev == b.rev
+                    && (self.frame.wrapping_sub(st.at) < MOVE_STAMP_FRAMES
+                        || (0..3).all(|a| (st.pose[a] - pose[a]).abs() < 0.01) && (3..7).all(|a| (st.pose[a] - pose[a]).abs() < 0.004))
             });
             if !same {
                 todo.push((st.map_or(u32::MAX, |st| self.frame.wrapping_sub(st.at)), i));
@@ -372,7 +409,9 @@ impl Fog {
                     dirty.push((old.lo, old.hi));
                 }
             }
+            let _t = smokesteel_core::bodies::Tdbg::new("fog_body_cells");
             let mut st = body_cells(b, self.o);
+            drop(_t);
             st.at = self.frame;
             if st.lo[0] <= st.hi[0] {
                 dirty.push((st.lo, st.hi));
@@ -387,6 +426,26 @@ impl Fog {
                 }
             }
         }
+        // boxes near each other become one (each box walks every stamp over it: ten pieces of rubble moving together
+        // walked all the rubble's cells twenty times a frame)
+        let vol = |lo: [i32; 3], hi: [i32; 3]| (0..3).map(|a| (hi[a] - lo[a] + 1).max(0) as i64).product::<i64>();
+        let mut merged = true;
+        while merged && dirty.len() > 1 {
+            merged = false;
+            'outer: for i in 0..dirty.len() {
+                for j in i + 1..dirty.len() {
+                    let (a, b) = (dirty[i], dirty[j]);
+                    let lo = [0, 1, 2].map(|k| a.0[k].min(b.0[k]));
+                    let hi = [0, 1, 2].map(|k| a.1[k].max(b.1[k]));
+                    if vol(lo, hi) * 2 <= (vol(a.0, a.1) + vol(b.0, b.1)) * 3 {
+                        dirty[i] = (lo, hi);
+                        dirty.swap_remove(j);
+                        merged = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
         let mut out = Vec::with_capacity(dirty.len());
         let mut buf = Vec::new();
         for (lo, hi) in dirty {
@@ -394,10 +453,14 @@ impl Fog {
             buf.clear();
             buf.resize(sx * sy * sz, 0u8);
             let o = self.o;
+            let _t = smokesteel_core::bodies::Tdbg::new("fog_read_box");
             w.mat.read_box([o.0 + lo[0], o.1 + lo[1], o.2 + lo[2]], [sx as i32, sy as i32, sz as i32], &mut buf);
             let lut = occ_lut();
             buf.iter_mut().for_each(|v| *v = lut[*v as usize]);
+            drop(_t);
+            let _t = smokesteel_core::bodies::Tdbg::new("fog_stamp_into");
             self.stamp_into(&mut buf, lo, hi);
+            drop(_t);
             crate::render::wtex(queue, 
                 wgpu::ImageCopyTexture { texture: &self.occ, mip_level: 0, origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 }, aspect: wgpu::TextureAspect::All },
                 &buf,
