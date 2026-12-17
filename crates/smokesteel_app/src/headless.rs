@@ -1107,6 +1107,19 @@ impl Ctx {
                 let mb = crate::devlog::process_mb();
                 self.log.push(format!("METRIC mem_mb {mb:.1}"));
                 self.log.push(format!("mem: process {mb:.0} MB · {}", self.game.gov.report().last().cloned().unwrap_or_default().trim()));
+                let w = &self.game.world;
+                let ps = (smokesteel_core::world::CS * smokesteel_core::world::CS * smokesteel_core::world::CS) as f64 / (1024.0 * 1024.0);
+                let mut line = String::from("mem parts: world layers (gen full/flat/own pages)");
+                for (name, l) in [("mat", &w.mat), ("shade", &w.shade), ("crack", &w.crack), ("burn", &w.burn), ("owner", &w.owner), ("fmask", &w.fmask)] {
+                    let (f, fl, own) = l.mem_pages();
+                    line += &format!(" {name} {f}/{fl}/{own} ({:.0} MB)", (f + own) as f64 * ps);
+                }
+                if let Some(os) = self.game.outskirts.as_ref() {
+                    line += &format!(" · store {} chunks {:.0} MB", os.store.edited.len(), os.store.edited_bytes() as f64 / (1024.0 * 1024.0));
+                }
+                line += &format!(" · pieces warm {:.0} MB cold {:.0} MB", self.game.bodies.iter().map(|b| b.gm.len() * 4).sum::<usize>() as f64 / (1024.0 * 1024.0), self.game.bodies.iter().filter_map(|b| b.cold.as_ref()).map(|c| c.bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0));
+                self.log.push(line);
+                self.log.push(format!("mem parts: {}", self.r.mem_report()));
             }
             "tune" => {
                 let (n, bad) = smokesteel_core::live::apply(&parts[1..].join(" "));

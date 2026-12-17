@@ -2054,6 +2054,25 @@ impl Renderer {
     }
 
 
+    /// Memory held by the renderer's meshes (MB): CPU copies (near chunks, piece groups) and GPU buffers by kind.
+    pub fn mem_report(&self) -> String {
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.idx.len() * 4) as u64;
+        let gpu = |m: &GpuMesh| m.vbuf.size() + m.ibuf.size();
+        let gpu2 = |m: &(Option<GpuMesh>, Option<GpuMesh>)| m.0.as_ref().map_or(0, gpu) + m.1.as_ref().map_or(0, gpu);
+        let near_cpu: u64 = self.near_cpu.values().map(cpu).sum();
+        let groups: u64 = self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum();
+        let near: u64 = self.near_mesh.values().map(gpu2).sum();
+        let lod: u64 = self.lod_mesh.values().map(gpu).sum::<u64>() + self.lod_old.values().map(|m| gpu(&m.0)).sum::<u64>();
+        let ground: u64 = self.ground_mesh.values().map(|m| gpu(&m.0)).sum();
+        let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
+        let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
+        format!(
+            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB",
+            mb(near_cpu), self.near_cpu.len(), mb(groups), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks)
+        )
+    }
+
     /// Far LOD clusters drawn, and finished meshes waiting to upload.
     pub fn lod_counts(&self) -> (usize, usize) {
         (self.lod_mesh.len(), self.lod_todo.len())

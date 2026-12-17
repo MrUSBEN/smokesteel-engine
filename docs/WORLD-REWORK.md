@@ -713,3 +713,28 @@ at once and send changed clusters to the LOD worker in batches of 16 (a fuel-dep
 behind 96-cluster batches; flat on the first frame now, the ring's edge within ~20).
 Left for round 12: break-off still copies ~2M world cells (~27 ms: world shells remove it); first mesh of a new big
 piece ~20 ms (pooled).
+
+## Round 12 plan: measured first (2026-12-17)
+The round 11 plan said "world store edits close into shells". Measured before building it (`mem` now breaks memory
+down): the outskirts load at 2.8 GB with no edit at all; an RPG fight on a house adds 63 MB (28 store chunks, 93
+world pages); a village fire 30 MB of world pages. Edited world cells are not where memory or time goes. Where it does:
+- **Renderer near-chunk CPU copies: 471 MB** (1,094 chunks), kept to rebuild merged cluster buffers; the same meshes
+  are 11 MB of their own GPU buffers. Far LOD 111 MB and ground tiles 109 MB of GPU buffers.
+- **Break-off**: a chimney breaking off cost 33 ms (a `Cell` list of ~2M cells) plus 19 ms of store write-through
+  (each touched store chunk made again from the terrain, ~1 ms each).
+Order:
+1. Break-off without a cell list, store write-through without making chunks again. **Done** (below).
+2. Near meshes without CPU copies: merge cluster buffers on the GPU (buffer-to-buffer copies) and drop `near_cpu`
+   (target −~450 MB); this is the first half of draw-call merging.
+3. A compact vertex (44 → ~20 bytes: quantised position, packed normal and colour) for world and piece meshes: about
+   half the mesh memory and upload time everywhere.
+4. Block-local bubbles: cold pieces thaw only the touched blocks (the ~45 grid walkers move to a block API).
+5. Quiet edited world pages pack like cold piece cells (small today; after 2–4).
+6. Vegetation on the same rule (check what it costs first).
+
+### Round 12 progress (2026-12-17)
+Step 1: a big component (`BLOCKS_FROM` cells and up) goes from the world's pages straight into the new piece's grids
+(`detach_big`: a row of world pages per task on the pool, no `Cell` list), with page-level dirty marks (a 27-bit mask
+of neighbour chunks per page). Store write-through takes what the terrain makes from the world's cache of generated
+pages instead of generating each chunk again, and groups world chunks by a map (was a list scan). Chimney break
+frame: detach 33 → 12 ms, store write 19 → 5 ms; the first rocket's worst frame 66 → 12 ms.

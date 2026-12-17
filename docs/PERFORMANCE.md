@@ -468,3 +468,10 @@ Step 5 (meshes per group, fog stamps, scar re-mesh): rockets into chimney rubble
 the run, after-hit 40-frame averages 26.0/22.6/22.1 → 23.5/20.9/17.6 ms; fog stamping 30 → 0–3 ms a frame. Stress:
 wreckage-walk 10.1/18.9 (worst was 33.1), nuke 5.6/8.7 (was 12.1), the rest within noise. Still heavy after a hit:
 render CPU ~10 ms and sim ~6 ms a frame with the debris and smoke (not piece meshing).
+
+## Round 12 step 1 (2026-12-17): break-off and store write
+Chimney break: detach 32.9 → 11.9 ms (sort 4, grid 2.4, clear 3, dirty < 2), store write-through 18.9 → 4.9 ms
+(regenerating touched store chunks was 41–62 ms of pool work). Stress (avg / worst ms): barrage 10.4/14.7 (was
+12.9/36.8), village-inferno 12.8/23.7 (was 15.9/32.8), flood-lava 13.3/19.3, rpg-house 10.0/27.6, street-fire
+10.3/20.9, wreckage-walk 8.6/22.7–25.3 (one run 50.9: not repeated in three reruns), nuke 5.1/7.6. Memory at the
+outskirts load: 2.8 GB with no edits; the renderer keeps 471 MB of near-chunk CPU mesh copies (round 12 step 2).

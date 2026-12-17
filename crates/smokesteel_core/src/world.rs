@@ -202,6 +202,13 @@ impl Layer {
         Layer { def, gen, keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() }
     }
     /// The generated page with key `k` (a `Gen` default only), from the cache or made now.
+    /// Generated pages this layer's cache holds (full pages, flat ones) and its own written pages (memory report).
+    pub fn mem_pages(&self) -> (usize, usize, usize) {
+        let full = self.gen.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        let flat = self.gen.flat.iter().map(|s| s.lock().unwrap().len()).sum();
+        (full, flat, self.pages.len())
+    }
+
     fn gen_page(&self, k: u64) -> Arc<[u8; PS3]> {
         let id = self.gen.id;
         if let Some(p) = GEN_LAST.with(|l| {

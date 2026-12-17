@@ -222,18 +222,25 @@ impl Store {
         let _tdbg = crate::bodies::Tdbg::new("store_write");
         use world::CS;
         // world chunks grouped by the store chunk they sit in: each store chunk is read, compared and rebuilt once
+        // (a set: a chimney breaking off dirties thousands of world chunks, a list scan was quadratic)
+        let t = crate::bodies::Tdbg::new("store_group");
         let mut groups: Vec<(Key, Vec<usize>)> = Vec::new();
+        let mut at: HashMap<Key, usize> = HashMap::new();
         for &ci in list {
             let (cx, cy, cz) = world::chunk_xyz(ci);
             let k = Self::key_of(cx * CS, cy * CS, cz * CS);
-            match groups.iter_mut().find(|g| g.0 == k) {
-                Some(g) => g.1.push(ci),
-                None => groups.push((k, vec![ci])),
-            }
+            let g = *at.entry(k).or_insert_with(|| {
+                groups.push((k, Vec::new()));
+                groups.len() - 1
+            });
+            groups[g].1.push(ci);
         }
+        drop(t);
+        let t = crate::bodies::Tdbg::new("store_back");
         let mut res: Vec<WriteBack> = (0..groups.len()).map(|_| WriteBack::default()).collect();
         let this = &*self;
         crate::pool::par_each(&mut res, |i, r| *r = this.write_back(w, groups[i].0, &groups[i].1));
+        drop(t);
         let mut out: Vec<Key> = Vec::new();
         for ((k, _), r) in groups.iter().zip(res) {
             match r.mat {
@@ -271,7 +278,21 @@ impl Store {
         let li = |x: i32, y: i32, z: i32| ((x - ko[0]) + SC * ((z - ko[2]) + SC * (y - ko[1]))) as usize;
         // material can only differ where the world has its own page
         let mat_edit = cis.iter().any(|&ci| w.mat.has_page(ci));
-        let cur = if mat_edit { self.chunk(k) } else { Chunk::Uniform(0) };
+        // what the terrain makes here, from the world's cache of generated pages (making the chunk again was ~1 ms
+        // a chunk: 40-60 ms of work when a chimney broke off)
+        let generated = || {
+            let (mut now, mut def) = (vec![0u8; SC3], vec![0u8; SC3].into_boxed_slice());
+            w.mat.read_box_with(ko, [SC, SC, SC], &mut now, Some(&mut def));
+            Chunk::compact(def)
+        };
+        let cur = if !mat_edit {
+            Chunk::Uniform(0)
+        } else {
+            match self.edited.get(&k) {
+                Some(c) => c.clone(),
+                None => generated(),
+            }
+        };
         let mk = self.marks.get(&k);
         let mut v: Option<Box<[u8]>> = None;
         let mut marks: Option<(Vec<u8>, Vec<u8>)> = None;
@@ -331,7 +352,7 @@ impl Store {
             let c = Chunk::compact(v);
             // identical to what the terrain makes again: drop the stored copy
             // (a chunk not edited before was read from the terrain just now: that is what it generates)
-            let gen = if self.edited.contains_key(&k) { self.generate(k) } else { cur };
+            let gen = if self.edited.contains_key(&k) { generated() } else { cur };
             let same = match (&c, &gen) {
                 (Chunk::Uniform(a), Chunk::Uniform(b)) => a == b,
                 (Chunk::Dense(a), Chunk::Dense(b)) => a[..] == b[..],

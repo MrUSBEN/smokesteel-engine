@@ -1530,6 +1530,7 @@ impl Game {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
         }
+        let t = Tdbg::new("det_runs");
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut s0 = 0;
         for n in 1..=c.len() {
@@ -1537,6 +1538,13 @@ impl Game {
                 runs.push((s0, n));
                 s0 = n;
             }
+        }
+        drop(t);
+        if c.len() >= crate::blocks::BLOCKS_FROM {
+            if let Some((made, total, m0)) = self.detach_big(&c, &runs) {
+                self.finish_detach(made, total, m0);
+            }
+            return;
         }
         // read on the pool, a run (page) at a time; grains never ride along in a rigid piece: they stay voxels and
         // fall by the grain rule (m 0 here)
@@ -1560,6 +1568,8 @@ impl Game {
                 }
             });
         }
+        drop(t);
+        let t = Tdbg::new("det_heatfire");
         // heat and fire of the component's cells: each map's keys looked up in the (page, index)-sorted component,
         // then in its run's cells (a hashed lookup per cell was most of the read for a chimney)
         {
@@ -1703,6 +1713,14 @@ impl Game {
                 }
             }
         }
+        let _ = (&mut big_pos, &mut big_rad, &mut big_m);
+        self.finish_detach(made, total, m0);
+    }
+
+    /// The pieces a detach made: counted, marked debris, their neighbours woken, and the crumble and dust of the
+    /// biggest.
+    fn finish_detach(&mut self, made: Vec<u32>, total: usize, m0: u8) {
+        let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
         for id in made {
             self.gov.pieces_made += 1;
             if let Some(b) = self.body_mut(id) {
@@ -1720,6 +1738,242 @@ impl Game {
             self.fx.at(big_pos, |fx| fx.crumble((m / 4000.0).min(1.0)));
             self.fx.dust(big_pos, mat_rgb(m0), ((m / 240.0) as usize).min(30), big_rad.max(0.3), 0.3);
         }
+    }
+
+    /// `detach_component` for a big component (`c` sorted by page, `runs` its pages): its cells go from the world's
+    /// pages straight into a new piece's grids, a row of pages per task on the pool, then the piece breaks on its
+    /// grid. No list of cells is made (a chimney is ~2M cells: 56 MB of `Cell`s read in 13 ms, then copied again
+    /// into the grids). Returns the pieces, the cells taken and the first one's material.
+    fn detach_big(&mut self, c: &[usize], runs: &[(usize, usize)]) -> Option<(Vec<u32>, usize, u8)> {
+        let t = Tdbg::new("det_grid");
+        let taken = |m: u8| m != 0 && material(m).class & class::GRAIN == 0;
+        // the box of the cells taken (grains stay voxels and fall by the grain rule)
+        let mut boxes: Vec<([i32; 3], [i32; 3], usize)> = vec![([i32::MAX; 3], [i32::MIN; 3], 0); runs.len()];
+        {
+            let w = &self.world;
+            crate::pool::par_each(&mut boxes, |r, out| {
+                let (a, b) = runs[r];
+                let pm = w.mat.page_ref(c[a]);
+                for &i in &c[a..b] {
+                    if !taken(pm.cell(i)) {
+                        continue;
+                    }
+                    let (x, y, z) = xyz(i);
+                    for (k, v) in [x, y, z].into_iter().enumerate() {
+                        out.0[k] = out.0[k].min(v);
+                        out.1[k] = out.1[k].max(v);
+                    }
+                    out.2 += 1;
+                }
+            });
+        }
+        let (mut lo, mut hi, mut total) = ([i32::MAX; 3], [i32::MIN; 3], 0usize);
+        for (l, h, n) in &boxes {
+            for k in 0..3 {
+                lo[k] = lo[k].min(l[k]);
+                hi[k] = hi[k].max(h[k]);
+            }
+            total += n;
+        }
+        if total == 0 {
+            return None;
+        }
+        let m0 = (|| {
+            for &(a, b) in runs {
+                let pm = self.world.mat.page_ref(c[a]);
+                for &i in &c[a..b] {
+                    if taken(pm.cell(i)) {
+                        return pm.cell(i);
+                    }
+                }
+            }
+            0
+        })();
+        let (bw, bh, bd) = (hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1);
+        let row = (bw * bd) as usize;
+        let n3 = row * bh as usize;
+        let (mut gm, mut gs, mut gc, mut gb) = (vec![0u8; n3], vec![0u8; n3], vec![0u8; n3], vec![0u8; n3]);
+        {
+            // a band of grid rows per row of world pages: every page's cells land in its own band
+            struct Band<'a> {
+                y0: i32,
+                gm: &'a mut [u8],
+                gs: &'a mut [u8],
+                gc: &'a mut [u8],
+                gb: &'a mut [u8],
+                runs: Vec<usize>,
+            }
+            let cs = crate::world::CS;
+            let (p0, p1) = (lo[1].div_euclid(cs), hi[1].div_euclid(cs));
+            let mut bands: Vec<Band> = Vec::new();
+            let (mut rm, mut rs, mut rc, mut rb) = (&mut gm[..], &mut gs[..], &mut gc[..], &mut gb[..]);
+            for py in p0..=p1 {
+                let (y0, y1) = ((py * cs).max(lo[1]), ((py + 1) * cs - 1).min(hi[1]));
+                let n = (y1 - y0 + 1) as usize * row;
+                let (a, r) = std::mem::take(&mut rm).split_at_mut(n);
+                rm = r;
+                let (b, r) = std::mem::take(&mut rs).split_at_mut(n);
+                rs = r;
+                let (cc, r) = std::mem::take(&mut rc).split_at_mut(n);
+                rc = r;
+                let (d, r) = std::mem::take(&mut rb).split_at_mut(n);
+                rb = r;
+                bands.push(Band { y0, gm: a, gs: b, gc: cc, gb: d, runs: Vec::new() });
+            }
+            for (r, &(a, _)) in runs.iter().enumerate() {
+                let py = xyz(c[a]).1.div_euclid(cs);
+                bands[(py - p0) as usize].runs.push(r);
+            }
+            let w = &self.world;
+            crate::pool::par_each(&mut bands, |_, band| {
+                for &r in &band.runs {
+                    let (a, b) = runs[r];
+                    let (pm, ps, pc, pb) = (w.mat.page_ref(c[a]), w.shade.page_ref(c[a]), w.crack.page_ref(c[a]), w.burn.page_ref(c[a]));
+                    for &i in &c[a..b] {
+                        let m = pm.cell(i);
+                        if !taken(m) {
+                            continue;
+                        }
+                        let (x, y, z) = xyz(i);
+                        let k = ((x - lo[0]) + bw * ((z - lo[2]) + bd * (y - band.y0))) as usize;
+                        band.gm[k] = m;
+                        band.gs[k] = ps.cell(i);
+                        band.gc[k] = pc.cell(i);
+                        band.gb[k] = pb.cell(i);
+                    }
+                }
+            });
+        }
+        // heat and fire of the cells taken: each map's keys looked up in the (page, index)-sorted component
+        let mut heat: crate::thermal::CellMap<f32> = Default::default();
+        let mut fire: HashMap<usize, f32> = HashMap::new();
+        let mut heat_gone: Vec<usize> = Vec::new();
+        {
+            let key = |i: usize| (crate::world::page_of(i), i);
+            let gk = |i: usize| {
+                let (x, y, z) = xyz(i);
+                ((x - lo[0]) + bw * ((z - lo[2]) + bd * (y - lo[1]))) as usize
+            };
+            for (&i, &v) in self.heat.iter() {
+                if c.binary_search_by_key(&key(i), |&j| key(j)).is_ok() && gm[gk(i)] != 0 {
+                    heat.insert(gk(i), v);
+                    heat_gone.push(i);
+                }
+            }
+            for (&i, &v) in self.fires.iter() {
+                if v > 0.0 && c.binary_search_by_key(&key(i), |&j| key(j)).is_ok() && gm[gk(i)] != 0 {
+                    fire.insert(gk(i), v);
+                }
+            }
+        }
+        drop(t);
+        let t = Tdbg::new("det_clear");
+        // clear them from the world, a page at a time (grains left behind wake: they may fall now)
+        for &(a, b) in runs {
+            let i0 = c[a];
+            let pm = self.world.mat.page_ref(i0);
+            let grains: Vec<usize> = c[a..b].iter().copied().filter(|&i| {
+                let m = pm.cell(i);
+                m != 0 && !taken(m)
+            }).collect();
+            let mine: Vec<usize> = c[a..b].iter().copied().filter(|&i| taken(pm.cell(i))).collect();
+            drop(pm);
+            self.world.grain_wake.extend(grains);
+            if mine.is_empty() {
+                continue;
+            }
+            if !matches!(self.world.owner.page_ref(i0), crate::world::PageRef::Const(0)) {
+                for &i in &mine {
+                    if self.world.owner[i] != 0 {
+                        self.sheet_loss(i);
+                    }
+                }
+            }
+            let pg = self.world.mat.page_mut(i0);
+            for &i in &mine {
+                pg[crate::world::offset_of(i)] = 0;
+            }
+            if !matches!(self.world.crack.page_ref(i0), crate::world::PageRef::Const(0)) {
+                let pg = self.world.crack.page_mut(i0);
+                for &i in &mine {
+                    pg[crate::world::offset_of(i)] = 0;
+                }
+            }
+            if !matches!(self.world.burn.page_ref(i0), crate::world::PageRef::Const(0)) {
+                let pg = self.world.burn.page_mut(i0);
+                for &i in &mine {
+                    pg[crate::world::offset_of(i)] = 0;
+                }
+            }
+        }
+        for i in heat_gone {
+            self.heat.remove(&i);
+        }
+        drop(t);
+        let t = Tdbg::new("det_dirty");
+        // each page's chunk, and the neighbours its cells touch on its faces (a 27-bit mask a page, on the pool)
+        let mut masks: Vec<u32> = vec![0; runs.len()];
+        {
+            let cs = crate::world::CS;
+            crate::pool::par_each(&mut masks, |r, out| {
+                let (a, b) = runs[r];
+                for &i in &c[a..b] {
+                    let (x, y, z) = xyz(i);
+                    let f = |v: i32| -> [i32; 2] {
+                        match v.rem_euclid(cs) {
+                            0 => [0, -1],
+                            q if q == cs - 1 => [0, 1],
+                            _ => [0, 0],
+                        }
+                    };
+                    for dx in f(x) {
+                        for dy in f(y) {
+                            for dz in f(z) {
+                                *out |= 1 << ((dx + 1) + 3 * ((dz + 1) + 3 * (dy + 1)));
+                            }
+                        }
+                    }
+                }
+            });
+            for (r, &mask) in masks.iter().enumerate() {
+                let (x, y, z) = xyz(c[runs[r].0]);
+                let (px, py, pz) = (x.div_euclid(cs), y.div_euclid(cs), z.div_euclid(cs));
+                for bit in 0..27 {
+                    if mask >> bit & 1 != 0 {
+                        let (dx, dz, dy) = (bit % 3 - 1, (bit / 3) % 3 - 1, bit / 9 - 1);
+                        self.world.mark_dirty((px + dx) * cs + cs / 2, (py + dy) * cs + cs / 2, (pz + dz) * cs + cs / 2);
+                    }
+                }
+            }
+        }
+        drop(t);
+        let g = Grids { w: bw, h: bh, d: bd, gm, gs, gc, gb, heat, fire };
+        let id = self.push_grid_body(g, lo, WORLD_FRAME, None, None)?;
+        // pieces per event (WORLD-REWORK §5 near field): past the cap a component falls as one piece
+        if self.now - self.piece_burst.0 > PIECE_BURST_S {
+            self.piece_burst = (self.now, 0);
+        }
+        let burst = self.piece_burst.1 >= PIECES_PER_EVENT;
+        let at = self.body(id).map_or(V3::ZERO, |b| b.pos);
+        let kmax = fracture_max(at.dist(self.pl.p));
+        let bi = self.body_index(id)?;
+        let made = match if burst { None } else { self.fracture_body(bi, kmax) } {
+            Some(ids) => ids,
+            None => vec![id],
+        };
+        self.piece_burst.1 += made.len() as u32;
+        for &id in &made {
+            let Some(b) = self.body(id) else { continue };
+            let (at, n) = (b.pos, b.m);
+            let (v, w) = self.blast_push_at(at, n);
+            if let Some(b) = self.body_mut(id) {
+                b.v = v.unwrap_or(V3::ZERO);
+                if let Some(w) = w {
+                    b.wv = w;
+                }
+            }
+        }
+        Some((made, total, m0))
     }
 
     /// The push a piece gets from a blast in the last half second (away from it, falling off with distance).
