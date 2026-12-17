@@ -371,6 +371,12 @@ pub struct Game {
     pub fire_cols: Vec<crate::fire::FireCol>,
     /// Every fire ends 10–20 s after it started (`fireclock.rs`).
     pub fire_clock: crate::fireclock::FireClock,
+    /// Air of enclosed rooms (fire oxygen; see `roomair`).
+    pub rooms: crate::roomair::RoomAir,
+    /// Fires burning as 1 m blocks (see `blockfire`).
+    pub blocks: crate::blockfire::BlockFires,
+    /// Soot/steam litres not yet drawn as a puff (`emit_gas`).
+    pub vapour_l: f32,
     pub fire_big: bool,
     /// Spectacles running (`bigevent.rs`) and scar boxes (global cells) the renderer has not rebuilt yet.
     pub shows: Vec<crate::bigevent::Show>,
@@ -632,6 +638,9 @@ impl Game {
             plumes: Vec::new(),
             fire_cols: Vec::new(),
             fire_clock: Default::default(),
+            rooms: Default::default(),
+            blocks: Default::default(),
+            vapour_l: 0.0,
             detach_q: Default::default(),
             fire_big: false,
             shows: Vec::new(),
@@ -1269,13 +1278,6 @@ impl Game {
                 }
                 self.fx.fire(p, 2, 1.0, false);
                 self.fx_smoke(p + v3(0.0, 0.08, 0.0), 1, 0.06, crate::fluids::SmokeKind::Soot);
-                // and breathes out what any flame does (a few burning voxels' worth)
-                use crate::fire::{BURN_CO2, BURN_SMOKE, BURN_STEAM, PLUME_K};
-                use crate::gas::gas;
-                let q = p + v3(0.0, 0.1, 0.0);
-                self.emit_gas(q, gas::CO2, BURN_CO2 * 3.0 * dt, PLUME_K);
-                self.emit_gas(q, gas::STEAM, BURN_STEAM * 3.0 * dt, PLUME_K);
-                self.emit_gas(q, gas::SMOKE, BURN_SMOKE * 3.0 * dt, PLUME_K);
             }
             self.debug_fires = fires.into_iter().map(|(p, t)| (p, t - dt)).filter(|f| f.1 > 0.0).collect();
         }

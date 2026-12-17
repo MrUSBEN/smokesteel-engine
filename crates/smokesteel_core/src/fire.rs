@@ -56,6 +56,13 @@ pub const BURN_STEAM: f32 = 3.0;
 pub const AREA_BARE: f32 = 0.3;
 pub const BURN_SMOKE: f32 = 1.0;
 pub const SMOULDER_CO: f32 = 3.0;
+/// Char that means burnt through (support counts the cell as damaged); block fires char up to `BLOCK_CHAR`.
+pub const BURNT_THROUGH: u8 = 15;
+pub const BLOCK_CHAR: u8 = 14;
+/// Oxygen factor under which a flame goes out (the air never quite reaches the cut-off when burning slows with it).
+pub const SMOTHER_O2: f32 = 0.06;
+/// Air one burning voxel uses up per second (litres): what its carbon dioxide, steam and soot displace.
+pub const BURN_AIR: f32 = BURN_CO2 + BURN_STEAM + BURN_SMOKE;
 pub const PLUME_K: f32 = 400.0;
 /// Flames need oxygen: how hard a fire burns in air of breathable share `b` (`Game::breathable`): fully above 0.7,
 /// out below 0.45 (was 0.8 / 0.66: a fire's own exhaust round it choked it, so a big wooden thing in a room smouldered
@@ -119,8 +126,17 @@ fn center(x: i32, y: i32, z: i32) -> V3 {
 
 impl Game {
     /// Whether anything is burning (world voxels or loose bodies).
+    /// Every burning world cell: lit cells and the burning surface of block fires (tests, debug).
+    pub fn burning_cells(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.fires.keys().copied().collect();
+        for b in self.blocks.on.values() {
+            v.extend(b.surf.iter().map(|s| s.0));
+        }
+        v
+    }
+
     pub fn any_fire(&self) -> bool {
-        !self.fires.is_empty() || self.bodies.iter().any(|b| !b.fire.is_empty())
+        !self.fires.is_empty() || !self.blocks.on.is_empty() || self.bodies.iter().any(|b| !b.fire.is_empty())
     }
 
     /// Columns that stopped smoking fade out.
@@ -179,6 +195,22 @@ impl Game {
             self.fire_far.clear();
         }
         self.resolved.fire_queue = self.fire_far.len() as u32;
+        // a big fire (more cells than one step takes) is counted per block every half second: blocks with enough
+        // burning cells burn as one (the per-step count only sees the cells it steps)
+        self.blocks.count_n += 1;
+        if self.fires.len() > BUDGET && self.blocks.count_n >= 5 {
+            self.blocks.count_n = 0;
+            let mut per: HashMap<crate::blockfire::BKey, u32> = HashMap::new();
+            for &k in self.fires.keys() {
+                let (x, y, z) = xyz(k);
+                *per.entry(crate::blockfire::bkey(x, y, z)).or_insert(0) += 1;
+            }
+            let mut take: Vec<crate::blockfire::BKey> = per.into_iter().filter(|&(_, n)| n >= crate::blockfire::TAKE).map(|(k, _)| k).collect();
+            take.sort_unstable();
+            for bk in take {
+                self.light_block(bk);
+            }
+        }
         let n = self.fires.len().saturating_sub(self.fire_far.len());
         let keys: Vec<usize> = if n > BUDGET {
             if self.fire_scan >= self.fire_order.len() {
@@ -204,6 +236,7 @@ impl Game {
         let mut scorch: Vec<(usize, u8)> = Vec::new();
         let mut exhaust: Vec<(V3, u8, f32)> = Vec::new();
         let mut smothered: Vec<usize> = Vec::new();
+        let mut per_block: HashMap<crate::blockfire::BKey, u32> = HashMap::new();
         for k in keys {
             let m = self.world.mat[k];
             let mt = material(m);
@@ -212,6 +245,12 @@ impl Game {
                 continue;
             }
             let (x, y, z) = xyz(k);
+            if self.blocks.covers(x, y, z) {
+                // its block burns as one now
+                out.push(k);
+                continue;
+            }
+            *per_block.entry(crate::blockfire::bkey(x, y, z)).or_insert(0) += 1;
             let att = eye.class(center(x, y, z));
             if att == Att::Far {
                 // waits in the resolve queue
@@ -245,9 +284,14 @@ impl Game {
                     nn += 1;
                 }
             }
-            // starved of oxygen it burns slower, spreads less, and goes out
-            let o2 = oxygen_factor(self.intake_air(center(x, y, z)));
-            if o2 <= 0.0 {
+            // starved of oxygen it burns slower, spreads less, and goes out: its room's air (`roomair`), one number per
+            // enclosed space, drawn down by what burns in it
+            let ap = match air {
+                Some((dx, dy, dz)) => center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * VS,
+                None => center(x, y, z),
+            };
+            let o2 = oxygen_factor(self.fire_breathe(ap, BURN_AIR * scale, tick));
+            if o2 <= SMOTHER_O2 {
                 smothered.push(k);
                 continue;
             }
@@ -255,14 +299,9 @@ impl Game {
                 e.1 *= o2;
             }
             let burn = if air.is_some() { tick * scale * o2 } else { tick * scale * SMOULDER } * ph.burn;
-            if let Some((dx, dy, dz)) = air {
-                let p = center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * VS;
-                let f = tick * scale * o2;
-                exhaust.push((p, crate::gas::gas::CO2, BURN_CO2 * f));
-                exhaust.push((p, crate::gas::gas::STEAM, BURN_STEAM * f));
-                exhaust.push((p, crate::gas::gas::SMOKE, BURN_SMOKE * f));
-            } else {
-                exhaust.push((center(x, y, z), crate::gas::gas::CO, SMOULDER_CO * tick * scale));
+            if air.is_some() {
+                // (smoke columns of a big fire; a small fire's smoke is its `fire_fx` puffs)
+                exhaust.push((ap, crate::gas::gas::SMOKE, BURN_SMOKE * tick * scale * o2));
             }
             let left = self.fires.get(&k).copied().unwrap_or(0.0) - burn;
             // no air: it smoulders, and the heat stays put instead of spreading
@@ -309,12 +348,20 @@ impl Game {
         for (j, ha) in heat {
             self.flame_world(j, FLAME_T, ha, tick);
         }
+        // a block with enough burning cells burns as one from now on (`blockfire`)
+        for (bk, n) in per_block {
+            if n >= crate::blockfire::TAKE {
+                self.light_block(bk);
+            }
+        }
+        self.burn_blocks(tick, flames, &mut exhaust, life_scale);
         // a big fire's smoke rises as plume clouds per column (`Game::clouds`), not through the 20 cm gas grid:
         // the grid is for leaks, rooms and small fires (round 4 step 3: cell size by the event's size)
         // `zone_size` under load: smaller fires count as big, in coarser columns
         let zl = self.gov.get(crate::governor::knob::ZONE_SIZE).max(0.25);
         let (on, off, col) = (BIG_FIRE_ON as f32 * zl, BIG_FIRE_OFF as f32 * zl, FIRE_COL_M / zl);
-        let big = if self.fire_big { self.fires.len() as f32 > off } else { self.fires.len() as f32 > on };
+        let burning = (self.fires.len() + self.blocks.cells()) as f32;
+        let big = if self.fire_big { burning > off } else { burning > on };
         self.fire_big = big;
         if big {
             let mut cols: HashMap<(i32, i32), (V3, f32, f32)> = HashMap::new();
@@ -339,23 +386,6 @@ impl Game {
                     }
                     None => self.fire_cols.push(FireCol { key: k, at, top, rate: rate * 0.3, seen: self.now }),
                 }
-            }
-        } else {
-            // only gas that matters goes to the grid (user, 2026-12-17): under open sky a fire's exhaust just leaves
-            // (its smoke is drawn by `fire_fx` puffs), so the 20 cm grid is not grown for it; in a room or under a
-            // roof it fills the space, smothers the fire and chokes people, so it is simulated
-            let mut open: HashMap<(i32, i32, i32), bool> = HashMap::new();
-            let keep: Vec<(V3, u8, f32)> = exhaust
-                .into_iter()
-                .filter(|&(p, s, _)| {
-                    let (x, y, z) = p.cell();
-                    let w = &self.world;
-                    let sky = *open.entry((x >> 4, y >> 4, z >> 4)).or_insert_with(|| (1..=(OPEN_SKY_M / VS) as i32).all(|h| !w.fsolid(x, y + h, z)));
-                    !sky || s == crate::gas::gas::CO
-                })
-                .collect();
-            for (p, s, l) in keep {
-                self.emit_gas(p, s, l, PLUME_K);
             }
         }
         self.fade_fire_cols(tick);
@@ -416,6 +446,183 @@ impl Game {
         self.plumes = ps;
     }
 
+    /// Light block `k` as a block fire (`blockfire`): its burning cells and their heat go to it. False if it already
+    /// burns, holds nothing that burns, or its fire is spent.
+    pub(crate) fn light_block(&mut self, k: crate::blockfire::BKey) -> bool {
+        use crate::blockfire::{bcentre, scan, BlockFire, B};
+        if self.blocks.on.contains_key(&k) || self.blocks.barren.contains(&k) || self.fire_clock.spent(bcentre(k), self.now, 1.0) {
+            return false;
+        }
+        let Some((fuel, mut surf, mut layer)) = scan(&self.world, k) else {
+            self.blocks.barren.insert(k);
+            return false;
+        };
+        // wet cells do not burn until they have dried (their water boils off in the heat rule first)
+        if !self.moist.wet.is_empty() {
+            surf.retain(|s| !self.moist.wet.contains_key(&s.0));
+            layer = surf.iter().map(|s| material(self.world.mat[s.0]).fuel).sum();
+            if surf.is_empty() {
+                return false;
+            }
+        }
+        if !self.fires.is_empty() || !self.heat.is_empty() {
+            for y in k.1 * B..(k.1 + 1) * B {
+                for z in k.2 * B..(k.2 + 1) * B {
+                    for x in k.0 * B..(k.0 + 1) * B {
+                        if !in_bounds(x, y, z) {
+                            continue;
+                        }
+                        let i = idx(x, y, z);
+                        if self.fires.remove(&i).is_some() || material(self.world.mat[i]).ignite > 0.0 {
+                            self.heat.remove(&i);
+                        }
+                    }
+                }
+            }
+        }
+        self.blocks.pre.remove(&k);
+        let inv = (crate::blockfire::TAKE as f32 / surf.len() as f32).clamp(0.08, 1.0);
+        self.blocks.on.insert(k, BlockFire { fuel, total: fuel, surf, layer, burnt: 0.0, char_lv: 0, inv, wet: 0.0 });
+        self.blocks.lit += 1;
+        true
+    }
+
+    /// One fire tick of the block fires: burn by exposed surface on the fire clock and the room's air, char the
+    /// surface in steps, burn the surface layer away when its fuel is spent, flame points, smoke, and spread to the
+    /// blocks around (`blockfire`).
+    fn burn_blocks(&mut self, tick: f32, flames: &mut Vec<V3>, exhaust: &mut Vec<(V3, u8, f32)>, life_scale: f32) {
+        use crate::blockfire::{bcentre, spread_w, DIRS, FLAMES, LIGHT_PER_TICK};
+        if self.blocks.on.is_empty() {
+            self.blocks.pre.clear();
+            return;
+        }
+        let keys: Vec<crate::blockfire::BKey> = self.blocks.on.keys().copied().collect();
+        let now = self.now;
+        let rot = (now * 2.0) as usize;
+        let mut done: Vec<(crate::blockfire::BKey, &'static str)> = Vec::new();
+        let mut peel: Vec<crate::blockfire::BKey> = Vec::new();
+        let mut chars: Vec<crate::blockfire::BKey> = Vec::new();
+        let mut spread: Vec<(crate::blockfire::BKey, f32)> = Vec::new();
+        let air_pt = |i: usize, d: u8, k: f32| {
+            let (x, y, z) = xyz(i);
+            let (dx, dy, dz) = DIRS[d as usize];
+            center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * (VS * k)
+        };
+        for k in keys {
+            let (n, wet_out, ap) = {
+                let b = &self.blocks.on[&k];
+                let (i, d) = b.surf[(rot * 31) % b.surf.len()];
+                (b.surf.len(), b.wet > (b.surf.len() / 10 + 5) as f32, air_pt(i, d, 1.0))
+            };
+            if wet_out {
+                done.push((k, "doused"));
+                continue;
+            }
+            let ph = self.fire_clock.phase(bcentre(k), now, n as f32, life_scale);
+            if ph.out {
+                done.push((k, ""));
+                continue;
+            }
+            let inv = self.blocks.on[&k].inv;
+            let o2 = oxygen_factor(self.fire_breathe(ap, BURN_AIR * n as f32 * inv, tick));
+            if o2 <= SMOTHER_O2 {
+                done.push((k, "smothered"));
+                continue;
+            }
+            let b = self.blocks.on.get_mut(&k).unwrap();
+            b.inv = (b.inv + tick * o2 / crate::blockfire::GROW_S).min(1.0);
+            let inv = b.inv;
+            let burn = tick * o2 * ph.burn * n as f32 * inv;
+            b.fuel -= burn;
+            b.burnt += burn;
+            let f = (b.burnt / b.layer.max(1e-3)).min(1.0);
+            let ch = (((f * 15.0) as u8).max(b.char_lv) / 3 * 3).min(BLOCK_CHAR);
+            if ch > b.char_lv {
+                b.char_lv = ch;
+                chars.push(k);
+            }
+            if b.burnt >= b.layer || b.fuel <= 0.0 {
+                // (out of fuel too: the last layer still burns away; the rescan then finds nothing and it is done)
+                peel.push(k);
+            }
+            // flames: a fixed spread of surface cells, turning over slowly; fewer as it dies down
+            let shown = ((FLAMES as f32 * ph.show * inv).ceil() as usize).min(n);
+            for j in 0..shown {
+                let (i, d) = b.surf[(j * n / FLAMES.max(1) + rot) % n];
+                flames.push(air_pt(i, d, 0.6));
+            }
+            exhaust.push((ap, crate::gas::gas::SMOKE, BURN_SMOKE * tick * o2 * n as f32 * inv));
+            if ph.spread > 0.0 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            if (dx, dy, dz) != (0, 0, 0) {
+                                spread.push(((k.0 + dx, k.1 + dy, k.2 + dz), tick * o2 * ph.spread * inv * spread_w((dx, dy, dz))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in chars {
+            let (lv, cells): (u8, Vec<usize>) = {
+                let b = &self.blocks.on[&k];
+                (b.char_lv, b.surf.iter().map(|s| s.0).collect())
+            };
+            for i in cells {
+                self.scorch_world(i, lv);
+            }
+        }
+        // the surface layer's fuel is spent: it stays charred black and the fire works on into the wood behind it
+        // (no cells removed: whole layers burning away cut houses into dozens of falling pieces that cost far more than
+        // the fire; small fires, cell by cell, still burn through); out when the block's fuel is gone
+        for k in peel {
+            let b = self.blocks.on.get_mut(&k).unwrap();
+            if b.fuel <= 0.0 {
+                done.push((k, ""));
+            } else {
+                b.burnt = 0.0;
+                b.layer = b.layer.min(b.fuel);
+            }
+        }
+        for (k, why) in done {
+            let Some(b) = self.blocks.on.remove(&k) else { continue };
+            let lv = if why.is_empty() { BLOCK_CHAR } else { b.char_lv.min(BLOCK_CHAR) };
+            for (i, _) in b.surf {
+                self.scorch_world(i, lv);
+                // what it burnt against is scorched too
+                let (x, y, z) = xyz(i);
+                for &(dx, dy, dz) in &NB6 {
+                    if in_bounds(x + dx, y + dy, z + dz) {
+                        self.scorch_world(idx(x + dx, y + dy, z + dz), SCORCH_LAYER.min(lv));
+                    }
+                }
+            }
+            if !why.is_empty() {
+                self.events.log(now, "Fire", why, bcentre(k), || format!("block fire {why}"));
+            }
+        }
+        // spread: progress toward each neighbour; the ones that get there light (nearest the eye first, a few a tick)
+        for (nb, a) in spread {
+            if !self.blocks.on.contains_key(&nb) && !self.blocks.barren.contains(&nb) {
+                *self.blocks.pre.entry(nb).or_insert(0.0) += a;
+            }
+        }
+        let eye = self.cam_pos;
+        let mut ready: Vec<(f32, crate::blockfire::BKey)> = self.blocks.pre.iter().filter(|(_, &v)| v >= 1.0).map(|(&k, _)| (bcentre(k).dist_sq(eye), k)).collect();
+        ready.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, nb) in ready.iter().take(LIGHT_PER_TICK) {
+            if !self.light_block(nb) {
+                self.blocks.pre.remove(&nb);
+            }
+        }
+        // progress fades where nothing burns beside it any more
+        self.blocks.pre.retain(|_, v| {
+            *v -= 0.05 * tick;
+            *v > 0.0
+        });
+    }
+
     /// Raise the char on world voxel `j` to `to` (never lowers it).
     pub(crate) fn scorch_world(&mut self, j: usize, to: u8) {
         if self.world.mat[j] > 1 && self.world.burn[j] < to {
@@ -458,7 +665,7 @@ impl Game {
                 let j = idx(x + dx, y + dy, z + dz);
                 self.scorch_world(j, SCORCH_LAYER);
                 let mt = material(self.world.mat[j]);
-                if mt.ignite > 0.0 && mt.fuel > 0.0 && !self.fires.contains_key(&j) {
+                if mt.ignite > 0.0 && mt.fuel > 0.0 && !self.fires.contains_key(&j) && !self.blocks.covers(x + dx, y + dy, z + dz) {
                     self.fires.insert(j, mt.fuel);
                     let t = self.heat.get(&j).copied().unwrap_or(f32::MIN);
                     self.heat.insert(j, t.max(mt.ignite));
@@ -768,6 +975,10 @@ impl Game {
                 continue;
             }
             let k = idx(x + dx, y + dy, z + dz);
+            if let Some(b) = self.blocks.on.get_mut(&crate::blockfire::bkey(x + dx, y + dy, z + dz)) {
+                b.wet += douse;
+                hit = true;
+            }
             if self.fires.contains_key(&k) && self.fx.rng.f() < douse {
                 self.fires.remove(&k);
                 self.heat.remove(&k);

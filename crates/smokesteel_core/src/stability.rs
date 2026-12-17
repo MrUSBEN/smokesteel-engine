@@ -111,14 +111,16 @@ fn snap_from(wmat: &Layer, wcrack: &Layer, wburn: &Layer, r: Region) -> Snap {
         let ny = (m.len() / layer) as i32;
         let (l, nn) = ([lo[0], lo[1] + *y0, lo[2]], [n[0], ny, n[2]]);
         // built as generated and not damaged: counts as properly built (beams, lintels, joists the voxels do not
-        // show), so it spans `MAX_SPAN`; damaged, burnt or player-made cells span what their material does
+        // show), so it spans `MAX_SPAN`; damaged, burnt through (char 15) or player-made cells span what their
+        // material does (surface char is a look: a block fire chars a house black without bringing it down,
+        // 2026-12-17)
         wmat.read_box_with(l, nn, m, Some(&mut **d));
         let mut ck = vec![0u8; m.len()];
         wcrack.read_box(l, nn, &mut ck);
         let mut bu = vec![0u8; m.len()];
         wburn.read_box(l, nn, &mut bu);
         for i in 0..m.len() {
-            d[i] = (d[i] != 0 && d[i] == m[i] && ck[i] == 0 && bu[i] == 0) as u8;
+            d[i] = (d[i] != 0 && d[i] == m[i] && ck[i] == 0 && bu[i] < crate::fire::BURNT_THROUGH) as u8;
         }
     });
     Snap { lo, n, r, mat, intact }

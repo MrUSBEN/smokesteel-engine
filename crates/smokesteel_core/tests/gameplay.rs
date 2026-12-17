@@ -822,15 +822,17 @@ fn fire_spreads_burns_out_and_water_douses_it() {
     g.heat_world(idx(300, 5, 50), 1.0e6, 400.0);
     assert!(g.fires.contains_key(&idx(300, 5, 50)), "it caught");
     run(&mut g, 8.0);
-    let spread = g.fires.len();
+    let spread = g.burning_cells().len();
     assert!(spread > 12, "fire spread: {spread} burning");
-    let above = g.fires.keys().filter(|&&k| smokesteel_core::world::xyz(k).1 > 8).count();
+    let above = g.burning_cells().iter().filter(|&&k| smokesteel_core::world::xyz(k).1 > 8).count();
     assert!(above > 0, "it climbed");
     run(&mut g, 20.0);
+    // a fire this size burns as 1 m blocks: the wood chars black instead of burning away (block fires, 2026-12-17)
     let w1 = count_box(&g, WOOD, 299, 302, 4, 30, 40, 60);
-    assert!(w1 + 20 < w0, "wood burned away: {w0} -> {w1}");
+    let black = (4..30).flat_map(|y| (40..60).map(move |z| (y, z))).filter(|&(y, z)| g.world.burn[idx(300, y, z)] >= 12).count();
+    assert!(w1 + 20 < w0 || black > 100, "wood burned away or charred: {w0} -> {w1}, {black} black");
     // douse what is still burning
-    let burning: Vec<usize> = g.fires.keys().copied().collect();
+    let burning: Vec<usize> = g.burning_cells();
     let n0 = burning.len();
     if n0 > 0 {
         for &k in &burning {
@@ -841,7 +843,8 @@ fn fire_spreads_burns_out_and_water_douses_it() {
             }
         }
         run(&mut g, 1.5);
-        assert!(g.fires.len() * 3 < n0.max(3), "water put it out: {} -> {}", n0, g.fires.len());
+        let n1 = g.burning_cells().len();
+        assert!(n1 * 3 < n0.max(3), "water put it out: {} -> {}", n0, n1);
     }
 }
 
@@ -1305,7 +1308,9 @@ fn a_fire_in_a_sealed_box_smothers_itself() {
         }
         run(&mut g, 40.0);
         let left = count_box(&g, WOOD, 296, 313, 4, 21, 40, 57);
-        (w0 - left, g.fires.len(), g.breathable(v3(15.2, 0.6, 2.4)))
+        // burnt = burnt away or charred black (a block fire chars instead of removing)
+        let black = (5..9).flat_map(|y| (44..52).flat_map(move |z| (300..308).map(move |x| (x, y, z)))).filter(|&(x, y, z)| g.world.mat[idx(x, y, z)] == WOOD && g.world.burn[idx(x, y, z)] >= 14).count();
+        (w0 - left + black, g.burning_cells().len(), g.breathable(v3(15.2, 0.6, 2.4)))
     };
     let (sealed, sealed_fires, air) = burnt(true);
     let (open, _, _) = burnt(false);
@@ -1353,7 +1358,7 @@ fn wet_wood_dries_before_it_burns() {
         }
         g.heat_world(idx(300, 5, 50), 1.0e6, 400.0);
         run(&mut g, 8.0);
-        (g.fires.len() + (520 - count_box(&g, WOOD, 299, 302, 4, 30, 40, 60)), g.moist.boiled)
+        (g.burning_cells().len() + (520 - count_box(&g, WOOD, 299, 302, 4, 30, 40, 60)), g.moist.boiled)
     };
     let (dry, _) = spread(false);
     let (wet, boiled) = spread(true);

@@ -23,6 +23,8 @@ pub mod damage;
 pub mod demos;
 pub mod fire;
 pub mod fireclock;
+pub mod roomair;
+pub mod blockfire;
 pub mod fluids;
 pub mod fx;
 pub mod gore;

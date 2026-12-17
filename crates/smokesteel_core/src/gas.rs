@@ -575,6 +575,11 @@ impl Game {
         if s as usize >= NGAS || litres <= 0.0 {
             return;
         }
+        // soot and steam are looks, not play (user, 2026-12-17: gas only on demand): drawn as puffs, never grid cells
+        if s == gas::SMOKE || s == gas::STEAM {
+            self.vapour_puffs(p, s, litres);
+            return;
+        }
         if self.gas_far(p, GAS_NEAR_M) {
             if s == gas::SMOKE {
                 self.far_smoke(p, litres, 1.0);
@@ -622,6 +627,21 @@ impl Game {
         }
     }
 
+    /// Soot or steam (`emit_gas`) as drifting puffs, one per `VAPOUR_PUFF_L` on average (effect stream).
+    fn vapour_puffs(&mut self, p: V3, s: u8, litres: f32) {
+        const VAPOUR_PUFF_L: f32 = 40.0;
+        self.vapour_l += litres;
+        while self.vapour_l > VAPOUR_PUFF_L {
+            self.vapour_l -= VAPOUR_PUFF_L;
+            let r = &mut self.fx.erng;
+            let c = if s == gas::STEAM { [0.86, 0.88, 0.9] } else { let g = 0.22 + r.f() * 0.06; [g, g * 0.97, g * 0.95] };
+            let q = v3(p.x + r.r(0.05), p.y + 0.05, p.z + r.r(0.05));
+            let v = v3(r.r(0.1), 0.25 + r.f() * 0.25, r.r(0.1));
+            let life = 2.5 + r.f() * 2.0;
+            self.smoke.spawn_column(q, v, c, if s == gas::STEAM { 0.35 } else { 0.4 }, 0.06, 0.35 + r.f() * 0.2, life, 0.3);
+        }
+    }
+
     /// Warm the air around `p` by `k` kelvin (a flame or hot surface heating the cell it is in).
     pub fn warm_air(&mut self, p: V3, k: f32) {
         let (x, y, z) = gcell(p);
@@ -640,13 +660,26 @@ impl Game {
     /// Breathable share of the air at `p` (1 = clean air, 0 = no oxygen or deadly): what is not displaced by gases,
     /// toxic ones counting many times over.
     pub fn breathable(&self, p: V3) -> f32 {
-        self.gas.breathable(p)
+        self.gas.breathable(p).min(self.rooms.air_at(p))
     }
 
     /// The best air a flame at `p` can draw in: its own cell or the open cells beside and below it (a fire pulls
     /// fresh air in at its base; it only starves when the whole space around it is spent).
     pub fn intake_air(&self, p: V3) -> f32 {
-        self.gas.intake_air(p)
+        self.gas.intake_air(p).min(self.rooms.air_at(p))
+    }
+
+    /// A flame breathing at air point `p` for `dt` s at full rate `litres_s`: the breathable share it gets (its room's,
+    /// found now if new; 1 in the open), and the room's air goes down by what it used.
+    pub fn fire_breathe(&mut self, p: V3, litres_s: f32, dt: f32) -> f32 {
+        let now = self.now;
+        let c = gcell(p);
+        let Some(id) = self.rooms.room_of(&self.world, c, now).or_else(|| self.rooms.room_of(&self.world, (c.0, c.1 + 1, c.2), now)) else {
+            return self.gas.intake_air(p);
+        };
+        let air = self.rooms.air_at(gcentre(c.0, c.1, c.2)).min(self.gas.intake_air(p));
+        self.rooms.breathe(id, litres_s * crate::fire::oxygen_factor(air) * dt);
+        air
     }
 
     /// Air temperature (°C) at `p`.
@@ -680,6 +713,15 @@ impl Game {
         // what is open is worked out again where the world changed (blasts, melting, building), for the cells
         // worked out before; cells not reached yet are worked out when a cloud reaches them
         let edits = self.world.take_gas_edits();
+        if !self.rooms.rooms.is_empty() || !edits.is_empty() {
+            let cs = crate::world::CS;
+            let boxes: Vec<_> = edits.iter().map(|&c| {
+                let (x, y, z) = crate::world::chunk_xyz(c);
+                ((x * cs, y * cs, z * cs), ((x + 1) * cs - 1, (y + 1) * cs - 1, (z + 1) * cs - 1))
+            }).collect();
+            let now = self.now;
+            self.rooms.step(tick, now, &boxes);
+        }
         self.step_coarse_warm(tick);
         if !self.gas.active {
             if !self.gas.coarse.is_empty() {

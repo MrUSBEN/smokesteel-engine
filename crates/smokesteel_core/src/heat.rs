@@ -256,7 +256,10 @@ impl Game {
             self.world.mark_dirty(x, y, z);
         }
         let mut out = Heated::Nothing;
-        if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) && !self.fire_clock.spent(crate::probe::cell_pos(k), self.now, 1.0) {
+        if mt.ignite > 0.0 && t >= mt.ignite && !self.fires.contains_key(&k) && !self.fire_clock.spent(crate::probe::cell_pos(k), self.now, 1.0) && {
+            let (x, y, z) = crate::world::xyz(k);
+            !self.blocks.covers(x, y, z)
+        } {
             self.fires.insert(k, mt.fuel);
             self.events.log(self.now, "Fire", "ignite", crate::probe::cell_pos(k), || format!("{} caught fire at {t:.0} °C", mt.name));
             out = Heated::Ignited;
