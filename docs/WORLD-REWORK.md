@@ -617,7 +617,7 @@ chimney repro: `impact_damage` 113 ms on a 1.9 M-cell piece (fracture up to ~33 
 Open: underwater look not reaching a deep pit's bottom (not reproduced: the eye counts as dry below a column's bed);
 ice look not checked headlessly (nitrogen vapour hid it).
 
-## Round 11 plan: mesh-first solids (proposed 2026-12-17, waiting for the user's OK)
+## Round 11 plan: mesh-first solids (agreed 2026-12-17)
 User (2026-12-17): "normally everything stays a solid 3d mesh rather than a dense voxel grid and only when forces
 act on it does the voxel engine get used on that particular area/part of the mesh", and "coarse for everything big,
 taxing or huge; high detail only on demand". Today a resting piece's smooth look is a shader over its full 5 cm
@@ -685,6 +685,12 @@ Built (steps 1–2, `blocks.rs`; pieces over `BLOCKS_FROM` = 24k grid cells; sma
 - Chimney repro (two heavy missiles, 45 m chimney; noisy, another game was running): fracture 120 → ~10 ms, impact
   break 153 → ~18–28 ms, refresh 12 → ~4 ms, break-off 80 → ~40 ms, fog body stamps 23–91 → ~0 ms; worst sim step
   245 → ~40–60 ms.
-Left in round 11: break-off still copies ~2M world cells (40 ms: round 12's world shells remove it), world chunk
-re-mesh after a big break-off (~30 ms), split ~20 ms, body re-mesh of new big pieces (~20 ms, pooled), cold cells and
-bubbles, resting shells instead of the settle bake, meshes per block group.
+Step 3 (same day): big resting pieces stay as sleeping shells (`MAX_SHELLS` 24; never baked back, where a bake
+cost ~10 ms plus a world re-mesh); split skips the full flood when the changed blocks' cells still join up within a
+block around them (`still_one`, exact: a path through the change passes that ring); grid fracture, part cuts and
+block summaries run on the pool; break-off buckets cells by page and finds hot cells by binary search (46 → 27 ms);
+store write-through reads a page at a time (32 → 15 ms). Pool race fixed (a late worker could take a chunk of the
+next run). Chimney repro now: fracture 3, cut 4–7, impact break ≤ 13, split ≤ 7 (true splits ~20), break-off ~27,
+store write ~15 ms.
+Left in round 11: break-off still copies ~2M world cells (~27 ms: round 12's world shells remove it), body re-mesh of
+new big pieces (~20 ms, pooled), cold cells and bubbles, meshes per block group.

@@ -269,6 +269,22 @@ impl Ctx {
         }
     }
 
+    /// One whole frame: step, sync, render, wait for the GPU (what `bench` times, untimed).
+    fn frame_once(&mut self) {
+        let (w, h) = (self.r.width, self.r.height);
+        self.game.step(DT);
+        self.game.fx.sounds.clear();
+        self.t += DT as f64;
+        self.r.sync(&mut self.game);
+        let vp = self.r.view_proj(&self.game);
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))), time: Some(self.t), ..Default::default() };
+        let (out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |_, _| {});
+        let ctx = self.hud.ctx.clone();
+        let egui = &mut self.egui;
+        self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
+        self.r.device.poll(wgpu::Maintain::Wait);
+    }
+
     fn step(&mut self, secs: f32) {
         let n = (secs / DT).round().max(1.0) as i32;
         for _ in 0..n {
@@ -606,6 +622,24 @@ impl Ctx {
                 }
             }
             "wait" => self.step(f(1)?),
+            "ready" => {
+                // ready [S]: run whole frames until the world around the camera has loaded (window chunks, ground tiles,
+                // far LOD, near meshes all caught up), at most S seconds of frames (default 20): a bench after it
+                // times the scene, not the load (the stress rows measured the load's tail: lava flood 23 vs 15 ms)
+                let max = (parts.get(1).and_then(|v| v.parse::<f32>().ok()).unwrap_or(20.0) / DT) as usize;
+                let mut n = 0;
+                let mut calm = 0;
+                while n < max {
+                    self.frame_once();
+                    n += 1;
+                    let busy = self.r.stats.stream.0 > 0 || self.r.ground_counts().1 > 0 || self.r.lod_counts().1 > 0 || self.r.near_pending() > 0;
+                    calm = if busy { 0 } else { calm + 1 };
+                    if calm >= 10 {
+                        break;
+                    }
+                }
+                self.log.push(format!("ready after {n} frames{}", if calm >= 10 { "" } else { " (still loading)" }));
+            }
             "money" => g.money = f(1)? as i64,
             "burn" => g.debug_fires.push((v3(f(1)?, f(2)?, f(3)?), f(4)?)),
             "drop" => g.water.add(v3(f(1)?, f(2)?, f(3)?), v3(0.0, 0.0, 0.0)),

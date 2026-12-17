@@ -1,20 +1,21 @@
 # name: script — stress suite (WORLD-REWORK §5 "any scenario"). Runs in full QA and with `--only stress`, 1280x720.
-# Each ends in `bench 30; bench N` (the first warms up), `mem` and a sanity check. Fails on a crash, a FAIL line or a
+# Each loads first (`ready`: the world around the camera fully streamed, so the bench times the scene, not the load's
+# tail) and ends in `bench 30; bench N` (the first warms up), `mem` and a sanity check. Fails on a crash, a FAIL line or a
 # regression against qa/local/stress-baselines.txt (`--qa accept --only stress` stores them). Over the target
 # (≥ 60 fps: avg 16.7 ms, worst 33.3 ms; user 2026-12-14) is reported as a note until the phase that fixes it.
 # Not scriptable yet: building collapse without weapons (needs a support-removal command), gas or steam filling a
 # closed building, digging a tunnel, buoyancy lake (S2d height field).
-rpg-house: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; wield 14; fire 0.1; wait 1.2; fire 0.1; wait 1.2; gaim 824 32 1012; fire 0.1; wait 1.2; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
-street-fire: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; ignite 826.5 33 1013.8 8; wait 3; bench 30; bench 120; mem; expect nonfinite == 0
-junkyard: outskirts; gpos 826 980; gaim 840 31 995; gobjs 3 300 840 995 1.0; wait 6; bench 30; bench 180; mem; expect nonfinite == 0
-flood-water: outskirts; gpos 826 995; gaim 826 31 1005; gpour water 826 40 1005 10000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
-flood-lava: outskirts; gpos 826 995; gaim 826 31 1005; gpour lava 826 40 1005 5000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
-flood-call: outskirts; gpos 826 990; gaim 826 31 1005; call water L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
-lava-call: outskirts; gpos 826 990; gaim 826 31 1005; call lava L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
-barrage: outskirts; gpos 826 960; gaim 826 31 1005; blasts 80 826 1005 50 11; bench 30; bench 60; mem; expect nonfinite == 0
-meteors: outskirts; gpos 826 900; gaim 826 31 1005; blasts 100 826 1005 120 23 3; bench 30; bench 60; mem; expect nonfinite == 0
-nuke: outskirts; gpos 826 1150; gaim 826 40 1005; bench 30; call nuke M 826 1005; bench 30; bench 240; mem; expect nonfinite == 0
-village-inferno: outskirts; gpos 826.5 1013.8; gaim 826.5 35.5 1014.5; tool 6; fire 4; gpos 826 985; gaim 826.5 36 1013.8; ignite 826.5 33 1013.8 8; ignite 828.1 33 1024.0 8; ignite 810.0 33 1024.4 8; wait 8; bench 30; bench 180; mem; expect blocks > 10; expect nonfinite == 0
-tall-hit: outskirts; gpos 770 740; gaim 770 50 790; tool 14; fire 0.1; wait 1.5; fire 0.1; wait 1.5; gaim 770 40 790; fire 0.1; wait 1.5; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
-city-flood: outskirts; gpos 826 960; gaim 826 31 1005; call water L 800 1005; call water L 850 1005; call water L 826 1040; wait 2; bench 30; bench 180; mem; expect nonfinite == 0
-wreckage-walk: outskirts; gpos 826 950; gaim 826 31 1005; blasts 60 826 1005 40 11; wait 4; bench 30; bench 300 w; mem; expect nonfinite == 0
+rpg-house: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; ready; wield 14; fire 0.1; wait 1.2; fire 0.1; wait 1.2; gaim 824 32 1012; fire 0.1; wait 1.2; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
+street-fire: outskirts; gpos 826 995; gaim 826.5 33.0 1013.8; ready; ignite 826.5 33 1013.8 8; wait 3; bench 30; bench 120; mem; expect nonfinite == 0
+junkyard: outskirts; gpos 826 980; gaim 840 31 995; ready; gobjs 3 300 840 995 1.0; wait 6; bench 30; bench 180; mem; expect nonfinite == 0
+flood-water: outskirts; gpos 826 995; gaim 826 31 1005; ready; gpour water 826 40 1005 10000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+flood-lava: outskirts; gpos 826 995; gaim 826 31 1005; ready; gpour lava 826 40 1005 5000; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+flood-call: outskirts; gpos 826 990; gaim 826 31 1005; ready; call water L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+lava-call: outskirts; gpos 826 990; gaim 826 31 1005; ready; call lava L 826 1005; wait 2; bench 30; bench 120; mem; expect nonfinite == 0
+barrage: outskirts; gpos 826 960; gaim 826 31 1005; ready; blasts 80 826 1005 50 11; bench 30; bench 60; mem; expect nonfinite == 0
+meteors: outskirts; gpos 826 900; gaim 826 31 1005; ready; blasts 100 826 1005 120 23 3; bench 30; bench 60; mem; expect nonfinite == 0
+nuke: outskirts; gpos 826 1150; gaim 826 40 1005; ready; call nuke M 826 1005; bench 30; bench 240; mem; expect nonfinite == 0
+village-inferno: outskirts; gpos 826.5 1013.8; gaim 826.5 35.5 1014.5; ready; tool 6; fire 4; gpos 826 985; gaim 826.5 36 1013.8; ignite 826.5 33 1013.8 8; ignite 828.1 33 1024.0 8; ignite 810.0 33 1024.4 8; wait 8; bench 30; bench 180; mem; expect blocks > 10; expect nonfinite == 0
+tall-hit: outskirts; gpos 770 740; gaim 770 50 790; ready; tool 14; fire 0.1; wait 1.5; fire 0.1; wait 1.5; gaim 770 40 790; fire 0.1; wait 1.5; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
+city-flood: outskirts; gpos 826 960; gaim 826 31 1005; ready; call water L 800 1005; call water L 850 1005; call water L 826 1040; wait 2; bench 30; bench 180; mem; expect nonfinite == 0
+wreckage-walk: outskirts; gpos 826 950; gaim 826 31 1005; ready; blasts 60 826 1005 40 11; wait 4; bench 30; bench 300 w; mem; expect nonfinite == 0

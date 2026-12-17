@@ -224,6 +224,7 @@ impl Game {
                 .collect();
         });
         let mut cut_n = 0usize;
+        let mut rim: Vec<(i32, i32, i32)> = Vec::new();
         for c in ids {
             let (x0, y0, z0) = crate::world::xyz(c);
             let before = cut_n;
@@ -250,6 +251,42 @@ impl Game {
                 // the page's chunk and its neighbours (the two opposite corners mark both sides on every axis)
                 self.world.mark_dirty(x0, y0, z0);
                 self.world.mark_dirty(x0 + cs - 1, y0 + cs - 1, z0 + cs - 1);
+                if col.iter().any(|c| c.is_none()) {
+                    rim.push((x0, y0, z0));
+                }
+            }
+        }
+        // the crater's edge: a building cut there may hang from what was cut away (a slab whose pillars stood inside,
+        // play-test 8 "floating slab after a nuke"), so its pages get a support check; only pages holding something
+        // built above the ground outside the cut (bare ground at the edge needs none, and a check over the whole rim
+        // would be one huge box)
+        for (x0, y0, z0) in rim {
+            let Ok(q) = cols_k.binary_search(&(x0, z0)) else { continue };
+            let col = &cuts[q];
+            let mut built = false;
+            'p: for z in z0..z0 + cs {
+                for x in x0..x0 + cs {
+                    if col[((x - x0) + cs * (z - z0)) as usize].is_some() {
+                        continue;
+                    }
+                    let gy = (t.height((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS) / VS) as i32 + 6;
+                    for y in gy.max(y0)..y0 + cs {
+                        if self.world.mat[crate::world::idx(x, y, z)] != 0 {
+                            built = true;
+                            break 'p;
+                        }
+                    }
+                }
+            }
+            if built {
+                self.world.mark_stab_box([x0 - 1, y0 - 1, z0 - 1], [x0 + cs, y0 + cs, z0 + cs]);
+            }
+        }
+        // pieces resting in or over the crater lose what held them
+        let (blo, bhi) = (v3(lo[0] as f32, lo[1] as f32, lo[2] as f32) * VS, v3(hi[0] as f32, hi[1] as f32, hi[2] as f32) * VS);
+        for b in &mut self.bodies {
+            if b.sleep && b.pos.x + b.rad > blo.x && b.pos.x - b.rad < bhi.x && b.pos.z + b.rad > blo.z && b.pos.z - b.rad < bhi.z && b.pos.y + b.rad > blo.y {
+                b.wake();
             }
         }
         if cut_n > 0 {
