@@ -423,3 +423,9 @@ Stress (`--qa full --only stress`, RTX 4070, 1280×720):
 Run-to-run spread is about +-1.5 ms avg. The ignite-heavy inferno script (R 8 x3, 560k burning cells) measured
 110 ms worst mid-session before the fire clock. Tried: the spent-fire heat release every 8th tick instead of every
 tick: worse (99 ms worst), reverted. Baselines not re-accepted.
+
+### Round 7b, coarse sims (2026-12-17, same machine; avg / worst ms)
+barrage 14.8/20.0 · city-flood 12.7/19.7 · flood-call 18.0/28.6 · flood-lava 21.4/34.1 · flood-water 25.9/36.0 ·
+junkyard 13.6/30.2 · lava-call 18.0/27.8 · meteors 11.5/17.5 · nuke 7.3/15.3 · rpg-house 15.6/26.0 ·
+street-fire 16.0/26.9 · tall-hit 8.2/17.4 · village-inferno 14.0/37.1 · wreckage-walk 9.2/17.4.
+Block fires: the inferno's fire+heat step 5.2 -> ~0.8 ms, hot cells 134k -> ~4.6k, fine burning cells 250k -> 0.

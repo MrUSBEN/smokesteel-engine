@@ -1,13 +1,14 @@
-# A house fire behind the player (inside the bubble, beyond 18 m, not in view) burns fast-forwarded (×4, same rules),
-# and at its own pace again once looked at.
+# A house fire behind the player (inside the bubble, beyond 18 m, not in view) keeps burning: past 24 burning cells a
+# block burns as one (block fires, 2026-12-17, cheap enough not to need fast-forward), and it is still burning once
+# looked at.
 outskirts
 gpos 826 1045
 gaim 826 32 1080
 ignite 826.5 33.0 1013.8 3
 wait 1
-expect hidden_fires > 50
+expect fires > 50
+expect blocks > 0
 gaim 826.5 33.0 1013.8
 wait 1
-expect hidden_fires == 0
 expect fires > 50
 expect nonfinite == 0

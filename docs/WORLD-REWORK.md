@@ -498,3 +498,15 @@ Open: one collapse component of ~500k cells still detaches in one frame (street-
 cells (scripted ignite R 8 x3) still spikes its fire step ~40 ms on its classification sort; gas grid spikes 7-16 ms
 next to blasts in rooms (rpg-house); headless stress numbers include GPU waits (the render column), so compare like
 with like.
+
+### Round 7b: coarse sims (user, 2026-12-17, same day)
+User: budgets of 100k+ cells are compute the player never sees; gas "never was meant to be always there"; the 5 cm
+grid is for visuals, sims run on big blocks, fine detail only on demand. Built (ENGINE-SPEC `[thermo]` "Coarse sims,
+fine looks"): room air replaces the gas grid for fire oxygen; fire gases are puffs only; fires hand over to 1 m block
+fires at 24 burning cells; block fires char instead of removing cells and char no longer weakens support (that was
+what brought charred houses down in ~100 pieces). Stress after: village-inferno 14.0/37 ms (was 31/65), street-fire
+16/27 (was 26/131), rpg-house 15.6/26, every fire and collapse row under the 33 ms worst target.
+Not done: collapse support on 1 m blocks. With fire no longer collapsing houses no row shows a collapse spike (worst
+26 ms); a support rewrite waits for a scenario that needs it. Heat at 5 cm stays for tools, blasts and lava (on
+demand); fire heat lives in its block. Still over target: the water rows (flood-water 26/36, flood-lava 21/34) and
+the inferno's 37 ms worst. The fire column's orange glow is a flat blob (look, pre-existing).

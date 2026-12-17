@@ -508,7 +508,22 @@ impl Game {
             let (dx, dy, dz) = DIRS[d as usize];
             center(x, y, z) + v3(dx as f32, dy as f32, dz as f32) * (VS * k)
         };
+        let eye = self.eye();
         for k in keys {
+            // past the bubble (attention Far) a block fire is finished at once: charred, out, a stand-in plume
+            if eye.big && eye.class(bcentre(k)) == Att::Far {
+                let c = bcentre(k);
+                self.resolved.fires += self.blocks.on[&k].surf.len() as u64;
+                match self.plumes.iter_mut().find(|q| q.p.dist_sq(c) < PLUME_CELL_M * PLUME_CELL_M) {
+                    Some(q) => {
+                        q.t = PLUME_S;
+                        q.k = (q.k + 0.02).min(1.0);
+                    }
+                    None => self.plumes.push(Plume { p: c, t: PLUME_S, k: 0.15 }),
+                }
+                done.push((k, ""));
+                continue;
+            }
             let (n, wet_out, ap) = {
                 let b = &self.blocks.on[&k];
                 let (i, d) = b.surf[(rot * 31) % b.surf.len()];

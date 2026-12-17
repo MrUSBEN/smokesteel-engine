@@ -104,3 +104,12 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
     included, which round 5 did not touch); all scenario and view checks passed
 - 2026-12-15 — qa quick: 39 passed, 0 failed, 0 notes (188 s)
 - 2026-12-17 — qa quick: 39 passed, 0 failed, 0 notes (186 s)
+- 2026-12-17 — qa quick: 35 passed, 4 failed, 0 notes (151 s)
+  - scenario outskirts-barrage-walk-away: FAIL expect fires > 0 (got 0)
+  - scenario outskirts-fire-behind: FAIL expect hidden_fires > 50 (got 40)
+  - scenario outskirts-fire-left-behind: FAIL expect fires > 50 (got 0)
+  - scenario outskirts-house-rpg: FAIL expect fires > 50 (got 0)
+- 2026-12-17 — qa quick: 37 passed, 2 failed, 0 notes (150 s)
+  - scenario outskirts-barrage-walk-away: FAIL expect fires == 0 (got 20509)
+  - scenario outskirts-fire-left-behind: FAIL expect fires == 0 (got 42473)
+- 2026-12-17 — qa quick: 39 passed, 0 failed, 0 notes (150 s)

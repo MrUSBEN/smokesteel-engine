@@ -511,9 +511,29 @@ burns is charred black, put out and cooled under its ignition point. Spent zones
 relighting from leftover heat), and their cells under `GLOW_FROM` 480 °C leave the heat list in the far-heat pass.
 Pieces use the zone they are in. The bulk switch shortens lives (`BULK_LIFE` 0.6) instead of fast-forwarding what is
 in view. Burning cells are not conducted by the heat step (the fire holds them and passes heat as flame).
-**Open sky** (2026-12-17): a small fire's exhaust under open sky (every cell clear for `OPEN_SKY_M` 8 m) is not put
-in the gas grid (its smoke is the `fire_fx` puffs); under a roof or in a room it is (smothering, filling the room).
-Gas gathers warmth from at most `GATHER_MAX` 40k hot cells (and burning cells) a tick, in turn, each weighted.
+**Coarse sims, fine looks** (2026-12-17, user: "only use 5 cm for visual things, the sims run on way bigger blocks";
+"gas only on demand"). Fine-grained sim runs only where a tool or action needs it (cutter kerf, carving, blast hole,
+a match lighting a few cells).
+- **Room air** (`roomair.rs`): a fire's oxygen is one number per enclosed space, found once by a flood over 20 cm air
+  cells with the gas grid's face rule (a 5 cm wall closes a face). Open sky (every voxel clear 8 m up) or more than
+  `ROOM_MAX` 6000 cells (~50 m³) is open air. Fires draw a room's breathable share down by the litres they burn
+  (`BURN_AIR` per burning cell) over its volume; leaks bring back `LEAK` 0.3 %/s. An edit makes a room dirty: it is
+  found again at most once a second and keeps its spent air. Fires go out under oxygen factor `SMOTHER_O2`.
+- **No fire gases in the grid**: fire exhaust, steam and soot (`emit_gas` SMOKE/STEAM) are drawn as puffs and
+  smoke columns, never grid cells. The gas grid runs only for gameplay gases (gas gun, hydrogen, nitrogen, tanks,
+  tool exhaust); warm air with no gas is not simulated.
+- **Block fires** (`blockfire.rs`): a fire starts cell by cell; once a 1 m block (`B` 20 voxels) holds `TAKE` 24
+  burning cells (counted per step, and over all cells every half second when a fire is bigger than one step), the
+  block burns as one: fuel = its flammable cells' fuel, burn rate = exposed surface × involvement (ramps to 1 over
+  `GROW_S` 3 s) × oxygen × fire-clock phase, smoke and air use likewise. It spreads to its 26 neighbours by
+  progress per second (`SPREAD_UP` 0.75, `SPREAD_SIDE` 0.25, `SPREAD_DOWN` 0.05, diagonals less), a few blocks lit a
+  tick, nearest the eye first; a block with nothing flammable is remembered as barren. Water douses it (`wet` past
+  surface/10 + 5). The 5 cm cells get only what shows: char in steps of 3 up to `BLOCK_CHAR` 14, up to `FLAMES` 10
+  flame points (sprites, lights, heat on people and loose pieces), the scorch on what it burnt against. Wet cells do
+  not join a block fire. Block fires do not burn cells away (whole layers burning off cut houses into ~100 falling
+  pieces); small cell fires still do.
+- **Char is a look for support** (`[stability]`): only char 15 (`BURNT_THROUGH`) makes a generated cell count as
+  damaged; surface char from a block fire leaves a house standing.
 Fire (`fire.rs`, 10 Hz, ≤4000 voxels a tick round-robin): a burning voxel heats its neighbours toward `FLAME_T` 500 °C (`SPREAD_UP`
 160, `SPREAD_SIDE` 60, `SPREAD_DOWN` 4 K/s on steel), chars (`burn` channel → black), needs air (enclosed voxels smoulder at 20 %
 and do not spread) and is gone when its fuel is spent; a cell that burns out lights the flammable cells it lays bare (the char front moves into
