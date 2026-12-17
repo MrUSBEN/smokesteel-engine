@@ -2558,7 +2558,7 @@ impl Renderer {
             // their grid box, which is what a mesh walks (a 60x85x38 burning wall: ~6 ms a mesh, re-meshed every tick)
             // far pieces wait longer still (a char mark 60 m off is a few pixels): up to 8x past 40 m
             let far = (b.pos.dist(game.cam_pos) / 40.0).powi(2).clamp(1.0, 8.0) as u64;
-            let wait = MARK_FRAMES * (1 + b.gm.len() as u64 / 20_000) * far;
+            let wait = MARK_FRAMES * (1 + b.grid_len() as u64 / 20_000) * far;
             let small = have.map_or(false, |g| (g.m - b.m).abs() < g.m.max(1.0) * 0.1);
             let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m && !small || frame >= g.at + wait));
             if stale {
@@ -2570,7 +2570,7 @@ impl Renderer {
         let mut cells = 0.0f32;
         let mut pick: Vec<usize> = Vec::new();
         for &(had, _, i) in &todo {
-            let m = game.bodies[i].gm.len() as f32;
+            let m = game.bodies[i].grid_len() as f32;
             // new pieces (no mesh yet) first, under their own larger budget: a collapse that cuts 60 pieces (4.7 M
             // grid cells) at once meshed 110 ms and uploaded 44 ms in one frame; the rest show a frame or two later
             let budget = if had { BODY_MESH_CELLS } else { BODY_NEW_CELLS };
@@ -2588,7 +2588,7 @@ impl Renderer {
             let b = &game.bodies[i];
             let dims = [b.w, b.h, b.d];
             let axis = (0..3).max_by_key(|&a| dims[a]).unwrap_or(1);
-            let slabs = ((b.gm.len() / BODY_SLAB_CELLS) + 1).min(dims[axis].max(1) as usize / 4 + 1).max(1);
+            let slabs = ((b.grid_len() / BODY_SLAB_CELLS) + 1).min(dims[axis].max(1) as usize / 4 + 1).max(1);
             let step = (dims[axis] as usize).div_ceil(slabs) as i32;
             for s in 0..slabs as i32 {
                 // rounding the step up can leave the last slabs past the end (37 cells in 9 slabs of 5: the ninth

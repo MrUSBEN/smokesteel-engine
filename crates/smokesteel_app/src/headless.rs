@@ -125,6 +125,9 @@ impl Ctx {
             "calls" => g.calls.len() as f64,
             "rockets" => g.rockets.len() as f64,
             "pieces_settled" => g.gov.pieces_baked as f64,
+            "pieces_cold" => g.bodies.iter().filter(|b| b.is_cold()).count() as f64,
+            "cold_kb" => g.bodies.iter().filter_map(|b| b.cold.as_ref()).map(|c| c.bytes()).sum::<usize>() as f64 / 1024.0,
+            "body_kb" => g.bodies.iter().map(|b| b.gm.len() * 4).sum::<usize>() as f64 / 1024.0,
             "pieces_made" => g.gov.pieces_made as f64,
             "resolved_fires" => g.resolved.fires as f64,
             "resolved_pieces" => g.resolved.pieces as f64,
@@ -508,7 +511,7 @@ impl Ctx {
                 }
                 for b in &g.bodies {
                     for (&k, &e) in b.heat.iter() {
-                        let m = b.gm.get(k).copied().unwrap_or(0);
+                        let m = if k < b.grid_len() { b.cell_at(k).0 } else { 0 };
                         let mt = smokesteel_core::material::material(m);
                         let t = smokesteel_core::thermal::temp(e, mt.melt, mt.therm.lk());
                         *by.entry((format!("piece {}", mt.name), band(t))).or_default() += 1;
@@ -939,7 +942,7 @@ impl Ctx {
                 let (mut awake, mut samp, mut cells, mut heat, mut fire) = (0, 0, 0, 0, 0);
                 let mut sizes = [0usize; 6];
                 for b in &g.bodies {
-                    let n = b.gm.iter().filter(|&&m| m != 0).count();
+                    let n = b.m as usize;
                     cells += n;
                     heat += b.heat.len();
                     fire += b.fire.len();
@@ -957,18 +960,18 @@ impl Ctx {
                 for b in &g.bodies {
                     let s = b.v.len();
                     if s > best.0 {
-                        best = (s, body_gap(g, b), b.gm.iter().filter(|&&m| m != 0).count(), b.rho);
+                        best = (s, body_gap(g, b), b.m as usize, b.rho);
                     }
                 }
                 for b in g.bodies.iter().filter(|b| !b.sleep && body_gap(g, b) > 2.0) {
-                    self.log.push(format!("  high body: gap {:.1} m, v {:.2} {:.2} {:.2}, rho {:.0}, cells {}", body_gap(g, b), b.v.x, b.v.y, b.v.z, b.rho, b.gm.iter().filter(|&&m| m != 0).count()));
+                    self.log.push(format!("  high body: gap {:.1} m, v {:.2} {:.2} {:.2}, rho {:.0}, cells {}", body_gap(g, b), b.v.x, b.v.y, b.v.z, b.rho, b.m as usize));
                 }
                 self.log.push(format!("fastest body {:.1} m/s, {:.1} m over what is under it, {} cells, {:.0} kg/m³", best.0, best.1, best.2, best.3));
             }
             "bodylist" => {
                 // every loose body: id, cells, debris/asleep, seconds still, burning cells, distance from the player
                 for b in &g.bodies {
-                    let n = b.gm.iter().filter(|&&m| m != 0).count();
+                    let n = b.m as usize;
                     self.log.push(format!("body {} cells {} debris {} sleep {} rest {} still {:.1} v {:.2} spin {:.2} hits {} fire {} dist {:.1} at {:.1} {:.1} {:.1}", b.id, n, b.debris, b.sleep, b.rest, b.still, b.v.len(), b.wv.len(), b.hits, b.fire.len(), b.pos.dist(g.pl.p), b.pos.x, b.pos.y, b.pos.z));
                 }
             }

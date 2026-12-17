@@ -200,3 +200,34 @@ fn a_small_carve_is_shown_one_piece_locally_and_a_cut_through_is_not() {
     assert!(!still_one(&g2, w, h, d, &before, &metal, &n18));
     assert_eq!(components(&g2, w, h, d, &metal, &n18).len(), 2);
 }
+
+#[test]
+fn cold_cells_come_back_exactly_and_read_one_by_one() {
+    use smokesteel_core::blocks::Cold;
+    let (w, h, d) = (37, 41, 23);
+    let gm = shape(w, h, d);
+    let mut rng = Rng::new(9);
+    // shade noisy (raw blocks), crack in a few values (palette), burn mostly zero (uniform)
+    let gs: Vec<u8> = gm.iter().map(|&m| if m != 0 { (rng.f() * 255.0) as u8 } else { 0 }).collect();
+    let gc: Vec<u8> = gm.iter().map(|&m| if m != 0 && rng.f() < 0.3 { (rng.f() * 3.0) as u8 + 1 } else { 0 }).collect();
+    let gb: Vec<u8> = (0..gm.len()).map(|k| if k % 997 == 0 { 7 } else { 0 }).collect();
+    let c = Cold::pack([&gm, &gs, &gc, &gb], w, h, d);
+    let [a, b, cc, dd] = c.unpack(w, h, d);
+    assert!(a == gm && b == gs && cc == gc && dd == gb, "round trip is exact");
+    for y in 0..h {
+        for z in 0..d {
+            for x in 0..w {
+                let k = (x + w * (z + d * y)) as usize;
+                assert_eq!(c.get(0, x, y, z, w, h, d), gm[k]);
+                assert_eq!(c.get(1, x, y, z, w, h, d), gs[k]);
+                assert_eq!(c.get(2, x, y, z, w, h, d), gc[k]);
+                assert_eq!(c.get(3, x, y, z, w, h, d), gb[k]);
+            }
+        }
+    }
+    // a plain solid piece (one material, quiet shade) packs far below its 4 bytes a cell
+    let n = (60 * 60 * 60) as usize;
+    let (pm, ps, z0) = (vec![3u8; n], (0..n).map(|k| (k % 5) as u8).collect::<Vec<u8>>(), vec![0u8; n]);
+    let c = Cold::pack([&pm, &ps, &z0, &z0], 60, 60, 60);
+    assert!(c.bytes() * 4 < n * 4, "solid piece: {} bytes for {} cells (4 bytes a cell warm)", c.bytes(), n);
+}

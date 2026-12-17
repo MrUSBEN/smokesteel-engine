@@ -132,6 +132,12 @@ impl Game {
         let vs = crate::world::VS;
         let blo = crate::math::v3(lo[0] as f32 * vs, lo[1] as f32 * vs, lo[2] as f32 * vs);
         let bhi = crate::math::v3((hi[0] + 1) as f32 * vs, (hi[1] + 1) as f32 * vs, (hi[2] + 1) as f32 * vs);
+        for b in &mut self.bodies {
+            // a cold piece the cast reaches thaws (its cells may join the cast)
+            if b.is_cold() && !(b.pos.x + b.rad < blo.x || b.pos.x - b.rad > bhi.x || b.pos.y + b.rad < blo.y || b.pos.y - b.rad > bhi.y || b.pos.z + b.rad < blo.z || b.pos.z - b.rad > bhi.z) {
+                b.thaw();
+            }
+        }
         for b in &self.bodies {
             if b.pos.x + b.rad < blo.x || b.pos.x - b.rad > bhi.x || b.pos.y + b.rad < blo.y || b.pos.y - b.rad > bhi.y || b.pos.z + b.rad < blo.z || b.pos.z - b.rad > bhi.z {
                 continue;

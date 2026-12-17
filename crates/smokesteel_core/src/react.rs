@@ -119,7 +119,7 @@ impl Game {
         }
         let (m, t, key) = match at {
             Cell::World(k) => (self.world.mat[k], self.cell_temp(k), (0, k)),
-            Cell::Body(bi, k) => (self.bodies[bi].gm[k], self.body_temp(bi, k), (self.bodies[bi].id + 1, k)),
+            Cell::Body(bi, k) => (self.bodies[bi].cell_at(k).0, self.body_temp(bi, k), (self.bodies[bi].id + 1, k)),
         };
         if m == 0 {
             return (Heated::Nothing, used);
@@ -169,7 +169,7 @@ impl Game {
         if self.reacting.map.len() > 8192 {
             let w = &self.world;
             let bodies = &self.bodies;
-            self.reacting.map.retain(|&(b, k), &mut (m, _)| if b == 0 { w.mat[k] == m } else { bodies.iter().any(|x| x.id + 1 == b && x.gm.get(k) == Some(&m)) });
+            self.reacting.map.retain(|&(b, k), &mut (m, _)| if b == 0 { w.mat[k] == m } else { bodies.iter().any(|x| x.id + 1 == b && k < x.grid_len() && x.cell_at(k).0 == m) });
         }
         (out, used)
     }
@@ -209,6 +209,7 @@ impl Game {
                 self.world.mark_stab(x, y, z);
             }
             (Cell::Body(bi, k), p) => {
+                self.bodies[bi].thaw();
                 let b = &mut self.bodies[bi];
                 b.fire.remove(&k);
                 match p {
@@ -251,7 +252,7 @@ fn dbg_progress(g: &Game, v: &View, out: &mut Vec<Mark>) {
 fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
     let (m, key) = match t {
         Target::World(k) => (g.world.mat[k], (0, k)),
-        Target::Body(bi, k) => (g.bodies[bi].gm[k], (g.bodies[bi].id + 1, k)),
+        Target::Body(bi, k) => (g.bodies[bi].cell_at(k).0, (g.bodies[bi].id + 1, k)),
         Target::Particle(_) => return,
     };
     let mt = material(m);

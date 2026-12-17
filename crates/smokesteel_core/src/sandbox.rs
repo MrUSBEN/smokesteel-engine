@@ -983,6 +983,7 @@ impl Game {
         }
         for (bi, k) in lit_b {
             let Some(b) = self.bodies.get_mut(bi) else { continue };
+            b.thaw();
             let mt = material(b.gm[k]);
             if mt.ignite > 0.0 && !b.fire.contains_key(&k) && b.gb[k] != crate::fire::ASH {
                 b.fire.insert(k, mt.fuel);
@@ -994,6 +995,13 @@ impl Game {
         for (bi, k, mut q, own) in body_q {
             if bi >= self.bodies.len() {
                 continue;
+            }
+            if self.bodies[bi].is_cold() {
+                // fluid lying on a cold piece at its own temperature changes nothing: it stays cold
+                if q.abs() < 1e-3 && !own {
+                    continue;
+                }
+                self.bodies[bi].thaw();
             }
             if q > 0.0 && own {
                 let mt = material(self.bodies[bi].gm[k]);
@@ -1036,6 +1044,9 @@ impl Game {
         }
         let mut eaten: Vec<u32> = Vec::new();
         for (i, bi, k) in reacts_b {
+            if bi < self.bodies.len() {
+                self.bodies[bi].thaw();
+            }
             if i >= self.water.n || bi >= self.bodies.len() || k >= self.bodies[bi].gm.len() || self.bodies[bi].gm[k] == 0 {
                 continue;
             }
@@ -1271,6 +1282,7 @@ impl Game {
         if m == 0 || it == 0 {
             return false;
         }
+        self.bodies[bi].thaw();
         let cells: Vec<usize> = (0..self.bodies[bi].gm.len()).filter(|&k| self.bodies[bi].gm[k] == m).collect();
         let mut n = 0;
         for k in cells {

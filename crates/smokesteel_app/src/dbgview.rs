@@ -562,7 +562,7 @@ fn inspect_lines(ui: &mut egui::Ui, g: &Game, t: Target) {
             let (x, y, z) = smokesteel_core::world::xyz(k);
             format!("{} · voxel ({x}, {y}, {z})", smokesteel_core::material(g.world.mat[k]).name)
         }
-        Target::Body(bi, k) => format!("{} · loose body #{}", smokesteel_core::material(g.bodies[bi].gm[k]).name, g.bodies[bi].id),
+        Target::Body(bi, k) => format!("{} · loose body #{}", smokesteel_core::material(g.bodies[bi].cell_at(k).0).name, g.bodies[bi].id),
         Target::Particle(i) => format!("{} · particle", smokesteel_core::fluids::FLUIDS[g.water.kind[i] as usize].name),
     };
     ui.label(RichText::new(head).strong().color(Color32::WHITE));

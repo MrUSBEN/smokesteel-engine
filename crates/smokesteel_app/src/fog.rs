@@ -118,7 +118,7 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
                         for y in by * BK..((by + 1) * BK).min(b.h) {
                             for z in bz * BK..((bz + 1) * BK).min(b.d) {
                                 for x in bx * BK..((bx + 1) * BK).min(b.w) {
-                                    let m = b.gm[b.idx(x, y, z)];
+                                    let m = b.get(x, y, z);
                                     if m != 0 && !inner(x, y, z) {
                                         stamp(x, y, z, m, &mut cells);
                                     }
@@ -130,12 +130,12 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
             }
         }
         None => {
-            for k in 0..b.gm.len() {
-                let m = b.gm[k];
+            for k in 0..b.grid_len() {
+                let (lx, ly, lz) = b.cell_of(k);
+                let m = b.get(lx, ly, lz);
                 if m == 0 {
                     continue;
                 }
-                let (lx, ly, lz) = b.cell_of(k);
                 if !inner(lx, ly, lz) {
                     stamp(lx, ly, lz, m, &mut cells);
                 }
@@ -363,10 +363,10 @@ impl Fog {
         let mut spent = 0usize;
         for (_, i) in todo {
             let b = &bodies[i];
-            if spent > 0 && spent + b.gm.len() > BODY_STAMP_CELLS {
+            if spent > 0 && spent + b.grid_len() > BODY_STAMP_CELLS {
                 break;
             }
-            spent += b.gm.len();
+            spent += b.grid_len();
             if let Some(old) = self.stamped.remove(&b.id) {
                 if old.lo[0] <= old.hi[0] {
                     dirty.push((old.lo, old.hi));

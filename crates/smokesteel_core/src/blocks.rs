@@ -727,3 +727,185 @@ pub fn components(gm: &[u8], w: i32, h: i32, d: i32, metal: &dyn Fn(u8) -> bool,
     }
     comps
 }
+
+/// A resting big piece's 5 cm cells, kept cold (round 11 "bubbles"): per 25 cm block its four layers (material,
+/// shade, crack, burn), each stored as one value (a full or empty block's material, unmarked crack and burn: 1 byte),
+/// a palette of up to 16 values with 4-bit codes, or raw bytes. Nothing walks it; a point read (`get`) decodes only
+/// the one cell; anything that changes or walks the cells thaws the piece first (`Body::thaw`).
+pub struct Cold {
+    data: Vec<u8>,
+    /// Materials present (a bit each).
+    mats: [u64; 4],
+    /// Start of each block's record in `data` (x fastest, then z, then y, as the grid).
+    off: Vec<u32>,
+    nx: i32,
+    nz: i32,
+}
+
+/// Layer codes in a block record.
+const UNIFORM: u8 = 0;
+const PALETTE: u8 = 1;
+const RAW: u8 = 2;
+
+fn pack_layer(v: &[u8], out: &mut Vec<u8>) {
+    let first = v[0];
+    if v.iter().all(|&x| x == first) {
+        out.push(UNIFORM);
+        out.push(first);
+        return;
+    }
+    let mut pal: Vec<u8> = Vec::with_capacity(16);
+    for &x in v {
+        if !pal.contains(&x) {
+            if pal.len() == 16 {
+                out.push(RAW);
+                out.extend_from_slice(v);
+                return;
+            }
+            pal.push(x);
+        }
+    }
+    out.push(PALETTE);
+    out.push(pal.len() as u8);
+    out.extend_from_slice(&pal);
+    for pair in v.chunks(2) {
+        let a = pal.iter().position(|&p| p == pair[0]).unwrap() as u8;
+        let b = pair.get(1).map_or(0, |x| pal.iter().position(|&p| p == *x).unwrap() as u8);
+        out.push(a | (b << 4));
+    }
+}
+
+/// Bytes of the layer record at `p` holding `n` cells.
+fn layer_len(data: &[u8], p: usize, n: usize) -> usize {
+    match data[p] {
+        UNIFORM => 2,
+        PALETTE => 2 + data[p + 1] as usize + n.div_ceil(2),
+        _ => 1 + n,
+    }
+}
+
+fn layer_get(data: &[u8], p: usize, i: usize) -> u8 {
+    match data[p] {
+        UNIFORM => data[p + 1],
+        PALETTE => {
+            let np = data[p + 1] as usize;
+            let b = data[p + 2 + np + i / 2];
+            data[p + 2 + ((b >> ((i % 2) * 4)) & 15) as usize]
+        }
+        _ => data[p + 1 + i],
+    }
+}
+
+fn unpack_layer(data: &[u8], p: usize, out: &mut [u8]) {
+    match data[p] {
+        UNIFORM => out.fill(data[p + 1]),
+        PALETTE => {
+            let np = data[p + 1] as usize;
+            let pal = &data[p + 2..p + 2 + np];
+            for (i, o) in out.iter_mut().enumerate() {
+                let b = data[p + 2 + np + i / 2];
+                *o = pal[((b >> ((i % 2) * 4)) & 15) as usize];
+            }
+        }
+        _ => out.copy_from_slice(&data[p + 1..p + 1 + out.len()]),
+    }
+}
+
+impl Cold {
+    /// Pack a grid's four layers (a layer of blocks per task).
+    pub fn pack(layers: [&[u8]; 4], w: i32, h: i32, d: i32) -> Cold {
+        let (nx, ny, nz) = ((w + BK - 1) / BK, (h + BK - 1) / BK, (d + BK - 1) / BK);
+        let mut parts: Vec<(Vec<u8>, Vec<u32>)> = (0..ny).map(|_| (Vec::new(), Vec::new())).collect();
+        crate::pool::par_each(&mut parts, |by, (data, off)| {
+            let by = by as i32;
+            let mut cell = Vec::with_capacity(125);
+            for bz in 0..nz {
+                for bx in 0..nx {
+                    off.push(data.len() as u32);
+                    for l in layers {
+                        cell.clear();
+                        for y in by * BK..((by + 1) * BK).min(h) {
+                            for z in bz * BK..((bz + 1) * BK).min(d) {
+                                let row = (w * (z + d * y)) as usize;
+                                cell.extend_from_slice(&l[row + (bx * BK) as usize..row + ((bx + 1) * BK).min(w) as usize]);
+                            }
+                        }
+                        pack_layer(&cell, data);
+                    }
+                }
+            }
+        });
+        let mut data = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+        let mut off = Vec::with_capacity((nx * ny * nz) as usize);
+        for (d_, o) in parts {
+            let base = data.len() as u32;
+            off.extend(o.into_iter().map(|x| x + base));
+            data.extend_from_slice(&d_);
+        }
+        data.shrink_to_fit();
+        let mut mats = [0u64; 4];
+        for &m in layers[0] {
+            mats[(m >> 6) as usize] |= 1 << (m & 63);
+        }
+        Cold { data, mats, off, nx, nz }
+    }
+
+    /// Does it hold any material (not air) for which `f` is true?
+    pub fn has_any(&self, f: impl Fn(u8) -> bool) -> bool {
+        (1..=255u8).any(|m| self.mats[(m >> 6) as usize] & (1 << (m & 63)) != 0 && f(m))
+    }
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.off.len() * 4
+    }
+
+    /// Layer `layer` (0 material, 1 shade, 2 crack, 3 burn) of cell (x, y, z), in the grid.
+    #[inline]
+    pub fn get(&self, layer: usize, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> u8 {
+        let (bx, by, bz) = (x / BK, y / BK, z / BK);
+        let (ex, ey, ez) = (BK.min(w - bx * BK), BK.min(h - by * BK), BK.min(d - bz * BK));
+        let n = (ex * ey * ez) as usize;
+        let mut p = self.off[(bx + self.nx * (bz + self.nz * by)) as usize] as usize;
+        for _ in 0..layer {
+            p += layer_len(&self.data, p, n);
+        }
+        let _ = ey;
+        layer_get(&self.data, p, ((x - bx * BK) + ex * ((z - bz * BK) + ez * (y - by * BK))) as usize)
+    }
+
+    /// The four layers back as full grids.
+    pub fn unpack(&self, w: i32, h: i32, d: i32) -> [Vec<u8>; 4] {
+        let len = (w * h * d) as usize;
+        let mut out = [vec![0u8; len], vec![0u8; len], vec![0u8; len], vec![0u8; len]];
+        let ny = (h + BK - 1) / BK;
+        let layer = (BK * w * d) as usize;
+        for (li, grid) in out.iter_mut().enumerate() {
+            let mut jobs: Vec<&mut [u8]> = grid.chunks_mut(layer).collect();
+            debug_assert_eq!(jobs.len(), ny as usize);
+            crate::pool::par_each(&mut jobs, |by, g| {
+                let by = by as i32;
+                let mut cell = [0u8; 125];
+                for bz in 0..self.nz {
+                    for bx in 0..self.nx {
+                        let (ex, ey, ez) = (BK.min(w - bx * BK), BK.min(h - by * BK), BK.min(d - bz * BK));
+                        let n = (ex * ey * ez) as usize;
+                        let mut p = self.off[(bx + self.nx * (bz + self.nz * by)) as usize] as usize;
+                        for _ in 0..li {
+                            p += layer_len(&self.data, p, n);
+                        }
+                        unpack_layer(&self.data, p, &mut cell[..n]);
+                        let mut i = 0;
+                        for ly in 0..ey {
+                            for z in bz * BK..bz * BK + ez {
+                                let row = (w * (z + d * ly)) as usize + (bx * BK) as usize;
+                                g[row..row + ex as usize].copy_from_slice(&cell[i..i + ex as usize]);
+                                i += ex as usize;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        out
+    }
+}

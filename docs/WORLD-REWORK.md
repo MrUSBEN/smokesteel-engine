@@ -692,5 +692,14 @@ block summaries run on the pool; break-off buckets cells by page and finds hot c
 store write-through reads a page at a time (32 → 15 ms). Pool race fixed (a late worker could take a chunk of the
 next run). Chimney repro now: fracture 3, cut 4–7, impact break ≤ 13, split ≤ 7 (true splits ~20), break-off ~27,
 store write ~15 ms.
+Step 4 (same day), cold cells: a big piece resting `FREEZE_S` (4 s) with no heat, fire or burn zones packs its four
+layers per 25 cm block (`blocks::Cold`: one value, a 16-colour palette at 4 bits, or raw bytes) and drops its grids;
+chimney rubble 8.2 MB → 1.4 MB. Point reads (`Body::get`, `color`, `cell_at`) decode one cell (contacts, raycasts,
+the mesher and fog stamps read through them). Anything that changes or walks cells thaws the whole piece first
+(`wake`, carve, heat, ignite, reactions, fluids that trade heat, casts, splits, bakes); heat contact thaws a cold piece
+only when one of its surface samples has hot world within reach, a blast flash only when it holds something the flash
+heats. Freeze 1–4 ms, thaw about the same, on the pool. Not done as planned: a bubble thaws the whole piece, not only
+the touched blocks (about 45 functions walk the grids directly; block-local bubbles need them on a block API: round 12
+work alongside world shells).
 Left in round 11: break-off still copies ~2M world cells (~27 ms: round 12's world shells remove it), body re-mesh of
-new big pieces (~20 ms, pooled), cold cells and bubbles, meshes per block group.
+new big pieces (~20 ms, pooled), meshes per block group.

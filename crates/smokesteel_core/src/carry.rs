@@ -64,7 +64,7 @@ impl Game {
             let Some(bi) = self.bodies.iter().position(|b| b.id == p0.id) else { continue };
             let b = &self.bodies[bi];
             let moved = b.pos.dist(p0.pos) > MOVED || b.q.mul(p0.q.conj()).w.abs() < 1.0 - MOVED * MOVED;
-            if moved && p0.q.rot(V3::Y).y >= UPRIGHT && b.gm.len() > 1 {
+            if moved && p0.q.rot(V3::Y).y >= UPRIGHT && b.grid_len() > 1 {
                 carriers.push((bi, *p0));
             }
         }

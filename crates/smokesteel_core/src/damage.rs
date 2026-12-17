@@ -703,6 +703,7 @@ impl Game {
     /// Carve a sphere out of a loose body (it may split).
     pub fn carve_body(&mut self, bid: u32, c: V3, r: f32, t: usize, p: u8, o: &CarveOpts) -> CarveResult {
         let Some(bi) = self.body_index(bid) else { return CarveResult::default() };
+        self.bodies[bi].thaw();
         let sh = if o.shell > 0.0 { o.shell } else { 0.08 };
         let rr = r + sh;
         let (r2_out, r2) = (rr * rr, r * r);

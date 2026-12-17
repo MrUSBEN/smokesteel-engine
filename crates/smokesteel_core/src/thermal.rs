@@ -270,7 +270,7 @@ impl Game {
     /// Temperature (°C) of cell `k` of body `bi`.
     pub fn body_temp(&self, bi: usize, k: usize) -> f32 {
         let b = &self.bodies[bi];
-        let mt = material(b.gm[k]);
+        let mt = material(b.cell_at(k).0);
         temp(b.heat.get(&k).copied().unwrap_or(self.ambient), mt.melt, mt.therm.lk())
     }
 
@@ -443,13 +443,29 @@ impl Game {
         }
         let centres: Vec<crate::math::V3> = blocks.iter().map(|&(x, y, z)| crate::math::v3((x as f32 + 0.5) * BLK as f32 * VS, (y as f32 + 0.5) * BLK as f32 * VS, (z as f32 + 0.5) * BLK as f32 * VS)).collect();
         let mut jobs: Vec<(usize, f32, Vec<(usize, usize, f32)>)> = Vec::new();
+        let mut thaw: Vec<usize> = Vec::new();
         for (bi, b) in self.bodies.iter().enumerate() {
             let (bx, by, bz) = b.pos.cell();
             let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_m(idx(bx, by, bz), me, big, n, near, mul) } else { (1, true) };
             let reach = b.rad + BLK as f32 * VS + RAD_GAP as f32 * VS;
             if due && (all_near || !b.heat.is_empty() || centres.iter().any(|c| c.dist_sq(b.pos) < reach * reach)) {
+                if b.is_cold() {
+                    // a cold piece walks nothing unless a contact sample of its surface has hot world within reach
+                    // (then it thaws: heat will change its cells)
+                    let hot_by = b.samp.iter().any(|&sp| {
+                        let (x, y, z) = b.to_world(sp).cell();
+                        (-RAD_GAP..=RAD_GAP).any(|a| (-RAD_GAP..=RAD_GAP).any(|c| (-RAD_GAP..=RAD_GAP).any(|e| in_bounds(x + a, y + c, z + e) && world_hot(idx(x + a, y + c, z + e)).is_some())))
+                    });
+                    if !hot_by {
+                        continue;
+                    }
+                    thaw.push(bi);
+                }
                 jobs.push((bi, dt * stride as f32, Vec::new()));
             }
+        }
+        for bi in thaw {
+            self.bodies[bi].thaw();
         }
         let (bodies, world) = (&self.bodies, &self.world);
         crate::pool::par_each(&mut jobs, |_, (bi, dt, out)| {
@@ -950,7 +966,7 @@ fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
         }
         Target::Body(bi, k) => {
             let b = &g.bodies[bi];
-            let mt = material(b.gm[k]);
+            let mt = material(b.cell_at(k).0);
             line(out, "temperature", format!("{:.1} °C", g.body_temp(bi, k)));
             if mt.melts() {
                 line(out, "melts at", format!("{:.0} °C + {:.0} K latent", mt.melt, mt.therm.lk()));

@@ -128,6 +128,8 @@ pub struct Governor {
     /// Pieces broken off the world, and pieces settled back into it, since start.
     pub pieces_made: u64,
     pub pieces_baked: u64,
+    /// Resting big pieces whose cells went cold (`Body::freeze`).
+    pub pieces_frozen: u64,
     /// Knob steps taken (down, up) since start.
     pub steps: (u32, u32),
     /// Seconds until the frame drive may step again.
@@ -136,7 +138,7 @@ pub struct Governor {
 
 impl Default for Governor {
     fn default() -> Self {
-        let mut g = Governor { level: [1.0; NK], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], pieces_made: 0, pieces_baked: 0, steps: (0, 0), cool: 0.0 };
+        let mut g = Governor { level: [1.0; NK], preset: 2, frame_on: false, budget_ms: 1000.0 / 60.0, frame_ms: 0.0, work: [0.0; 5], work_budget: [1.0; 5], pools: [Pool::default(); 7], pieces_made: 0, pieces_baked: 0, pieces_frozen: 0, steps: (0, 0), cool: 0.0 };
         g.set_preset(2);
         g
     }
@@ -262,7 +264,7 @@ impl Governor {
             })
             .collect();
         out.push(format!("  pools: {}", p.join(", ")));
-        out.push(format!("  pieces: {} broke off, {} settled into the world", self.pieces_made, self.pieces_baked));
+        out.push(format!("  pieces: {} broke off, {} settled into the world, {} kept cold", self.pieces_made, self.pieces_baked, self.pieces_frozen));
         out
     }
 }

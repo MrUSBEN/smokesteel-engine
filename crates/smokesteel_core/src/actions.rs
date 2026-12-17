@@ -700,6 +700,7 @@ impl Game {
         if let Some(bid) = h.body {
             let Some(bi) = self.body_index(bid) else { return };
             let b = &mut self.bodies[bi];
+            b.thaw();
             let start = b.idx(h.x, h.y, h.z);
             let mut st = vec![start];
             let mut seen = std::collections::HashSet::from([start]);

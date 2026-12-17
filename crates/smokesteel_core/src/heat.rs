@@ -173,6 +173,10 @@ impl Game {
                 }
                 let sw: f32 = cells.iter().map(|c| c.1).sum();
                 let mut best = 0.0f32;
+                if !cells.is_empty() {
+                    // heating changes cells: a cold piece's cells come back first
+                    self.bodies[bi].thaw();
+                }
                 for (k, w, a) in cells {
                     let m = self.bodies[bi].gm[k];
                     let share = w / sw.max(1e-6);
@@ -277,6 +281,7 @@ impl Game {
 
     /// `heat_world` for cell `k` of body `bi` (the caller splits the body if cells went).
     pub fn heat_body(&mut self, bi: usize, k: usize, j: f32, max: f32) -> Heated {
+        self.bodies[bi].thaw();
         let amb = self.ambient;
         let b = &self.bodies[bi];
         let m = b.gm[k];
@@ -305,6 +310,7 @@ impl Game {
 
     /// `add_heat_world` for cell `k` of body `bi`.
     pub fn add_heat_body(&mut self, bi: usize, k: usize, j: f32) -> Heated {
+        self.bodies[bi].thaw();
         let b = &self.bodies[bi];
         let m = b.gm[k];
         let mt = material(m);

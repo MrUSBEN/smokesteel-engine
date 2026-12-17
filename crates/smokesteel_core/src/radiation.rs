@@ -234,7 +234,7 @@ fn dbg_inspect(g: &Game, t: Target, out: &mut Vec<(String, String)>) {
         Target::Body(bi, k) => {
             let b = &g.bodies[bi];
             let (x, y, z) = b.cell_of(k);
-            (b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), Some(b.gm[k]))
+            (b.to_world(crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), Some(b.cell_at(k).0))
         }
         Target::Particle(i) => (g.water.p[i], None),
     };

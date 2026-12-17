@@ -1107,6 +1107,13 @@ impl Game {
         let near: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) <= r + b.rad).map(|b| b.id).collect();
         for id in near {
             let Some(bi) = self.bodies.iter().position(|b| b.id == id) else { continue };
+            if self.bodies[bi].is_cold() {
+                // a cold piece thaws only if it holds something the flash heats
+                if !self.bodies[bi].cold.as_ref().is_some_and(|c| c.has_any(flash_heats)) {
+                    continue;
+                }
+                self.bodies[bi].thaw();
+            }
             let b = &self.bodies[bi];
             let cand: Vec<(usize, f32)> = (0..b.gm.len())
                 .filter(|&k| b.gm[k] != 0 && flash_heats(b.gm[k]))

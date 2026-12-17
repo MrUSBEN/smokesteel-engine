@@ -2966,3 +2966,45 @@ fn burning_wall_gives_flame_cards_on_its_face_near_the_camera() {
     g.flame_spots(&mut spots);
     assert!(spots.is_empty(), "none past FLAME_NEAR_M");
 }
+
+#[test]
+fn a_resting_big_piece_goes_cold_reads_the_same_and_thaws_when_carved() {
+    use smokesteel_core::bodies::{Cell, WORLD_FRAME};
+    let mut g = game();
+    stand_and_aim(&mut g, 2.0, 2.0, v3(3.0, 1.0, 3.0));
+    let (n, h) = (40, 16);
+    let (x0, z0) = (240 - n / 2, 240 - n / 2);
+    // just above the floor under it, so it settles without a hard landing
+    let mut y0 = 160;
+    while y0 > 0 && g.world.get(240, y0 - 1, 240) == 0 {
+        y0 -= 1;
+    }
+    let mut cells = Vec::new();
+    for j in 0..h {
+        for k in 0..n {
+            for i in 0..n {
+                cells.push(Cell { i: x0 + i, j: y0 + 1 + j, k: z0 + k, m: BRICK, s: ((i * 7 + k * 3 + j) % 11) as u8, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
+            }
+        }
+    }
+    let id = g.create_body(&cells, WORLD_FRAME, Some(V3::ZERO), Some(V3::ZERO)).unwrap();
+    g.body_mut(id).unwrap().debris = true;
+    let warm: Vec<[f32; 3]> = {
+        let b = g.body(id).unwrap();
+        (0..b.grid_len()).step_by(97).map(|k| b.color(k)).collect()
+    };
+    run(&mut g, 7.0);
+    let b = g.body(id).expect("the piece is still one piece");
+    assert!(b.is_cold(), "a big piece resting with nothing on it goes cold (sleep {}, still {:.1})", b.sleep, b.still);
+    assert!(b.gm.is_empty(), "its grids are dropped while cold");
+    let cold: Vec<[f32; 3]> = (0..b.grid_len()).step_by(97).map(|k| b.color(k)).collect();
+    assert_eq!(warm, cold, "every cell reads the same while cold");
+    let (m0, top) = (b.m, b.to_world(v3(n as f32 * 0.5, h as f32, n as f32 * 0.5) * smokesteel_core::world::VS));
+    // a carve brings the cells back and changes them
+    g.carve_body(id, top, 0.3, 0, 9, &smokesteel_core::damage::CarveOpts::default());
+    let b = g.body(id).unwrap();
+    assert!(!b.is_cold() && b.gm.len() == b.grid_len(), "carving thaws it");
+    run(&mut g, 0.2);
+    let m1 = g.bodies.iter().map(|b| b.m).fold(0.0, f32::max);
+    assert!(m1 < m0, "the carve took cells: {m0} -> {m1}");
+}

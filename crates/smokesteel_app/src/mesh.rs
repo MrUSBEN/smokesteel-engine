@@ -654,6 +654,7 @@ mod tests {
             still: b.still,
             blk: None,
             blk_rev: 0,
+            cold: None,
         }
     }
 }

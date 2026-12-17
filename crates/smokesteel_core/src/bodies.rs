@@ -106,6 +106,10 @@ pub struct Body {
     /// `rev` the block summary was made at: anything that changed the cells since bumped `rev`, so `blk` is current
     /// only while they match (the mesher skips buried and empty blocks only then).
     pub blk_rev: u32,
+    /// A resting big piece's cells kept cold (`blocks::Cold`): `gm`, `gs`, `gc` and `gb` are then empty, point reads
+    /// (`get`, `color`) decode one cell, and anything that changes or walks the cells thaws it first (`thaw`, and
+    /// every `wake`). Frozen by `Game::freeze_shells`.
+    pub cold: Option<Box<crate::blocks::Cold>>,
 }
 
 impl Body {
@@ -117,9 +121,51 @@ impl Body {
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
         if x < 0 || y < 0 || z < 0 || x >= self.w || y >= self.h || z >= self.d {
             0
+        } else if let Some(c) = &self.cold {
+            c.get(0, x, y, z, self.w, self.h, self.d)
         } else {
             self.gm[self.idx(x, y, z)]
         }
+    }
+    /// Cells in the grid (`w·h·d`; the length of `gm` unless the piece is cold).
+    #[inline]
+    pub fn grid_len(&self) -> usize {
+        (self.w * self.h * self.d) as usize
+    }
+    /// Material, shade, crack and burn of local cell `k`, cold or not.
+    pub fn cell_at(&self, k: usize) -> (u8, u8, u8, u8) {
+        match &self.cold {
+            Some(c) => {
+                let (x, y, z) = self.cell_of(k);
+                let g = |l| c.get(l, x, y, z, self.w, self.h, self.d);
+                (g(0), g(1), g(2), g(3))
+            }
+            None => (self.gm[k], self.gs[k], self.gc[k], self.gb[k]),
+        }
+    }
+    /// Keep the cells cold (see `cold`). Nothing changes that anyone can see: same mass, shape, mesh and samples.
+    pub fn freeze(&mut self) {
+        if self.cold.is_some() {
+            return;
+        }
+        let _t = Tdbg::new("freeze");
+        let c = crate::blocks::Cold::pack([&self.gm, &self.gs, &self.gc, &self.gb], self.w, self.h, self.d);
+        self.cold = Some(Box::new(c));
+        self.gm = Vec::new();
+        self.gs = Vec::new();
+        self.gc = Vec::new();
+        self.gb = Vec::new();
+    }
+    /// The cells back as grids (a no-op unless cold).
+    pub fn thaw(&mut self) {
+        let Some(c) = self.cold.take() else { return };
+        let _t = Tdbg::new("thaw");
+        let [gm, gs, gc, gb] = c.unpack(self.w, self.h, self.d);
+        (self.gm, self.gs, self.gc, self.gb) = (gm, gs, gc, gb);
+    }
+    #[inline]
+    pub fn is_cold(&self) -> bool {
+        self.cold.is_some()
     }
     #[inline]
     pub fn cell_of(&self, k: usize) -> (i32, i32, i32) {
@@ -178,12 +224,14 @@ impl Body {
     }
     #[inline]
     pub fn wake(&mut self) {
+        self.thaw();
         self.sleep = false;
         self.rest = 0;
     }
     /// sRGB colour of a local cell.
     pub fn color(&self, k: usize) -> [f32; 3] {
-        color_of(self.gm[k], self.gs[k], self.gc[k], self.gb[k])
+        let (m, s, c, b) = self.cell_at(k);
+        color_of(m, s, c, b)
     }
 }
 
@@ -391,6 +439,7 @@ impl Game {
             e: 0.2,
             blk: None,
             blk_rev: 0,
+            cold: None,
         };
         self.bodies.push(b);
         let idx = self.bodies.len() - 1;
@@ -416,6 +465,7 @@ impl Game {
     /// `w`; the kept part stays (the others' cells cleared). Returns the new bodies' ids. No list of cells is made: a
     /// fallen chimney is ~2M cells (copying them through `Cell`s was most of a 30 ms break).
     pub(crate) fn cut_parts(&mut self, idx: usize, part: &[u32], n: usize, keep: Option<u32>, v: V3, w: V3) -> Vec<u32> {
+        self.bodies[idx].thaw();
         let _tdbg = crate::bodies::Tdbg::new("cut_parts");
         let (bw, bh, bd, f) = {
             let b = &self.bodies[idx];
@@ -537,6 +587,7 @@ impl Game {
 
     /// Recompute mass, centre, inertia and contact samples after the voxels changed. Removes empty bodies.
     pub fn refresh_body(&mut self, idx: usize) {
+        self.bodies[idx].thaw();
         let _tdbg = crate::bodies::Tdbg::new("refresh_body");
         if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
             self.refresh_blocks(idx);
@@ -670,6 +721,7 @@ impl Game {
         let Some(idx) = self.body_index(id) else {
             return;
         };
+        self.bodies[idx].thaw();
         // a zoned fire goes back to cells first, so every part keeps burning where it did
         crate::burnzone::unzone(&mut self.bodies[idx]);
         let comps = if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
@@ -811,6 +863,7 @@ impl Game {
         let Some(idx) = self.body_index(id) else {
             return;
         };
+        self.bodies[idx].thaw();
         let b = &self.bodies[idx];
         let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
             .filter(|&k| b.gm[k] != 0)
@@ -884,11 +937,12 @@ impl Game {
         self.bodies[bi].snd = now;
         self.snd_budget -= 1.0;
         let b = &self.bodies[bi];
-        let st = self.fx.rng.below(b.gm.len());
+        let len = b.grid_len();
+        let st = self.fx.rng.below(len);
         let vol = (speed / 9.0).min(1.0) * (0.35 + b.m / 2400.0).min(1.0);
         let mut m = 0;
-        for t in 0..b.gm.len() {
-            m = b.gm[(st + t) % b.gm.len()];
+        for t in 0..len {
+            m = b.cell_at((st + t) % len).0;
             if m != 0 {
                 break;
             }
@@ -1073,6 +1127,7 @@ impl Game {
     /// hit's energy against each side's material `impact_j` decides what gives, and the material decides how
     /// (glass shatters, sheet metal dents, anything else breaks off in pieces).
     pub(crate) fn impact_damage(&mut self, bi: usize, p: V3, n: V3, speed: f32, other: Option<usize>) {
+        self.bodies[bi].thaw();
         let _tdbg = crate::bodies::Tdbg::new("impact_damage");
         let now = self.now;
         if now - self.bodies[bi].bump < IMPACT_GAP {
@@ -1227,6 +1282,7 @@ impl Game {
     /// (`blocks::fracture_grid`, `cut_parts`): the body is replaced by the chunks, which keep its motion. `None` (and
     /// the body untouched) if it does not break.
     pub(crate) fn fracture_body(&mut self, bi: usize, kmax: usize) -> Option<Vec<u32>> {
+        self.bodies[bi].thaw();
         let b = &self.bodies[bi];
         let mut seen = [false; 256];
         for &m in &b.gm {
@@ -1408,6 +1464,24 @@ impl Game {
         // twice a second: resting rubble settles back into the world
         if self.tick % 30 == 0 {
             self.settle_rubble(false);
+        }
+        self.freeze_shells();
+    }
+
+    /// A big piece at rest for `FREEZE_S`, with no heat, fire or burn zones and not held, keeps its cells cold
+    /// (`Body::freeze`): one a tick, the one resting longest.
+    pub(crate) fn freeze_shells(&mut self) {
+        let held = self.held.as_ref().map(|h| h.body);
+        let pick = self
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_shell() && !b.is_cold() && b.still >= FREEZE_S && b.heat.is_empty() && b.zones.is_none() && b.ash.is_empty() && Some(b.id) != held)
+            .max_by(|a, b| a.1.still.total_cmp(&b.1.still))
+            .map(|(i, _)| i);
+        if let Some(bi) = pick {
+            self.bodies[bi].freeze();
+            self.gov.pieces_frozen += 1;
         }
     }
 
@@ -1706,6 +1780,8 @@ const SETTLE_PER_PASS: usize = 6;
 /// writing a fallen chimney back cost ~10 ms and a re-mesh of every world chunk it covers (~30 ms). Past this many,
 /// the farthest bake as before.
 pub const MAX_SHELLS: usize = 24;
+/// Seconds a shell rests before its cells go cold (a hit, carve, heat or fire within this keeps them warm).
+pub const FREEZE_S: f32 = 4.0;
 
 impl Body {
     /// A big piece of rubble at rest: kept as it is (see `MAX_SHELLS`).
@@ -1802,6 +1878,7 @@ impl Game {
         let Some(bi) = self.bodies.iter().position(|b| b.id == id) else {
             return;
         };
+        self.bodies[bi].thaw();
         {
             let b = &mut self.bodies[bi];
             if !b.fire.is_empty() {
@@ -1858,6 +1935,9 @@ impl Game {
     /// world.
     pub(crate) fn bake_body(&mut self, id: u32) -> bool {
         let _tdbg = crate::bodies::Tdbg::new("bake");
+        if let Some(bi) = self.body_index(id) {
+            self.bodies[bi].thaw();
+        }
         let Some(b) = self.body(id) else { return false };
         let out = body_cells(b);
         // rests on the world: some baked cell sits right above solid world that is not part of this piece
