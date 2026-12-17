@@ -420,11 +420,34 @@ impl Game {
         // street's pieces walked serially cost 40-150 ms a contact pass); they are added in piece order after.
         // Far pieces take their turn like far world heat, with the longer step.
         let mul = self.therm_mul;
+        // only pieces that are hot themselves or have something hot within reach walk their surface: a cold 45 m
+        // chimney falling in pieces walked ~300k cells a tick looking for heat that was not there (play-test 8: the
+        // kiln's 20-38 ms heat ticks). Hot things are filed by 1 m block; a huge world heat list counts as near all.
+        const BLK: i32 = 20;
+        let all_near = self.heat.len() > 60_000;
+        let mut blocks: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        for &wi in hot.keys() {
+            let (x, y, z) = xyz(wi);
+            blocks.insert((x.div_euclid(BLK), y.div_euclid(BLK), z.div_euclid(BLK)));
+        }
+        if !all_near {
+            for &wi in self.heat.keys() {
+                if world_hot(wi).is_some() {
+                    let (x, y, z) = xyz(wi);
+                    blocks.insert((x.div_euclid(BLK), y.div_euclid(BLK), z.div_euclid(BLK)));
+                }
+            }
+        }
+        if blocks.is_empty() && !all_near {
+            return;
+        }
+        let centres: Vec<crate::math::V3> = blocks.iter().map(|&(x, y, z)| crate::math::v3((x as f32 + 0.5) * BLK as f32 * VS, (y as f32 + 0.5) * BLK as f32 * VS, (z as f32 + 0.5) * BLK as f32 * VS)).collect();
         let mut jobs: Vec<(usize, f32, Vec<(usize, usize, f32)>)> = Vec::new();
         for (bi, b) in self.bodies.iter().enumerate() {
             let (bx, by, bz) = b.pos.cell();
             let (stride, due) = if in_bounds(bx, by, bz) { heat_stride_m(idx(bx, by, bz), me, big, n, near, mul) } else { (1, true) };
-            if due {
+            let reach = b.rad + BLK as f32 * VS + RAD_GAP as f32 * VS;
+            if due && (all_near || !b.heat.is_empty() || centres.iter().any(|c| c.dist_sq(b.pos) < reach * reach)) {
                 jobs.push((bi, dt * stride as f32, Vec::new()));
             }
         }

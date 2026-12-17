@@ -570,3 +570,49 @@ things; the kiln lags up close. Log: the water sheet rebuild was the top cost by
 
 Open: kiln heat spikes; the floating slab after a nuke and the see-through lines in deep pits (not reproduced);
 the underwater look in a deep pit (the bed fix should fill it: play check); render recording ~1800 draws.
+
+## Round 10: play-test 8 (user, 2026-12-17)
+
+User: liquid nitrogen no longer freezes water; other fluids do not interact with water ("are you scripting
+behaviours?"); fire looks like fast yellow wind; the kiln still lags while falling, burning and smoking; z-fighting
+on water surfaces; see-through lines in deep holes and the underwater look not reaching the bottom; ice and glass
+chunks too clear. Then: "why heat thousands of voxels in a blast?", "were bodies never made coarse?" and the rule
+restated: **coarse for everything big, taxing or huge; high detail only on demand**. Log `run-20261217-094458`.
+Done (all general rules, none per case):
+
+- **Liquids meet column water both ways** (`columns::Page::sk`, `skin`, `Columns::heat`): a drop of another liquid in
+  a column (lake, flood, crater lake) used to change only its own heat ("the lake is far bigger"). Now what it takes,
+  the column's top `SKIN` (one voxel) gives. A skin past its kind's setting point sets into a crust of its `freeze`
+  material over the liquid still under it (water -> ice), past its boiling point boils off (steam); otherwise it
+  mixes in at `SKIN_MIX` 0.05/s. A drop whose `spent` kind is the liquid's (acid in water) dilutes and joins.
+  Test `nitrogen_poured_on_the_lake_freezes_a_crust_over_water` (~150 drops/s for 20 s: 1600 ice cells, water and
+  the lake bed still under them).
+- **Lids** (`geometry_of`): a bed rescan keeps a wet column's bed when the old bed is still there under something
+  that set or fell over the liquid (a crust): the lake refilled into the ice and the ice top became its bed.
+  Crusts (`Freeze::bot`) set as a band under the surface, under ice already there (ice thickens downward).
+- **Fire tongues** (`smoke.wgsl`): own narrow tall noise rising ~3 m/s, leaning downwind with height, thinning as it
+  rises. The old licks were contour lines of the billow noise, which scrolls with the wind: sideways orange streaks.
+- **Kiln heat**: the repro is the 45 m chimney at (770, 790) (`grocket 5 769 33 788`). Nothing was hot (`heatstat`,
+  new headless command) yet the heat step cost 20-38 ms: `thermal_contact` walked every cell of every piece each
+  tick looking for heat. Now a piece walks only if it or something within reach is hot (hot things filed by 1 m
+  block). Heat avg 1.78 -> under 0.06 ms per frame in the repro.
+- **Blast flash** (`fire::flash_heats`, `FLASH_MELT` 300 °C): a fireball heats only what burns or melts low (wood,
+  ice, plastics); brick, stone, concrete, soil and metal take a soot mark instead of thousands of listed hot cells.
+- **Water z-fighting** (`fluid.wgsl` `fs_wcomp`): water nearly flush with the ground fades by a thickness that grows
+  with distance (and so does the shore foam); a sheet cell is not drawn across a drop over `MAX_DROP` 1.5 m (the flat
+  white wall over a crater edge).
+- **Water sheet pacing** (`render.rs` `col_built`): a sheet is remade at most every 1/3/8/20 frames by distance (a
+  deep pit filling from a lake rebuilt every page each frame: 16-20 ms).
+- **See-through lines** (`nets::mesh_ex` skirts): skirts hang into the surface (against the normal, tilted down), not
+  straight down: on a vertical pit wall a downward skirt had no area.
+- **Ice and glass wear** (`glass_shade` reads `Surface::scuff`): frosted patches, scratches, uneven face; Ice 0.75,
+  Glass 0.3.
+
+**Not done: pieces and structure are still 5 cm everywhere.** Coarse sims so far cover gas warmth, room air, fire
+(blocks, zones, clock), water (columns) and far/hidden resolution. Loose pieces (fracture, split, contacts, settle,
+mesh), structure support/detach, heat conduction and impact damage still walk 5 cm cells, near or far. In the
+chimney repro: `impact_damage` 113 ms on a 1.9 M-cell piece (fracture up to ~33 ms, carving), `settle_rubble`
+52 ms, piece meshing 30-66 ms. This is round 11: pieces and structure on coarse blocks, 5 cm detail on demand.
+
+Open: underwater look not reaching a deep pit's bottom (not reproduced: the eye counts as dry below a column's bed);
+ice look not checked headlessly (nitrogen vapour hid it).

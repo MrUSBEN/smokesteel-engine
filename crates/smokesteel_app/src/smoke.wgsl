@@ -320,11 +320,19 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                 // lit from below. (Was one even orange glow over the whole foot: a flat blob.)
                 let yy = clamp(p.y / max(c.a.x * 0.15, 1.0), 0.0, 1.0);
                 let rr = length(p.xz) / max(c.a.y, 1.0);
-                // thin licks: a ridge of the billow noise drifting up (a few ALU ops on the noise already sampled;
-                // play-test 7: the soft noise threshold alone still read as one smooth orange cloud)
+                // flame tongues: their own narrow, tall noise rising at ~3 m/s and leaning downwind with height,
+                // cut off higher up so they thin out as they rise. (Play-test 8: contour lines of the billow noise,
+                // which scrolls with the wind, swept sideways across walls like fast orange wind.) Two noise
+                // lookups, only inside the foot.
                 let core = smoothstep(0.7, 0.1, rr + yy * 0.45);
-                let ridge = 1.0 - abs(fract(nz * 2.3 - time * 0.8 + p.y * 0.18) * 2.0 - 1.0);
-                let tongue = smoothstep(0.62, 0.95, ridge) * smoothstep(0.35, 0.65, nz + (1.0 - yy) * 0.2) * core;
+                var tongue = 0.0;
+                if (core > 0.0 && yy < 1.0) {
+                    let lean = vec3<f32>(c.b.x, 0.0, c.b.y) * (0.2 * max(p.y, 0.0));
+                    let fq = (wp - lean) * vec3<f32>(1.6, 0.55, 1.6) - vec3<f32>(0.0, time * 1.6, 0.0);
+                    let fl = vnoise(fq) * 0.7 + vnoise(fq * 2.7 + vec3<f32>(3.1, 1.7, 5.3)) * 0.3;
+                    let cut = 0.55 + 0.3 * yy;
+                    tongue = smoothstep(cut, cut + 0.06, fl) * core * 1.6;
+                }
                 let col = mix(vec3<f32>(1.0, 0.62, 0.22), c.c1.rgb * vec3<f32>(0.85, 0.32, 0.12), yy);
                 emit += s * (col * sh.z * hot * tongue * 16.0 + c.c1.rgb * hot * 0.02 * core * (1.0 - yy) * (1.0 - yy) * sh.x / tot);
             }

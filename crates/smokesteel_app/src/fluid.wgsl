@@ -427,7 +427,8 @@ fn fs_wcomp(i: FOut) -> COut {
     // shore foam: a broken white line where the water thins against the ground (not for glowing or thick fluids)
     if (fu.looks[code_kind(f.a)].e.w < 0.5 && fu.looks[code_kind(f.a)].b.w < 0.06) {
         let br = vnoise3(vec3<f32>(wpos.x * 2.3, g.wx.w * 0.4, wpos.z * 2.3));
-        foam = max(foam, (1.0 - smoothstep(0.015, 0.09 + 0.05 * br, thick)) * smoothstep(0.3, 0.7, br) * 0.8);
+        let fe = 0.006 + d * 0.0015;
+        foam = max(foam, (1.0 - smoothstep(0.015 + fe, 0.09 + fe + 0.05 * br, thick)) * smoothstep(0.3, 0.7, br) * 0.8 * smoothstep(fe, fe * 2.5 + 0.01, thick));
     }
     let v = normalize(g.cam_pos.xyz - wpos);
     let ndv = max(dot(n, v), 0.0);
@@ -478,7 +479,10 @@ fn fs_wcomp(i: FOut) -> COut {
     col = col * (1.0 - 0.6 * glow) + lk.e.rgb * (gl * (0.35 + 0.65 * gl));
 
     var o: COut;
-    let edge = smoothstep(0.0, 0.012, thick);
+    // water nearly flush with the ground fades out by a thickness that grows with distance (depth precision and the
+    // 5 cm ground steps): a thin sheet or a shore no longer flickers against the ground (play-test 8)
+    let eps = 0.006 + d * 0.0015;
+    let edge = smoothstep(eps, eps * 2.5 + 0.01, thick);
     o.c = vec4<f32>(fog_mix(col, wpos), edge);
     o.depth = ndc_depth(d);
     return o;
@@ -536,11 +540,29 @@ fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
 
 fn glass_shade(i: VOut) -> vec4<f32> {
     let s = mats[i.surf];
-    let rough = s.a.x;
+    var rough = s.a.x;
+    // wear (`Surface::scuff`, as opaque surfaces read it): world-pinned frosted patches, scratches and a slightly
+    // uneven face, so a clear block or pane reads as a solid thing instead of a hole (play-test 8: ice and glass
+    // chunks looked almost invisible)
+    let scuff = s.d.w;
+    var frost = 0.0;
+    var sc = 0.0;
+    var dn0 = vec3<f32>(0.0);
+    if (scuff > 0.0) {
+        let p = i.wpos * 7.0;
+        let pch = vnoise3(p * 0.6) * 0.65 + vnoise3(p * 1.7) * 0.35;
+        frost = smoothstep(0.5, 0.85, pch) * scuff;
+        let w = vnoise3(p * 0.9) * 3.0;
+        let l1 = abs(fract(dot(i.wpos, vec3<f32>(41.0, 13.0, 29.0)) + w) - 0.5);
+        let l2 = abs(fract(dot(i.wpos, vec3<f32>(-17.0, 37.0, 23.0)) + w * 1.3) - 0.5);
+        sc = (1.0 - smoothstep(0.0, 0.03, min(l1, l2))) * smoothstep(0.5, 0.8, vnoise3(p * 1.3 + 5.0)) * scuff;
+        rough = clamp(rough + frost * 0.35 + sc * 0.25, 0.0, 1.0);
+        dn0 = (vec3<f32>(vnoise3(p * 2.0), vnoise3(p * 2.0 + 17.0), vnoise3(p * 2.0 + 31.0)) - 0.5) * scuff * 0.25;
+    }
     let haze = s.d.x;
     let wave = s.d.y;
     let n0 = normalize(i.nrm);
-    var n = n0;
+    var n = normalize(n0 + (dn0 - n0 * dot(dn0, n0)));
     if (wave > 0.0) {
         let q = i.wpos * s.d.z;
         let e = 0.2;
@@ -598,6 +620,9 @@ fn glass_shade(i: VOut) -> vec4<f32> {
     rgb += t * own * ((1.0 - haze) * through * tint * 0.9 + haze * scatter);
     // clear glass keeps a faint tint of its own lighting, as before
     rgb += t * (1.0 - own) * lambert(n0, col, i.wpos, true) * 0.06;
-    let a = 1.0 - t * (1.0 - own) * 0.85;
+    // frost and scratches scatter light back white (lit like a matte face) and hide what is behind a little
+    let wear = clamp(frost * 0.55 + sc * 0.8, 0.0, 0.9);
+    rgb = mix(rgb, lambert(n0, mix(col, vec3<f32>(0.95), 0.6), i.wpos, true) * 0.9 + env * 0.1, wear);
+    let a = mix(1.0 - t * (1.0 - own) * 0.85, 1.0, wear);
     return vec4<f32>(fog_mix(rgb, i.wpos), a);
 }

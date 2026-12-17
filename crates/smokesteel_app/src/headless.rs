@@ -478,6 +478,28 @@ impl Ctx {
                     self.log.push(t);
                 }
             }
+            "heatstat" => {
+                // hot cells by material and temperature band, world and loose pieces (what the heat step walks)
+                use std::collections::BTreeMap;
+                let amb = g.ambient;
+                let mut by: BTreeMap<(String, &str), usize> = BTreeMap::new();
+                let band = |t: f32| if t > 400.0 { ">400" } else if t > 100.0 { "100-400" } else if t > amb + 5.0 { "warm" } else { "~amb" };
+                for (&k, &e) in g.heat.iter() {
+                    let m = g.world.mat[k];
+                    let mt = smokesteel_core::material::material(m);
+                    let t = smokesteel_core::thermal::temp(e, mt.melt, mt.therm.lk());
+                    *by.entry((format!("world {}", mt.name), band(t))).or_default() += 1;
+                }
+                for b in &g.bodies {
+                    for (&k, &e) in b.heat.iter() {
+                        let m = b.gm.get(k).copied().unwrap_or(0);
+                        let mt = smokesteel_core::material::material(m);
+                        let t = smokesteel_core::thermal::temp(e, mt.melt, mt.therm.lk());
+                        *by.entry((format!("piece {}", mt.name), band(t))).or_default() += 1;
+                    }
+                }
+                self.log.push(format!("heatstat world {} fires {} · {:?}", g.heat.len(), g.fires.len(), by));
+            }
             "rockets" => {
                 let line = format!("rockets {} {:?} · last boom {:?} origin {:?} · puffs {} · store chunks {}", g.rockets.len(), g.rockets.iter().map(|r| (r.p, r.age)).collect::<Vec<_>>(), g.last_boom, g.world_origin(), g.puffs.len(), g.outskirts.as_ref().map_or(0, |o| o.store.edited.len())) + &format!(" · newest puffs {:?}", g.puffs.iter().rev().take(4).map(|p| (p.kind, p.p, p.age, p.r, p.alpha())).collect::<Vec<_>>());
                 self.log.push(line);

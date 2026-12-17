@@ -1007,6 +1007,8 @@ pub struct Renderer {
     col_shown_t: Option<std::time::Instant>,
     /// Column pages whose drawn levels are still easing (their and their neighbours' sheets rebuild each frame).
     col_ease: std::collections::HashSet<(i32, i32)>,
+    /// Frame each water page's sheet was last made (rebuild pacing by distance).
+    col_built: std::collections::HashMap<(i32, i32), u64>,
     /// Near chunks the near mesher dropped, kept drawn until their cluster's far mesh exists (`NEAR_HOLD_S` at most).
     near_hold: Vec<(smokesteel_core::store::Key, std::time::Instant)>,
     p_csdepth: wgpu::RenderPipeline,
@@ -1690,6 +1692,7 @@ impl Renderer {
             col_shown: std::collections::HashMap::new(),
             col_shown_t: None,
             col_ease: std::collections::HashSet::new(),
+            col_built: std::collections::HashMap::new(),
             near_hold: Vec::new(),
             p_csdepth,
             p_csthick,
@@ -3390,13 +3393,20 @@ impl Renderer {
                         }
                     }
                 }
-                if self.col_meshes.get(&pg.key).is_none_or(|e| e.0 != sig) {
-                    todo.push((d, i, sig));
+                // a sheet that exists is made again at most every few frames by distance: a deep pit filling slowly
+                // from a lake kept every page and its neighbours rebuilding each frame (16-20 ms, play-test 8)
+                let every = if d < 32.0 { 1 } else if d < 80.0 { 3 } else if d < 200.0 { 8 } else { 20 };
+                let due = self.col_built.get(&pg.key).is_none_or(|&f| self.frame_no as u64 >= f + every);
+                match self.col_meshes.get(&pg.key) {
+                    None => todo.push((d, i, sig)),
+                    Some(e) if e.0 != sig && due => todo.push((d, i, sig)),
+                    _ => {}
                 }
             }
             self.col_meshes.retain(|k, _| live.contains(k));
             self.col_shown.retain(|k, _| live.contains(k));
             self.col_ease.retain(|k| live.contains(k));
+            self.col_built.retain(|k, _| live.contains(k));
             todo.sort_by(|a, b| a.0.total_cmp(&b.0));
             let shown_map = &self.col_shown;
             let shown = |p: &smokesteel_core::columns::Page, c: usize| shown_map.get(&p.key).and_then(|s| s.lv.get(c).copied()).unwrap_or_else(|| p.level(c));
@@ -3412,6 +3422,7 @@ impl Renderer {
             for (k, sig, m) in made {
                 let gm = self.upload(&m);
                 self.col_meshes.insert(k, (sig, gm));
+                self.col_built.insert(k, self.frame_no as u64);
             }
         }
         let t_b3 = std::time::Instant::now();

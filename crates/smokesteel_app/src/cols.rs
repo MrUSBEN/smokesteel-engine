@@ -21,6 +21,8 @@ const SHOW: f32 = 0.008;
 const STEP: f32 = 0.35;
 /// How fast drawn levels follow the simulated ones (1/s).
 const EASE: f32 = 7.0;
+/// Tallest level step (m) one sheet cell is drawn across (a surge's front); past it the sheet ends.
+const MAX_DROP: f32 = 1.5;
 /// Drawn levels within this (m) of the simulated ones have caught up.
 const CAUGHT: f32 = 0.002;
 
@@ -288,7 +290,10 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
             // (water running over the drop is a falling curtain, drawn steep and white: skipped, a crater's inflow
             // showed as a white band full of square holes, play-test 7)
             let split = cs.iter().flatten().all(|c| c.foam < 0.25) && cs.iter().flatten().any(|a| cs.iter().flatten().any(|b| !same_body(a, b)));
-            if split {
+            // nor across a drop taller than a surge: one quad spanning a crater's edge drew as a flat white wall tens of
+            // metres wide (play-test 8); the fall is the spray `falls` throws
+            let (lo, hi) = cs.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(c.lv), hi.max(c.lv)));
+            if split || hi - lo > MAX_DROP {
                 continue;
             }
             let [a, b, c, d] = q.map(|v| vid[v]);

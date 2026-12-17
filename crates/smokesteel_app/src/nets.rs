@@ -197,10 +197,19 @@ pub fn mesh_ex(g: &Grid, s: f32, origin: [f32; 3], own_lo: [usize; 3], own_hi: [
             }
             let (va, vb) = (out.verts[a as usize], out.verts[b as usize]);
             let i = out.verts.len() as u32;
+            // into the surface (against its normal, tilted down), not straight down: on a steep pit wall the open
+            // edge runs vertically and a downward skirt had no area, leaving see-through lines (play-test 8)
+            let into = |n: [f32; 3]| {
+                let d = [n[0], n[1] + 0.35, n[2]];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-4);
+                [d[0] / l * skirt, d[1] / l * skirt, d[2] / l * skirt]
+            };
             let mut da = va;
-            da.pos[1] -= skirt;
+            let oa = into(va.nrm);
+            da.pos = [da.pos[0] - oa[0], da.pos[1] - oa[1], da.pos[2] - oa[2]];
             let mut db = vb;
-            db.pos[1] -= skirt;
+            let ob = into(vb.nrm);
+            db.pos = [db.pos[0] - ob[0], db.pos[1] - ob[1], db.pos[2] - ob[2]];
             out.verts.push(da);
             out.verts.push(db);
             out.idx.extend_from_slice(&[a, b, i + 1, a, i + 1, i]);

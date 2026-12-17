@@ -81,6 +81,11 @@ const SILL_UP: i32 = 70;
 pub const WALL: f32 = 1.0e9;
 /// Pages made per step at most (each finds its beds and walls: a few hundred µs on the pool).
 const MAKE_PER_STEP: usize = 8;
+/// Top layer (m) of a column that what touches it heats or cools first: one voxel, so a crust grows a cell at a time.
+pub const SKIN: f32 = VS;
+/// How fast (1/s) a column's skin mixes into the rest of it. Slow: a pour on a lake chills or heats its top long
+/// before the whole lake (a nitrogen jet freezes a crust on a deep crater lake; the lake as a whole hardly cools).
+const SKIN_MIX: f32 = 0.05;
 /// Voxels written per step at most by setting liquid (the rest waits for the next step).
 pub const FREEZE_CELLS_PER_STEP: usize = 120_000;
 
@@ -169,6 +174,10 @@ pub struct Page {
     pub geom_rect: Option<[usize; 4]>,
     /// Moving liquid somewhere in it (foam): fastest face speed (m/s) per column, for the look.
     pub speed: Vec<f32>,
+    /// Heat (MJ/m², − = cold) put into each column's top `SKIN` by what touches it (another liquid's drops: a
+    /// nitrogen pour, lava, molten metal), not yet mixed into the column. A skin cold enough sets into a crust of the
+    /// kind's `freeze` material; hot enough, it boils off. Mixes into the column at `SKIN_MIX`.
+    pub sk: Vec<f32>,
     /// Went to sleep and has not moved since (a neighbour waking it to look again does not count). A settled page
     /// keeps its fine columns when the player leaves: made coarser, each coarse column's water spread back to one
     /// level on return set a settled lake running again (2026-12-17, play-test 7). Sleeping costs nothing either way.
@@ -204,6 +213,7 @@ impl Page {
             geom: true,
             geom_rect: None,
             speed: vec![0.0; c],
+            sk: vec![0.0; c],
             settled: false,
         }
     }
@@ -266,6 +276,9 @@ pub struct Freeze {
     pub s: f32,
     pub top: [f32; 4],
     pub mat: u8,
+    /// Lowest height written (m); `f32::MIN` = down to what it lies on (a pour setting whole). A crust sets as a band
+    /// at the surface over the liquid still under it.
+    pub bot: f32,
 }
 
 /// What a step leaves for the game to do (it owns the world, fires and effects).
@@ -609,6 +622,27 @@ impl Columns {
         pg.ver = pg.ver.wrapping_add(1);
         self.ev.boiled.append(&mut out.boiled);
         self.freeze_q.append(&mut out.freeze);
+    }
+
+    /// Heat `mj` (MJ, − = cold) into the skin of the column under `p` (what a drop of another liquid traded with it):
+    /// the page is made if the liquid there is the generator's open water. Returns false if no liquid is there.
+    pub fn heat(&mut self, w: &World, p: V3, mj: f32) -> bool {
+        let Some((l, b, ..)) = self.surface(p.x, p.z) else { return false };
+        if l - b <= FILM {
+            return false;
+        }
+        let i = self.make_now(w, page_key(p.x, p.z), l + 0.5);
+        let pg = &mut self.pages[i];
+        let (ox, oz) = pg.origin();
+        let ci = (((p.x - ox) / pg.s) as usize).min(pg.n - 1) + pg.n * (((p.z - oz) / pg.s) as usize).min(pg.n - 1);
+        if pg.bed[ci] >= WALL || pg.d[ci] <= FILM {
+            return false;
+        }
+        pg.sk[ci] += mj / (pg.s * pg.s);
+        pg.awake = true;
+        pg.still = 0;
+        pg.settled = false;
+        true
     }
 
     /// Something changed the world in global cell box `lo..hi` (edits, a scar): pages over it find their beds and
@@ -1032,7 +1066,18 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
         for i in i0..=i1 {
             let (x, z) = pg.centre(i, j);
             let c = i + n * j;
-            pg.bed[c] = column_bed(w, x, z, s, pg.ref_y);
+            let (old, lvl) = (pg.bed[c], pg.level(c));
+            let mut bed = column_bed(w, x, z, s, pg.ref_y);
+            // something set over liquid (a crust, a slab fallen across it): the liquid stays under its lid while
+            // its bed is still where it was
+            if pg.d[c] > FILM && old < WALL && bed > lvl - VS {
+                // looked for from just above the old bed (the level may be up in the lid: a lake refills to its line)
+                let under = column_bed(w, x, z, s, old + VS * 0.5);
+                if under < WALL && (under - old).abs() < 0.3 {
+                    bed = under;
+                }
+            }
+            pg.bed[c] = bed;
             pg.lake[c] = match (t, wy) {
                 (Some(t), Some(wy)) => pg.bed[c] < wy - 0.02 && t.lake(x, z),
                 _ => false,
@@ -1225,6 +1270,46 @@ fn kind_damp(k: u8, e: f32) -> f32 {
     d
 }
 
+/// Column `c`'s skin (`Page::sk`): set into a crust once it has given up its latent heat, boiled off once it has
+/// taken its heat of boiling, otherwise mixed into the column a little. Nothing here knows the kinds: the column's
+/// `FluidDef` row decides (water sets to ice, boils to steam; lava's skin sets to basalt).
+fn skin(pg: &mut Page, c: usize, dt: f32, ev: &mut Events) {
+    let fd = &FLUIDS[pg.kind[c] as usize];
+    let d = pg.d[c];
+    if d <= FILM || pg.bed[c] >= WALL {
+        pg.sk[c] = 0.0;
+        return;
+    }
+    let cap = fd.therm.cap.max(0.1);
+    let layer = SKIN.min(d);
+    let es = pg.e[c] + pg.sk[c] / (cap * layer);
+    let (n, s) = (pg.n, pg.s);
+    let (i, j) = (c % n, c / n);
+    let boil_e = if fd.boil.is_finite() { liquid_e(fd, fd.boil) + fd.vap / cap } else { f32::INFINITY };
+    if fd.freeze != 0 && fd.melt.is_finite() && es <= fd.melt {
+        // a crust at the surface over the liquid still under it; cold past setting goes on into the next layer
+        let (ox, oz) = pg.origin();
+        let top = pg.level(c);
+        ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: [top; 4], mat: fd.freeze, bot: top - layer });
+        pg.d[c] -= layer;
+        pg.sk[c] = ((es - fd.melt) * cap * layer).max(-cap * SKIN * 400.0);
+    } else if es >= boil_e {
+        let (x, z) = pg.centre(i, j);
+        ev.boiled.push((v3(x, pg.level(c), z), layer * s * s, pg.kind[c]));
+        pg.d[c] -= layer;
+        pg.sk[c] = ((es - boil_e) * cap * layer).min(cap * SKIN * 4000.0);
+    } else {
+        let m = pg.sk[c] * (SKIN_MIX * dt).min(1.0);
+        pg.sk[c] -= m;
+        pg.e[c] += m / (cap * d);
+        if pg.sk[c].abs() < 0.01 {
+            pg.e[c] += pg.sk[c] / (cap * d);
+            pg.sk[c] = 0.0;
+        }
+    }
+    pg.ver = pg.ver.wrapping_add(1);
+}
+
 /// Interior faces, heat, drying, setting and sleep of one page for `dt`.
 fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Events) {
     let n = pg.n;
@@ -1321,6 +1406,10 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
         if ov > 0.0 && ok != 255 {
             receive(pg, c, ok, ov / a, oh / ov, ambient, ev);
         }
+        // the skin: what touched the top sets it, boils it off, or mixes into the column
+        if pg.sk[c] != 0.0 {
+            skin(pg, c, dt, ev);
+        }
         // heat: what lies hot loses heat from its top (radiation and air, at the game's heat pace)
         let fd = &FLUIDS[pg.kind[c] as usize];
         if pg.d[c] > FILM {
@@ -1336,7 +1425,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
             if fd.freeze != 0 && fd.melt.is_finite() && pg.e[c] <= fd.melt {
                 let (i, j) = (c % n, c / n);
                 let (ox, oz) = pg.origin();
-                ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.corners(c), mat: fd.freeze });
+                ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.corners(c), mat: fd.freeze, bot: f32::MIN });
                 pg.d[c] = 0.0;
             } else if hot_sample && t > 400.0 && ev.hot_edges.len() < 6 {
                 // hot liquid against something: a dry neighbour or a face it cannot pass
@@ -1363,7 +1452,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
     }
     if maxmove < SLEEP_EPS {
         pg.still = pg.still.saturating_add(1);
-        if pg.still > SLEEP_STEPS && !pg.d.iter().enumerate().any(|(c, &d)| d > FILM && (col_temp(&FLUIDS[pg.kind[c] as usize], pg.e[c]) > ambient + 30.0 || d < SHEET && pg.kind[c] == crate::fluids::fluid::WATER && pg.d.iter().all(|&e| e < SHEET_PAGE))) {
+        if pg.still > SLEEP_STEPS && !pg.sk.iter().any(|&k| k != 0.0) && !pg.d.iter().enumerate().any(|(c, &d)| d > FILM && (col_temp(&FLUIDS[pg.kind[c] as usize], pg.e[c]) > ambient + 30.0 || d < SHEET && pg.kind[c] == crate::fluids::fluid::WATER && pg.d.iter().all(|&e| e < SHEET_PAGE))) {
             pg.awake = false;
             pg.settled = true;
             pg.qx.iter_mut().for_each(|q| *q = 0.0);
@@ -1463,7 +1552,7 @@ fn receive(pg: &mut Page, c: usize, kind: u8, dd: f32, e: f32, ambient: f32, ev:
         ev.boiled.push((v3(x, pg.bed[c] + big_d, z), small_d * s * s, small_k));
     } else if small_f.freeze != 0 && small_f.melt.is_finite() && tm < small_f.melt {
         // the small share sets at the bottom
-        ev.freeze.push(Freeze { x0: pg.origin().0 + i as f32 * s, z0: pg.origin().1 + j as f32 * s, s, top: [pg.bed[c] + small_d; 4], mat: small_f.freeze });
+        ev.freeze.push(Freeze { x0: pg.origin().0 + i as f32 * s, z0: pg.origin().1 + j as f32 * s, s, top: [pg.bed[c] + small_d; 4], mat: small_f.freeze, bot: f32::MIN });
     } else {
         keep_d += small_d;
     }
@@ -1676,11 +1765,15 @@ impl crate::game::Game {
     /// Particles of another kind inside column or open water: lift by the liquid's density over theirs (Archimedes;
     /// gravity is the particle step's), the liquid's drag (globules drift down or up slowly), and heat traded with the
     /// liquid: hot ones quench (steam, hiss) and set where they come to rest, cold ones warm, melt or boil off, by
-    /// their own fluid rules. The liquid's own heat is not changed (a lake is far bigger than a pour).
+    /// their own fluid rules. The heat a drop takes or gives goes into the column's skin (`Columns::heat`): a
+    /// nitrogen jet freezes a crust on a lake, lava poured in boils its top off. A drop whose `spent` kind is the
+    /// liquid's (acid in water) thins into it and then joins it.
     fn fluids_in_cols(&mut self, dt: f32) {
         /// Drag (1/s) of the liquid around a drop, and how fast its heat follows the liquid's (1/s).
         const DRAG: f32 = 3.0;
         const HEAT: f32 = 5.0;
+        /// Strength (1/s) a drop loses in the liquid it is spent into.
+        const DILUTE: f32 = 0.4;
         let n = self.water.n;
         if n == 0 || self.cols.pages.is_empty() && self.outskirts.is_none() {
             return;
@@ -1701,13 +1794,24 @@ impl crate::game::Game {
                 v.y = v.y.min(0.0);
             }
             self.water.v[i] = v;
+            if fd.spent == ck {
+                self.water.conc[i] -= DILUTE * dt;
+                if self.water.conc[i] <= 0.05 {
+                    self.water.kind[i] = ck;
+                    self.water.conc[i] = 1.0;
+                }
+            }
             let (tc, tp) = (col_temp(fc, ce), self.water.temp_of(i));
             if (tc - tp).abs() > 0.5 {
                 if tp > fc.boil && self.water.quench.len() < 48 && (i + self.tick as usize) % 7 == 0 {
                     self.water.quench.push(v3(p.x, l + 0.05, p.z));
                     self.cols.stats.quenched += 1;
                 }
-                self.water.temp[i] += (tc - tp) * (HEAT * dt).min(1.0);
+                let dtemp = (tc - tp) * (HEAT * dt).min(1.0);
+                self.water.temp[i] += dtemp;
+                // what the drop took, the liquid gave (heat content is in °C of the drop's own heat capacity)
+                let mj = fd.therm.cap * PARTICLE_M3 * self.water.mass[i] * dtemp;
+                self.cols.heat(&self.world, p, -mj);
             }
         }
     }
@@ -1799,6 +1903,24 @@ impl crate::game::Game {
                     let t = &f.top;
                     let top = (t[0] * (1.0 - v) + t[1] * v) * (1.0 - u) + (t[3] * (1.0 - v) + t[2] * v) * u;
                     let ytop = (top / VS).round() as i32;
+                    if f.bot > f32::MIN {
+                        // a crust: a band under the surface (a lid over the liquid left under it); under the crust
+                        // already there, so ice thickens downward
+                        let thick = (ytop - (f.bot / VS).round() as i32).max(1);
+                        let mut y = ytop - 1;
+                        while y > ytop - 60 && y > 0 && self.world.solid(x, y, z) {
+                            y -= 1;
+                        }
+                        for yy in (y - thick + 1).max(0)..=y {
+                            if !self.world.solid(x, yy, z) {
+                                self.world.set(x, yy, z, f.mat);
+                                self.world.mark_dirty(x, yy, z);
+                                budget = budget.saturating_sub(1);
+                                self.cols.stats.set_cells += 1;
+                            }
+                        }
+                        continue;
+                    }
                     // down from the surface to what it lies on (at most 3 m: a column's bed is its own)
                     let mut y = ytop;
                     while y > ytop - 60 && y >= 0 && !self.world.solid(x, y, z) {

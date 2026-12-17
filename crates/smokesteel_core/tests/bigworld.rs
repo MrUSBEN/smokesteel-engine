@@ -558,3 +558,52 @@ fn a_person_in_a_lava_flood_burns() {
     println!("lava under them: {:?}, hottest tissue {hot:.2}", g.cols.surface(at.x, at.z).map(|s| s.0));
     assert!(hot > 1.0, "the lava burns them: {hot:.2}");
 }
+
+#[test]
+fn nitrogen_poured_on_the_lake_freezes_a_crust_over_water() {
+    use smokesteel_core::fluids::fluid;
+    use smokesteel_core::material::id;
+    use smokesteel_core::{v3, Game, V3};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let wy = t.d.water_y;
+    let (x, z) = [(760.0f32, 1180.0f32), (770.0, 1200.0), (750.0, 1210.0), (780.0, 1220.0)]
+        .into_iter()
+        .max_by(|a, b| t.height(b.0, b.1).total_cmp(&t.height(a.0, a.1)))
+        .unwrap();
+    let bed = t.height(x, z);
+    assert!(wy - bed > 1.5);
+    // the player beside it (drops farther than the attention range are not stepped)
+    g.pl.p = v3(x + 3.0, wy + 1.0, z);
+    g.pl.fly = true;
+    // a nitrogen jet: ~150 drops a second onto one spot for 20 s
+    let mut ice = 0;
+    for s in 0..(20 * 60) {
+        if s % 2 == 0 {
+            for k in 0..5 {
+                let o = k as f32 * 0.07;
+                g.water.add_kind(v3(x + o, wy + 0.4, z - o), v3(0.0, -2.0, 0.0), fluid::NITROGEN, V3::ZERO);
+            }
+        }
+        g.step(1.0 / 60.0);
+    }
+    let (cx, cz) = ((x / 0.05) as i32, (z / 0.05) as i32);
+    let wyc = (wy / 0.05) as i32;
+    for dz in -30..=30 {
+        for dx in -30..=30 {
+            for y in wyc - 6..=wyc + 3 {
+                if g.world.get(cx + dx, y, cz + dz) == id::ICE {
+                    ice += 1;
+                }
+            }
+        }
+    }
+    let under = g.cols.surface(x, z).map(|(l, b, k, _)| (l, b, k));
+    println!("ice cells {ice}, column under {under:?}, water line {wy:.2}, bed {bed:.2}");
+    assert!(ice > 400, "a crust froze where the nitrogen landed: {ice} ice cells");
+    let (l, b, k) = under.expect("liquid still under the crust");
+    assert_eq!(k, fluid::WATER);
+    assert!((b - bed).abs() < 0.3, "the bed stayed the lake bed, not the crust: {b:.2} vs {bed:.2}");
+    assert!(l > bed + 1.0, "water stays under the ice: level {l:.2}");
+}

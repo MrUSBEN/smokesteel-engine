@@ -54,6 +54,18 @@ pub const BURN_CO2: f32 = 6.0;
 pub const BURN_STEAM: f32 = 3.0;
 /// Share of an area weapon's fireball radius that flashes bare ground (`blast_ignite`).
 pub const AREA_BARE: f32 = 0.3;
+/// Melting point (°C) under which a fireball's flash still heats what cannot burn (ice, wax, plastics). Everything
+/// else that cannot burn (brick, stone, concrete, soil, metal) takes only a soot mark: a 0.3 s fireball warms it
+/// millimetres deep, and listing those cells as hot (a kiln: ~13k, stepped for seconds and carried by every falling
+/// piece) was the heat step's whole cost after a blast (play-test 8, user: "why heat thousands of voxels?").
+pub const FLASH_MELT: f32 = 300.0;
+
+/// Does a fireball's flash heat this material (else it only soots it)?
+#[inline]
+pub fn flash_heats(m: u8) -> bool {
+    let mt = crate::material::material(m);
+    mt.ignite > 0.0 || mt.melt < FLASH_MELT
+}
 pub const BURN_SMOKE: f32 = 1.0;
 pub const SMOULDER_CO: f32 = 3.0;
 /// Char that means burnt through (support counts the cell as damaged); block fires char up to `BLOCK_CHAR`.
@@ -1049,6 +1061,7 @@ impl Game {
         self.world.mat.read_box(lo, [n, n, n], &mut mat);
         let at = |x: i32, y: i32, z: i32| (x + n * (z + n * y)) as usize;
         let mut lit: Vec<(usize, f32)> = Vec::new();
+        let mut soot: Vec<(usize, u8)> = Vec::new();
         // a big ball (a heavy missile's is 7 m: 24 M cells) flashes every `st`th cell each way, each taking the heat of
         // the cells it stands for along the surface (st²); the heat rule spreads it from there
         let st = (((n * n * n) as f32 / 4.0e6).cbrt().ceil() as i32).max(1);
@@ -1065,7 +1078,8 @@ impl Game {
                     if d > r || !in_bounds(x, y, z) {
                         continue;
                     }
-                    if d > bare_r && crate::material::material(mat[i]).ignite <= 0.0 {
+                    let heats = flash_heats(mat[i]);
+                    if d > bare_r && !heats {
                         continue;
                     }
                     // the fireball plays on surfaces: a cell buried in the wall (no open face) is not touched by it
@@ -1073,12 +1087,21 @@ impl Game {
                     if mat[i - 1] != 0 && mat[i + 1] != 0 && mat[i - sz] != 0 && mat[i + sz] != 0 && mat[i - sy] != 0 && mat[i + sy] != 0 {
                         continue;
                     }
-                    lit.push((idx(x, y, z), d));
+                    if heats {
+                        lit.push((idx(x, y, z), d));
+                    } else {
+                        // soot, darker toward the middle (a few cells around the sample it stands for)
+                        let lv = ((1.0 - d / r) * 2.0 + 1.0) as u8 * 3;
+                        soot.push((idx(x, y, z), lv.min(SCORCH_LAYER)));
+                    }
                 }
             }
         }
         for (k, d) in lit {
             self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);
+        }
+        for (k, lv) in soot {
+            self.scorch_world(k, lv);
         }
         // by id: a body splitting (or burning away) changes the list under us
         let near: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) <= r + b.rad).map(|b| b.id).collect();
@@ -1086,7 +1109,7 @@ impl Game {
             let Some(bi) = self.bodies.iter().position(|b| b.id == id) else { continue };
             let b = &self.bodies[bi];
             let cand: Vec<(usize, f32)> = (0..b.gm.len())
-                .filter(|&k| b.gm[k] != 0)
+                .filter(|&k| b.gm[k] != 0 && flash_heats(b.gm[k]))
                 .filter(|&k| {
                     let (x, y, z) = b.cell_of(k);
                     [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, bb, e)| b.get(x + a, y + bb, z + e) == 0)

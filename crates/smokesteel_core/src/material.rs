@@ -519,6 +519,8 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
         g.impact_j = 6.0;
         g.absorb = 0.0003;
         g.pattern = Pattern::Noise { base: 200, var: 0 };
+        // faint wear: a pane or a broken chunk shows its surface (play-test 8: clear chunks looked like holes)
+        g.surf.scuff = 0.3;
         g
     },
     burns(veins(pat(sf(m("Wood", 1, SOFT, 16, 0xa8743f, 600.0, "Crowbar · bullets go through · torch burns it"), 0.75, 0.0, 0.1), Pattern::Planks { h: 3, len: 18 }), 0x7a5028, 0.35, 9.0)),
@@ -621,6 +623,8 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
         i.therm = Therm { cap: 1.9, cond: 2.2, latent: 306.0, emis: 0.97 };
         i.bounce = 0.05;
         i.absorb = 0.0;
+        // frosted patches and cracks: ice reads as ice, not clear glass
+        i.surf.scuff = 0.75;
         i
     },
     {
