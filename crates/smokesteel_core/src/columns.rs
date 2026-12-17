@@ -33,9 +33,10 @@ use crate::world::{World, VS};
 
 /// Page side (m).
 pub const PAGE_M: f32 = 16.0;
-/// Columns per page side by level: 0.5 m (around the player, where a crater pond or a flood front is seen close),
-/// 1 m, 4 m, 16 m columns.
-pub const RES: [usize; 4] = [32, 16, 4, 1];
+/// Columns per page side by level: 1 m (around the player), 1 m, 4 m, 16 m columns. Level 0 was 0.5 m until
+/// 2026-12-17 (play-test 7: a crater lake's inflow kept 18 such pages at ~10 ms a step); the sheet is drawn on its
+/// own 0.5 m grid near the player either way (`smokesteel_app::cols`), so the finer sim bought no look.
+pub const RES: [usize; 4] = [16, 16, 4, 1];
 /// Distance from the player (m) up to which a page uses level 0 / 1 / 2; past the last one level 3.
 pub const LEVEL_M: [f32; 3] = [32.0, 80.0, 320.0];
 /// Hysteresis on the level distances (m), so a page on a boundary does not flip each step.
@@ -71,7 +72,9 @@ const SLEEP_STEPS: u16 = 40;
 const DROP_AFTER: f32 = 6.0;
 /// How far (cells) a bed scan looks up from its reference when it starts inside solid, and down for the bed.
 const SCAN_UP: i32 = 80;
-const SCAN_DOWN: i32 = 1600;
+/// 200 m: nukes landing in a crater's floor dug pits past the old 80 m, where the scan stopped in the air and the
+/// lake hung over the pit as a floating sheet (play-test 7). Scans end at the first solid cell, so depth is free.
+const SCAN_DOWN: i32 = 4000;
 /// How far (cells) above the higher bed a sill scan looks for an opening before calling the face a wall.
 const SILL_UP: i32 = 70;
 /// A blocked column or face.
@@ -166,6 +169,10 @@ pub struct Page {
     pub geom_rect: Option<[usize; 4]>,
     /// Moving liquid somewhere in it (foam): fastest face speed (m/s) per column, for the look.
     pub speed: Vec<f32>,
+    /// Went to sleep and has not moved since (a neighbour waking it to look again does not count). A settled page
+    /// keeps its fine columns when the player leaves: made coarser, each coarse column's water spread back to one
+    /// level on return set a settled lake running again (2026-12-17, play-test 7). Sleeping costs nothing either way.
+    settled: bool,
 }
 
 impl Page {
@@ -197,6 +204,7 @@ impl Page {
             geom: true,
             geom_rect: None,
             speed: vec![0.0; c],
+            settled: false,
         }
     }
     /// Global metres of the page's corner.
@@ -495,6 +503,7 @@ impl Columns {
         pg.d[c] -= got / a;
         pg.awake = true;
         pg.still = 0;
+        pg.settled = false;
         pg.ver = pg.ver.wrapping_add(1);
         got
     }
@@ -596,6 +605,7 @@ impl Columns {
         receive(pg, ci, kind, vol / a, e, self.ambient, &mut out);
         pg.awake = true;
         pg.still = 0;
+        pg.settled = false;
         pg.ver = pg.ver.wrapping_add(1);
         self.ev.boiled.append(&mut out.boiled);
         self.freeze_q.append(&mut out.freeze);
@@ -811,7 +821,11 @@ impl Columns {
             let dist = (cx - self.focus.x).hypot(cz - self.focus.z);
             let want = LEVEL_M.iter().position(|&m| dist < m).unwrap_or(LEVEL_M.len());
             let fits = if want < pg.lvl { dist < LEVEL_M[want] - LEVEL_HYST.min(LEVEL_M[want] * 0.25) } else if want > pg.lvl { dist > LEVEL_M[want - 1] + LEVEL_HYST.min(LEVEL_M[want - 1] * 0.25) } else { true };
-            if want == pg.lvl || !fits {
+            if want == pg.lvl || !fits || want > pg.lvl && pg.settled {
+                continue;
+            }
+            if RES[want] == RES[pg.lvl] {
+                self.pages[i].lvl = want;
                 continue;
             }
             let old = std::mem::replace(&mut self.pages[i], Page::new((0, 0), 0, 0.0));
@@ -958,7 +972,9 @@ impl Columns {
                     } else if tv < 0.0 {
                         receive(pg, c, crate::fluids::fluid::WATER, -tv / a, ambient, ambient, &mut ev);
                     }
-                    if tv.abs() > 1e-5 {
+                    // by the depth it moves, as the page's own sleep test (a fixed 1e-5 m³ kept a crater lake's 4 m
+                    // columns trading float noise with the lake awake for good, play-test 7)
+                    if tv.abs() / a > SLEEP_EPS {
                         pg.ver = pg.ver.wrapping_add(1);
                         pg.still = 0;
                     }
@@ -1338,7 +1354,9 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
         if sheets && pg.kind[c] == crate::fluids::fluid::WATER && pg.d[c] > FILM && pg.d[c] < SHEET {
             pg.d[c] = (pg.d[c] - SOAK_RATE * dt).max(0.0);
         }
-        maxmove = maxmove.max((pg.d[c] - old).abs());
+        // less the float noise of a deep column (a 25 m crater lake jittered by ~1e-5 m a step and never slept: 18
+        // pages at ~7 ms a step for good, play-test 7)
+        maxmove = maxmove.max((pg.d[c] - old).abs() - pg.d[c] * 4.0e-6);
     }
     if maxmove > SLEEP_EPS * 0.5 {
         pg.ver = pg.ver.wrapping_add(1);
@@ -1347,6 +1365,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
         pg.still = pg.still.saturating_add(1);
         if pg.still > SLEEP_STEPS && !pg.d.iter().enumerate().any(|(c, &d)| d > FILM && (col_temp(&FLUIDS[pg.kind[c] as usize], pg.e[c]) > ambient + 30.0 || d < SHEET && pg.kind[c] == crate::fluids::fluid::WATER && pg.d.iter().all(|&e| e < SHEET_PAGE))) {
             pg.awake = false;
+            pg.settled = true;
             pg.qx.iter_mut().for_each(|q| *q = 0.0);
             pg.qz.iter_mut().for_each(|q| *q = 0.0);
             pg.speed.iter_mut().for_each(|q| *q = 0.0);
@@ -1354,6 +1373,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
         }
     } else {
         pg.still = 0;
+        pg.settled = false;
     }
 }
 
@@ -1495,6 +1515,7 @@ impl crate::game::Game {
         self.cols.edits(&edits);
         self.fluids_in_cols(dt);
         self.absorb_particles();
+        self.entries(dt);
         if self.cols.idle() {
             self.cols.stats.ms = 0.0;
             return;
@@ -1527,6 +1548,58 @@ impl crate::game::Game {
                     self.fx.chunk(p, [0.86, 0.9, 0.95], dir.x, 0.2, dir.z, 1.6);
                 }
             }
+        }
+    }
+
+    /// A thing entering column or open liquid at `p`: a ring on the surface and a little white spray, drawn only
+    /// (nothing is simulated, so a pour or a thrown crate costs nothing). Entries close to a fresh ring join it (a
+    /// stream of particles is one ring, not hundreds). `r` is the thing's radius (m), `v` how fast it went in (m/s).
+    pub(crate) fn plop(&mut self, p: V3, r: f32, v: f32) {
+        let Some((l, b, _, _)) = self.cols.surface(p.x, p.z) else { return };
+        if l - b < 0.05 {
+            return;
+        }
+        let now = self.now;
+        let rp = &mut self.cols.ripples;
+        let join = r.max(0.6);
+        if rp.iter().any(|q| now - q[2] < 0.35 && (q[0] - p.x).hypot(q[1] - p.z) < join + q[3]) {
+            return;
+        }
+        rp.retain(|q| now - q[2] < RIPPLE_S);
+        if rp.len() >= RIPPLES {
+            rp.remove(0);
+        }
+        rp.push([p.x, p.z, now, r.clamp(0.25, 3.0)]);
+        let k = (v / 6.0).clamp(0.2, 1.5) * r.clamp(0.2, 2.0).sqrt();
+        self.fx.spray(v3(p.x, l + 0.03, p.z), (40.0 * k) as usize + 4, 1.5 + 3.0 * k, r.clamp(0.15, 2.0));
+    }
+
+    /// Bodies and the player going in: a falling thing whose middle crossed a liquid surface this step `plop`s.
+    fn entries(&mut self, dt: f32) {
+        if self.cols.pages.is_empty() && self.outskirts.is_none() {
+            return;
+        }
+        let mut hits: Vec<(V3, f32, f32)> = Vec::new();
+        for b in self.bodies.iter() {
+            if b.v.y > -1.5 {
+                continue;
+            }
+            let Some((l, ..)) = self.cols.surface(b.pos.x, b.pos.z) else { continue };
+            let (now_y, was_y) = (b.pos.y, b.pos.y - b.v.y * dt);
+            if now_y <= l && was_y > l {
+                hits.push((v3(b.pos.x, l, b.pos.z), b.rad.min(3.0), -b.v.y));
+            }
+        }
+        let (p, v) = (self.pl.p, self.pl.v);
+        if v.y < -2.0 {
+            if let Some((l, ..)) = self.cols.surface(p.x, p.z) {
+                if p.y <= l && p.y - v.y * dt > l {
+                    hits.push((v3(p.x, l, p.z), 0.5, -v.y));
+                }
+            }
+        }
+        for (p, r, v) in hits {
+            self.plop(p, r, v);
         }
     }
 
@@ -1700,6 +1773,11 @@ impl crate::game::Game {
         }
         taken.sort_unstable_by(|a, b| b.cmp(a));
         taken.dedup();
+        // a pour landing in liquid shows where it goes in (rings and spray, drawn only; near rings join, see `plop`)
+        let plops: Vec<(V3, f32)> = taken.iter().filter(|&&i| self.water.v[i].y < -1.5 && self.water.p[i].dist_sq(me) < 120.0 * 120.0).map(|&i| (self.water.p[i], -self.water.v[i].y)).take(8).collect();
+        for (p, v) in plops {
+            self.plop(p, 0.35, v);
+        }
         for i in taken {
             let (p, k, e, m) = (self.water.p[i], self.water.kind[i], self.water.temp[i], self.water.mass[i]);
             self.cols.add(&self.world, p, PARTICLE_M3 * m, k, Some(e));

@@ -320,10 +320,13 @@ fn cloud_march(pc: vec2<f32>, zs: f32) -> vec4<f32> {
                 // lit from below. (Was one even orange glow over the whole foot: a flat blob.)
                 let yy = clamp(p.y / max(c.a.x * 0.15, 1.0), 0.0, 1.0);
                 let rr = length(p.xz) / max(c.a.y, 1.0);
-                let core = smoothstep(0.8, 0.15, rr + yy * 0.35);
-                let tongue = smoothstep(0.58, 0.82, nz + (1.0 - yy) * 0.18) * core;
-                let col = mix(vec3<f32>(1.0, 0.52, 0.16), c.c1.rgb * vec3<f32>(0.9, 0.38, 0.2), yy);
-                emit += s * (col * sh.z * hot * tongue * 12.0 + c.c1.rgb * hot * 0.06 * core * (1.0 - yy) * sh.x / tot);
+                // thin licks: a ridge of the billow noise drifting up (a few ALU ops on the noise already sampled;
+                // play-test 7: the soft noise threshold alone still read as one smooth orange cloud)
+                let core = smoothstep(0.7, 0.1, rr + yy * 0.45);
+                let ridge = 1.0 - abs(fract(nz * 2.3 - time * 0.8 + p.y * 0.18) * 2.0 - 1.0);
+                let tongue = smoothstep(0.62, 0.95, ridge) * smoothstep(0.35, 0.65, nz + (1.0 - yy) * 0.2) * core;
+                let col = mix(vec3<f32>(1.0, 0.62, 0.22), c.c1.rgb * vec3<f32>(0.85, 0.32, 0.12), yy);
+                emit += s * (col * sh.z * hot * tongue * 16.0 + c.c1.rgb * hot * 0.02 * core * (1.0 - yy) * (1.0 - yy) * sh.x / tot);
             }
             low += s * clamp(1.0 - p.y / max(c.a.x, 1.0), 0.0, 1.0);
         }

@@ -3402,11 +3402,13 @@ impl Renderer {
             let shown = |p: &smokesteel_core::columns::Page, c: usize| shown_map.get(&p.key).and_then(|s| s.lv.get(c).copied()).unwrap_or_else(|| p.level(c));
             let cols = &game.cols;
             let h_of = |k: (i32, i32)| cols.page_at(k.0 as f32 * 16.0 + 1.0, k.1 as f32 * 16.0 + 1.0).map_or(0.0, |o| crate::cols::spacing(dist(o)));
-            let mut made: Vec<((i32, i32), u32, crate::mesh::MeshData)> = Vec::new();
-            for (d, i, sig) in todo.into_iter().take(COL_MESHES_PER_FRAME) {
-                let pg = &game.cols.pages[i];
-                made.push((pg.key, sig, crate::cols::page_mesh(pg, &shown, cols, crate::cols::spacing(d), &h_of)));
-            }
+            // built on every core (2026-12-17, play-test 7: one thread spent 18-22 ms a frame on these near water)
+            todo.truncate(COL_MESHES_PER_FRAME);
+            let mut made: Vec<((i32, i32), u32, crate::mesh::MeshData)> = todo.iter().map(|&(_, i, sig)| (game.cols.pages[i].key, sig, crate::mesh::MeshData::default())).collect();
+            smokesteel_core::pool::par_each(&mut made, |q, out| {
+                let (d, i, _) = todo[q];
+                out.2 = crate::cols::page_mesh(&cols.pages[i], &shown, cols, crate::cols::spacing(d), &h_of);
+            });
             for (k, sig, m) in made {
                 let gm = self.upload(&m);
                 self.col_meshes.insert(k, (sig, gm));

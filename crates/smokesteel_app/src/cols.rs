@@ -111,7 +111,7 @@ const SPLIT: f32 = 0.8;
 /// The liquid surface at global (x, z): a bilinear blend of the four nearest column centres (across page borders,
 /// whatever their size), wet ones only; depth fades with the wet share, so an edge thins to nothing instead of ending
 /// in a column's square. `None` where nothing near is wet.
-fn sample(cols: &Columns, shown: &dyn Fn(&Page, usize) -> f32, x: f32, z: f32) -> Option<Col> {
+fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, z: f32) -> Option<Col> {
     let pg = cols.page_at(x, z)?;
     let (ox, oz) = pg.origin();
     let s = pg.s;
@@ -161,7 +161,7 @@ fn sample(cols: &Columns, shown: &dyn Fn(&Page, usize) -> f32, x: f32, z: f32) -
 /// edge line (no cracks). Foam comes from speed and from the surface's slope, so water pouring over a drop is a
 /// steep white sheet. A grid cell is drawn when any corner is wet; dry corners carry the nearest wet one's level
 /// with no depth (the shore fades; where the ground rises the terrain cuts the surface).
-pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns, h: f32, h_of: &dyn Fn((i32, i32)) -> f32) -> MeshData {
+pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: &Columns, h: f32, h_of: &(dyn Fn((i32, i32)) -> f32 + Sync)) -> MeshData {
     let mut m = MeshData::default();
     // nothing wet in the page or within a column of it
     if !pg.d.iter().any(|&d| d > FILM.max(SHOW)) {
@@ -285,7 +285,9 @@ pub fn page_mesh(pg: &Page, shown: &dyn Fn(&Page, usize) -> f32, cols: &Columns,
             // (one body of water — the same floor under rough levels — is never split: a flood surge stays one sheet,
             // steep and foamy, instead of falling apart into squares)
             let cs = q.map(|v| fill[v]);
-            let split = cs.iter().flatten().any(|a| cs.iter().flatten().any(|b| !same_body(a, b)));
+            // (water running over the drop is a falling curtain, drawn steep and white: skipped, a crater's inflow
+            // showed as a white band full of square holes, play-test 7)
+            let split = cs.iter().flatten().all(|c| c.foam < 0.25) && cs.iter().flatten().any(|a| cs.iter().flatten().any(|b| !same_body(a, b)));
             if split {
                 continue;
             }

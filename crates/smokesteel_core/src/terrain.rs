@@ -469,7 +469,8 @@ impl Terrain {
         for z in 0..n[2] {
             for x in 0..n[0] {
                 let (wx, wz) = ((o[0] + x) as f32 * VS + VS * 0.5, (o[2] + z) as f32 * VS + VS * 0.5);
-                let Some(cut) = self.scar_cut(wx, wz, self.height(wx, wz)) else { continue };
+                // the ground's height only where a scar reaches (a scar's cut is the ground plus an offset)
+                let Some(cut) = self.scar_cut(wx, wz, 0.0).map(|c| c + self.height(wx, wz)) else { continue };
                 let y0 = ((cut / VS).ceil() as i32 - o[1]).max(0);
                 for y in y0..n[1] {
                     out[(x + n[0] * (z + n[2] * y)) as usize] = 0;

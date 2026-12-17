@@ -654,10 +654,16 @@ impl Ctx {
                 let k = (f(1)? as usize).min(smokesteel_core::sandbox::OBJECTS.len() - 1);
                 let (n, x, z) = (f(2)? as usize, f(3)?, f(4)?);
                 let sp = f(5).unwrap_or(1.2);
+                // optional: dropped from this height (m) over the ground or the liquid on it, whichever is higher
+                let drop = f(6).ok();
                 let side = (n as f32).sqrt().ceil() as usize;
                 for i in 0..n {
                     let (ix, iz) = ((i % side) as f32 - side as f32 * 0.5, (i / side) as f32 - side as f32 * 0.5);
-                    let top = self.game.top_of_column(v3(x + ix * sp, 0.0, z + iz * sp) - om);
+                    let mut top = self.game.top_of_column(v3(x + ix * sp, 0.0, z + iz * sp) - om);
+                    if let Some(h) = drop {
+                        let l = self.game.cols.surface(top.x, top.z).map_or(top.y, |s| s.0.max(top.y));
+                        top.y = l + h - 2.0;
+                    }
                     self.game.spawn_object(&smokesteel_core::sandbox::OBJECTS[k], top + v3(0.0, 2.0, 0.0), 0.0, None);
                 }
             }
@@ -988,6 +994,9 @@ impl Ctx {
                 let mut line = format!("cols pages {} awake {} columns {} volume {:.1} m³ (lava {:.1}) · step {:.2} ms geom {:.2} ms · made {} dropped {} · freeze queue {}", st.pages, st.awake, st.columns, c.volume(None), c.volume(Some(smokesteel_core::fluids::fluid::LAVA)), st.ms, st.geom_ms, st.made, st.dropped, c.freeze_q.len());
                 if let (Ok(x), Ok(z)) = (f(1), f(2)) {
                     line += &format!(" · surface at ({x:.1}, {z:.1}): {:?}", c.surface(x, z).map(|s| (s.0, s.1, s.2)));
+                    if let Some((pg, k)) = c.column_at(x, z) {
+                        line += &format!(" · page {:?} lvl {} awake {} depth {:.2} speed {:.2} lake {}", pg.key, pg.lvl, pg.awake, pg.d[k], pg.speed[k], pg.lake[k]);
+                    }
                 }
                 let v = c.volume(None);
                 self.log.push(line);

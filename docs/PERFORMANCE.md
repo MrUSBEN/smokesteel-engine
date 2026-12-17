@@ -440,3 +440,16 @@ far column rescan 28-40 ms (walked ~2000 cells per column through a crater; now 
 20.2 ms. Flood-water step 7.6 -> 3.0 ms: in a crowd, calm spreading particles (< 1.5 m/s, not falling) join the
 columns, 250 a tick at most. Play log HITCH lines now time one frame end to end (`outside` gap + step/sync/render) and
 split sync (stream/ground/lod/mesh/vol/boxes/bodies); the old `dt` paired the previous frame's work with this split.
+
+### Round 9, play-test 7 log (2026-12-17, same machine; avg / worst ms)
+barrage 16.0/21.3 · flood-call 16.9/24.9 · flood-lava 22.6/31.8 · flood-water 20.9/30.1 · junkyard 14.4/32.2 ·
+lava-call 17.4/26.7 · meteors 12.5/21.0 · nuke 7.4/13.0 · rpg-house 16.0/28.4 · street-fire 17.1/28.9 ·
+tall-hit 8.7/21.4 · village-inferno 14.1/30.2 · city-flood 11.3/22.5 · wreckage-walk 9.8/24.1. Every row under 33 ms
+worst (barrage flags against its stale 12.5/20.9 baseline; it was 15.3/25.1 in round 8). From the 14-minute play log
+(6436 hitches): the water sheet rebuild was the top cost, 18-22 ms in ~4500 slow frames near water (~85 s in all); now
+built on the pool. A nuke on an edited town: 1.9 s (store 0.5 s + per-cell cut 1.4 s over 7.8 M cells) -> headless
+508 -> 223 ms (store chunks on the pool, ground height only inside a scar, each column's cut once on the pool,
+re-mesh marked per page, fires/heat dropped in one pass). Kiln: fog occupancy re-stamped 120 tumbling pieces every
+frame (24-46 ms), now 120k body cells a frame stalest first. Crater lake: 18 deep pages never slept (float noise on
+25 m columns and a fixed 1e-5 m3 lake-face test), ~7-10 ms a step for good; now sleep. Level-0 water columns 0.5 ->
+1 m. Settled pages are no longer made coarser when the player leaves (coming back set a still lake running).

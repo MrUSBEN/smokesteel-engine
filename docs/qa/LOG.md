@@ -114,3 +114,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - scenario outskirts-fire-left-behind: FAIL expect fires == 0 (got 42473)
 - 2026-12-17 — qa quick: 39 passed, 0 failed, 0 notes (150 s)
 - 2026-12-17 — qa quick: 39 passed, 0 failed, 0 notes (148 s)
+- 2026-12-17 — qa quick: 39 passed, 0 failed, 0 notes (153 s)

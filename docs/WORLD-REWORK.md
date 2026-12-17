@@ -537,3 +537,36 @@ like a flat glow. Done:
 Open: speed-adaptive streaming (not built: the fixes above may be enough; check the next play log), render
 recording ~1800 draws (12-18 ms record in the RPG and village shots), flood-lava avg 23.5 ms, the underwater view
 (headless cannot get the eye under: the player floats), the kiln drop (play).
+
+## Round 9: play-test 7 (user, 2026-12-17)
+
+User: no empty chunks any more; water acceptable; things settle down. Fire still weird; odd terrain after a nuke (a
+floating slab); deep pits: the water look stops and thin lines see through the world; white water boxes in the deep
+crater lake; settled water wakes and runs again after flying away and back; no splash or ripples for pours or thrown
+things; the kiln lags up close. Log: the water sheet rebuild was the top cost by far. Done:
+
+- **Water sheet on every core** (`render.rs`, `cols::page_mesh` takes `Sync` closures): 18-22 ms a slow frame near
+  water was one thread building up to 48 pages.
+- **Nuke on an edited town** (`bigevent::apply_scar`): store chunks filtered on the pool; a scar's cut is the ground
+  plus an offset, so the ground's height is read only inside one (`terrain::scar_filter` too); each column's cut once,
+  on the pool; re-mesh marked per page; fires and heat dropped in one pass. 1.9 s in play, 508 -> 223 ms headless.
+- **Kiln up close** (`fog::sync_bodies`): pieces are re-stamped into the fog occupancy within 120k cells a frame,
+  stalest first (all 120 tumbling pieces every frame took 24-46 ms). Heat spikes (30-47 ms every few frames near the
+  hot bricks) are still open: no headless repro (rockets did not topple the kiln).
+- **Settled water stays put** (`columns::Page::settled`): a page asleep since it last moved is not made coarser when
+  the player leaves (it costs nothing asleep); before, coming back spread each coarse column to one level and the
+  lake ran again. A/B: crater lake 0 -> 36 pages awake after flying 800 m away and back, now stays 0.
+- **Deep water sleeps**: the sleep test allows a deep column's float noise, and lake faces wake a page by the depth
+  they move, not a fixed volume (18 crater-lake pages stayed awake for good, ~7-10 ms a step).
+- **Level-0 water columns 1 m** (were 0.5 m): the sheet is drawn on its own 0.5 m grid anyway.
+- **Bed scan 200 m deep** (was 80 m): stacked nukes dug past it and the lake hung over the pit.
+- **Splashes** (`columns::plop`, `entries`): a body or the player falling through a liquid surface, and poured
+  particles landing in it, draw a ring and white spray (drawn only; close entries join one ring).
+- **Falling curtains**: a sheet cell across a drop is drawn when the water there moves (a crater's inflow showed as a
+  white band full of square holes); still water on two floors still splits.
+- **Fire foot**: thin licks from a ridge of the billow noise drifting up; the broad orange glow cut to a third.
+- Headless: `gobjs ... [DROP_M]` drops objects from a height over ground or liquid; `cols X Z` also prints the
+  column's page, level, awake, depth, speed.
+
+Open: kiln heat spikes; the floating slab after a nuke and the see-through lines in deep pits (not reproduced);
+the underwater look in a deep pit (the bed fix should fill it: play check); render recording ~1800 draws.

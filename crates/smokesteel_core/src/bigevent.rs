@@ -178,11 +178,22 @@ impl Game {
         let (lo, hi) = sc.cell_box();
         let over = |o: [i32; 3], n: i32| (0..3).all(|a| o[a] < hi[a] && o[a] + n > lo[a]);
         let keys: Vec<crate::store::Key> = os.store.edited.keys().copied().filter(|k| over([k.0 * SC, k.1 * SC, k.2 * SC], SC)).collect();
-        for k in keys {
-            let mut v = os.store.edited[&k].to_vec();
-            t.scar_filter([k.0 * SC, k.1 * SC, k.2 * SC], [SC, SC, SC], &mut v);
-            os.store.edited.insert(k, Chunk::compact(v));
-            os.store.saved.push(k);
+        // on every core (2026-12-17, play-test 7: a nuke on an edited town spent 0.5 s here on one thread)
+        let mut done: Vec<Option<Chunk>> = (0..keys.len()).map(|_| None).collect();
+        {
+            let edited = &os.store.edited;
+            crate::pool::par_each(&mut done, |q, out| {
+                let k = keys[q];
+                let mut v = edited[&k].to_vec();
+                t.scar_filter([k.0 * SC, k.1 * SC, k.2 * SC], [SC, SC, SC], &mut v);
+                *out = Some(Chunk::compact(v));
+            });
+        }
+        for (k, c) in keys.into_iter().zip(done) {
+            if let Some(c) = c {
+                os.store.edited.insert(k, c);
+                os.store.saved.push(k);
+            }
         }
         self.world.mat.regen();
         self.world.shade.regen();
@@ -195,13 +206,32 @@ impl Game {
             let (x, y, z) = crate::world::xyz(c);
             over([x, y, z], cs)
         }).collect();
+        // cleared cell by cell, but marked for re-mesh once per page and fires/heat dropped in one pass afterwards
+        // (play-test 7: per-cell bookkeeping over 7.8 M cut cells took 1.4 s)
+        // the cut height of each column once (not per page of a stack), on every core; the ground's height only
+        // where a scar reaches (a scar's cut is the ground plus an offset)
+        let mut cols_k: Vec<(i32, i32)> = ids.iter().map(|&c| { let (x, _, z) = crate::world::xyz(c); (x, z) }).collect();
+        cols_k.sort_unstable();
+        cols_k.dedup();
+        let mut cuts: Vec<Vec<Option<f32>>> = vec![Vec::new(); cols_k.len()];
+        crate::pool::par_each(&mut cuts, |q, out| {
+            let (x0, z0) = cols_k[q];
+            *out = (0..cs * cs)
+                .map(|k| {
+                    let (wx, wz) = (((x0 + k % cs) as f32 + 0.5) * VS, ((z0 + k / cs) as f32 + 0.5) * VS);
+                    t.scar_cut(wx, wz, 0.0).map(|o| o + t.height(wx, wz))
+                })
+                .collect();
+        });
         let mut cut_n = 0usize;
         for c in ids {
             let (x0, y0, z0) = crate::world::xyz(c);
+            let before = cut_n;
+            let Ok(q) = cols_k.binary_search(&(x0, z0)) else { continue };
+            let col = &cuts[q];
             for z in z0..z0 + cs {
                 for x in x0..x0 + cs {
-                    let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
-                    let Some(cut) = t.scar_cut(wx, wz, t.height(wx, wz)) else { continue };
+                    let Some(cut) = col[((x - x0) + cs * (z - z0)) as usize] else { continue };
                     let ya = ((cut / VS).ceil() as i32).max(y0);
                     for y in ya..y0 + cs {
                         let i = crate::world::idx(x, y, z);
@@ -212,13 +242,24 @@ impl Game {
                         self.world.shade[i] = 0;
                         self.world.crack[i] = 0;
                         self.world.burn[i] = 0;
-                        self.fires.remove(&i);
-                        self.heat.remove(&i);
-                        self.world.mark_dirty(x, y, z);
                         cut_n += 1;
                     }
                 }
             }
+            if cut_n > before {
+                // the page's chunk and its neighbours (the two opposite corners mark both sides on every axis)
+                self.world.mark_dirty(x0, y0, z0);
+                self.world.mark_dirty(x0 + cs - 1, y0 + cs - 1, z0 + cs - 1);
+            }
+        }
+        if cut_n > 0 {
+            let in_box = |i: usize| {
+                let (x, y, z) = crate::world::xyz(i);
+                x >= lo[0] && x < hi[0] && y >= lo[1] && y < hi[1] && z >= lo[2] && z < hi[2]
+            };
+            let mat = &self.world.mat;
+            self.fires.retain(|&i, _| mat[i] != 0 || !in_box(i));
+            self.heat.retain(|&i, _| mat[i] != 0 || !in_box(i));
         }
         self.resolved.scar_cells += cut_n as u64;
         self.scar_boxes.push((lo, hi));

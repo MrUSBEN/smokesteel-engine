@@ -57,7 +57,14 @@ struct Stamp {
     hi: [i32; 3],
     /// World cell index and occupancy (1 glass, 2 solid).
     cells: Vec<(u32, u8)>,
+    /// `Fog::frame` when it was written.
+    at: u32,
 }
+
+/// Body grid cells re-stamped per frame at most (one body always): 120 tumbling kiln pieces re-stamped every frame
+/// took 24-46 ms (2026-12-17, play-test 7); moving pieces now catch up over a few frames, stalest first (the
+/// occupancy only shades fog and lamp shadows).
+const BODY_STAMP_CELLS: usize = 120_000;
 
 /// A body's world cells: each voxel's centre and, for a turned body, its corners too, so a tilted plate stays
 /// closed instead of leaving pinholes between the sampled centres.
@@ -67,7 +74,7 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
     let r = b.rad / vs + 1.0;
     let c = [b.pos.x / vs - vo.0 as f32, b.pos.y / vs - vo.1 as f32, b.pos.z / vs - vo.2 as f32];
     if (0..3).any(|a| c[a] + r < 0.0 || c[a] - r >= [NX, NY, NZ][a] as f32) {
-        return Stamp { pose: pose_of(b), rev: b.rev, lo: [i32::MAX; 3], hi: [i32::MIN; 3], cells: Vec::new() };
+        return Stamp { pose: pose_of(b), rev: b.rev, lo: [i32::MAX; 3], hi: [i32::MIN; 3], cells: Vec::new(), at: 0 };
     }
     let mut cells: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let turned = b.q.w.abs() < 0.9999;
@@ -100,7 +107,7 @@ fn body_cells(b: &Body, vo: (i32, i32, i32)) -> Stamp {
             }
         }
     }
-    Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells: cells.into_iter().collect() }
+    Stamp { pose: pose_of(b), rev: b.rev, lo, hi, cells: cells.into_iter().collect(), at: 0 }
 }
 
 fn pose_of(b: &Body) -> [f32; 7] {
@@ -302,21 +309,33 @@ impl Fog {
     pub fn sync_bodies(&mut self, queue: &wgpu::Queue, w: &World, bodies: &[Body]) -> Vec<([f32; 3], [f32; 3])> {
         let mut dirty: Vec<([i32; 3], [i32; 3])> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for b in bodies {
+        let mut todo: Vec<(u32, usize)> = Vec::new();
+        for (i, b) in bodies.iter().enumerate() {
             seen.insert(b.id);
             let pose = pose_of(b);
-            let same = self.stamped.get(&b.id).map_or(false, |st| {
+            let st = self.stamped.get(&b.id);
+            let same = st.map_or(false, |st| {
                 st.rev == b.rev && (0..3).all(|a| (st.pose[a] - pose[a]).abs() < 0.01) && (3..7).all(|a| (st.pose[a] - pose[a]).abs() < 0.004)
             });
-            if same {
-                continue;
+            if !same {
+                todo.push((st.map_or(u32::MAX, |st| self.frame.wrapping_sub(st.at)), i));
             }
+        }
+        todo.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut spent = 0usize;
+        for (_, i) in todo {
+            let b = &bodies[i];
+            if spent > 0 && spent + b.gm.len() > BODY_STAMP_CELLS {
+                break;
+            }
+            spent += b.gm.len();
             if let Some(old) = self.stamped.remove(&b.id) {
                 if old.lo[0] <= old.hi[0] {
                     dirty.push((old.lo, old.hi));
                 }
             }
-            let st = body_cells(b, self.o);
+            let mut st = body_cells(b, self.o);
+            st.at = self.frame;
             if st.lo[0] <= st.hi[0] {
                 dirty.push((st.lo, st.hi));
             }
