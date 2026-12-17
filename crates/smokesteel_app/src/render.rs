@@ -535,6 +535,8 @@ struct PostShared {
 /// Liquid column pages farther than this (m) are not drawn; pages meshed again per frame at most.
 const COL_DRAW_M: f32 = 900.0;
 const COL_MESHES_PER_FRAME: usize = 48;
+/// Longest a dropped near chunk is kept waiting for its cluster's far mesh (s).
+const NEAR_HOLD_S: f32 = 3.0;
 
 /// Fluid look rows for the GPU: 5 vec4s each, matching `Look` in fluid.wgsl.
 const MAX_LOOKS: usize = 16;
@@ -1005,6 +1007,8 @@ pub struct Renderer {
     col_shown_t: Option<std::time::Instant>,
     /// Column pages whose drawn levels are still easing (their and their neighbours' sheets rebuild each frame).
     col_ease: std::collections::HashSet<(i32, i32)>,
+    /// Near chunks the near mesher dropped, kept drawn until their cluster's far mesh exists (`NEAR_HOLD_S` at most).
+    near_hold: Vec<(smokesteel_core::store::Key, std::time::Instant)>,
     p_csdepth: wgpu::RenderPipeline,
     p_csthick: wgpu::RenderPipeline,
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
@@ -1686,6 +1690,7 @@ impl Renderer {
             col_shown: std::collections::HashMap::new(),
             col_shown_t: None,
             col_ease: std::collections::HashSet::new(),
+            near_hold: Vec::new(),
             p_csdepth,
             p_csthick,
             far_done: None,
@@ -2128,7 +2133,25 @@ impl Renderer {
         near.changed(&os.store.saved, true);
         let done = near.step(&os.store, cam, (0, 0, 0));
         self.near_todo.extend(done);
+        // a chunk the near mesher let go keeps its mesh until its cluster's far mesh is there (round 6: flying fast,
+        // an edited cluster went from near to dropped before its far mesh was rebuilt: a hole for a moment)
+        let now_h = std::time::Instant::now();
+        let mut drop_now: Vec<smokesteel_core::store::Key> = Vec::new();
         for k in std::mem::take(&mut near.dropped) {
+            self.near_hold.push((k, now_h));
+        }
+        let lod_ref = &*lod;
+        self.near_hold.retain(|&(k, t)| {
+            let c = crate::lod::cluster_of(k);
+            let ready = !lod_ref.has_content(c) || self.lod_mesh.contains_key(&c) || self.lod_old.contains_key(&c) || (now_h - t).as_secs_f32() > NEAR_HOLD_S;
+            // back in the near reach: the near mesher tracks it again and owns its meshes
+            let back = near.has(c);
+            if ready && !back {
+                drop_now.push(k);
+            }
+            !(ready || back)
+        });
+        for k in drop_now {
             self.near_mesh.remove(&k);
             if self.near_cpu.remove(&k).is_some() {
                 self.near_hot.insert(k, None);
@@ -2271,7 +2294,9 @@ impl Renderer {
                 self.near_off.insert(c, now);
             }
         }
-        let gone: Vec<_> = self.near_on.keys().copied().filter(|c| !near.has(*c)).collect();
+        // dropped by the near mesher: hand over once the far mesh is there (its near meshes are held till then)
+        let held: std::collections::HashSet<crate::lod::CKey> = self.near_hold.iter().map(|&(k, _)| crate::lod::cluster_of(k)).collect();
+        let gone: Vec<_> = self.near_on.keys().copied().filter(|c| !near.has(*c) && !held.contains(c)).collect();
         for c in gone {
             self.near_on.remove(&c);
         }
@@ -2504,7 +2529,9 @@ impl Renderer {
             let have = self.bodies.get(&b.id);
             // marks (burn, crack) and small losses (a burning piece sheds ash every tick): big pieces wait longer, by
             // their grid box, which is what a mesh walks (a 60x85x38 burning wall: ~6 ms a mesh, re-meshed every tick)
-            let wait = MARK_FRAMES * (1 + b.gm.len() as u64 / 20_000);
+            // far pieces wait longer still (a char mark 60 m off is a few pixels): up to 8x past 40 m
+            let far = (b.pos.dist(game.cam_pos) / 40.0).powi(2).clamp(1.0, 8.0) as u64;
+            let wait = MARK_FRAMES * (1 + b.gm.len() as u64 / 20_000) * far;
             let small = have.map_or(false, |g| (g.m - b.m).abs() < g.m.max(1.0) * 0.1);
             let stale = have.map_or(true, |g| g.rev != b.rev && (g.m != b.m && !small || frame >= g.at + wait));
             if stale {

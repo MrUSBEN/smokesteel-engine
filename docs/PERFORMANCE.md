@@ -402,3 +402,24 @@ Stress (`--qa full --only stress`, RTX 4070, 1280×720):
   final run with the GPU free passed in full.
 - Play-test 5 (user, same day): better overall; empty-chunk holes return after edits (explosions, water) while flying
   fast, bigger with distance, sub-second; water squares still visible. Plan: WORLD-REWORK "Round 6 plan".
+
+## Round 7 (2026-12-17, headless 1280x720, RTX 4070, GPU free; avg / worst ms, session start -> end)
+| row | before | after | note |
+|---|---|---|---|
+| rpg-house | 18.4 / 32.4 | 19.4 / 38.6 | gas grid spikes by blasts in a room (open) |
+| street-fire | 26.4 / 107 | 25.8 / 131 | one ~500k-cell collapse component in one frame (open) |
+| junkyard | 14.1 / 30.5 | 14.9 / 29.9 | |
+| flood-water | 26.3 / 42.4 | 29.3 / 39.0 | 10k poured particles still moving at bench |
+| flood-lava | 23.5 / 29.1 | 22.4 / 27.7 | |
+| flood-call | 17.4 / 31.6 | 19.4 / 38.5 | |
+| lava-call | 17.8 / 28.6 | 19.3 / 28.2 | |
+| barrage | 14.1 / 19.9 | 16.3 / 23.4 | merged plumes keep their puffs longer (smoke 1.0 -> 1.5 ms) |
+| meteors | 11.2 / 19.1 | 12.1 / 17.4 | |
+| nuke | 7.5 / 16.7 | 8.5 / 16.3 | |
+| village-inferno | 21.6 / 50.0 | 31.1 / 64.8 | in-view fire no longer fast-forwarded (therm+fire 1.8 -> 5.2 ms); but every fire is out by ~20 s (16 ms avg after) |
+| tall-hit | 8.5 / 16.7 | 9.8 / 17.5 | |
+| city-flood | 12.1 / 19.6 | 14.5 / 23.3 | |
+| wreckage-walk | 14.2 / 29.7 | 14.1 / 27.3 | |
+Run-to-run spread is about +-1.5 ms avg. The ignite-heavy inferno script (R 8 x3, 560k burning cells) measured
+110 ms worst mid-session before the fire clock. Tried: the spent-fire heat release every 8th tick instead of every
+tick: worse (99 ms worst), reverted. Baselines not re-accepted.

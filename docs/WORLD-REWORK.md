@@ -448,7 +448,7 @@ across pages, eased levels, flow-advected ripples, white foam texture, impact ri
 6 impact breaking by energy, no empty clusters while streaming. Open: body remesh budget and coarse far piece
 meshes; meteor explosions 12–16 ms; the flicker and the kiln drop rechecked in play.
 
-## Round 6 plan (from play-test 5, 2026-12-15, user notes; not started)
+## Round 6 plan (from play-test 5, 2026-12-15, user notes; done in round 7 below)
 1. **Empty chunks while flying fast, after world edits.** Not at the start of a session; it begins after explosions
    and water sims. Holes are bigger the farther away (smaller near a house), last under a second, then fill. User's
    reading: the more the world is modified, the longer the state switch takes when moving fast between sky and
@@ -468,3 +468,33 @@ meshes; meteor explosions 12–16 ms; the flicker and the kiln drop rechecked in
    instead of per-page meshes.
 3. Open from round 5: body remesh budget when many pieces break at once, coarse meshes for far pieces, meteor
    explosion cost 12-16 ms, kiln drop recheck in play.
+
+## Round 7: sim layer vs visual layer (user, 2026-12-17; built the same day, play-test pending)
+User: most sim layers (heat, temperature, gas) are not needed most of the time; blasts, dents and falling pieces are
+what the player notices, particles/debris/smoke/fire decorate them. Rules agreed:
+1. Layers nothing visible needs are off unless something needs them; fire ends in 10-20 s by size and intensity.
+2. Fast-forward is for the hidden layer only (fuel, cooling, lifetimes); visible things never move faster (a far
+   barrage's smoke zoomed diagonally).
+3. What cannot be turned off and costs a lot is made coarser and ended sooner.
+4. Effects of one kind close together merge into one grid or cloud (as the nuke clouds do).
+5. Fluids likewise: beauty first, the invisible part coarse; water still looked bad.
+6. Water surface built like the ground (one continuous field, smooth level switching), not per-page squares.
+
+Done (ENGINE-SPEC `[smoke]`, `[thermo]` fire clock and open sky, `[water]` surface sheet, `[attention]`):
+- Zooming smoke was a bug, not fast-forward: only 8 blast plumes, and a new blast reusing a slot pulled the old
+  blast's puffs across to it. Puffs are now released on reuse, and blasts merge into a live plume nearby.
+- Fire clock: per 2 m zone, one start per connected fire, life 10-20 s, fade (no spread, faster burn, fewer flames),
+  then charred out; spent zones keep no heat and cannot relight. The bulk switch now shortens lives instead of making
+  in-view things Hidden. Burning cells skip the heat step; open-air exhaust skips the gas grid; gas warmth is sampled
+  (40k cells a tick). Village inferno worst 110 -> ~60 ms, all fire out by ~20 s (was minutes).
+- Water: continuous sheet per page (distance-spaced grid, bilinear across pages, stitched edges, smoothing, no cells
+  across level jumps); settled particle crowds join the columns.
+- Round 6 item 1: the renderer let an edited cluster's near meshes go (camera past the drop distance in a frame or
+  two) without checking its far mesh existed; they are now held until it does (`near_hold`, 3 s at most), and changed
+  clusters' far meshes are built first. Not reproduced headless (a straight 60 m/s flight shows no hole): play-check.
+- Collapse detaches spread over ticks (150k cells a tick in big worlds); far pieces re-mesh marks up to 8x less often.
+
+Open: one collapse component of ~500k cells still detaches in one frame (street-fire 50 ms); a fire of 560k burning
+cells (scripted ignite R 8 x3) still spikes its fire step ~40 ms on its classification sort; gas grid spikes 7-16 ms
+next to blasts in rooms (rpg-house); headless stress numbers include GPU waits (the render column), so compare like
+with like.

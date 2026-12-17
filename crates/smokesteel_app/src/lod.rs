@@ -120,6 +120,11 @@ impl Lod {
         self.forget.dedup();
     }
 
+    /// Does cluster `c` get a far mesh (a structure or an edit reaches into it)?
+    pub fn has_content(&self, c: CKey) -> bool {
+        self.content.contains(&c)
+    }
+
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
     /// back what it finished. `cam` is the camera in global metres.
     pub fn step(&mut self, store: &mut Store, cam: [f32; 3]) -> Vec<Built> {
@@ -171,7 +176,9 @@ impl Lod {
                 // worker every batch: 5-8 ms a frame of copying)
                 let stale = self.stale.contains(&c) && (cur.is_none() || d > FINE_REACH - STALE_MARGIN_M);
                 if cur != Some(l) || stale {
-                    want.push((d, c, l));
+                    // changed clusters first (round 6: an edited cluster the camera flew away from waited behind
+                    // level changes while its near meshes were gone: an empty spot for a moment)
+                    want.push((if stale { d - 1e5 } else { d }, c, l));
                 }
             }
             if !want.is_empty() || !self.forget.is_empty() {
