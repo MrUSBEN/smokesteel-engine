@@ -523,3 +523,15 @@ Measured first (headless `draws`: draws by kind, main/shadow/far shadow). A plai
   differ by ≤ 51/765). Pools: 3, 142 of 216 MB used.
 - Left on their own on purpose: near clusters (merged by GPU copies already, 134), glass (sorted), people parts (one
   draw per part: instanced people come with the crowd layer, `[density]`).
+
+## Skyscraper collapse (2026-12-18, batch 13 step 4; measured, not fixed)
+The test plaza's 25-floor tower (`[buildings]`) is 46.6 M solid 5 cm cells. Carving its ground storey (headless
+`edit box carve`, or tests/buildings.rs `a_tower_cut_at_its_base_comes_down`):
+- support check: box ~380×1,600×420 cells, solved on the worker in 6.1 s (the collapse shows ~8 s after the cut);
+- detach of the one 46.6 M-cell component on the main thread: 3.0 s (sort 0.46, clear 0.40, grid 0.30, fracture 0.27,
+  cut parts 0.39 s) — one 3.4 s frame; the drain's 4 ms budget cannot split a single component;
+- after: ~34 big pieces, bodies ~35 ms a frame, 32 fps average over the next 20 s.
+Ideas to weigh: solve support on a coarse grid (1 m bricks, 8,000× fewer cells) and only refine near cuts; let a
+component over N cells break into big blocks straight from the generator's prims instead of per cell; detach big
+components in slices over frames (hide the tower's cells as the pieces appear).
+

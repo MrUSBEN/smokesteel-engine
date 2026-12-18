@@ -22,6 +22,10 @@ hold V pour water, Esc pause. Clicking Start captures the mouse. Hold right mous
 menu (RPG warheads up to the heavy missile, cutter heads, blade launcher: plasma slicer, disc, spear).
 Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
 
+Edit mode (big world): F2 on/off, flies; hold Q for the panel; 1–7 tools (brush, box, ground, extrude, select, paste,
+building); left click applies, right click the opposite (building: pick); Ctrl+Z/Y undo/redo, Ctrl+C/X/V, R turn,
+M mirror, [ ] size. Project tables live in `projects/smokesteel/tables/` and reload when saved.
+
 ## Layout
 - `crates/smokesteel_core`: the simulation (no dependencies, unit tested)
 - `crates/smokesteel_app`: the desktop app (winit + wgpu + egui + cpal)

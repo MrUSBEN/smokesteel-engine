@@ -134,3 +134,10 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 39 passed, 0 failed, 0 notes (162 s)
 - 2026-12-18 — qa quick: 39 passed, 1 failed, 0 notes (165 s)
   - scenario outskirts-edit: error: unknown command `everything`
+- 2026-12-18 — qa quick: 38 passed, 3 failed, 0 notes (170 s)
+  - scenario outskirts-house-rpg: FAIL expect fires > 50 (got 0)
+  - view village: mean diff 8.95, changed 10.4 % (diff-village.png; `--qa accept` if intended)
+  - view weather-storm: mean diff 4.37, changed 7.5 % (diff-weather-storm.png; `--qa accept` if intended)
+- 2026-12-18 — qa quick: 39 passed, 2 failed, 0 notes (172 s)
+  - view village: mean diff 5.54, changed 6.7 % (diff-village.png; `--qa accept` if intended)
+  - view weather-storm: mean diff 2.82, changed 3.4 % (diff-weather-storm.png; `--qa accept` if intended)

@@ -79,13 +79,14 @@ macro_rules! table_view {
 
 /// Every live table.
 pub fn tables() -> &'static [TableView] {
-    static T: [TableView; 6] = [
+    static T: [TableView; 7] = [
         table_view!("materials", crate::material::MATERIALS, crate::material::KNOBS, |m: &crate::material::Material| m.name),
         table_view!("fluids", crate::fluids::FLUIDS, crate::fluids::KNOBS, |f: &crate::fluids::FluidDef| f.name),
         table_view!("tools", crate::tools::TOOLS, crate::tools::KNOBS, |t: &crate::tools::Tool| t.name),
         table_view!("reactions", crate::react::REACTIONS, crate::react::KNOBS, |r: &crate::react::Reaction| r.name),
         table_view!("gases", crate::gas::GASES, crate::gas::KNOBS, |g: &crate::gas::GasDef| g.name),
         table_view!("softs", crate::soft::SOFTS, crate::soft::KNOBS, |s: &crate::soft::SoftDef| s.name),
+        table_view!("buildings", crate::buildings::BUILDINGS, crate::buildings::KNOBS, |b: &crate::buildings::BuildingType| b.name),
     ];
     &T
 }

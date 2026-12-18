@@ -1,0 +1,23 @@
+# Procedural buildings (ENGINE-SPEC [buildings]): the test plaza is there (tower, shop, bank, house), a new bank is
+# placed with the building tool, rebuilt with more floors (hand edits kept), then undone and removed.
+outskirts
+expect buildings == 4
+gpos 790 900
+gaim 790 31.5 930
+ready
+edit on
+edit kind 3
+edit seed 5
+edit floors 2
+edit place
+expect buildings == 5
+expect building_floors == 2
+edit floors 4
+edit rebuild
+expect building_floors == 4
+edit undo
+expect building_floors == 2
+edit remove
+expect buildings == 4
+bench 30
+expect nonfinite == 0

@@ -178,6 +178,7 @@ impl State {
             KeyCode::Digit4 => e.tool = Tool::Extrude,
             KeyCode::Digit5 => e.tool = Tool::Select,
             KeyCode::Digit6 => e.tool = Tool::Paste,
+            KeyCode::Digit7 => e.tool = Tool::Building,
             _ => {}
         }
         true

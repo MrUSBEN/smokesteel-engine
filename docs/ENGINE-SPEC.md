@@ -1169,7 +1169,7 @@ needed layers, then edit, instead of building from scratch.
 ## [batch13] Next batch: tools, buildings, living world, weapons, car (Planned 2026-12-18, user agreed)
 Order: 1 draw-call merging → 2 data tables into project files → 3 edit mode v1 → 4 building generator v1 → 5 vegetation
 → 6 street/city-block generator + building LODs → 7 NPC routine layer.
-Steps 1–3 built 2026-12-18 (`[project]`, `[editmode]`). Step 1: shared mesh pools + multi-draw indirect, far-cascade culling (PERFORMANCE "Draw-call merging"). Weapons and the car slot in after step 4 (they
+Steps 1–4 built 2026-12-18 (`[project]`, `[editmode]`, `[buildings]`). Step 1: shared mesh pools + multi-draw indirect, far-cascade culling (PERFORMANCE "Draw-call merging"). Weapons and the car slot in after step 4 (they
 stress-test the buildings): flamethrower, remote charges, jeep.
 - **Edit mode v1 (in-world face first):** every edit is a command (undo/redo, replay, MP-ready); noclip fly, sim paused or
   running; brushes box/sphere/line fill+carve with material picker, paint, smooth, extrude, wall/floor drag, mirror/rotate;
@@ -1216,6 +1216,31 @@ stress-test the buildings): flamethrower, remote charges, jeep.
   `outskirts-edit`; core `tests/edit.rs`.
 - Not yet: Workbench panels, saving levels (edits live in the world store like any damage; level files come with the
   generator layer), terrain paint of strata, gizmos.
+
+## [buildings] Procedural buildings (Built 2026-12-18, batch 13 step 4)
+Core `buildings.rs`. A building is a `Plan` (kind row, seed, centre, footprint, floors, facing; zeros = pick from the
+row by seed) turned by one pipeline into a `Structure` of prims: foundation → shell → stair core → rooms (one BSP plan
+for every floor, so each partition is one prim top to bottom) → open ground floor (shop, bank) → column grid → slabs →
+doors and windows per floor → stairs (a flight per storey, alternating halves) → vault → front door / shop window →
+props → roof (gable, or flat with a parapet). All numbers are `BUILDINGS` table rows (project file
+`tables/buildings.txt`): house (1–2 floors, the villages use it too), apartment tower (20–30 floors, reinforced 2.4 m
+column grid, 4.8 m core), shop (glass front, counter, shelves), bank (stone/marble, lobby counter, vault-steel vault
+with gold, cash, jewels behind bars). A new kind of building is a new row.
+- Structures index prims by 64-cell height band, so a 1,500-prim tower's cell lookups stay cheap.
+- Placed buildings are part of the generator (`Structures::set_placed`), drawn by the far LOD like the villages.
+  `Op::Building { id, plan }` places, changes or removes one (undoable); `Game::set_building` rebases what is in memory
+  cell by cell: a stored cell still equal to the old generator value takes the new one, a cell changed by hand or by
+  damage stays. So a new seed or floor count keeps hand edits.
+- Test plaza: a 25-floor tower, a shop, a bank and a house a short walk from the Outskirts start (`place_plaza`, spots
+  found by `find_spot`: flat, dry, off roads, clear of structures).
+- Edit mode tool 7 "Building": kind, seed, floors, size, facing in the panel; left click places at the aim, right click
+  picks a placed one, Rebuild / Remove picked. Headless: `edit kind|seed|floors|rot N`, `edit place|pick|rebuild|remove`,
+  `edit box fill|carve|paint [MAT] x0 y0 z0 x1 y1 z1` (metres); metrics `buildings`, `building_floors`.
+- Tests: tests/buildings.rs (plaza kinds, small ones stand, rebuild keeps hand edits + undo, every kind in every
+  facing, tower cut at its base comes down). QA scenario `outskirts-buildings`.
+- Measured: a 25-floor tower is 46.6 M solid cells. Cutting its ground storey: support solve 6.1 s (worker), detach
+  3.0 s on the main thread (one 3.4 s frame), then ~34 big pieces at ~32 fps. It comes down in big chunks, as it
+  should; the cost is the open problem (PERFORMANCE "Skyscraper collapse").
 
 ## [density] Dense nature, cities and crowds at stable fps (Planned 2026-12-18)
 Rule: a cheap stand-in at every distance; only what is touched becomes voxels (same as `[attention]`).

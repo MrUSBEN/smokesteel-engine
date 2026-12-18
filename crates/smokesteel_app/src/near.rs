@@ -450,7 +450,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<N
 /// Where a chunk's cells come from while reading the padded grid.
 enum Src<'a> {
     Edited(&'a Chunk),
-    Gen(Vec<&'a smokesteel_core::structures::Structure>),
+    Gen(Vec<std::sync::Arc<smokesteel_core::structures::Structure>>),
 }
 
 /// Mesh store chunk `k` in metres from its corner.

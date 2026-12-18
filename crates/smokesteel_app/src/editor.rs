@@ -20,9 +20,11 @@ pub enum Tool {
     Extrude,
     Select,
     Paste,
+    /// Place, pick and change procedural buildings (`buildings.rs`).
+    Building,
 }
 
-pub const TOOLS: [(Tool, &str); 6] = [(Tool::Brush, "Brush"), (Tool::Box, "Box"), (Tool::Ground, "Ground"), (Tool::Extrude, "Extrude"), (Tool::Select, "Select"), (Tool::Paste, "Paste")];
+pub const TOOLS: [(Tool, &str); 7] = [(Tool::Brush, "Brush"), (Tool::Box, "Box"), (Tool::Ground, "Ground"), (Tool::Extrude, "Extrude"), (Tool::Select, "Select"), (Tool::Paste, "Paste"), (Tool::Building, "Building")];
 
 pub struct Editor {
     pub on: bool,
@@ -50,6 +52,9 @@ pub struct Editor {
     pub msg: String,
     /// What the crosshair hits: cell and face normal.
     pub aim: Option<([i32; 3], [i32; 3])>,
+    /// Building tool: the plan to place, and the building picked to change.
+    pub plan: smokesteel_core::buildings::Plan,
+    pub picked: Option<usize>,
     /// Pause state when entering (the sim keeps running while editing: F6 pauses it).
     pub was_paused: bool,
     pub was_flying: bool,
@@ -79,6 +84,8 @@ impl Default for Editor {
             prefabs: Vec::new(),
             msg: String::new(),
             aim: None,
+            plan: smokesteel_core::buildings::Plan::new(smokesteel_core::buildings::SHOP, 1, 0, 0),
+            picked: None,
             was_paused: false,
             was_flying: false,
         }
@@ -202,6 +209,51 @@ impl Editor {
                     self.rot = (self.rot + 1) % 4;
                 }
             }
+            Tool::Building => {
+                let Some((c, _)) = self.aim else { return };
+                if primary {
+                    let mut p = self.plan;
+                    p.x = c[0];
+                    p.z = c[2];
+                    match g.place_building(p) {
+                        Some(id) => {
+                            self.picked = Some(id);
+                            self.msg = format!("placed building {id}: change it in the panel");
+                        }
+                        None => self.msg = "buildings need the big world".into(),
+                    }
+                } else {
+                    self.picked = g.building_at(c);
+                    if let Some(p) = self.picked.and_then(|i| g.buildings[i]) {
+                        self.plan = p;
+                        self.msg = format!("picked building {}", self.picked.unwrap());
+                    } else {
+                        self.msg = "no placed building there".into();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send the panel's settings to the picked building (or remove it).
+    pub fn change_building(&mut self, g: &mut Game, remove: bool) {
+        let Some(id) = self.picked else {
+            self.msg = "pick a building first (right click on it)".into();
+            return;
+        };
+        let Some(old) = g.buildings.get(id).copied().flatten() else { return };
+        let plan = if remove {
+            None
+        } else {
+            let mut p = self.plan;
+            p.x = old.x;
+            p.z = old.z;
+            Some(p)
+        };
+        g.apply(0, Cmd::Edit(Op::Building { id: id as u16, plan }));
+        self.msg = if remove { format!("removed building {id}") } else { format!("rebuilt building {id} (hand edits kept)") };
+        if remove {
+            self.picked = None;
         }
     }
 
@@ -339,6 +391,15 @@ impl Editor {
                     edge(out, [c[0] - r, c[1], c[2] - r], [c[0] + r + 1, c[1] + 1, c[2] + r + 1], col);
                 }
             }
+            Tool::Building => {
+                if let Some(s) = self.picked.and_then(|i| g.outskirts.as_ref()?.store.terrain.structures.placed(i)) {
+                    edge(out, s.lo, s.hi, [1.0, 0.8, 0.2, 1.0]);
+                } else if let Some((c, _)) = self.aim {
+                    let p = self.plan.resolved();
+                    let (w, d) = if p.rot % 2 == 1 { (p.d, p.w) } else { (p.w, p.d) };
+                    edge(out, [c[0] - w / 2, c[1], c[2] - d / 2], [c[0] + w - w / 2, c[1] + 60 * p.floors.min(30), c[2] + d - d / 2], [1.0, 0.8, 0.2, 1.0]);
+                }
+            }
             Tool::Paste => {
                 if let (Some(cb), Some(t)) = (g.edits.clipboard.as_ref(), self.target(true)) {
                     let n = cb.turned(self.rot);
@@ -456,6 +517,50 @@ impl Editor {
                             }
                         }
                     });
+                }
+            }
+            if self.tool == Tool::Building {
+                use smokesteel_core::buildings::{BUILDINGS, NB};
+                let kinds = &*BUILDINGS;
+                egui::ComboBox::from_label("kind").selected_text(kinds[self.plan.kind as usize % NB].name).show_ui(ui, |ui| {
+                    for (i, k) in kinds.iter().enumerate() {
+                        ui.selectable_value(&mut self.plan.kind, i as u8, k.name);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("seed");
+                    ui.add(egui::DragValue::new(&mut self.plan.seed));
+                    if ui.button("new").clicked() {
+                        self.plan.seed = self.plan.seed.wrapping_mul(747796405).wrapping_add(2891336453) % 100000;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("floors (0 = by seed)");
+                    ui.add(egui::DragValue::new(&mut self.plan.floors).range(0..=60));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("size cells (0 = by seed)");
+                    ui.add(egui::DragValue::new(&mut self.plan.w).range(0..=800));
+                    ui.add(egui::DragValue::new(&mut self.plan.d).range(0..=800));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("facing");
+                    for (r, n) in [(0u8, "−z"), (1, "+x"), (2, "+z"), (3, "−x")] {
+                        ui.selectable_value(&mut self.plan.rot, r, n);
+                    }
+                });
+                ui.label(RichText::new("left click places · right click picks a placed one").weak());
+                ui.horizontal(|ui| {
+                    let picked = self.picked.is_some();
+                    if ui.add_enabled(picked, egui::Button::new("Rebuild picked")).clicked() {
+                        self.change_building(g, false);
+                    }
+                    if ui.add_enabled(picked, egui::Button::new("Remove picked")).clicked() {
+                        self.change_building(g, true);
+                    }
+                });
+                if let Some(i) = self.picked {
+                    ui.label(RichText::new(format!("picked: building {i}")).weak());
                 }
             }
             ui.separator();

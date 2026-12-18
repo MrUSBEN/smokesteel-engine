@@ -57,7 +57,7 @@ Added 2026-12-12 (user): coarse background layer for every sim, not only fire (E
 
 Next batch (2026-12-18, user agreed): draw-call merging, data tables into project files, edit mode v1, building generator
 v1 (house, 20–30 floor apartment tower, shop, bank), flamethrower + remote charges + jeep, vegetation, city blocks, NPC
-routines (50 in a block) — ENGINE-SPEC `[batch13]`, `[density]`.
+routines (50 in a block) — ENGINE-SPEC `[batch13]`, `[density]`. Steps 1–4 built 2026-12-18.
 
 ## [M5] First level — Planned
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.

@@ -10,6 +10,7 @@ pub mod attention;
 pub mod bigevent;
 pub mod blocks;
 pub mod bodies;
+pub mod buildings;
 pub mod burnzone;
 pub mod calls;
 pub mod buoyancy;

@@ -393,6 +393,8 @@ pub struct Game {
     pub cmd_log: Option<Vec<(f32, crate::input::Cmd)>>,
     /// Edit mode: undo/redo history, clipboard, mirror (`edit.rs`).
     pub edits: crate::edit::Edits,
+    /// Buildings placed while playing (edit mode, `buildings.rs`), by id; None = removed.
+    pub buildings: Vec<Option<crate::buildings::Plan>>,
     pub(crate) spray_acc: f32,
     pub money: i64,
     pub shown_money: f32,
@@ -710,6 +712,7 @@ impl Game {
             frozen: 0,
             cmd_log: None,
             edits: Default::default(),
+            buildings: Vec::new(),
             events: crate::probe::Events::default(),
             reacting: Default::default(),
             gas: Default::default(),

@@ -12,6 +12,8 @@ use crate::material::id;
 use crate::terrain::Terrain;
 use crate::world::{hash, VS};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// A primitive's shape inside its box (`lo` inclusive, `hi` exclusive, global cells).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,11 +38,11 @@ pub struct Prim {
 }
 
 impl Prim {
-    fn new(lo: [i32; 3], hi: [i32; 3], shape: Shape, mat: u8) -> Prim {
+    pub fn new(lo: [i32; 3], hi: [i32; 3], shape: Shape, mat: u8) -> Prim {
         Prim { lo, hi, shape, mat }
     }
     #[inline]
-    fn contains(&self, x: i32, y: i32, z: i32) -> bool {
+    pub fn contains(&self, x: i32, y: i32, z: i32) -> bool {
         let (lo, hi) = (self.lo, self.hi);
         if x < lo[0] || y < lo[1] || z < lo[2] || x >= hi[0] || y >= hi[1] || z >= hi[2] {
             return false;
@@ -72,10 +74,16 @@ pub struct Structure {
     pub lo: [i32; 3],
     pub hi: [i32; 3],
     pub prims: Vec<Prim>,
+    /// Prims by height band of `BAND` cells from `lo[1]` (in order), so a tall building's cell lookups only visit
+    /// the prims at that height.
+    bands: Vec<Vec<u32>>,
 }
 
+/// Height band (cells) of `Structure::bands`.
+const BAND: i32 = 64;
+
 impl Structure {
-    fn new(kind: &'static str, prims: Vec<Prim>) -> Structure {
+    pub fn new(kind: &'static str, prims: Vec<Prim>) -> Structure {
         let mut lo = [i32::MAX; 3];
         let mut hi = [i32::MIN; 3];
         for p in &prims {
@@ -84,7 +92,16 @@ impl Structure {
                 hi[k] = hi[k].max(p.hi[k]);
             }
         }
-        Structure { kind, lo, hi, prims }
+        let nb = ((hi[1] - lo[1]).max(1) + BAND - 1) / BAND;
+        let mut bands = vec![Vec::new(); nb as usize];
+        for (i, p) in prims.iter().enumerate() {
+            let a = ((p.lo[1] - lo[1]) / BAND).clamp(0, nb - 1);
+            let b = ((p.hi[1] - 1 - lo[1]) / BAND).clamp(0, nb - 1);
+            for k in a..=b {
+                bands[k as usize].push(i as u32);
+            }
+        }
+        Structure { kind, lo, hi, prims, bands }
     }
     /// What the structure puts in global cell (x, y, z), if anything (`Some(AIR)` carves the ground).
     #[inline]
@@ -93,7 +110,9 @@ impl Structure {
             return None;
         }
         let mut r = None;
-        for p in &self.prims {
+        let band = ((y - self.lo[1]) / BAND) as usize;
+        for &i in self.bands.get(band).map_or(&[][..], |v| &v[..]) {
+            let p = &self.prims[i as usize];
             if p.contains(x, y, z) {
                 r = Some(p.mat);
             }
@@ -135,27 +154,24 @@ impl Structure {
 /// Tile edge (cells) of the lookup grid: 51.2 m.
 const TILE: i32 = 1024;
 
-/// All structures of a map, with a coarse grid for lookups.
-#[derive(Default)]
-pub struct Structures {
-    pub list: Vec<Structure>,
+/// A list of structures with a coarse grid for lookups.
+#[derive(Default, Clone)]
+struct Grid {
+    list: Vec<Arc<Structure>>,
     tiles: HashMap<(i32, i32), Vec<u32>>,
 }
 
-impl Structures {
-    fn build(list: Vec<Structure>) -> Structures {
-        let mut tiles: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for (i, s) in list.iter().enumerate() {
-            for tz in s.lo[2].div_euclid(TILE)..=(s.hi[2] - 1).div_euclid(TILE) {
-                for tx in s.lo[0].div_euclid(TILE)..=(s.hi[0] - 1).div_euclid(TILE) {
-                    tiles.entry((tx, tz)).or_default().push(i as u32);
-                }
+impl Grid {
+    fn add(&mut self, s: Arc<Structure>) {
+        let i = self.list.len() as u32;
+        for tz in s.lo[2].div_euclid(TILE)..=(s.hi[2] - 1).div_euclid(TILE) {
+            for tx in s.lo[0].div_euclid(TILE)..=(s.hi[0] - 1).div_euclid(TILE) {
+                self.tiles.entry((tx, tz)).or_default().push(i);
             }
         }
-        Structures { list, tiles }
+        self.list.push(s);
     }
-    /// Structures whose box meets the cell box `lo..hi`.
-    pub fn overlapping(&self, lo: [i32; 3], hi: [i32; 3]) -> Vec<&Structure> {
+    fn overlapping(&self, lo: [i32; 3], hi: [i32; 3], out: &mut Vec<Arc<Structure>>) {
         let mut ids: Vec<u32> = Vec::new();
         for tz in lo[2].div_euclid(TILE)..=(hi[2] - 1).div_euclid(TILE) {
             for tx in lo[0].div_euclid(TILE)..=(hi[0] - 1).div_euclid(TILE) {
@@ -166,18 +182,88 @@ impl Structures {
         }
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter().map(|i| &self.list[i as usize]).collect()
+        out.extend(ids.into_iter().map(|i| self.list[i as usize].clone()));
+    }
+    fn cell(&self, x: i32, y: i32, z: i32, r: &mut Option<u8>) {
+        if let Some(v) = self.tiles.get(&(x.div_euclid(TILE), z.div_euclid(TILE))) {
+            for &i in v {
+                if let Some(m) = self.list[i as usize].cell(x, y, z) {
+                    *r = Some(m);
+                }
+            }
+        }
+    }
+}
+
+/// All structures of a map: the ones placed with the map (`list`) and the ones placed while playing (edit mode
+/// buildings, `buildings.rs`), which every generator reader sees at once. Placed ones are applied after the map's.
+#[derive(Default)]
+pub struct Structures {
+    /// The map's own structures (fixed once the map is made).
+    pub list: Vec<Arc<Structure>>,
+    base: Grid,
+    /// Placed while playing, by building id (None: removed).
+    placed: RwLock<(Grid, Vec<Option<Arc<Structure>>>)>,
+    /// Number of placed buildings alive: the quick check (most lookups never take the lock).
+    placed_n: AtomicUsize,
+    /// Bumped on every change to the placed set (renderers rebuild what they planned from it).
+    version: AtomicUsize,
+}
+
+impl Structures {
+    fn build(list: Vec<Structure>) -> Structures {
+        let mut base = Grid::default();
+        for s in list {
+            base.add(Arc::new(s));
+        }
+        Structures { list: base.list.clone(), base, ..Default::default() }
+    }
+    /// Structures whose box meets the cell box `lo..hi`.
+    pub fn overlapping(&self, lo: [i32; 3], hi: [i32; 3]) -> Vec<Arc<Structure>> {
+        let mut out = Vec::new();
+        self.base.overlapping(lo, hi, &mut out);
+        if self.placed_n.load(Ordering::Acquire) > 0 {
+            self.placed.read().unwrap().0.overlapping(lo, hi, &mut out);
+        }
+        out
     }
     /// What any structure puts in global cell (x, y, z).
     pub fn cell(&self, x: i32, y: i32, z: i32) -> Option<u8> {
-        let v = self.tiles.get(&(x.div_euclid(TILE), z.div_euclid(TILE)))?;
         let mut r = None;
-        for &i in v {
-            if let Some(m) = self.list[i as usize].cell(x, y, z) {
-                r = Some(m);
-            }
+        self.base.cell(x, y, z, &mut r);
+        if self.placed_n.load(Ordering::Acquire) > 0 {
+            self.placed.read().unwrap().0.cell(x, y, z, &mut r);
         }
         r
+    }
+    /// Every structure, the map's and the placed ones.
+    pub fn all(&self) -> Vec<Arc<Structure>> {
+        let mut v = self.list.clone();
+        v.extend(self.placed.read().unwrap().1.iter().flatten().cloned());
+        v
+    }
+    pub fn version(&self) -> usize {
+        self.version.load(Ordering::Acquire)
+    }
+    /// The placed building `id`, if any.
+    pub fn placed(&self, id: usize) -> Option<Arc<Structure>> {
+        self.placed.read().unwrap().1.get(id).cloned().flatten()
+    }
+    /// Put (or replace, or with None remove) placed building `id`. The grid is rebuilt (placing is rare).
+    pub fn set_placed(&self, id: usize, s: Option<Structure>) {
+        let mut g = self.placed.write().unwrap();
+        if g.1.len() <= id {
+            g.1.resize(id + 1, None);
+        }
+        g.1[id] = s.map(Arc::new);
+        let mut grid = Grid::default();
+        for s in g.1.iter().flatten() {
+            grid.add(s.clone());
+        }
+        let n = grid.list.len();
+        g.0 = grid;
+        self.placed_n.store(n, Ordering::Release);
+        self.version.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -216,7 +302,7 @@ fn c(m: f32) -> i32 {
 }
 
 /// Lowest and highest ground (m) over a footprint, from its corners, edge midpoints and centre.
-fn ground_range(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, f32) {
+pub(crate) fn ground_range(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, f32) {
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for (fx, fz) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.0), (0.5, 1.0), (0.0, 0.5), (1.0, 0.5), (0.5, 0.5)] {
         let h = t.height(x0 + (x1 - x0) * fx, z0 + (z1 - z0) * fz);
@@ -227,7 +313,7 @@ fn ground_range(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, f32) {
 }
 
 /// Whether a footprint is somewhere a building can stand: not on a road, in water or on a steep slope.
-fn buildable(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32, max_slope: f32) -> bool {
+pub(crate) fn buildable(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32, max_slope: f32) -> bool {
     let (lo, hi) = ground_range(t, x0, z0, x1, z1);
     if hi - lo > max_slope || lo < t.d.water_y + 0.8 {
         return false;
@@ -246,90 +332,6 @@ fn buildable(t: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32, max_slope: f32) ->
 /// Foundation from below the lowest ground up to the floor, so nothing floats on a slope.
 fn foundation(x0: i32, z0: i32, x1: i32, z1: i32, glo: f32, fy: i32, mat: u8) -> Prim {
     Prim::new([x0, c(glo) - 8, z0], [x1, fy, z1], Shape::Box, mat)
-}
-
-/// A house: `w` x `d` m, `floors` storeys of 3 m, brick/plaster/wood/stone walls, partitions, windows, a door and a
-/// gable roof shell.
-fn house(t: &Terrain, cx: f32, cz: f32, w: f32, d: f32, floors: i32, seed: i32) -> Structure {
-    let (glo, ghi) = ground_range(t, cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5);
-    let fy = c(ghi + 0.15);
-    let (x0, z0) = (c(cx - w * 0.5), c(cz - d * 0.5));
-    let (x1, z1) = (x0 + c(w), z0 + c(d));
-    const WALL: i32 = 5;
-    const STOREY: i32 = 60;
-    const SLAB: i32 = 4;
-    let top = fy + floors * STOREY;
-    let r = |k: i32| hash(seed, k, 4111);
-    let walls = [id::BRICK, id::PLASTER, id::WOOD, id::STONE, id::BRICK, id::CONCRETE];
-    let wall = walls[(r(1) * walls.len() as f32) as usize % walls.len()];
-    let roof = if r(2) < 0.55 { id::TILE } else { id::DARK_WOOD };
-    let mut p = vec![foundation(x0, z0, x1, z1, glo, fy, id::CONCRETE)];
-    p.push(Prim::new([x0, fy, z0], [x1, top, z1], Shape::Box, wall));
-    p.push(Prim::new([x0 + WALL, fy, z0 + WALL], [x1 - WALL, top, z1 - WALL], Shape::Box, id::AIR));
-    // partitions keep every floor and ceiling cell within reach of a wall (spans under MAX_SPAN)
-    let (xm, zm) = ((x0 + x1) / 2, (z0 + z1) / 2);
-    let split_x = x1 - x0 > 2 * 46;
-    let split_z = z1 - z0 > 2 * 46;
-    if split_z {
-        p.push(Prim::new([x0, fy, zm - 2], [x1, top, zm + 2], Shape::Box, id::DRYWALL));
-    }
-    if split_x {
-        p.push(Prim::new([xm - 2, fy, z0], [xm + 2, top, z1], Shape::Box, id::DRYWALL));
-    }
-    for f in 0..floors {
-        let y = fy + f * STOREY;
-        // upper floors: a wooden slab
-        if f > 0 {
-            p.push(Prim::new([x0 + WALL, y, z0 + WALL], [x1 - WALL, y + SLAB, z1 - WALL], Shape::Box, id::WOOD));
-        }
-        let fl = if f > 0 { y + SLAB } else { y };
-        // doorways through the partitions
-        if split_z {
-            p.push(Prim::new([x0 + 20 + (r(10 + f) * 30.0) as i32, fl, zm - 2], [x0 + 40 + (r(10 + f) * 30.0) as i32, fl + 42, zm + 2], Shape::Box, id::AIR));
-        }
-        if split_x {
-            p.push(Prim::new([xm - 2, fl, z0 + 20], [xm + 2, fl + 42, z0 + 40], Shape::Box, id::AIR));
-        }
-        // windows: 1.2 m squares, sill at 0.9 m, every ~2.6 m along each wall away from corners
-        let (wy0, wy1) = (y + 18, y + 42);
-        let mut along = |a0: i32, a1: i32, at_x: bool, fixed: i32| {
-            let n = ((a1 - a0 - 40) / 52).max(0);
-            for k in 0..n {
-                let m = a0 + 20 + (a1 - a0 - 40) * (2 * k + 1) / (2 * n) - 12;
-                if at_x {
-                    p.push(Prim::new([fixed, wy0, m], [fixed + WALL, wy1, m + 24], Shape::Box, id::GLASS));
-                } else {
-                    p.push(Prim::new([m, wy0, fixed], [m + 24, wy1, fixed + WALL], Shape::Box, id::GLASS));
-                }
-            }
-        };
-        along(x0, x1, false, z0);
-        along(x0, x1, false, z1 - WALL);
-        along(z0, z1, true, x0);
-        along(z0, z1, true, x1 - WALL);
-    }
-    // front door
-    let dx = x0 + 24 + (r(3) * ((x1 - x0 - 70).max(1)) as f32) as i32;
-    p.push(Prim::new([dx, fy, z0], [dx + 20, fy + 42, z0 + WALL], Shape::Box, id::AIR));
-    // ceiling, then the roof shell: ridge along the long side, 45°, resting on the walls
-    p.push(Prim::new([x0 + WALL, top, z0 + WALL], [x1 - WALL, top + SLAB, z1 - WALL], Shape::Box, id::WOOD));
-    let tall = 2000;
-    // a ridge wall in the attic under the ridge (the roof's middle is too far from the walls to span)
-    if x1 - x0 >= z1 - z0 {
-        p.push(Prim::new([x0, top, z0 - 2], [x1, top + tall, z1 + 2], Shape::GableX, roof));
-        p.push(Prim::new([x0 + WALL, top + SLAB, z0 + 2 * WALL], [x1 - WALL, top + tall, z1 - 2 * WALL], Shape::GableX, id::AIR));
-        let ridge = top + (z1 - z0 + 5) / 2 - 1;
-        p.push(Prim::new([x0 + WALL, top + SLAB, zm - 1], [x1 - WALL, ridge, zm + 1], Shape::Box, id::WOOD));
-    } else {
-        p.push(Prim::new([x0 - 2, top, z0], [x1 + 2, top + tall, z1], Shape::GableZ, roof));
-        p.push(Prim::new([x0 + 2 * WALL, top + SLAB, z0 + WALL], [x1 - 2 * WALL, top + tall, z1 - WALL], Shape::GableZ, id::AIR));
-        let ridge = top + (x1 - x0 + 5) / 2 - 1;
-        p.push(Prim::new([xm - 1, top + SLAB, z0 + WALL], [xm + 1, ridge, z1 - WALL], Shape::Box, id::WOOD));
-    }
-    let mut s = Structure::new("house", p);
-    // the gables' boxes are tall: clip the bounds to where the roof can be
-    s.hi[1] = top + ((x1 - x0).max(z1 - z0) / 2) + 8;
-    s
 }
 
 /// A steel lattice mast `h` m tall on a concrete pad, with a lamp on top.
@@ -472,7 +474,10 @@ pub fn place(t: &Terrain, start: (f32, f32)) -> Structures {
             }
             let floors = if r(6) < 0.4 { 2 } else { 1 };
             taken.push(fp);
-            list.push(house(t, x, z, w, d, floors, seed));
+            // a house row of the buildings table, its footprint as found here
+            let mut p = crate::buildings::Plan::new(crate::buildings::HOUSE, seed as u32, c(x), c(z));
+            (p.w, p.d, p.floors) = (c(w), c(d), floors);
+            list.push(crate::buildings::generate(t, &p));
             placed += 1;
         }
     }

@@ -131,10 +131,12 @@ impl Lod {
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
     /// back what it finished. `cam` is the camera in global metres.
     pub fn step(&mut self, store: &mut Store, cam: [f32; 3]) -> Vec<Built> {
-        if self.planned != Some(store.terrain.structures.list.len()) {
-            self.planned = Some(store.terrain.structures.list.len());
+        // (placed buildings bump the version: plan again with them)
+        let plan_key = store.terrain.structures.list.len() + (store.terrain.structures.version() << 32);
+        if self.planned != Some(plan_key) {
+            self.planned = Some(plan_key);
             self.content.clear();
-            for s in &store.terrain.structures.list {
+            for s in &store.terrain.structures.all() {
                 let a = [0, 1, 2].map(|k| s.lo[k].div_euclid(CLC));
                 let b = [0, 1, 2].map(|k| (s.hi[k] - 1).div_euclid(CLC));
                 for y in a[1]..=b[1] {

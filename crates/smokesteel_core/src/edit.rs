@@ -54,6 +54,23 @@ pub enum Op {
     Paste { at: [i32; 3], rot: u8, mirror: bool, air: bool },
     /// Mirror plane for later brushes: cells at x and 2·p − 1 − x match (None turns it off).
     Mirror(Option<i32>),
+    /// Place, change or (None) remove building `id` (`buildings.rs`); a new id is `game.buildings.len()`.
+    Building { id: u16, plan: Option<crate::buildings::Plan> },
+}
+
+/// One step of undo history.
+enum Step {
+    Cells(Vec<(i32, i32, i32, u8)>),
+    Building { id: u16, before: Option<crate::buildings::Plan>, after: Option<crate::buildings::Plan> },
+}
+
+impl Step {
+    fn cells(&self) -> usize {
+        match self {
+            Step::Cells(v) => v.len(),
+            Step::Building { .. } => 1,
+        }
+    }
 }
 
 /// A block of cells: clipboard contents and prefabs.
@@ -128,8 +145,8 @@ impl Prefab {
 /// Edit-mode state that is part of the game (replayed with it).
 #[derive(Default)]
 pub struct Edits {
-    undo: Vec<Vec<(i32, i32, i32, u8)>>,
-    redo: Vec<Vec<(i32, i32, i32, u8)>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     stored: usize,
     pub clipboard: Option<Prefab>,
     pub mirror: Option<i32>,
@@ -219,6 +236,14 @@ impl Game {
                 self.edits.mirror = p;
                 return;
             }
+            Op::Building { id, plan } => {
+                let before = self.buildings.get(id as usize).copied().flatten();
+                if self.set_building(id as usize, plan) {
+                    self.push_undo(Step::Building { id, before, after: plan });
+                    self.edits.ops += 1;
+                }
+                return;
+            }
             Op::Copy { lo, hi } => {
                 let n = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
                 if n.iter().any(|&v| v <= 0) || (n[0] as usize) * (n[1] as usize) * (n[2] as usize) > MAX_CELLS {
@@ -279,27 +304,41 @@ impl Game {
         if log.is_empty() {
             return;
         }
-        self.edits.stored += log.len();
-        self.edits.undo.push(log);
+        self.push_undo(Step::Cells(log));
+    }
+
+    fn push_undo(&mut self, st: Step) {
+        self.edits.stored += st.cells();
+        self.edits.undo.push(st);
         self.edits.redo.clear();
         while self.edits.stored > UNDO_CELLS && self.edits.undo.len() > 1 {
             let old = self.edits.undo.remove(0);
-            self.edits.stored -= old.len();
+            self.edits.stored -= old.cells();
         }
     }
 
     /// Put back the last op's cells (`Cmd::Undo`); the redo step keeps what they were.
     pub fn undo_edit(&mut self) {
-        let Some(log) = self.edits.undo.pop() else { return };
-        self.edits.stored -= log.len();
-        let back = self.replay(&log);
+        let Some(st) = self.edits.undo.pop() else { return };
+        self.edits.stored -= st.cells();
+        let back = self.revert(st);
         self.edits.redo.push(back);
     }
     pub fn redo_edit(&mut self) {
-        let Some(log) = self.edits.redo.pop() else { return };
-        let back = self.replay(&log);
-        self.edits.stored += back.len();
+        let Some(st) = self.edits.redo.pop() else { return };
+        let back = self.revert(st);
+        self.edits.stored += back.cells();
         self.edits.undo.push(back);
+    }
+    /// Undo a step; returns the step that undoes the undo.
+    fn revert(&mut self, st: Step) -> Step {
+        match st {
+            Step::Cells(log) => Step::Cells(self.replay(&log)),
+            Step::Building { id, before, after } => {
+                self.set_building(id as usize, before);
+                Step::Building { id, before: after, after: before }
+            }
+        }
     }
     fn replay(&mut self, log: &[(i32, i32, i32, u8)]) -> Vec<(i32, i32, i32, u8)> {
         let mut w = Writer::new();

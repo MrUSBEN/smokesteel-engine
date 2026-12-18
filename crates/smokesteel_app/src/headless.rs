@@ -93,6 +93,8 @@ impl Ctx {
             "fires" => (g.fires.len() + g.blocks.cells()) as f64,
             "blocks" => g.blocks.on.len() as f64,
             "edit_cells" => g.edits.last_cells as f64,
+            "buildings" => g.buildings.iter().flatten().count() as f64,
+            "building_floors" => g.buildings.iter().flatten().last().map_or(0.0, |p| p.floors as f64),
             "edit_undo" => g.edits.history().0 as f64,
             "edit_redo" => g.edits.history().1 as f64,
             "blocks_lit" => g.blocks.lit as f64,
@@ -498,7 +500,7 @@ impl Ctx {
                 let os = g.outskirts.as_ref().ok_or("structs needs the outskirts")?;
                 let me = os.to_global(g.pl.p);
                 let vs = smokesteel_core::world::VS;
-                let mut l: Vec<(f32, String)> = os.store.terrain.structures.list.iter().map(|s| {
+                let mut l: Vec<(f32, String)> = os.store.terrain.structures.all().iter().map(|s| {
                     let c = v3((s.lo[0] + s.hi[0]) as f32 * 0.5 * vs, (s.lo[1] + s.hi[1]) as f32 * 0.5 * vs, (s.lo[2] + s.hi[2]) as f32 * 0.5 * vs);
                     (c.dist(me), format!("{} at ({:.1}, {:.1}, {:.1}) size ({:.1}, {:.1}, {:.1}) dist {:.0}", s.kind, c.x, c.y, c.z, (s.hi[0] - s.lo[0]) as f32 * vs, (s.hi[1] - s.lo[1]) as f32 * vs, (s.hi[2] - s.lo[2]) as f32 * vs, c.dist(me)))
                 }).collect();
@@ -942,6 +944,34 @@ impl Ctx {
                         ed.load_prefab(g, d, b);
                     }
                     "nofall" => g.edits.no_support = b != "off",
+                    // building tool: kind N | seed N | floors N | rot N | place (at the aim) | pick | rebuild | remove
+                    "kind" => ed.plan.kind = f(2)? as u8,
+                    "seed" => ed.plan.seed = f(2)? as u32,
+                    "floors" => ed.plan.floors = f(2)? as i32,
+                    "rot" => ed.plan.rot = f(2)? as u8,
+                    "place" => {
+                        ed.tool = Tool::Building;
+                        ed.update_aim(g);
+                        ed.click(g, true);
+                    }
+                    "pick" => {
+                        ed.tool = Tool::Building;
+                        ed.update_aim(g);
+                        ed.click(g, false);
+                    }
+                    // a brush box in global metres: box fill|carve|paint MAT? x0 y0 z0 x1 y1 z1
+                    "box" => {
+                        let off = if b == "carve" { 3 } else { 4 };
+                        let mat = if b == "carve" { 0 } else { smokesteel_core::material::MATERIALS.iter().position(|m| m.name.eq_ignore_ascii_case(parts.get(3).copied().unwrap_or(""))).unwrap_or(5) as u8 };
+                        let vs = smokesteel_core::world::VS;
+                        let q = |k: usize| -> Result<i32, String> { Ok((f(off + k)? / vs).floor() as i32) };
+                        let (lo, hi) = ([q(0)?, q(1)?, q(2)?], [q(3)?, q(4)?, q(5)?]);
+                        let mode = match b { "carve" => Mode::Carve, "paint" => Mode::Paint, _ => Mode::Fill };
+                        g.apply(0, smokesteel_core::input::Cmd::Edit(smokesteel_core::edit::Op::Brush { shape: Shape::Box, mode, mat, lo, hi }));
+                        ed.msg = format!("{} cells changed", g.edits.last_cells);
+                    }
+                    "rebuild" => ed.change_building(g, false),
+                    "remove" => ed.change_building(g, true),
                     _ => self.log.push(format!("edit: unknown '{a}'")),
                 }
                 self.log.push(format!("edit {a}: {} (aim {:?})", self.ed.msg, self.ed.aim.map(|x| x.0)));
