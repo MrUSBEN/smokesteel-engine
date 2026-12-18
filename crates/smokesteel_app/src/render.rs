@@ -102,6 +102,12 @@ struct GpuMesh {
     count: u32,
 }
 
+/// A mesh in a shared pool (`arena.rs`): ground tiles and far LOD clusters.
+struct PoolMesh {
+    slot: crate::arena::Slot,
+    count: u32,
+}
+
 #[derive(Default)]
 struct GpuChunk {
     opaque: Option<GpuMesh>,
@@ -203,6 +209,14 @@ enum MeshRef {
     Prim(Prim),
 }
 
+/// One step of a recorded draw list (`Renderer::plan`).
+enum Step {
+    /// A draw from the list on its own.
+    One(usize),
+    /// `n` pooled draws from indirect argument `at` on, all in one pool and pipeline.
+    Pool { pool: u16, pipe: Pipe, at: u32, n: u32 },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pipe {
     Lit,
@@ -224,6 +238,23 @@ fn near_group(k: smokesteel_core::store::Key) -> crate::lod::CKey {
 const NEAR_MERGE_MS: f32 = 2.0;
 
 impl MeshRef {
+    fn kind(&self) -> &'static str {
+        match self {
+            MeshRef::ChunkOpaque(_) | MeshRef::ChunkBed(_) | MeshRef::ChunkGlass(_) => "chunk",
+            MeshRef::BodyOpaque(_) | MeshRef::BodyGlass(_) => "body",
+            MeshRef::BodyPage(..) => "piece",
+            MeshRef::CharPart(..) => "person",
+            MeshRef::HingeOpaque(_) | MeshRef::HingeGlass(_) => "hinge",
+            MeshRef::Far => "far",
+            MeshRef::Lod(_) | MeshRef::LodOld(_) => "lod",
+            MeshRef::Near(..) => "near",
+            MeshRef::NearHot(_) => "near-hot",
+            MeshRef::NearGlass(_) => "near-glass",
+            MeshRef::Ground(_) => "ground",
+            MeshRef::Quad => "quad",
+            MeshRef::Prim(_) => "prim",
+        }
+    }
     /// The run of the index buffer this draw uses (`count`: the mesh's whole buffer).
     fn irange(&self, count: u32) -> std::ops::Range<u32> {
         match *self {
@@ -853,6 +884,8 @@ pub struct RenderStats {
     /// Submit + present (ms).
     pub present_ms: f32,
     pub draws: u32,
+    /// Draw calls actually recorded (pooled runs count once each with multi-draw).
+    pub calls: u32,
     /// Non-empty chunks skipped by camera frustum culling this frame.
     pub chunks_culled: u32,
     pub instances: u32,
@@ -1042,12 +1075,12 @@ pub struct Renderer {
     /// Far LOD of structures and edits (`lod.rs`): its worker, the uploaded cluster meshes, and finished meshes still
     /// to upload.
     lod: Option<crate::lod::Lod>,
-    lod_mesh: std::collections::HashMap<crate::lod::CKey, GpuMesh>,
+    lod_mesh: std::collections::HashMap<crate::lod::CKey, PoolMesh>,
     /// World occupancy for the sky light baked into chunk meshes (`occ.rs`): the store's, and the window's own.
     occ: crate::occ::Occ,
     /// When each cluster's current mesh arrived (it fades in over `LOD_FADE`), and meshes it replaced (fading out).
     lod_born: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
-    lod_old: std::collections::HashMap<crate::lod::CKey, (GpuMesh, std::time::Instant)>,
+    lod_old: std::collections::HashMap<crate::lod::CKey, (PoolMesh, std::time::Instant)>,
     lod_todo: Vec<crate::lod::Built>,
     /// Level each uploaded far cluster mesh was built at (a rebuild at the same level replaces it without a fade).
     lod_lv: std::collections::HashMap<crate::lod::CKey, u8>,
@@ -1080,7 +1113,14 @@ pub struct Renderer {
     /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
     /// range), finished meshes still to upload.
     ground: Option<crate::ground::Ground>,
-    ground_mesh: std::collections::HashMap<crate::ground::TKey, (GpuMesh, (f32, f32))>,
+    ground_mesh: std::collections::HashMap<crate::ground::TKey, (PoolMesh, (f32, f32))>,
+    /// Shared pools for ground tiles and far LOD clusters (one multi-draw per run).
+    pool: crate::arena::Arena,
+    /// The GPU takes many indirect draws in one call (`MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE`).
+    pub multi_draw: bool,
+    /// Indirect draw arguments for this frame's pooled runs.
+    indirect_buf: wgpu::Buffer,
+    indirect_cap: usize,
     ground_todo: Vec<crate::ground::Built>,
     /// Edited ground for the far terrain (`far::column_tops`), store columns still to scan, and whether the far
     /// mesh should be rebuilt with new tops.
@@ -1104,6 +1144,10 @@ pub struct Renderer {
     vms: Vec<Vec<Part>>,
     flicker: Flicker,
     pub shadows: bool,
+    /// Count draws by kind each frame (headless `draws`).
+    pub count_kinds: bool,
+    /// Draws by kind last frame, "kind main/shadow/far-shadow".
+    pub draw_kinds: String,
     /// Reflection quality: 0 probes only, 1 short trace, 2 full trace.
     pub reflections: u32,
     /// Fog march: 0 coarse steps, 1 fine.
@@ -1177,13 +1221,14 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("smokesteel"),
-                required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::INDIRECT_FIRST_INSTANCE),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
         ))
         .expect("request device");
+        let multi_draw = device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::INDIRECT_FIRST_INSTANCE) && std::env::var("SMOKESTEEL_NO_MDI").is_err();
         device.on_uncaptured_error(Box::new(|e| {
             crate::devlog::line("GPU", format!("error: {e}"));
             crate::devlog::flush();
@@ -1756,6 +1801,10 @@ impl Renderer {
             near_off: std::collections::HashMap::new(),
             ground: None,
             ground_mesh: std::collections::HashMap::new(),
+            pool: crate::arena::Arena::new("mesh pool", std::mem::size_of::<mesh::GpuVertex>() as u64),
+            multi_draw,
+            indirect_buf: device.create_buffer(&wgpu::BufferDescriptor { label: Some("indirect"), size: 4096 * 20, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            indirect_cap: 4096,
             ground_todo: Vec::new(),
             far_tops: Default::default(),
             tops_todo: Vec::new(),
@@ -1829,6 +1878,8 @@ impl Renderer {
             vms: view_models(),
             flicker: Flicker(0x9e3779b9),
             shadows: true,
+            count_kinds: false,
+            draw_kinds: String::new(),
             reflections: 2,
             fog_quality: 1,
             shadow_res: SHADOW_SIZE,
@@ -1897,6 +1948,16 @@ impl Renderer {
             ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
             count: m.idx.len() as u32,
         })
+    }
+
+    /// `upload` into the shared pool (ground tiles, far LOD clusters).
+    fn upload_pool(&mut self, m: &MeshData) -> Option<PoolMesh> {
+        if m.idx.is_empty() {
+            return None;
+        }
+        let v = m.gpu_verts();
+        let slot = self.pool.put(&self.device, &self.queue, bytemuck::cast_slice(&v), &m.idx)?;
+        Some(PoolMesh { slot, count: m.idx.len() as u32 })
     }
 
     /// `upload` keeping full vertices: water surfaces (`vs_wsurf` reads their fields as data).
@@ -2095,13 +2156,15 @@ impl Renderer {
         let near_merged: u64 = self.near_cl.values().map(|v| gpu(&v.0)).sum();
         let groups: u64 = self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum();
         let near: u64 = self.near_mesh.values().map(gpu2).sum();
-        let lod: u64 = self.lod_mesh.values().map(gpu).sum::<u64>() + self.lod_old.values().map(|m| gpu(&m.0)).sum::<u64>();
-        let ground: u64 = self.ground_mesh.values().map(|m| gpu(&m.0)).sum();
+        let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
+        let lod: u64 = self.lod_mesh.values().map(|m| m.slot.bytes(vs)).sum::<u64>() + self.lod_old.values().map(|m| m.0.slot.bytes(vs)).sum::<u64>();
+        let ground: u64 = self.ground_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
+        let (pools, pused, pres) = self.pool.report();
         let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
         let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
         format!(
-            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB",
-            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks)
+            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
+            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
         )
     }
 
@@ -2136,7 +2199,7 @@ impl Renderer {
         while n < todo.len() {
             let b = &todo[n];
             n += 1;
-            match self.upload(&b.mesh) {
+            match self.upload_pool(&b.mesh) {
                 Some(m) => {
                     self.ground_mesh.insert(b.key, (m, b.y));
                 }
@@ -2286,7 +2349,7 @@ impl Renderer {
             // a new level cross-fades with what was there (dithered, both drawn) instead of popping; a rebuild after
             // an edit at the same level just replaces it
             let now = std::time::Instant::now();
-            let new = self.upload(&b.mesh);
+            let new = self.upload_pool(&b.mesh);
             let same = self.lod_lv.insert(b.key, b.level) == Some(b.level);
             if let Some(old) = self.lod_mesh.remove(&b.key) {
                 if !same {
@@ -2998,15 +3061,98 @@ impl Renderer {
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
-            MeshRef::Lod(k) => self.lod_mesh.get(&k),
-            MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
+            MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) => None,
             MeshRef::Near(c, _, _) => self.near_cl.get(&c).map(|m| &m.0),
             MeshRef::NearHot(k) => self.near_hot.get(&k).and_then(|m| m.as_ref()),
             MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
-            MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
 
             MeshRef::Quad => Some(&self.quad),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
+        }
+    }
+
+    /// A pooled mesh: (pool, base vertex, first index, index count).
+    fn pooled(&self, r: MeshRef) -> Option<(u16, i32, u32, u32)> {
+        let m = match r {
+            MeshRef::Lod(k) => self.lod_mesh.get(&k),
+            MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
+            MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
+            _ => None,
+        }?;
+        Some((m.slot.pool, m.slot.base as i32, m.slot.first, m.count))
+    }
+
+    /// Turn a draw list into steps: runs of pooled meshes become one indirect multi-draw (or, without that feature,
+    /// plain draws with no buffer switches); everything else draws on its own.
+    fn plan(&self, list: &[Draw], args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>) -> Vec<Step> {
+        let mut out: Vec<Step> = Vec::with_capacity(list.len());
+        // a stretch of pooled draws (opaque or depth only: their order does not matter) is sorted by pool so each
+        // pool draws once per stretch
+        let mut seg: Vec<(u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)> = Vec::new();
+        let flush = |seg: &mut Vec<(u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)>, out: &mut Vec<Step>, args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>| {
+            seg.sort_by_key(|e| (e.0, e.1 as u8));
+            for (pool, pipe, a) in seg.drain(..) {
+                match out.last_mut() {
+                    Some(Step::Pool { pool: p, pipe: q, n, .. }) if *p == pool && *q == pipe => *n += 1,
+                    _ => out.push(Step::Pool { pool, pipe, at: args.len() as u32, n: 1 }),
+                }
+                args.push(a);
+            }
+        };
+        for (i, d) in list.iter().enumerate() {
+            let Some((pool, base, first, count)) = self.pooled(d.mesh) else {
+                flush(&mut seg, &mut out, args);
+                out.push(Step::One(i));
+                continue;
+            };
+            seg.push((pool, d.pipe, wgpu::util::DrawIndexedIndirectArgs { index_count: count, instance_count: d.count, first_index: first, base_vertex: base, first_instance: d.first }));
+        }
+        flush(&mut seg, &mut out, args);
+        out
+    }
+
+    /// Record steps from `plan` (`pipe_of` switches pipelines; None keeps the pass's own).
+    fn run_steps<'a>(&'a self, pass: &mut wgpu::RenderPass<'_>, list: &[Draw], steps: &[Step], args: &[wgpu::util::DrawIndexedIndirectArgs], pipe_of: Option<&dyn Fn(Pipe) -> &'a wgpu::RenderPipeline>) {
+        let mut cur: Option<Pipe> = None;
+        let mut bound: Option<u16> = None;
+        let set_pipe = |pass: &mut wgpu::RenderPass<'_>, p: Pipe, cur: &mut Option<Pipe>| {
+            if let Some(f) = pipe_of {
+                if *cur != Some(p) {
+                    pass.set_pipeline(f(p));
+                    *cur = Some(p);
+                    pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+                }
+            }
+        };
+        for s in steps {
+            match *s {
+                Step::One(i) => {
+                    let d = &list[i];
+                    set_pipe(pass, d.pipe, &mut cur);
+                    if let Some(m) = self.mesh(d.mesh) {
+                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        bound = None;
+                        pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
+                    }
+                }
+                Step::Pool { pool, pipe, at, n } => {
+                    set_pipe(pass, pipe, &mut cur);
+                    let Some(p) = self.pool.pools.get(pool as usize) else { continue };
+                    if bound != Some(pool) {
+                        pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                        pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        bound = Some(pool);
+                    }
+                    if self.multi_draw {
+                        pass.multi_draw_indexed_indirect(&self.indirect_buf, at as u64 * 20, n);
+                    } else {
+                        for a in &args[at as usize..(at + n) as usize] {
+                            pass.draw_indexed(a.first_index..a.first_index + a.index_count, a.base_vertex, a.first_instance..a.first_instance + a.instance_count);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3144,6 +3290,8 @@ impl Renderer {
         // world chunks, culled against the camera and the sun's shadow box (the room grows into a level: most
         // chunks are off screen at any time)
         let (fr_cam, fr_sun) = (Frustum::new(vp), Frustum::new(sun_vp));
+        // far cascade casters outside its box (sideways) cast nothing into it
+        let fr_sun2 = Frustum::new(sun_vp2);
         let cs = smokesteel_core::world::CS as f32 * VS;
         let chunk_box = |i: usize| {
             let (cx, cz, cy) = (i % CX as usize, (i / CX as usize) % CZ as usize, i / (CX * CZ) as usize);
@@ -3214,7 +3362,11 @@ impl Renderer {
                 let first = insts.len() as u32;
                 let cam_sees = fr_cam.sees(lo, hi);
                 let sun_sees = k.0 <= 3 && fr_sun.sees(lo, hi);
+                let sun2_sees = fr_sun2.sees(lo, hi);
                 if !cam_sees && !sun_sees && k.0 > 3 {
+                    if !sun2_sees {
+                        continue;
+                    }
                     shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
                     insts.push(inst(Mat4::from_translation(Vec3::new(x0, -om.y, z0)), [1.0; 3], 1.0, [0.0; 3], WORLD));
                     continue;
@@ -3226,7 +3378,9 @@ impl Renderer {
                 if sun_sees {
                     shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
                 }
-                shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+                if sun2_sees {
+                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Ground(k), first, count: 1 });
+                }
             }
         }
         // near store chunks (`near.rs`), moved into the window's frame; a cluster handed over to or from the far mesh
@@ -3255,7 +3409,10 @@ impl Renderer {
                 let Some(fade) = fade_of(&crate::lod::cluster_of((c.0 * NEAR_GROUP, c.1 * NEAR_GROUP, c.2 * NEAR_GROUP))) else { continue };
                 let lo = Vec3::new((c.0 * cs) as f32, (c.1 * cs) as f32, (c.2 * cs) as f32) * VS;
                 let hi = lo + Vec3::splat(cs as f32 * VS);
-                let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
+                let (cam_sees, sun_sees, sun2_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi), fr_sun2.sees(lo, hi));
+                if !cam_sees && !sun_sees && !sun2_sees {
+                    continue;
+                }
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
                 let mut spans: Vec<(u32, u32)> = Vec::new();
@@ -3276,7 +3433,7 @@ impl Renderer {
                     if sun_sees && fade >= 0.0 {
                         shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
                     }
-                    if fade >= 0.0 {
+                    if fade >= 0.0 && sun2_sees {
                         shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
                     }
                 }
@@ -3369,7 +3526,7 @@ impl Renderer {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::LodOld(k), first, count: 1 });
                 } else {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
-                    if hand.is_none() || fade > 0.0 {
+                    if (hand.is_none() || fade > 0.0) && fr_sun2.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
                         shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
                     }
                 }
@@ -4144,7 +4301,39 @@ impl Renderer {
         self.stats.record_parts[2] = (t_enc - t_up).as_secs_f32() * 1e3;
         // ---------- target ----------
         self.stats.draws = (draws.len() + shadow_draws.len()) as u32;
+        if self.count_kinds {
+            let mut k: Vec<(&'static str, [u32; 3])> = Vec::new();
+            for (j, list) in [&draws, &shadow_draws, &shadow2_draws].into_iter().enumerate() {
+                for d in list.iter() {
+                    let name = d.mesh.kind();
+                    match k.iter_mut().find(|e| e.0 == name) {
+                        Some(e) => e.1[j] += 1,
+                        None => {
+                            let mut c = [0; 3];
+                            c[j] = 1;
+                            k.push((name, c));
+                        }
+                    }
+                }
+            }
+            self.draw_kinds = k.iter().map(|(n, c)| format!("{n} {}/{}/{}", c[0], c[1], c[2])).collect::<Vec<_>>().join(", ");
+        }
         self.stats.instances = (insts.len() + sprites.len()) as u32;
+        // pooled runs (ground tiles, far LOD clusters) → indirect arguments, one upload for all three lists
+        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Decal)).count();
+        let mut args = Vec::new();
+        let steps_sh = self.plan(&shadow_draws, &mut args);
+        let steps_sh2 = self.plan(&shadow2_draws, &mut args);
+        let steps_lit = self.plan(&draws[..n_lit], &mut args);
+        if self.multi_draw && !args.is_empty() {
+            if args.len() > self.indirect_cap {
+                self.indirect_cap = args.len().next_power_of_two();
+                self.indirect_buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("indirect"), size: self.indirect_cap as u64 * 20, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            }
+            let bytes: Vec<u8> = args.iter().flat_map(|a| a.as_bytes().iter().copied()).collect();
+            crate::render::wbuf(&self.queue, &self.indirect_buf, 0, &bytes);
+        }
+        self.stats.calls = steps_sh.len() as u32 + steps_sh2.len() as u32 + steps_lit.len() as u32 + (draws.len() - n_lit) as u32;
         let mut frame = None;
         let t_acq = std::time::Instant::now();
         let view = if let Some((surface, config)) = &self.surface {
@@ -4192,13 +4381,7 @@ impl Renderer {
             pass.set_pipeline(&self.shadow);
             pass.set_bind_group(0, &self.shadow_bind, &[]);
             pass.set_vertex_buffer(1, self.inst_buf.slice(..));
-            for d in &shadow_draws {
-                if let Some(m) = self.mesh(d.mesh) {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
-                }
-            }
+            self.run_steps(&mut pass, &shadow_draws, &steps_sh, &args, None);
         }
         if self.shadows && !shadow2_draws.is_empty() {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4215,13 +4398,7 @@ impl Renderer {
             pass.set_pipeline(&self.shadow);
             pass.set_bind_group(0, &self.shadow2_bind, &[]);
             pass.set_vertex_buffer(1, self.inst_buf.slice(..));
-            for d in &shadow2_draws {
-                if let Some(m) = self.mesh(d.mesh) {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
-                }
-            }
+            self.run_steps(&mut pass, &shadow2_draws, &steps_sh2, &args, None);
         }
         ts(&mut enc, 1, &self.gpu_timer);
         // GI probe updates (read the shadow pass's output; the passes below sample the result)
@@ -4233,7 +4410,6 @@ impl Renderer {
         self.stats.exposure = self.gi.exposure;
         ts(&mut enc, 2, &self.gpu_timer);
         // glass is drawn after the scene is resolved (it bends and blurs what is behind it)
-        let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Decal)).count();
         let draw_list = |pass: &mut wgpu::RenderPass, list: &[Draw]| {
             let mut cur: Option<Pipe> = None;
             for d in list {
@@ -4278,7 +4454,15 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);
-            draw_list(&mut pass, &draws[..n_lit]);
+            let pipe_of = |p: Pipe| match p {
+                Pipe::Lit => &self.lit,
+                Pipe::Glass => &self.glass,
+                Pipe::Decal => &self.decal,
+                Pipe::Add => &self.add,
+                Pipe::Flat => &self.flat,
+                Pipe::Tint => &self.tint,
+            };
+            self.run_steps(&mut pass, &draws[..n_lit], &steps_lit, &args, Some(&pipe_of));
             if self.big_sky {
                 pass.set_pipeline(&self.sky);
                 pass.set_bind_group(0, &self.bind[self.gi.cur], &[]);

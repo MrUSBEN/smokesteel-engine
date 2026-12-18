@@ -510,3 +510,16 @@ smoke source (fires, gas, any blast), not one weapon.
 Far hits (same day): a far piece in view now falls under the full rules instead of being dropped and baked at once,
 which also took the 300 ms bake hitch seen after a 240 m chimney hit out of play (bake happens when it comes to rest).
 
+
+## Draw-call merging (2026-12-18, batch 13 step 1; headless 1280×720, RTX 4070)
+Measured first (headless `draws`: draws by kind, main/shadow/far shadow). A plain Outskirts street: ~1,000 main draws +
+~1,700 far-cascade draws: ground tiles 392/0/1184, LOD clusters 395/0/395, near clusters 134/0/134, near glass 73.
+- Far-cascade casters are now culled against that cascade's box (ground 1184 → 1095; it is ~1.6 km wide, so little).
+- Ground tiles and far LOD clusters live in shared pools (`arena.rs`: 48 MB vertex + 24 MB index each, first-fit free
+  list, a slot frees itself when its map entry goes). A stretch of pooled draws is sorted by pool and recorded as one
+  `multi_draw_indexed_indirect` per pool (`MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE`; without them, plain draws
+  with no buffer switches; `SMOKESTEEL_NO_MDI=1` forces that path). F3 shows "N draws in M calls".
+- Result: ~2,700 draws → 355 calls; encode 1.9 → 1.2–1.4 ms; frame 7.4 → 6.7 ms avg; shot identical (4 px of 921k
+  differ by ≤ 51/765). Pools: 3, 142 of 216 MB used.
+- Left on their own on purpose: near clusters (merged by GPU copies already, 134), glass (sorted), people parts (one
+  draw per part: instanced people come with the crowd layer, `[density]`).

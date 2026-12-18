@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arena;
 mod audio;
 mod cols;
 mod dbgview;

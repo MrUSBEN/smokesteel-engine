@@ -869,6 +869,11 @@ impl Ctx {
                 let lines = self.debug.report(&c);
                 self.log.extend(lines);
             }
+            // draws: log the last frame's draws by kind (main/shadow/far shadow); turns counting on
+            "draws" => {
+                self.r.count_kinds = true;
+                self.log.push(format!("draws {} (+far shadow) in {} calls (multi-draw {}) by kind: {}", self.r.stats.draws, self.r.stats.calls, self.r.multi_draw, self.r.draw_kinds));
+            }
             "say" => self.debug.print(parts[1..].join(" ")),
             // debug layer (see dbgview): overlay FIELD|off, vectors ID|off, shapes ID..|off, slice x|y|z V|off,
             // xray on|off, range LO HI, radius R, dalpha A, dbgpanel views|events|inspect|systems|tables|off,

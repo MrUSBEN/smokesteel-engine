@@ -1166,6 +1166,44 @@ needed layers, then edit, instead of building from scratch.
   role); objects (furniture/prop kits with variation rules); weather (climate + timeline, drives the sim, see `[weather]`).
 - Existing seeds of this: `terrain.rs` (TerrainDesc + STRATA), `structures.rs` (villages, landmarks), `outskirts.rs`.
 
+## [batch13] Next batch: tools, buildings, living world, weapons, car (Planned 2026-12-18, user agreed)
+Order: 1 draw-call merging → 2 data tables into project files → 3 edit mode v1 → 4 building generator v1 → 5 vegetation
+→ 6 street/city-block generator + building LODs → 7 NPC routine layer.
+Step 1 built 2026-12-18: shared mesh pools + multi-draw indirect, far-cascade culling (PERFORMANCE "Draw-call merging"). Weapons and the car slot in after step 4 (they
+stress-test the buildings): flamethrower, remote charges, jeep.
+- **Edit mode v1 (in-world face first):** every edit is a command (undo/redo, replay, MP-ready); noclip fly, sim paused or
+  running; brushes box/sphere/line fill+carve with material picker, paint, smooth, extrude, wall/floor drag, mirror/rotate;
+  region select + gizmo → copy/paste/prefab (voxels + behaviour parts); terrain raise/lower/flatten/smooth/paint; generator
+  placer with an inspector panel. Level = generator settings + edit diffs in a project folder. Workbench panels later.
+- **Building generator v1:** `BUILDINGS` table rows, one pipeline: plot → footprint → floors → structure (columns, slabs,
+  walls as real material layers) → rooms → doors/windows/stairs → facade → props. First types: house, **apartment tower
+  20–30 floors** (user: test how a skyscraper collapses), shop, bank. A building = object with seed + settings; changing them
+  regenerates underneath and keeps hand edits (override layer) and pins. Generated on demand through the page cache.
+- **Weapons:** flamethrower (stream of burning fuel through the existing fluid/fire/heat rules; a `FLUIDS` row + a tool row);
+  remote charges (place many, detonate one/all/in a timed chain from a detonator; shaped vs bulk charge as numbers) for
+  controlled demolition of any building.
+- **Jeep:** arcade raycast-wheel vehicle (suspension springs per wheel against the voxel world, grip curves, anti-roll,
+  air control, self-righting), smooth on rough terrain and rubble; one rigid body, damage later. Numbers in a `VEHICLES` row.
+
+## [density] Dense nature, cities and crowds at stable fps (Planned 2026-12-18)
+Rule: a cheap stand-in at every distance; only what is touched becomes voxels (same as `[attention]`).
+- **Research:** Horizon Zero Dawn places 100k+ objects of 500+ kinds on the GPU each frame from painted/generated density
+  maps (~4 MB/km², ~0.25 ms GPU). Ghost of Tsushima draws grass fields as GPU-generated blades. Octahedral impostors replace
+  far trees/props with one quad each (hemisphere bake for foliage). Multi-draw indirect draws all visible plants in one
+  call; GPU culling picks the visible ones. Assassin's Creed Unity swaps NPCs between low and high detail from a pool
+  (AI and animation, not just drawing); Hitman ran ~1200 crowd per zone, 500 on screen, heavily parallel; Kingdom Come
+  runs thousands of NPCs on routines with AI LOD.
+- **Grass:** no CPU objects; GPU blades in rings around the camera from a density map (biome/slope), baked into ground
+  colour far; a small mask texture marks cut/burnt/flattened. **Bushes/trees:** seeded scatter per page (nothing stored),
+  instanced pre-voxelized meshes near (same voxel look), octahedral impostors mid, ground colour far; a touched tree
+  becomes voxel pieces (branches burn and fall).
+- **Buildings:** 5 cm voxels within ~100 m (interiors only when near or broken into), merged meshes per city block mid,
+  boxes with shader windows far. Draws: instancing + merged/indirect draws (wgpu `MULTI_DRAW_INDIRECT` on Vulkan/DX12).
+- **NPCs:** far = schedule only (position from time of day, no tick); mid = crowd on sidewalk/lane graphs at 10–20 Hz,
+  time-sliced, instanced animation; near = full `character.rs` people, capped (~32–64), promoted from a pool. Routines are
+  `ROLES` schedule rows; hidden areas fast-forward exactly; alarms and blasts override schedules. First target: 50 people
+  in one city block. Traffic uses the same tiers on lane splines.
+
 ## [weather] Weather and fog control (Built 2026-12-12, Phase A step 3)
 - Core `weather.rs`: `WeatherSet` (hour, cloud, rain, snow, wind, wind_dir, gust, ground_fog, ground_top, height_fog,
   height_base, banks, haze); `PRESETS` table (clear, overcast, storm, foggy morning, blizzard, dusk); `KNOBS` table drives

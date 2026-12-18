@@ -55,6 +55,10 @@ stable ids, one edit log, seeded randomness, gameplay vs cosmetic state — ENGI
 
 Added 2026-12-12 (user): coarse background layer for every sim, not only fire (ENGINE-SPEC `[simlod]`); weather control tools and fog levels at world scale (`[weather]`); engine tech gaps (`[gaps]`). Procedural generators as editable bases are an idea for the editor stage (`[procgen]`).
 
+Next batch (2026-12-18, user agreed): draw-call merging, data tables into project files, edit mode v1, building generator
+v1 (house, 20–30 floor apartment tower, shop, bank), flamethrower + remote charges + jeep, vegetation, city blocks, NPC
+routines (50 in a block) — ENGINE-SPEC `[batch13]`, `[density]`.
+
 ## [M5] First level — Planned
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
 

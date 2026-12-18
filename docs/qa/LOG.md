@@ -130,3 +130,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf outskirts-walk: avg 10.18 ms, worst 15.60 ms (baseline 7.33 / 15.51)
 - 2026-12-18 — qa quick: 39 passed, 0 failed, 0 notes (155 s)
 - 2026-12-18 — release v0.8.0: QA quick (39/39) + stress (all rows ok; one-off lava-call spike not repeated in 3 reruns) run on this commit's code; user chose no further sweep ("core base is performant and satisfactory").
+- 2026-12-18 — qa quick: 39 passed, 0 failed, 0 notes (160 s)

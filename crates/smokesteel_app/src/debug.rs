@@ -271,7 +271,7 @@ impl Debug {
                     row(ui, "smoke volume", format!("{:.2}", r.smoke_vol_ms), INK);
                     row(ui, "lights · GI probes · exposure", format!("{} · {} · {:.2}", r.lights, r.gi_probes, r.exposure), DIM);
                     row(ui, "people/blood inst", format!("{:.2}", r.chars_ms), INK);
-                    row(ui, "render record", format!("{:.2}  ({} draws, {} inst, {} chunks culled)", r.record_ms, r.draws, r.instances, r.chunks_culled), INK);
+                    row(ui, "render record", format!("{:.2}  ({} draws in {} calls, {} inst, {} chunks culled)", r.record_ms, r.draws, r.calls, r.instances, r.chunks_culled), INK);
                     row(ui, "hud", format!("{:.2}", r.hud_ms), INK);
                     row(ui, "uploads", format!("{:.0} KB", r.upload_kb), if r.upload_kb > 4096.0 { WARN } else { DIM });
                     row(ui, "swapchain wait", format!("{:.2}", r.acquire_ms), if r.acquire_ms > 4.0 { WARN } else { INK });
