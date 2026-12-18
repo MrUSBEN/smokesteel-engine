@@ -21,6 +21,10 @@ const AHEAD: f32 = 14.0;
 const DROP: f32 = 26.0;
 /// A cluster shown near stops being shown this far past `FINE_REACH` (hysteresis against flicker on the line).
 const LEAVE: f32 = 6.0;
+/// Chunks with something in them the clusters inside the reach may hold before the reach shrinks, and the least it
+/// shrinks to (m).
+const MAX_CHUNKS: usize = 1200;
+const MIN_REACH: f32 = 16.0;
 /// Margin read past a chunk's edge.
 const PAD: i32 = 2;
 /// Chunks meshed per worker batch when nothing urgent waits.
@@ -77,6 +81,9 @@ pub struct Near {
     known: HashMap<CKey, Vec<Key>>,
     /// Camera where the clusters were last tracked (tracking again only after it moved a little).
     tracked_at: Option<[f32; 3]>,
+    /// The reach in use (m): `FINE_REACH`, shrunk where the clusters inside hold more than `MAX_CHUNKS` chunks
+    /// with something in them (a downtown: 5,600 chunks, 1.4 GB of 5 cm meshes at the full reach).
+    pub reach: f32,
     /// Chunks of tracked clusters not meshed yet.
     undone: usize,
 }
@@ -100,6 +107,7 @@ impl Near {
             dropped: Vec::new(),
             known: HashMap::new(),
             tracked_at: None,
+            reach: FINE_REACH,
             undone: 0,
         }
     }
@@ -248,7 +256,10 @@ impl Near {
         if scan {
             self.tracked_at = Some(cam);
             let s = CLC as f32 * VS;
-            let r = ((FINE_REACH + AHEAD) / s).ceil() as i32 + 1;
+            let reach = self.reach;
+            // (the margins shrink with the reach)
+            let (ahead, drop) = (AHEAD * reach / FINE_REACH, DROP * reach / FINE_REACH);
+            let r = ((reach + ahead) / s).ceil() as i32 + 1;
             let c0 = [0, 1, 2].map(|k| (cam[k] / s).floor() as i32);
             let mut new_c: Vec<(f32, CKey)> = Vec::new();
             for y in -r..=r {
@@ -256,7 +267,7 @@ impl Near {
                     for x in -r..=r {
                         let c = (c0[0] + x, c0[1] + y, c0[2] + z);
                         let d = dist(c, cam);
-                        if self.clusters.contains_key(&c) || d > FINE_REACH + AHEAD {
+                        if self.clusters.contains_key(&c) || d > reach + ahead {
                             continue;
                         }
                         new_c.push((d, c));
@@ -282,7 +293,7 @@ impl Near {
             if capped {
                 self.tracked_at = None;
             }
-            let far: Vec<CKey> = self.clusters.keys().copied().filter(|&c| dist(c, cam) > FINE_REACH + DROP).collect();
+            let far: Vec<CKey> = self.clusters.keys().copied().filter(|&c| dist(c, cam) > reach + drop).collect();
             for c in far {
                 if let Some(cl) = self.clusters.remove(&c) {
                     for k in cl.keys {
@@ -295,20 +306,38 @@ impl Near {
             }
         }
         let done = &self.done;
+        let reach = self.reach;
+        let mut inside_n = 0;
         for (&c, cl) in self.clusters.iter_mut() {
             if cl.keys.is_empty() {
                 continue;
             }
             let d = dist(c, cam);
-            if d < FINE_REACH {
+            if d < reach {
                 cl.inside = true;
-            } else if d > FINE_REACH + LEAVE {
+            } else if d > reach + LEAVE {
                 cl.inside = false;
+            }
+            if cl.inside {
+                inside_n += cl.keys.len();
             }
             if !cl.inside {
                 cl.on = false;
             } else if !cl.on && cl.keys.iter().all(|k| done.contains(k)) {
                 cl.on = true;
+            }
+        }
+        // the reach breathes with density: in by 2 m while over the budget, out again well under it (a new scan
+        // follows the change)
+        if scan {
+            let old = self.reach;
+            if inside_n > MAX_CHUNKS {
+                self.reach = (self.reach - 2.0).max(MIN_REACH);
+            } else if inside_n < MAX_CHUNKS * 2 / 3 {
+                self.reach = (self.reach + 2.0).min(FINE_REACH);
+            }
+            if self.reach != old {
+                self.tracked_at = None;
             }
         }
     }

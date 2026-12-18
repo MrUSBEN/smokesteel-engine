@@ -93,6 +93,8 @@ pub struct TerrainDesc {
     pub rough_scale: f32,
     /// Villages and large structures (`structures.rs`), and a spot kept clear of houses (the player's start).
     pub villages: Vec<crate::structures::Village>,
+    /// Downtowns of skyscrapers, offices and apartment blocks (`structures::District`).
+    pub districts: Vec<crate::structures::District>,
     pub landmarks: Vec<crate::structures::Landmark>,
     pub start: (f32, f32),
 }
@@ -118,11 +120,15 @@ impl TerrainDesc {
                 Flat { x: 420.0, z: 1500.0, r: 150.0, blend: 70.0, y: 33.0 },
                 Flat { x: 980.0, z: 600.0, r: 60.0, blend: 40.0, y: 31.0 },
                 Flat { x: 600.0, z: 760.0, r: 70.0, blend: 30.0, y: 31.0 },
+                // downtown (a disc around the district's square, its corners on the blend)
+                Flat { x: 648.0, z: 2598.0, r: 600.0, blend: 160.0, y: 30.0 },
             ],
             roads: vec![
                 Road { pts: vec![(80.0, 900.0), (500.0, 880.0), (700.0, 900.0), (980.0, 620.0), (1250.0, 560.0), (1900.0, 420.0)], w: 8.0 },
                 Road { pts: vec![(700.0, 900.0), (640.0, 1200.0), (420.0, 1500.0)], w: 6.0 },
                 Road { pts: vec![(980.0, 620.0), (1500.0, 1100.0), (1640.0, 1580.0)], w: 6.0 },
+                // the farm road on south to downtown
+                Road { pts: vec![(420.0, 1500.0), (560.0, 1850.0), (648.0, 2150.0)], w: 8.0 },
             ],
             quarries: vec![Quarry { x0: 1560.0, z0: 1480.0, x1: 1720.0, z1: 1620.0, steps: 5, step: 4.0 }],
             ranges: vec![
@@ -158,6 +164,8 @@ impl TerrainDesc {
                 Landmark { kind: Mark::Chimney, x: 1486.0, z: 1345.0, size: 32.0 },
                 Landmark { kind: Mark::Chimney, x: 770.0, z: 790.0, size: 45.0 },
             ],
+            // downtown south of the farms: 7 × 7 blocks of 112 m, streets 16 m, a 1 km supertall at the centre
+            districts: vec![crate::structures::District { x0: 200.0, z0: 2150.0, x1: 1096.0, z1: 3046.0, block: 112.0, street: 16.0, seed: 11, top: 280 }],
             start: (705.0, 912.0),
         }
     }

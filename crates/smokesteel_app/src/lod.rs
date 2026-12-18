@@ -28,6 +28,8 @@ pub type CKey = (i32, i32, i32);
 
 /// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
+/// Far LOD clusters of tall structures are built this close (m); past it their stand-in is drawn.
+pub const TALL_REACH: f32 = crate::standin::STANDIN_M + 30.0;
 /// Clusters a worker batch rebuilds after a change, and for level changes.
 const STALE_BATCH: usize = 16;
 const LEVEL_BATCH: usize = 32;
@@ -84,6 +86,13 @@ pub struct Lod {
     /// Chunks to drop from the worker's cache with the next request.
     forget: Vec<Key>,
     forget_cl: HashSet<CKey>,
+    /// Tall structures (stand-ins far, `standin.rs`): their cluster boxes, inclusive.
+    tall: Vec<([i32; 3], [i32; 3])>,
+    /// Camera at the last full scan, and that scan's clusters still to build (nearest last); `todo_full` when the
+    /// scan had more than it kept.
+    tall_at: Option<[f32; 3]>,
+    todo: Vec<(f32, CKey, u8)>,
+    todo_full: bool,
     /// Number of structures the content set was built from (a new map rebuilds it).
     planned: Option<usize>,
 }
@@ -96,16 +105,29 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || worker(terrain, wrx, wtx))
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall: Vec::new(), tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
     /// built again, their chunks reduced again.
     pub fn region_changed(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        let mut tall_hit = Vec::new();
+        for &(a, b) in &self.tall {
+            for y in a[1].max(lo[1].div_euclid(CLC))..=b[1].min((hi[1] - 1).div_euclid(CLC)) {
+                for z in a[2].max(lo[2].div_euclid(CLC))..=b[2].min((hi[2] - 1).div_euclid(CLC)) {
+                    for x in a[0].max(lo[0].div_euclid(CLC))..=b[0].min((hi[0] - 1).div_euclid(CLC)) {
+                        if self.level.contains_key(&(x, y, z)) {
+                            tall_hit.push((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
         let hit: Vec<CKey> = self
             .content
             .iter()
             .copied()
+            .chain(tall_hit)
             .filter(|c| {
                 let o = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
                 (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
@@ -121,7 +143,43 @@ impl Lod {
 
     /// Does cluster `c` get a far mesh (a structure or an edit reaches into it)?
     pub fn has_content(&self, c: CKey) -> bool {
-        self.content.contains(&c)
+        self.content.contains(&c) || self.in_tall(c)
+    }
+
+    fn in_tall(&self, c: CKey) -> bool {
+        let c = [c.0, c.1, c.2];
+        self.tall.iter().any(|(a, b)| (0..3).all(|k| c[k] >= a[k] && c[k] <= b[k]))
+    }
+
+    /// Clusters of tall structures within `STANDIN_M` (+ a margin) of `cam`.
+    fn near_tall(&self, cam: [f32; 3]) -> Vec<CKey> {
+        let mut out = Vec::new();
+        for &(a, b) in &self.tall {
+            let (lo, hi) = (a.map(|v| v * CLC), b.map(|v| (v + 1) * CLC));
+            if crate::standin::dist_box(lo, hi, cam) > TALL_REACH {
+                continue;
+            }
+            for y in a[1]..=b[1] {
+                for z in a[2]..=b[2] {
+                    for x in a[0]..=b[0] {
+                        if dist((x, y, z), cam) <= TALL_REACH {
+                            out.push((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Forget that cluster `c` was built (its mesh was dropped: it is built again when wanted).
+    pub fn drop_level(&mut self, c: CKey) {
+        self.level.remove(&c);
+    }
+
+    /// Is cluster `c` part of a tall structure and past the reach where its stand-in takes over (its mesh is dropped)?
+    pub fn tall_far(&self, c: CKey, cam: [f32; 3]) -> bool {
+        !self.content.contains(&c) && self.in_tall(c) && dist(c, cam) > TALL_REACH + 20.0
     }
 
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
@@ -132,9 +190,17 @@ impl Lod {
         if self.planned != Some(plan_key) {
             self.planned = Some(plan_key);
             self.content.clear();
+            self.tall.clear();
+            self.tall_at = None;
             for s in &store.terrain.structures.all() {
                 let a = [0, 1, 2].map(|k| s.lo[k].div_euclid(CLC));
                 let b = [0, 1, 2].map(|k| (s.hi[k] - 1).div_euclid(CLC));
+                // a tall structure's clusters are listed only near it (a downtown is ~170k clusters; far away its
+                // stand-in is drawn, `standin.rs`)
+                if crate::standin::is_tall(s) {
+                    self.tall.push((a, b));
+                    continue;
+                }
                 for y in a[1]..=b[1] {
                     for z in a[2]..=b[2] {
                         for x in a[0]..=b[0] {
@@ -163,23 +229,55 @@ impl Lod {
             self.level.insert(b.key, b.level);
         }
         if !self.busy {
-            // nearest clusters whose level is wrong, or that changed
+            // nearest clusters whose level is wrong, or that changed. Levels follow the camera, so the full scan runs
+            // when it moved 16 m (or the last scan's list ran out); between scans only changed clusters are looked at
+            // (a downtown near the camera is ~100k clusters: 8-11 ms a scan)
+            let moved = self.tall_at.map_or(true, |p: [f32; 3]| (0..3).map(|k| (p[k] - cam[k]).powi(2)).sum::<f32>() > 256.0);
+            if moved || self.todo.is_empty() && self.todo_full {
+                self.tall_at = Some(cam);
+                self.todo_full = false;
+                let near_tall = self.near_tall(cam);
+                let mut list = Vec::new();
+                for c in self.content.iter().copied().chain(near_tall) {
+                    let d = dist(c, cam);
+                    if d > crate::far::REACH {
+                        continue;
+                    }
+                    let cur = self.level.get(&c).copied();
+                    let l = level_for(d, cur);
+                    if cur != Some(l) {
+                        list.push((d, c, l));
+                    }
+                }
+                // the nearest kept, nearest last (popped first)
+                list.sort_by(|a, b| a.0.total_cmp(&b.0));
+                self.todo_full = list.len() > LEVEL_BATCH * 64;
+                list.truncate(LEVEL_BATCH * 64);
+                list.reverse();
+                self.todo = list;
+            }
             let mut want: Vec<(f32, CKey, u8)> = Vec::new();
-            for &c in &self.content {
+            // a changed cluster well inside the near mesher's reach is drawn at 5 cm: its far mesh waits until the
+            // camera nears the edge (a burning house beside the player re-sent its ring of store chunks to the worker
+            // every batch: 5-8 ms a frame of copying). Changed clusters first (round 6: an edited cluster the camera
+            // flew away from waited behind level changes while its near meshes were gone: an empty spot for a moment)
+            for &c in &self.stale {
                 let d = dist(c, cam);
                 if d > crate::far::REACH {
                     continue;
                 }
                 let cur = self.level.get(&c).copied();
-                let l = level_for(d, cur);
-                // a changed cluster well inside the near mesher's reach is drawn at 5 cm: its far mesh waits until the
-                // camera nears the edge (a burning house beside the player re-sent its ring of store chunks to the
-                // worker every batch: 5-8 ms a frame of copying)
-                let stale = self.stale.contains(&c) && (cur.is_none() || d > FINE_REACH - STALE_MARGIN_M);
-                if cur != Some(l) || stale {
-                    // changed clusters first (round 6: an edited cluster the camera flew away from waited behind
-                    // level changes while its near meshes were gone: an empty spot for a moment)
-                    want.push((if stale { d - 1e5 } else { d }, c, l));
+                if cur.is_none() || d > FINE_REACH - STALE_MARGIN_M {
+                    want.push((d - 1e5, c, level_for(d, cur)));
+                }
+            }
+            if want.is_empty() {
+                while want.len() < LEVEL_BATCH {
+                    let Some((d, c, l)) = self.todo.pop() else { break };
+                    // (built meanwhile at that level: skip)
+                    if self.level.get(&c) != Some(&l) {
+                        want.push((d, c, l));
+                    }
                 }
             }
             if !want.is_empty() || !self.forget.is_empty() || !self.forget_cl.is_empty() {
@@ -361,7 +459,12 @@ fn reduce(view: &Store, k: Key) -> Grid {
         let void: Vec<bool> = (0..nb * nb * nb)
             .map(|i| t.is_void([x0.div_euclid(bs) + i % nb, y0.div_euclid(bs) + i / (nb * nb), z0.div_euclid(bs) + (i / nb) % nb]))
             .collect();
-        // structures alone: sampled every other cell (any wall or beam is at least 3 cells thick)
+        // structures alone, stamped prim by prim (a cell lookup each walked a skyscraper floor's prims: a downtown's
+        // LOD batches took 0.1-1 s), then sampled every other cell (any wall or beam is at least 3 cells thick)
+        let mut buf = vec![0u8; (SC * SC * SC) as usize];
+        for s in &structs {
+            s.stamp(lo, [SC, SC, SC], &mut buf);
+        }
         for y in (0..SC).step_by(2) {
             for z in (0..SC).step_by(2) {
                 for x in (0..SC).step_by(2) {
@@ -371,13 +474,8 @@ fn reduce(view: &Store, k: Key) -> Grid {
                     if void[(x / bs + nb * (z / bs + nb * (y / bs))) as usize] {
                         continue;
                     }
-                    let mut m = None;
-                    for s in &structs {
-                        if let Some(v) = s.cell(x0 + x, y0 + y, z0 + z) {
-                            m = Some(v);
-                        }
-                    }
-                    if let Some(m) = m.filter(|&m| m != 0) {
+                    let m = buf[(x + SC * (z + SC * y)) as usize];
+                    if m != 0 {
                         tally(x, y, z, m, 8);
                         any = true;
                     }

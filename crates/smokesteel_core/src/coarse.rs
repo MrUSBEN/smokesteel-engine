@@ -866,15 +866,17 @@ impl Game {
 
     /// Blow a hole of radius `r` m at global point `c` through everything built (a mega missile, `BIG` rows with
     /// `air_r`): the biggest blocks inside the sphere that hold anything above the ground go as voids (ground is the
-    /// crater's job), the rim's blocks no finer than `r`/16, then what lost its support breaks off. Returns blocks
+    /// crater's job), the rim's blocks no finer than `r`/8, then what lost its support breaks off. Returns blocks
     /// taken.
     pub fn void_sphere(&mut self, c: V3, r: f32) -> usize {
         let _t = crate::bodies::Tdbg::new("void_sphere");
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return 0 };
         let cc = [(c.x / VS) as i32, (c.y / VS) as i32, (c.z / VS) as i32];
         let rr = (r / VS) as i32;
-        let mut lmin = 0u8;
-        while lmin < MAX_L && side(lmin + 1) * B * 16 <= rr {
+        // (the rim no finer than r/8, and 3.2 m blocks from a 10 m hole up: a 20 m meteor hole on bricks asked ~60k
+        // of them in a downtown, 100-270 ms)
+        let mut lmin = if r >= 10.0 { 1u8 } else { 0u8 };
+        while lmin < MAX_L && side(lmin + 1) * B * 8 <= rr {
             lmin += 1;
         }
         let mut ltop = lmin;

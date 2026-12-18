@@ -100,11 +100,15 @@ const fn row(name: &'static str) -> BuildingType {
     }
 }
 
-pub const NB: usize = 4;
+pub const NB: usize = 7;
 pub const HOUSE: usize = 0;
 pub const TOWER: usize = 1;
 pub const SHOP: usize = 2;
 pub const BANK: usize = 3;
+/// Downtown rows (district lots, `Terrain` `districts`): a glass skyscraper, an office slab, a wide apartment block.
+pub const SKYSCRAPER: usize = 4;
+pub const OFFICE: usize = 5;
+pub const BLOCK: usize = 6;
 
 pub static BUILDINGS: LiveTable<BuildingType, NB> = LiveTable::new([
     BuildingType { wall_b: id::WOOD as f32, wall_c: id::PLASTER as f32, roof: 1.0, roof_mat: id::TILE as f32, props: 3.0, ..row("house") },
@@ -167,6 +171,76 @@ pub static BUILDINGS: LiveTable<BuildingType, NB> = LiveTable::new([
         vault: 4.0,
         props: 2.0,
         ..row("bank")
+    },
+    BuildingType {
+        floors_min: 60.0,
+        floors_max: 160.0,
+        storey: 3.6,
+        width_min: 26.0,
+        width_max: 38.0,
+        depth_min: 26.0,
+        depth_max: 38.0,
+        wall: 6.0,
+        slab: 6.0,
+        wall_a: id::CONCRETE as f32,
+        wall_b: id::STEEL_PLATE as f32,
+        slab_mat: id::REINFORCED as f32,
+        grid: 2.4,
+        column: 12.0,
+        // (a 9.6 m core's stair floors span too far: loose flights in the support check)
+        core: 7.2,
+        room_max: 9.6,
+        window_w: 3.0,
+        window_h: 2.6,
+        sill: 0.5,
+        window_gap: 3.2,
+        props: 0.0,
+        ..row("skyscraper")
+    },
+    BuildingType {
+        floors_min: 15.0,
+        floors_max: 45.0,
+        storey: 3.6,
+        width_min: 30.0,
+        width_max: 48.0,
+        depth_min: 18.0,
+        depth_max: 26.0,
+        wall: 6.0,
+        slab: 6.0,
+        wall_a: id::CONCRETE as f32,
+        wall_b: id::STEEL_PLATE as f32,
+        slab_mat: id::REINFORCED as f32,
+        grid: 2.4,
+        column: 10.0,
+        core: 7.2,
+        room_max: 9.6,
+        window_w: 2.4,
+        window_h: 2.0,
+        window_gap: 3.0,
+        props: 0.0,
+        ..row("office")
+    },
+    BuildingType {
+        floors_min: 8.0,
+        floors_max: 18.0,
+        width_min: 50.0,
+        width_max: 96.0,
+        depth_min: 14.4,
+        depth_max: 19.2,
+        wall: 6.0,
+        slab: 6.0,
+        wall_a: id::CONCRETE as f32,
+        wall_b: id::BRICK as f32,
+        wall_c: id::PLASTER as f32,
+        slab_mat: id::REINFORCED as f32,
+        grid: 2.4,
+        core: 4.8,
+        room_max: 6.0,
+        window_w: 1.6,
+        window_h: 1.5,
+        window_gap: 2.4,
+        props: 0.0,
+        ..row("apartment block")
     },
 ]);
 
@@ -421,10 +495,13 @@ pub fn generate(t: &Terrain, plan: &Plan) -> Structure {
         along(&mut b, d, 2);
         along(&mut b, d, 3);
     }
-    // ---- the core: walls through every floor (cutting the slabs inside it), a door on each floor
+    // ---- the core: walls through every floor, its floors kept (the flights stand on them), a door on each floor
     if core > 0 {
         b.bx([cx0, fy, cz0], [cx1, top, cz1], frame_mat);
-        b.bx([cx0 + wall, fy, cz0 + wall], [cx1 - wall, top, cz1 - wall], id::AIR);
+        for f in 0..floors {
+            let y = fy + f * storey;
+            b.bx([cx0 + wall, y, cz0 + wall], [cx1 - wall, y + storey - slab, cz1 - wall], id::AIR);
+        }
         for f in 0..floors {
             let y = fy + f * storey;
             b.bx([(cx0 + cx1 - door_w) / 2, y, cz0], [(cx0 + cx1 + door_w) / 2, y + door_h, cz0 + wall], id::AIR);
@@ -442,12 +519,24 @@ pub fn generate(t: &Terrain, plan: &Plan) -> Structure {
     };
     let run = ((sx1 - sx0) / steps.max(1)).max(2);
     let half = (sz1 - sz0) / 2;
+    // a core's floors span from its walls and a wall between the two flights (open at both ends, the landings)
+    if core > 0 {
+        let land = 20.min(sx1 - sx0);
+        b.bx([sx0 + land, fy, sz0 + half - PT], [sx1 - land, top, sz0 + half + PT], frame_mat);
+    }
     for f in 0..floors - 1 {
         let y = fy + f * storey;
+        let flip = f % 2 == 1;
         if core == 0 {
             b.bx([sx0, y + storey - slab, sz0], [sx1, y + storey, sz1], id::AIR);
+        } else {
+            // the stairwell: the floor above is open over the flight but for its last metre (the landing, held up
+            // by the flight's top steps)
+            let land = 20.min(sx1 - sx0);
+            let (x0, x1) = if flip { (sx0 + land, sx1) } else { (sx0, sx1 - land) };
+            let (z0, z1) = if flip { (sz0 + half, sz1) } else { (sz0, sz0 + half) };
+            b.bx([x0, y + storey - slab, z0], [x1, y + storey, z1], id::AIR);
         }
-        let flip = f % 2 == 1;
         for st in 0..steps {
             let (x0, x1) = if flip { (sx1 - (st + 1) * run, sx1 - st * run) } else { (sx0 + st * run, sx0 + (st + 1) * run) };
             let (z0, z1) = if flip { (sz0 + half, sz1) } else { (sz0, sz0 + half) };

@@ -23,3 +23,7 @@ tower-heavy: outskirts; gpos 835 960; gaim 835 50 852; ready; grocket 5 829 33 8
 # batch 14 step 3: a 1 km tower holed at 450 m by a tower breaker (150 m), a 4.5 km tower by a titan (400 m) at 2.2 km
 km-tower: outskirts; tower 300 1100 1500; gpos 1100 2100; gaim 1100 300 1500; ready; grocket 7 1100 450 1500; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0
 giga-tower: outskirts; tower 1500 1100 1500; gpos 1100 3000; gaim 1100 1500 1500; ready; grocket 8 1100 2250 1500; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0
+downtown: outskirts; gpos 640 2540; gaim 760 120 2700; ready; bench 30; bench 300; mem; expect nonfinite == 0
+downtown-fly: outskirts; geye 648 400 1900; gaim 648 200 2600; ready; flyspeed 40; key w 6; bench 30; bench 300; mem; expect nonfinite == 0
+meteor-storm: outskirts; gpos 648 1900; gaim 648 150 2600; ready; call meteor_storm 1 648 2600; wait 10; bench 30; bench 300; mem; expect hovering == 0; expect nonfinite == 0
+skyscraper-mega: outskirts; gpos 648 2300; gaim 648 300 2598; ready; grocket 6 648 300 2598; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0

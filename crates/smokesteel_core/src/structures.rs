@@ -142,7 +142,8 @@ impl Structure {
     /// (later prims win, as in `cell`): only the prims that reach the box are visited.
     pub fn stamp(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
         let hi = [o[0] + n[0], o[1] + n[1], o[2] + n[2]];
-        for p in &self.prims {
+        // (the height bands' prims, in order: a 1 km tower has 20k prims, a chunk meets a few dozen)
+        for p in self.prims_in(o, hi) {
             let a = [0, 1, 2].map(|k| p.lo[k].max(o[k]));
             let b = [0, 1, 2].map(|k| p.hi[k].min(hi[k]));
             if a[0] >= b[0] || a[1] >= b[1] || a[2] >= b[2] {
@@ -292,6 +293,21 @@ pub struct Village {
     pub x: f32,
     pub z: f32,
     pub houses: u32,
+}
+
+/// A downtown: a grid of city blocks (`block` m, streets `street` m wide) over the box x0..x1, z0..z1 (flattened by a
+/// `Flat` of the map). Each block is one layout picked by hash: skyscrapers, offices, apartment blocks or a dense
+/// block of small buildings; floors grow toward the centre, the centre lot holds the supertall (`top` floors, 0: none).
+#[derive(Clone, Copy, Debug)]
+pub struct District {
+    pub x0: f32,
+    pub z0: f32,
+    pub x1: f32,
+    pub z1: f32,
+    pub block: f32,
+    pub street: f32,
+    pub seed: u32,
+    pub top: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -500,7 +516,88 @@ pub fn place(t: &Terrain, start: (f32, f32)) -> Structures {
             placed += 1;
         }
     }
+    for (di, d) in t.d.districts.iter().enumerate() {
+        let plans = district_plans(d, di as u32);
+        // one generator run per lot, on the pool (a downtown is hundreds of buildings)
+        let mut out: Vec<Option<Structure>> = (0..plans.len()).map(|_| None).collect();
+        crate::pool::par_each(&mut out, |i, o| *o = Some(crate::buildings::generate(t, &plans[i])));
+        list.extend(out.into_iter().flatten());
+    }
     Structures::build(list)
+}
+
+/// The lots of district `d` as building plans.
+pub fn district_plans(d: &District, di: u32) -> Vec<crate::buildings::Plan> {
+    use crate::buildings::{Plan, BANK, BLOCK, HOUSE, OFFICE, SHOP, SKYSCRAPER, TOWER};
+    let mut plans = Vec::new();
+    let pitch = d.block + d.street;
+    let (nx, nz) = (((d.x1 - d.x0) / pitch).floor() as i32, ((d.z1 - d.z0) / pitch).floor() as i32);
+    let (cx, cz) = ((d.x0 + d.x1) * 0.5, (d.z0 + d.z1) * 0.5);
+    let half = ((d.x1 - d.x0).max(d.z1 - d.z0)) * 0.5;
+    let inner = d.block;
+    for bz in 0..nz {
+        for bx in 0..nx {
+            let seed = d.seed.wrapping_mul(7919).wrapping_add(di * 100_003 + (bz * nx + bx) as u32);
+            let r = |q: i32| hash(seed as i32, q, 3331);
+            let (x0, z0) = (d.x0 + d.street * 0.5 + bx as f32 * pitch, d.z0 + d.street * 0.5 + bz as f32 * pitch);
+            let (mx, mz) = (x0 + inner * 0.5, z0 + inner * 0.5);
+            // 1 at the centre, 0 at the edge: floors scale with it
+            let centre = (1.0 - ((mx - cx).abs().max((mz - cz).abs()) / half)).clamp(0.0, 1.0);
+            let mut lot = |kind: usize, x: f32, z: f32, w: f32, dd: f32, k: i32, rot: u8, tall: f32| {
+                let mut p = Plan::new(kind, seed.wrapping_add(k as u32 * 31), c(x), c(z));
+                p = p.resolved();
+                let (fw, fd) = (c(w), c(dd));
+                p.w = p.w.min(fw).max(40);
+                p.d = p.d.min(fd).max(40);
+                p.floors = ((p.floors as f32) * tall).round().max(1.0) as i32;
+                p.rot = rot;
+                plans.push(p);
+            };
+            let pick = r(1);
+            let tall = 0.45 + 0.9 * centre * centre + 0.25 * r(2);
+            if d.top > 0 && bx == nx / 2 && bz == nz / 2 {
+                // the supertall: one lot, the whole block
+                let mut p = Plan::new(SKYSCRAPER, seed, c(mx), c(mz)).resolved();
+                p.w = c(inner * 0.6);
+                p.d = c(inner * 0.6);
+                p.floors = d.top;
+                plans.push(p);
+            } else if pick < 0.3 * (0.5 + centre) {
+                // four skyscrapers
+                for k in 0..4 {
+                    let (qx, qz) = ((k % 2) as f32, (k / 2) as f32);
+                    lot(SKYSCRAPER, x0 + inner * (0.25 + 0.5 * qx), z0 + inner * (0.25 + 0.5 * qz), inner * 0.42, inner * 0.42, k, (k % 4) as u8, tall);
+                }
+            } else if pick < 0.55 {
+                // six offices, two rows of three
+                for k in 0..6 {
+                    let (qx, qz) = ((k % 2) as f32, (k / 2) as f32);
+                    lot(OFFICE, x0 + inner * (0.25 + 0.5 * qx), z0 + inner * (1.0 / 6.0 + qz / 3.0), inner * 0.46, inner * 0.3, k, if k % 2 == 0 { 0 } else { 2 }, tall);
+                }
+            } else if pick < 0.8 {
+                // three long apartment blocks
+                for k in 0..3 {
+                    lot(BLOCK, mx, z0 + inner * (1.0 / 6.0 + k as f32 / 3.0), inner * 0.95, inner * 0.28, k, if k == 0 { 0 } else { 2 }, 0.7 + 0.5 * centre);
+                }
+            } else {
+                // a dense block: 7 × 7 small lots of houses, shops, a bank, low towers
+                let n = 7;
+                let q = inner / n as f32;
+                for k in 0..n * n {
+                    let (ix, iz) = ((k % n) as f32, (k / n) as f32);
+                    let kind = match (r(10 + k) * 10.0) as i32 {
+                        0..=3 => HOUSE,
+                        4..=7 => SHOP,
+                        8 => BANK,
+                        _ => TOWER,
+                    };
+                    let f = if kind == TOWER { 0.3 } else { 1.0 };
+                    lot(kind, x0 + q * (ix + 0.5), z0 + q * (iz + 0.5), q * 0.88, q * 0.88, k, (k % 4) as u8, f);
+                }
+            }
+        }
+    }
+    plans
 }
 
 #[cfg(test)]

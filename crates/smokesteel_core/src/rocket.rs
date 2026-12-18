@@ -125,6 +125,8 @@ pub struct RocketKind {
 pub const RPG_ROCKET: usize = 0;
 pub const SHELL: usize = 1;
 pub const METEOR: usize = 2;
+/// A meteor that sets off `bigevent::BIG` "Big meteor" (the meteor storm call).
+pub const BIG_METEOR: usize = 9;
 
 pub const HE_MISSILE: usize = 3;
 pub const BUNKER_BUSTER: usize = 4;
@@ -138,7 +140,7 @@ const fn rk(name: &'static str, tool: usize) -> RocketKind {
 /// Every warhead is a row: blast radius, metal strength (`cap`: an RPG's 12 rips steel plate at its centre and bends
 /// it around; a bunker buster's 60 bends armour plate and tears it close in; a heavy missile's 110 bends even vault
 /// steel, which tears only after repeated hits), tier, flight and look.
-pub static ROCKETS: [RocketKind; 9] = [
+pub static ROCKETS: [RocketKind; 10] = [
     RocketKind { launcher: true, ..rk("RPG rocket", crate::tools::RPG) },
     RocketKind { launch: 260.0, thrust: 0.0, top: 300.0, life: 6.0, sag: 9.8, trail: puff::BACKBLAST, spacing: 10.0, blast_r: 2.2, drop_from: 320.0, slant: 0.35, size: 0.9, col: 0x3d4130, glow: 0xfff0c0, ..rk("Artillery shell", crate::tools::RPG) },
     RocketKind { launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 8.0, blast_r: 3.2, cap: 30.0, drop_from: 520.0, slant: 0.6, size: 1.4, col: 0x2a2420, glow: 0xff7a20, ..rk("Meteor", crate::tools::CHARGE) },
@@ -148,6 +150,7 @@ pub static ROCKETS: [RocketKind; 9] = [
     RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 220.0, sag: 3.0, spacing: 0.8, size: 2.6, col: 0x7a2c22, glow: 0xffc060, big: 2, ..rk("Mega missile", crate::tools::RPG) },
     RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 240.0, sag: 3.0, spacing: 1.0, size: 3.4, col: 0x40425a, glow: 0xffd080, big: 3, ..rk("Tower breaker", crate::tools::RPG) },
     RocketKind { launcher: true, launch: 40.0, thrust: 140.0, top: 260.0, life: 14.0, sag: 2.5, spacing: 1.4, size: 4.5, col: 0x202020, glow: 0xfff0c0, big: 4, ..rk("Titan missile", crate::tools::RPG) },
+    RocketKind { launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 12.0, drop_from: 700.0, slant: 0.5, size: 5.0, col: 0x2a2420, glow: 0xff7a20, big: 5, ..rk("Big meteor", crate::tools::CHARGE) },
 ];
 
 /// The launcher's warheads (rows of `ROCKETS` with `launcher`), in order: its radial menu.

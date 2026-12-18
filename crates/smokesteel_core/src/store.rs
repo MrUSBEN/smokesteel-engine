@@ -111,16 +111,7 @@ impl Store {
         // the ground, then every structure that reaches into the chunk stamped over it
         let mut v: Box<[u8]> = self.generate_ground(k).to_vec();
         for s in structs {
-            let (a, b) = ([0, 1, 2].map(|q| s.lo[q].max(lo[q]) - lo[q]), [0, 1, 2].map(|q| s.hi[q].min(hi[q]) - lo[q]));
-            for y in a[1]..b[1] {
-                for z in a[2]..b[2] {
-                    for x in a[0]..b[0] {
-                        if let Some(m) = s.cell(x0 + x, y0 + y, z0 + z) {
-                            v[(x + SC * (z + SC * y)) as usize] = m;
-                        }
-                    }
-                }
-            }
+            s.stamp(lo, [SC, SC, SC], &mut v);
         }
         self.terrain.scar_filter([x0, y0, z0], [SC, SC, SC], &mut v);
         self.terrain.void_filter([x0, y0, z0], [SC, SC, SC], &mut v);

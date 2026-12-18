@@ -146,3 +146,5 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - stress flood-call: avg 7.3 ms, worst 19.4 ms, gpu 4.9 ms, mem 1758 MB (5 s) · step water 0.14, cols 0.14, tools 0.10 ms (baseline 8.7 / 9.6)
   - stress tall-hit: avg 8.3 ms, worst 11.8 ms, gpu 6.6 ms, mem 1772 MB (6 s) · step tools 0.09 ms (baseline 5.5 / 7.4)
 - 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (170 s)
+- 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (155 s)
+- 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (155 s)

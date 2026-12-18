@@ -29,6 +29,7 @@ mod qa;
 mod render;
 mod settings;
 mod smoke_vol;
+mod standin;
 
 use std::sync::Arc;
 use std::time::Instant;

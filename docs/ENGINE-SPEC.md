@@ -1201,7 +1201,11 @@ far; the budget picks the block size, so load changes how finely far things brea
 3. Coarse destruction (built 2026-12-18, `[coarse]`): support on blocks up to 819 m, coarse pieces (cells up to 51 m),
    mega missiles (50 / 150 / 400 m holes), coarse pieces break on landing; stress rows `km-tower`, `giga-tower`.
    `LIMITS` table moves to step 4 with the map-size caps; far LOD of km towers builds slowly (step 4).
-4. Bigger world (map size, km height) and dense skyscraper districts (generator recipes, stand-ins far); meteor storm.
+4. Dense skyscraper districts and meteor storm (built 2026-12-18, `[districts]`, `[standin]`): a 900 m downtown in
+   Outskirts (704 buildings, 33 skyscrapers to a 1 km supertall), stand-ins draw tall structures past 160 m, LOD and
+   near reach adapt to the load; meteor storm call (40 big meteors, 30 m holes). The world was already ±52 km wide and
+   52 km high. Not built (moved on, time-boxed): `LIMITS` table (to the step that next changes caps); each big meteor
+   still stalls 45–160 ms (hole + shell on the main thread: next, on a worker).
 5. Research, adaptive water: fill per cell, cells split near action and merge when calm, tall cells for deep water,
    smooth surface, falls inside buildings; every `FLUIDS` liquid.
 6. Fire, smoke, gas, heat on the hierarchy (building-sized fire zones, coarse volumes far).
@@ -1237,7 +1241,8 @@ far; the budget picks the block size, so load changes how finely far things brea
   cells collide on blocks alone), so a fall never makes pages; settling skips empty bricks (`drop_gap`); a landing
   breaks them on their grid (`impact_fracture`), at most `COARSE_PIECES` (48) coarse pieces at once.
 - Mega missiles: `BIG` rows with `air_r` (Mega 50 m, Tower breaker 150 m, Titan 400 m; launcher rows in `ROCKETS`
-  with `big`). `Game::void_sphere` voids the biggest blocks inside the sphere (rim no finer than r/16), clears stored
+  with `big`). `Game::void_sphere` voids the biggest blocks inside the sphere (rim no finer than r/8, and 3.2 m blocks
+  from a 10 m hole up: a 20 m hole on bricks took 100–270 ms in the downtown), clears stored
   pages there, then floods from the shell (top-down: only blocks that hold something) and breaks off what hangs.
 - Measured: 1 km tower holed by a tower breaker: event 17 ms (was 161: shell seeds asked one by one), ticks after
   ≤ 34 ms; 4.5 km tower holed by a titan at 2.2 km: event ~26 ms, worst frame 9 ms (far LOD forgets whole clusters on
@@ -1247,6 +1252,34 @@ far; the budget picks the block size, so load changes how finely far things brea
 - Not yet: far LOD of km towers (20–80 cm only; a 1 km tower takes ~15 s to appear from afar), coarse pieces' looks
   (blocky at scale 32), coarse water/fire on them (steps 5–6). Flaky: `tower-heavy` left one piece hovering in 2 of 4
   suite runs, never alone (time-boxed).
+
+## [districts] Dense districts (Built 2026-12-18, batch 14 step 4; `structures.rs`, `buildings.rs`)
+- `TerrainDesc::districts`: a box cut into blocks (`block` m + `street` m) on flattened ground; `district_plans` picks
+  one layout per block from its hash: the centre block holds the supertall (`top` floors), others 4 skyscrapers, 6
+  offices, 3 apartment blocks, or 7 × 7 = 49 small lots (house, shop, bank, low tower); floors grow toward the centre.
+  New `BUILDINGS` rows: skyscraper (60–160 floors), office (15–45), apartment block (8–18 floors, 50–96 m long).
+  Plans are generated on the pool (814 structures, 540k shapes, 11 ms); `store.generate` stamps whole chunks.
+- Outskirts downtown: (200, 2150)–(1096, 3046), blocks 112 m, streets 16 m, supertall 280 floors (~1 km), reached by a
+  road from the town. Test `the_downtown_has_a_supertall_skyscrapers_and_fifty_lot_blocks`.
+- Frames: offices and skyscrapers use a 2.4 m column grid (at 4.8 m the slab between columns is beyond concrete's
+  span: loose in the support check); cores keep their floors with a stairwell opening and a wall between the flights.
+  Known (time-boxed): a skyscraper's stair flights above ~25 floors read loose in a whole-tower check (they fall inside
+  the core when an edit checks them); `structures_are_placed_and_stand` notes it.
+- Measured (stress rows): `downtown` avg 8.5 / worst 14 ms, 2.7 GB; `downtown-fly` 8.4 / 13; `skyscraper-mega` 11 /
+  18–31; `meteor-storm` 17–19 / 160–190 (over target: the hole and shell search of each meteor run on the main
+  thread, 45–160 ms; next: on a worker).
+
+## [standin] Stand-ins for tall structures (Built 2026-12-18, batch 14 step 4; `standin.rs`)
+- A structure ≥ `TALL_M` (40 m) is drawn past `STANDIN_M` (160 m) as its stand-in: its solid shapes (massing only,
+  no interiors) rasterised at 1.6 m cells, cut into 51 m segments (each its own mesh, frustum-culled, in the shadow
+  pass), built on a worker (`BATCH` a request), uploaded within 1 ms a frame. Voided blocks and big-event scars show
+  (rebuilt when a change touches it). 431 segments for the downtown: 242 MB.
+- Far LOD builds clusters of tall structures only within `TALL_REACH` (190 m); clusters past it are dropped every
+  30 frames. LOD picks work from a sorted list rebuilt when the camera moves 16 m (the nearest 64 batches kept).
+- The near mesher's reach adapts: it shrinks 2 m while more than `MAX_CHUNKS` (1200) content chunks are inside and
+  grows back under 2/3 of that (downtown: 5.1 GB → 2.7 GB, worst frame 38 → 14 ms).
+- Test `segments_cover_a_supertall_and_follow_voids` (app). Not yet: stand-in looks (flat glass colour with dark
+  flecks), the stand-in / LOD hand-off can show a segment-sized gap for a few seconds while LOD fills in.
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one

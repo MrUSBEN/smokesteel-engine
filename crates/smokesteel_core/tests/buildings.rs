@@ -215,3 +215,20 @@ fn a_mega_missile_holes_a_one_km_tower() {
 fn a_titan_missile_holes_a_five_km_tower() {
     mega_hit(1500, 4, 0.5);
 }
+
+#[test]
+fn the_downtown_has_a_supertall_skyscrapers_and_fifty_lot_blocks() {
+    use smokesteel_core::buildings::{BLOCK, OFFICE, SKYSCRAPER};
+    use smokesteel_core::structures::{district_plans, District};
+    let d = District { x0: 200.0, z0: 2150.0, x1: 1096.0, z1: 3046.0, block: 112.0, street: 16.0, seed: 11, top: 280 };
+    let plans = district_plans(&d, 0);
+    let count = |k: usize| plans.iter().filter(|p| p.kind as usize == k).count();
+    let top = plans.iter().map(|p| p.floors).max().unwrap_or(0);
+    println!("downtown: {} lots, {} skyscrapers, {} offices, {} apartment blocks, top {} floors", plans.len(), count(SKYSCRAPER), count(OFFICE), count(BLOCK), top);
+    assert_eq!(top, 280, "the centre block holds the supertall");
+    assert!(count(SKYSCRAPER) >= 20 && count(OFFICE) >= 10 && count(BLOCK) >= 5);
+    // the small-lot blocks hold ~50 buildings each (7 × 7)
+    assert!(plans.len() >= 400, "dense: {} lots", plans.len());
+    // the same seed gives the same city
+    assert_eq!(district_plans(&d, 0).len(), plans.len());
+}

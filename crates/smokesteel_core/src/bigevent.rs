@@ -34,12 +34,13 @@ pub struct BigKind {
     pub air_r: f32,
 }
 
-pub static BIG: [BigKind; 5] = [
+pub static BIG: [BigKind; 6] = [
     BigKind { name: "Nuke", desc: "100 m blast: 40 m crater, everything levelled to 100 m, fires to 140 m, mushroom cloud", crater_r: 40.0, depth: 14.0, level_r: 100.0, stump: 0.6, push_r: 220.0, kill_r: 130.0, burn_r: 140.0, fires: 80, show: 0, air_r: 0.0 },
     BigKind { name: "Fuel depot", desc: "25 m blast: 10 m crater, levelled to 25 m, fireball", crater_r: 10.0, depth: 3.0, level_r: 25.0, stump: 1.2, push_r: 60.0, kill_r: 35.0, burn_r: 40.0, fires: 30, show: 1, air_r: 0.0 },
     BigKind { name: "Mega missile", desc: "50 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 140.0, kill_r: 70.0, burn_r: 80.0, fires: 30, show: 2, air_r: 50.0 },
     BigKind { name: "Tower breaker", desc: "150 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 380.0, kill_r: 200.0, burn_r: 220.0, fires: 60, show: 3, air_r: 150.0 },
     BigKind { name: "Titan missile", desc: "400 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 900.0, kill_r: 500.0, burn_r: 520.0, fires: 80, show: 4, air_r: 400.0 },
+    BigKind { name: "Big meteor", desc: "a 30 m hole through what it hits first, a crater where it lands", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 90.0, kill_r: 45.0, burn_r: 50.0, fires: 12, show: 1, air_r: 30.0 },
 ];
 
 /// How a big event looks (all lengths m, times s, colours linear rgb).

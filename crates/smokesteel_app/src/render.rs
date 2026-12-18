@@ -194,6 +194,8 @@ enum MeshRef {
     Far,
     /// A far LOD cluster (`lod.rs`).
     Lod(crate::lod::CKey),
+    /// A segment of a tall structure's far stand-in (`standin.rs`): structure key, segment.
+    Standin((usize, u16)),
     /// A far LOD cluster's previous mesh, fading out under its new one.
     LodOld(crate::lod::CKey),
     /// Near store chunks (`near.rs`): opaque merged per cluster (a run of its index buffer: chunks changing right
@@ -247,6 +249,7 @@ impl MeshRef {
             MeshRef::HingeOpaque(_) | MeshRef::HingeGlass(_) => "hinge",
             MeshRef::Far => "far",
             MeshRef::Lod(_) | MeshRef::LodOld(_) => "lod",
+            MeshRef::Standin(_) => "standin",
             MeshRef::Near(..) => "near",
             MeshRef::NearHot(_) => "near-hot",
             MeshRef::NearGlass(_) => "near-glass",
@@ -1076,6 +1079,9 @@ pub struct Renderer {
     /// to upload.
     lod: Option<crate::lod::Lod>,
     lod_mesh: std::collections::HashMap<crate::lod::CKey, PoolMesh>,
+    /// Stand-ins of tall structures (`standin.rs`): mesh and grid origin (global cells), by structure key.
+    standins: Option<crate::standin::Standins>,
+    standin_mesh: std::collections::HashMap<(usize, u16), (PoolMesh, crate::standin::Seg)>,
     /// World occupancy for the sky light baked into chunk meshes (`occ.rs`): the store's, and the window's own.
     occ: crate::occ::Occ,
     /// When each cluster's current mesh arrived (it fades in over `LOD_FADE`), and meshes it replaced (fading out).
@@ -1084,6 +1090,9 @@ pub struct Renderer {
     lod_todo: Vec<crate::lod::Built>,
     /// Level each uploaded far cluster mesh was built at (a rebuild at the same level replaces it without a fade).
     lod_lv: std::collections::HashMap<crate::lod::CKey, u8>,
+    /// Frames counted for the sweep of tall structures' far clusters.
+    tall_tick: u32,
+    standin_todo: Vec<crate::standin::Built>,
     /// Big world: the near mesher (`near.rs`), its uploaded chunk meshes (opaque, glass), finished meshes still to
     /// upload, store chunks the window changed this frame, and per cluster since when it is drawn near (fading in
     /// over the far mesh) or since when it stopped (fading out).
@@ -1783,11 +1792,15 @@ impl Renderer {
             far_done: None,
             lod: None,
             lod_mesh: std::collections::HashMap::new(),
+            standins: None,
+            standin_mesh: std::collections::HashMap::new(),
             occ: Default::default(),
             lod_born: std::collections::HashMap::new(),
             lod_old: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
             lod_lv: std::collections::HashMap::new(),
+            tall_tick: 0,
+            standin_todo: Vec::new(),
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
@@ -2159,12 +2172,13 @@ impl Renderer {
         let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
         let lod: u64 = self.lod_mesh.values().map(|m| m.slot.bytes(vs)).sum::<u64>() + self.lod_old.values().map(|m| m.0.slot.bytes(vs)).sum::<u64>();
         let ground: u64 = self.ground_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
+        let standin: u64 = self.standin_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
         let (pools, pused, pres) = self.pool.report();
         let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
         let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
         format!(
-            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
-            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
+            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), stand-ins {:.0} ({}, {} to build), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
+            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(standin), self.standin_mesh.len(), self.standins.as_ref().map_or(0, |s| s.pending()), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
         )
     }
 
@@ -2229,6 +2243,25 @@ impl Renderer {
 
     /// Far LOD: feed the worker, upload what it finished within a small budget.
     fn lod_step(&mut self, game: &mut Game) {
+        self.lod_step_inner(game);
+        // stand-ins that arrived, uploaded (a few a frame)
+        let t = std::time::Instant::now();
+        while let Some(b) = self.standin_todo.pop() {
+            // a rebuild replaces every segment of the structure
+            self.standin_mesh.retain(|k, _| k.0 != b.key);
+            for (i, mut seg) in b.segs.into_iter().enumerate() {
+                if let Some(m) = self.upload_pool(&seg.mesh) {
+                    seg.mesh = Default::default();
+                    self.standin_mesh.insert((b.key, i as u16), (m, seg));
+                }
+            }
+            if t.elapsed().as_secs_f32() * 1e3 > 1.0 {
+                break;
+            }
+        }
+    }
+
+    fn lod_step_inner(&mut self, game: &mut Game) {
         let Some(os) = game.outskirts.as_mut() else { return };
         let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
         let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
@@ -2288,6 +2321,7 @@ impl Renderer {
             self.occ.clear();
             near.region_changed(lo, hi);
             lod.region_changed(lo, hi);
+            self.standins.get_or_insert_with(|| crate::standin::Standins::new(os.store.terrain.clone())).region_changed(lo, hi);
             let cs = crate::lod::CLC as f32 * smokesteel_core::world::VS;
             let gone: Vec<crate::lod::CKey> = self.lod_mesh.keys().chain(self.lod_old.keys()).copied().filter(|c| levelled(c.0 as f32 * cs, c.2 as f32 * cs, (c.0 + 1) as f32 * cs, (c.2 + 1) as f32 * cs)).collect();
             for c in gone {
@@ -2344,6 +2378,24 @@ impl Renderer {
         }
         drop(_ta);
         let done = lod.step(&mut os.store, cam);
+        // stand-ins: built on their worker, uploaded as they come; a tall structure's LOD clusters past the reach go
+        let sti = self.standins.get_or_insert_with(|| crate::standin::Standins::new(os.store.terrain.clone()));
+        let (sb, sgone) = sti.step(&os.store.terrain, cam);
+        if !sgone.is_empty() {
+            self.standin_mesh.retain(|k, _| !sgone.contains(&k.0));
+        }
+        self.standin_todo.extend(sb);
+        self.tall_tick = self.tall_tick.wrapping_add(1);
+        if self.tall_tick % 30 == 0 {
+            let far: Vec<crate::lod::CKey> = self.lod_mesh.keys().copied().filter(|&c| lod.tall_far(c, cam)).collect();
+            for c in far {
+                self.lod_mesh.remove(&c);
+                self.lod_old.remove(&c);
+                self.lod_born.remove(&c);
+                self.lod_lv.remove(&c);
+                lod.drop_level(c);
+            }
+        }
         // (popped from the back: the newest batch's nearest first)
         self.lod_todo.extend(done.into_iter().rev());
         let t = std::time::Instant::now();
@@ -3063,7 +3115,7 @@ impl Renderer {
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
-            MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) => None,
+            MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) | MeshRef::Standin(_) => None,
             MeshRef::Near(c, _, _) => self.near_cl.get(&c).map(|m| &m.0),
             MeshRef::NearHot(k) => self.near_hot.get(&k).and_then(|m| m.as_ref()),
             MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
@@ -3079,6 +3131,7 @@ impl Renderer {
             MeshRef::Lod(k) => self.lod_mesh.get(&k),
             MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
             MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
+            MeshRef::Standin(k) => self.standin_mesh.get(&k).map(|m| &m.0),
             _ => None,
         }?;
         Some((m.slot.pool, m.slot.base as i32, m.slot.first, m.count))
@@ -3530,6 +3583,30 @@ impl Renderer {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
                     if (hand.is_none() || fade > 0.0) && fr_sun2.sees(lo, lo + Vec3::splat(cs as f32 * VS)) {
                         shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Lod(k), first, count: 1 });
+                    }
+                }
+            }
+            // stand-ins of tall structures past the reach of their LOD clusters
+            if let Some(sti) = self.standins.as_ref() {
+                let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
+                for (&k, (_, seg)) in &self.standin_mesh {
+                    if !sti.tall.contains_key(&k.0) {
+                        continue;
+                    }
+                    let (blo, bhi, origin) = (seg.lo, seg.hi, seg.origin);
+                    if crate::standin::dist_box(blo, bhi, cam) <= crate::standin::STANDIN_M {
+                        continue;
+                    }
+                    let (a, b) = (Vec3::new(blo[0] as f32, blo[1] as f32, blo[2] as f32) * VS, Vec3::new(bhi[0] as f32, bhi[1] as f32, bhi[2] as f32) * VS);
+                    if !fr_cam.sees(a, b) {
+                        continue;
+                    }
+                    let lo = Vec3::new(origin[0] as f32, origin[1] as f32, origin[2] as f32) * VS;
+                    let first = insts.len() as u32;
+                    insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0, 0.0, 0.0], FAR_FLAG));
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Standin(k), first, count: 1 });
+                    if fr_sun2.sees(a, b) {
+                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Standin(k), first, count: 1 });
                     }
                 }
             }

@@ -39,7 +39,7 @@ pub struct CallKind {
     pub point: bool,
 }
 
-pub static CALLS: [CallKind; 8] = [
+pub static CALLS: [CallKind; 9] = [
     CallKind { name: "Artillery barrage", desc: "10 guns × 8 shells over 10 s, anywhere in the ring", effect: Effect::Shells(crate::rocket::SHELL), r: 30.0, n: 80, secs: 10.0, col: 0xff3b2f, point: false },
     CallKind { name: "Meteor shower", desc: "100 meteors over 12 s across the ring", effect: Effect::Shells(crate::rocket::METEOR), r: 60.0, n: 100, secs: 12.0, col: 0xff8a1e, point: false },
     CallKind { name: "Water flood", desc: "600 m³ of water (columns, not particles) surging out around the entry point over 8 s", effect: Effect::Pour("water"), r: 6.0, n: 600, secs: 8.0, col: 0x3aa0ff, point: true },
@@ -48,6 +48,7 @@ pub static CALLS: [CallKind; 8] = [
     CallKind { name: "Junk drop", desc: "120 crates dropped over 4 s across the ring", effect: Effect::Drop(3), r: 8.0, n: 120, secs: 4.0, col: 0xb8bcc4, point: false },
     CallKind { name: "Nuke", desc: "one 100 m blast: crater, everything levelled to 100 m, fires, mushroom cloud (call it far away)", effect: Effect::Big(0), r: 100.0, n: 1, secs: 0.0, col: 0xffffff, point: false },
     CallKind { name: "Fuel depot blast", desc: "one 25 m blast: crater, levelled ring, fireball", effect: Effect::Big(1), r: 25.0, n: 1, secs: 0.0, col: 0xffa040, point: false },
+    CallKind { name: "Meteor storm", desc: "40 big meteors over 20 s across a 300 m ring: 30 m holes through towers", effect: Effect::Shells(crate::rocket::BIG_METEOR), r: 300.0, n: 40, secs: 20.0, col: 0xff5a1e, point: false },
 ];
 
 /// Size steps the R key cycles (radius and count scale), and their names.
@@ -91,7 +92,8 @@ const FLUIDS_UNIT_HALF: [&str; 1] = ["lava"];
 
 /// The call whose name contains `word` (case ignored): barrage, meteor, water, lava, fire, junk.
 pub fn find(word: &str) -> Option<usize> {
-    let w = word.to_lowercase();
+    // (words joined by `_` or `-` match a name with spaces: `meteor_storm`)
+    let w = word.to_lowercase().replace(['_', '-'], " ");
     CALLS.iter().position(|c| c.name.to_lowercase().contains(&w))
 }
 
