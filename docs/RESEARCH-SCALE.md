@@ -36,9 +36,39 @@ assets, few collapsible buildings). Our generator-made world lets the hierarchy 
    near the player pieces reach fine voxels from their source (generator + stored cells), far ones stay coarse and
    settle as coarse rubble.
 
-## Water (step 5) — to research
-Tall-cell grids (Irving et al. 2006; Chentanez & Müller 2011 "Real-time Eulerian water simulation using a restricted
-tall cell grid"), adaptive/sparse grids, FLIP, height-field + particle hybrids, water in shipped games.
+## Water (step 5)
+What shipped games and papers do for big water (searched 2026-12-18):
+- **Virtual pipes / shallow water columns** (O'Brien & Hodgins 1995; Mei et al. 2007; Kellomäki, *Large-Scale Water
+  Simulation in Games*, 2015): the standard for big water in games — one depth per column, flow through "pipes" to the
+  4 neighbours. Fast, stable, GPU-friendly, cost follows the surface not the volume. Limits: one layer (no water on a
+  floor above other water), no falls; 3D effects (splash, falls) are added as particles. Kellomäki extends it to big
+  moving bodies (dams built/broken at run time) and one extra blocking layer.
+- **Multi-layered heightfields** (Beneš & Forsbach 2001; Nilles et al. 2024 "3D real-time hydraulic erosion using
+  multi-layered heightmaps", 6 ms a step at 2048² on an RTX 3070; Moulder et al. 2018 "extended virtual pipes",
+  flooded passages, up to 5 layers): each column is a short stack of (bed, depth) layers; pipes join layers that
+  overlap in height with the neighbour's; a layer whose water runs off an edge feeds the layer below. This is what
+  gives water on every floor of a building and falls between them, at heightfield cost.
+- **Tall-cell grids** (Irving et al. 2006; Chentanez & Müller 2011, real-time on GPU, > 30 fps): 3D cubic cells near
+  the surface on one tall cell per column below — full 3D flow at the surface, the deep part one number. Narita &
+  Kanai 2025 extend it adaptively (~1/5 the cells). Our columns already are "all tall cell"; 3D detail near the player
+  is the particle fluid.
+- **Octree / adaptive liquids** (Ando & Batty 2020; Aanjaneya et al. 2017; Flynn et al. 2018): offline; resolution
+  follows the surface and the camera, cells split and merge. Taken: resolution by distance *and* activity.
+- **Voxel / cellular games** (DwarfCorp: a fill level per voxel cell, surface drawn from averaged heights; GPU voxel
+  sandboxes: cells fall, then spread sideways): simple and 3D, but cost per voxel and blocky unless the surface is
+  drawn from fill levels.
+
+## Design taken from this (ENGINE-SPEC `[water]`, batch 14 step 5)
+1. Keep the virtual-pipe columns (they already are tall cells with distance-adaptive width, 0.5–16 m) and add
+   **layers**: a page may have more than one layer over the same ground — water on a floor, a roof, a balcony, the
+   street under it. A layer's beds are scanned from its own top down; a column whose bed lies far under the layer's
+   floor (a stairwell, a window, the building's edge) is a **drop**: water reaching it falls to the layer below (made if
+   needed) and is drawn as a white falling sheet from the upper surface to the lower one.
+2. **Settled particles join columns everywhere** (not only in crowds far away), and the nearest pages use 0.25 m
+   columns, so a crater filled with the particle gun becomes one smooth surface with ramps at the edges instead of
+   lumps of particles. Moving water stays particles (splashes, jets).
+3. Resolution follows action and distance: fine pages where water moves near the player, coarse when far or still
+   (already by distance; settled pages keep their level).
 
 ## Crowds and cities (steps 4, 8)
 See ENGINE-SPEC `[density]` (Horizon Zero Dawn GPU placement, Ghost of Tsushima grass, impostors, AC Unity, Hitman,

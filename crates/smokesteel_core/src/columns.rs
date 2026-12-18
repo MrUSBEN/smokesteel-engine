@@ -51,6 +51,8 @@ const DRY_RATE: f32 = 0.0015;
 /// has: what a flood leaves on open ground drains in about a minute instead of lying as speckled patches for good.
 const SHEET: f32 = 0.03;
 const SOAK_RATE: f32 = 0.0005;
+/// A sheet soaks only once slower than this (m/s).
+const SOAK_STILL: f32 = 0.05;
 /// Deepest column (m) of a page that soaks (`SHEET`).
 const SHEET_PAGE: f32 = 0.3;
 /// Bed friction: damping (1/s) on a face is `FRIC · speed / depth` (quadratic drag, as in Manning's law: fast
@@ -1440,7 +1442,9 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
             // a film dries (soaks in, evaporates)
             pg.d[c] = (pg.d[c] - DRY_RATE * dt).max(0.0);
         }
-        if sheets && pg.kind[c] == crate::fluids::fluid::WATER && pg.d[c] > FILM && pg.d[c] < SHEET {
+        // (only a sheet that stopped: water still running down a crater's side soaked away before it got to the
+        // bottom, so a crater filled with the particle gun stayed dry, 2026-12-18)
+        if sheets && pg.kind[c] == crate::fluids::fluid::WATER && pg.d[c] > FILM && pg.d[c] < SHEET && pg.speed[c] < SOAK_STILL {
             pg.d[c] = (pg.d[c] - SOAK_RATE * dt).max(0.0);
         }
         // less the float noise of a deep column (a 25 m crater lake jittered by ~1e-5 m a step and never slept: 18
@@ -1600,6 +1604,10 @@ impl crate::game::Game {
     }
 
     pub(crate) fn update_cols(&mut self, dt: f32) {
+        // (before anything makes a page: a page's column size follows the distance to the player, and a stale focus
+        // from when the columns went idle made the first pour's pages 16 m columns, its water a film that dried in
+        // seconds: the particle-gun crater that stayed dry, play-test 2026-12-18)
+        self.cols.focus = self.pl.p;
         let edits = self.world.take_col_edits();
         self.cols.edits(&edits);
         self.fluids_in_cols(dt);
@@ -1609,7 +1617,6 @@ impl crate::game::Game {
             self.cols.stats.ms = 0.0;
             return;
         }
-        self.cols.focus = self.pl.p;
         self.cols.ambient = self.water.ambient;
         self.cols.step(&self.world, dt);
         self.apply_freezes();

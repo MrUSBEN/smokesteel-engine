@@ -617,3 +617,31 @@ fn nitrogen_poured_on_the_lake_freezes_a_crust_over_water() {
     assert!((b - bed).abs() < 0.3, "the bed stayed the lake bed, not the crust: {b:.2} vs {bed:.2}");
     assert!(l > bed + 1.0, "water stays under the ice: level {l:.2}");
 }
+
+#[test]
+fn poured_particles_keep_their_water_after_the_player_moved() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(7);
+    g.start(true);
+    // the columns went idle far from here (a stale focus made the first pour's pages 16 m columns: a film that dried)
+    g.pl.p += v3(300.0, 0.0, 0.0);
+    for _ in 0..30 {
+        g.step(1.0 / 60.0);
+    }
+    let at = g.pl.p + v3(0.0, 0.0, 20.0);
+    let n = 4000;
+    for i in 0..n {
+        let o = v3((i % 20) as f32 * 0.05, 3.0 + (i / 400) as f32 * 0.05, ((i / 20) % 20) as f32 * 0.05);
+        g.water.add(at + o, v3(0.0, 0.0, 0.0));
+    }
+    let poured = n as f32 * smokesteel_core::columns::PARTICLE_M3;
+    // (on flat ground a spill spreads and dries in time; the handover itself must keep it)
+    for _ in 0..(3.0 * 60.0) as i32 {
+        g.step(1.0 / 60.0);
+    }
+    let kept = g.cols.volume(None) + g.water.n as f32 * smokesteel_core::columns::PARTICLE_M3;
+    let lvl = g.cols.pages.iter().map(|p| p.lvl).min();
+    println!("poured {poured:.2} m³, kept {kept:.2} m³ ({} particles), finest page level {lvl:?}", g.water.n);
+    assert_eq!(lvl, Some(0), "pages beside the player are fine");
+    assert!(kept > poured * 0.8, "the water stays (not a film that dries): {kept:.2} of {poured:.2} m³");
+}
