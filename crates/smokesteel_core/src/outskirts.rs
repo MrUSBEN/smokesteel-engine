@@ -58,7 +58,7 @@ impl Game {
         g.outskirts = Some(Box::new(Outskirts { store, hold: false }));
         g.gas.bounded = false;
         // the test plaza (a 25-floor tower, a shop, a bank, a house): edit-mode buildings, part of the generator
-        if std::env::var("NOPLAZA").is_err() { crate::buildings::place_plaza(&mut g); }
+        crate::buildings::place_plaza(&mut g);
         g.scar_boxes.clear();
         g.pl.p = g.top_of_column(feet);
         g.pl.yaw = std::f32::consts::PI * 0.75;
