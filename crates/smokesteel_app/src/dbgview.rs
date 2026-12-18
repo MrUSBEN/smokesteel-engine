@@ -59,6 +59,8 @@ pub struct DbgView {
     pub table: usize,
     pub row: usize,
     pub tune_path: std::path::PathBuf,
+    /// The project folder whose table files load at start and reload when saved.
+    pub project: crate::project::Project,
     pub tune_msg: String,
     pub insts: Vec<DbgInst>,
     pub marks: usize,
@@ -93,6 +95,7 @@ impl DbgView {
             table: 0,
             row: 0,
             tune_path,
+            project: crate::project::Project::open(),
             tune_msg: String::new(),
             insts: Vec::new(),
             marks: 0,
@@ -115,14 +118,22 @@ impl DbgView {
         }
     }
 
-    /// Apply the tuning file next to the exe (if any).
+    /// Load the project's table files, then an old tuning file next to the exe (if any) on top.
     pub fn load_tuning(&mut self) {
+        self.project.load_all();
+        self.tune_msg = self.project.msg.clone();
         if let Ok(t) = std::fs::read_to_string(&self.tune_path) {
             let (n, bad) = live::apply(&t);
-            self.tune_msg = format!("tuning.txt: {n} values applied{}", if bad.is_empty() { String::new() } else { format!(", {} lines not understood", bad.len()) });
+            self.tune_msg += &format!(" · tuning.txt: {n} values applied{}", if bad.is_empty() { String::new() } else { format!(", {} lines not understood", bad.len()) });
         }
     }
+    /// Save every table into the project's files (or, with no project folder, changed values into tuning.txt).
     pub fn save_tuning(&mut self) {
+        if self.project.root.is_some() {
+            self.project.save_all();
+            self.tune_msg = self.project.msg.clone();
+            return;
+        }
         let s = live::dump_changes();
         let n = s.lines().count();
         self.tune_msg = match std::fs::write(&self.tune_path, format!("# Smokesteel tuning: table | row | column | value (only values changed from the defaults)\n{s}")) {
@@ -519,7 +530,7 @@ impl DbgView {
                     (t.set)(self.row, k, (t.get_default)(self.row, k));
                 }
             }
-            if ui.button("Save tuning.txt").clicked() {
+            if ui.button("Save project tables").clicked() {
                 self.save_tuning();
             }
             if ui.button("Reload").clicked() {

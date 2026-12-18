@@ -72,6 +72,7 @@ struct Ctx {
     shots: usize,
     debug: crate::debug::Debug,
     dbg: crate::dbgview::DbgView,
+    ed: crate::editor::Editor,
     fails: usize,
 }
 
@@ -91,6 +92,9 @@ impl Ctx {
             "clouds" => g.clouds().len() as f64,
             "fires" => (g.fires.len() + g.blocks.cells()) as f64,
             "blocks" => g.blocks.on.len() as f64,
+            "edit_cells" => g.edits.last_cells as f64,
+            "edit_undo" => g.edits.history().0 as f64,
+            "edit_redo" => g.edits.history().1 as f64,
             "blocks_lit" => g.blocks.lit as f64,
             "rooms" => g.rooms.rooms.len() as f64,
             "body_fires" => g.bodies.iter().map(|b| b.fire.len()).sum::<usize>() as f64,
@@ -304,6 +308,10 @@ impl Ctx {
         self.dbg.zone(self.game.playing && self.game.outskirts.is_none() && self.game.cam_pos.z > demo_z);
         self.dbg.build(&self.game);
         self.r.debug = self.dbg.insts.clone();
+        if self.ed.on {
+            self.ed.update_aim(&self.game);
+            self.ed.preview(&self.game, &mut self.r.debug);
+        }
         self.r.sync(&mut self.game);
         self.r.settle_exposure(&self.game);
         // one throwaway frame for the view meter, then adapt to it fully
@@ -319,10 +327,12 @@ impl Ctx {
         let counts = self.counts();
         let dbg = &mut self.debug;
         let dv = &mut self.dbg;
-        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
-        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
+        let ed = &mut self.ed;
+        let pd = dv.project.dir("prefabs");
+        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
+        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
         first.textures_delta.append(o2.textures_delta);
-        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); drop(dbg.ui(c, &counts)) });
+        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
         // keep texture uploads (the font atlas) from the settling pass
         first.textures_delta.append(std::mem::take(&mut out.textures_delta));
         out.textures_delta = first.textures_delta;
@@ -874,6 +884,82 @@ impl Ctx {
                 self.r.count_kinds = true;
                 self.log.push(format!("draws {} (+far shadow) in {} calls (multi-draw {}) by kind: {}", self.r.stats.draws, self.r.stats.calls, self.r.multi_draw, self.r.draw_kinds));
             }
+            // edit mode (editor.rs): edit on|off | tool NAME | mode NAME | shape NAME | mat NAME | size X Y Z | radius R |
+            // step S | depth D | click [2] (2 = right) | undo | redo | copy | cut | paste | turn | mirror | save NAME |
+            // load NAME | nofall on|off
+            "edit" => {
+                use crate::editor::Tool;
+                use smokesteel_core::edit::{GroundKind, Mode, Shape};
+                let a = parts.get(1).copied().unwrap_or("");
+                let b = parts.get(2).copied().unwrap_or("");
+                let ed = &mut self.ed;
+                let g = &mut self.game;
+                match a {
+                    "on" | "off" => {
+                        if (a == "on") != ed.on {
+                            let mut p = false;
+                            ed.toggle(g, &mut p);
+                        }
+                    }
+                    "tool" => ed.tool = match b { "box" => Tool::Box, "ground" => Tool::Ground, "extrude" => Tool::Extrude, "select" => Tool::Select, "paste" => Tool::Paste, _ => Tool::Brush },
+                    "mode" => {
+                        ed.mode = match b { "carve" => Mode::Carve, "paint" => Mode::Paint, "smooth" => Mode::Smooth, _ => Mode::Fill };
+                        ed.ground = match b { "lower" => GroundKind::Lower, "flatten" => GroundKind::Flatten, "smoothground" => GroundKind::Smooth, _ => GroundKind::Raise };
+                    }
+                    "shape" => ed.shape = match b { "sphere" => Shape::Sphere, "cylinder" => Shape::Cylinder, _ => Shape::Box },
+                    "mat" => match smokesteel_core::material::MATERIALS.iter().position(|m| m.name.eq_ignore_ascii_case(b)) {
+                        Some(i) => ed.mat = i as u8,
+                        None => self.log.push(format!("edit: no material {b}")),
+                    },
+                    "size" => ed.size = [f(2)? as i32, f(3)? as i32, f(4)? as i32],
+                    "radius" => ed.radius = f(2)? as i32,
+                    "step" => ed.step = f(2)? as i32,
+                    "depth" => ed.depth = f(2)? as i32,
+                    "click" => {
+                        ed.update_aim(g);
+                        ed.click(g, b != "2");
+                    }
+                    "undo" => g.apply(0, smokesteel_core::input::Cmd::Undo),
+                    "redo" => g.apply(0, smokesteel_core::input::Cmd::Redo),
+                    "copy" => ed.copy(g, false),
+                    "cut" => ed.copy(g, true),
+                    "paste" => {
+                        ed.update_aim(g);
+                        ed.paste(g);
+                    }
+                    "turn" => ed.rot = (ed.rot + 1) % 4,
+                    "mirror" => {
+                        ed.update_aim(g);
+                        ed.set_mirror(g);
+                    }
+                    "save" => {
+                        ed.prefab_name = b.to_string();
+                        let d = self.dbg.project.dir("prefabs");
+                        ed.save_prefab(g, d);
+                    }
+                    "load" => {
+                        let d = self.dbg.project.dir("prefabs");
+                        ed.load_prefab(g, d, b);
+                    }
+                    "nofall" => g.edits.no_support = b != "off",
+                    _ => self.log.push(format!("edit: unknown '{a}'")),
+                }
+                self.log.push(format!("edit {a}: {} (aim {:?})", self.ed.msg, self.ed.aim.map(|x| x.0)));
+            }
+            // project: status | reload (re-read changed table files now) | save (write every table file)
+            "project" => {
+                match parts.get(1).copied() {
+                    Some("reload") => {
+                        let ch = self.dbg.project.poll(true);
+                        self.log.push(format!("project reload: {:?}", ch));
+                    }
+                    Some("save") => {
+                        self.dbg.project.save_all();
+                    }
+                    _ => {}
+                }
+                self.log.push(format!("project {:?}: {}", self.dbg.project.root, self.dbg.project.msg));
+            }
             "say" => self.debug.print(parts[1..].join(" ")),
             // debug layer (see dbgview): overlay FIELD|off, vectors ID|off, shapes ID..|off, slice x|y|z V|off,
             // xray on|off, range LO HI, radius R, dalpha A, dbgpanel views|events|inspect|systems|tables|off,
@@ -1333,7 +1419,7 @@ pub fn main(args: &[String]) {
     let mut r = Renderer::new_headless(w, h);
     r.load_world(&mut game);
     let egui = EguiPainter::new(&r.device, r.format);
-    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), fails: 0 };
+    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), ed: crate::editor::Editor::default(), fails: 0 };
     // no fade-in animations in still shots
     c.hud.ctx.style_mut(|s| s.animation_time = 0.0);
     c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));

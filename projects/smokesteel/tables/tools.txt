@@ -1,0 +1,291 @@
+# tools — Smokesteel project table. Edit a number and save: the running game reloads it.
+# Rows and columns are named by the engine; a missing line keeps the built-in value.
+
+[Crowbar]
+range = 2.5
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0
+radius = 0.17
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Sledgehammer]
+range = 2.8
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0
+radius = 0.3
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Blowtorch]
+range = 2
+flame_len = 0.25
+reach = 0.8
+wind = 0
+cooldown = 0.05
+radius = 0.12
+power = 60000
+flame_t = 1800
+fuse = 0
+flame_h = 2000
+jet = 3
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Pipe bomb]
+range = 0
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.9
+radius = 0.85
+power = 0
+flame_t = 0
+fuse = 2.2
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 1400
+fire_h = 4000
+detail = 1
+
+[Breaching charge]
+range = 2.3
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 1.2
+radius = 1.05
+power = 0
+flame_t = 0
+fuse = 3
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 1600
+fire_h = 5000
+detail = 1
+
+[Thermal lance]
+range = 2.5
+flame_len = 0.3
+reach = 0.7
+wind = 0
+cooldown = 0.05
+radius = 0.15
+power = 140000
+flame_t = 4000
+fuse = 0
+flame_h = 20000
+jet = 6
+spool = 0.6
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Rifle]
+range = 60
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.16
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Particle gun]
+range = 6
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Object gun]
+range = 12
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.18
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Remover]
+range = 30
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.15
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Light tool]
+range = 12
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.25
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Gas gun]
+range = 8
+flame_len = 0
+reach = 0
+wind = 90
+cooldown = 0
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Pickaxe]
+range = 2.4
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0
+radius = 0.12
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[RPG]
+range = 1000
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 1.8
+radius = 1.3
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 1600
+fire_h = 5000
+detail = 1
+
+[Field radio]
+range = 2000
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.6
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Cutter]
+range = 2.5
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0
+
+[Blade launcher]
+range = 60
+flame_len = 0
+reach = 0
+wind = 0
+cooldown = 0.45
+radius = 0
+power = 0
+flame_t = 0
+fuse = 0
+flame_h = 0
+jet = 0
+spool = 0
+fire_t = 0
+fire_h = 0
+detail = 0

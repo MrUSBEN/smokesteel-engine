@@ -391,6 +391,8 @@ pub struct Game {
     pub prof: Prof,
     /// When `Some`, the player's commands (no mouse look) are collected here with the game time (developer log).
     pub cmd_log: Option<Vec<(f32, crate::input::Cmd)>>,
+    /// Edit mode: undo/redo history, clipboard, mirror (`edit.rs`).
+    pub edits: crate::edit::Edits,
     pub(crate) spray_acc: f32,
     pub money: i64,
     pub shown_money: f32,
@@ -707,6 +709,7 @@ impl Game {
             melt_push: V3::ZERO,
             frozen: 0,
             cmd_log: None,
+            edits: Default::default(),
             events: crate::probe::Events::default(),
             reacting: Default::default(),
             gas: Default::default(),

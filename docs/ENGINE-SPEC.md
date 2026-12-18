@@ -1169,7 +1169,7 @@ needed layers, then edit, instead of building from scratch.
 ## [batch13] Next batch: tools, buildings, living world, weapons, car (Planned 2026-12-18, user agreed)
 Order: 1 draw-call merging → 2 data tables into project files → 3 edit mode v1 → 4 building generator v1 → 5 vegetation
 → 6 street/city-block generator + building LODs → 7 NPC routine layer.
-Step 1 built 2026-12-18: shared mesh pools + multi-draw indirect, far-cascade culling (PERFORMANCE "Draw-call merging"). Weapons and the car slot in after step 4 (they
+Steps 1–3 built 2026-12-18 (`[project]`, `[editmode]`). Step 1: shared mesh pools + multi-draw indirect, far-cascade culling (PERFORMANCE "Draw-call merging"). Weapons and the car slot in after step 4 (they
 stress-test the buildings): flamethrower, remote charges, jeep.
 - **Edit mode v1 (in-world face first):** every edit is a command (undo/redo, replay, MP-ready); noclip fly, sim paused or
   running; brushes box/sphere/line fill+carve with material picker, paint, smooth, extrude, wall/floor drag, mirror/rotate;
@@ -1184,6 +1184,38 @@ stress-test the buildings): flamethrower, remote charges, jeep.
   controlled demolition of any building.
 - **Jeep:** arcade raycast-wheel vehicle (suspension springs per wheel against the voxel world, grip curves, anti-roll,
   air control, self-righting), smooth on rough terrain and rubble; one rigid body, damage later. Numbers in a `VEHICLES` row.
+
+## [project] Project folders (Built 2026-12-18, batch 13 step 2)
+- A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
+  file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.
+- Table files hold every value (`live::write_table`: a `[row]` block per row, `knob = value` lines); loading resets the
+  table to built-in values first, so a deleted line means "built-in" (`live::load_table`). Missing files are written
+  from the built-in values on start. Rows and columns are named by the engine: new rows still need code (later step).
+- Found next to the exe (`projects/`), one or two folders up (dist/, target/release in the repo) or in the working
+  folder; `SMOKESTEEL_PROJECT` points elsewhere. No folder: built-in tables, nothing written.
+- Hot reload: the app checks the files' change times once a second between steps and reloads a changed table
+  (`project.rs`, devlog `PROJECT` lines). The debug panel's Tables tab saves into the project files; an old
+  `tuning.txt` beside the exe still applies on top. Headless: `project`, `project reload`, `project save`.
+- Test: core `tests/project.rs` (every table round-trips exactly; edits apply; missing lines revert; bad lines reported).
+
+## [editmode] Edit mode, in-world face (Built 2026-12-18, batch 13 step 3)
+- F2 toggles it (in a game). You fly (N speed via the wheel); the sim keeps running (F6 pauses). Left click applies the
+  tool, right click does its opposite (carve / lower / pull in / turn); hold Q to use the panel with the mouse.
+- Every change is `Cmd::Edit(Op)` / `Cmd::Undo` / `Cmd::Redo` (core `edit.rs`): recorded, replayable, MP-ready. Each op
+  keeps the old value of every cell it wrote (undo history capped at 16M cells, oldest dropped), at most 4M cells an op.
+- Tools (`editor.rs`, keys 1–6): **Brush** (box / sphere / cylinder; fill / carve / paint / smooth; size in cells,
+  `[` `]` scale; fill sits against the aimed face), **Box** (two clicks span any box: walls, floors, rooms), **Ground**
+  (raise / lower with a cosine falloff, flatten to the centre height, smooth; only natural ground materials, so walls
+  and roads are left alone; Paint mode raises with the chosen material), **Extrude** (push the aimed face out by a
+  depth over a disc; right click pulls in), **Select** (two clicks: Copy, Cut, Delete, Save prefab), **Paste**
+  (R / right click turns, mirror, paste air). M sets a mirror plane at the aimed x: every brush repeats across it.
+  "No falling" stops edits from marking support checks (build floating parts). Ctrl+Z/Y/C/X/V.
+- Prefabs: `projects/<name>/prefabs/<name>.prefab` (text header + run-length cells), listed in the panel.
+- Preview: outlines of what a click changes (green fill, red carve, blue paint, white selection, violet paste).
+- Headless `edit …` commands (see headless.rs) and metrics `edit_cells`, `edit_undo`, `edit_redo`; QA scenario
+  `outskirts-edit`; core `tests/edit.rs`.
+- Not yet: Workbench panels, saving levels (edits live in the world store like any damage; level files come with the
+  generator layer), terrain paint of strata, gizmos.
 
 ## [density] Dense nature, cities and crowds at stable fps (Planned 2026-12-18)
 Rule: a cheap stand-in at every distance; only what is touched becomes voxels (same as `[attention]`).

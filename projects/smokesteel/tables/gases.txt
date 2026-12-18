@@ -1,0 +1,68 @@
+# gases — Smokesteel project table. Edit a number and save: the running game reloads it.
+# Rows and columns are named by the engine; a missing line keeps the built-in value.
+
+[Smoke]
+rise = 0.2
+diffuse = 0.02
+settle = 0.03
+condense_t = -inf
+lel = 1
+burn_t = 0
+burn_heat = 0
+breathe = 1
+haze_from = 0.012
+
+[Steam]
+rise = 0.4
+diffuse = 0.03
+settle = 0.25
+condense_t = 100
+lel = 1
+burn_t = 0
+burn_heat = 0
+breathe = 1
+haze_from = 0.012
+
+[Carbon dioxide]
+rise = -0.12
+diffuse = 0.02
+settle = 0.05
+condense_t = -inf
+lel = 1
+burn_t = 0
+burn_heat = 0
+breathe = 1
+haze_from = 0.15
+
+[Carbon monoxide]
+rise = 0
+diffuse = 0.02
+settle = 0.05
+condense_t = -inf
+lel = 0.12
+burn_t = 610
+burn_heat = 1900
+breathe = 20
+haze_from = 0.06
+
+[Hydrogen]
+rise = 1
+diffuse = 0.08
+settle = 0.06
+condense_t = -inf
+lel = 0.04
+burn_t = 560
+burn_heat = 2000
+breathe = 1
+haze_from = 0.012
+
+[Nitrogen]
+rise = -0.2
+diffuse = 0.03
+settle = 0.35
+condense_t = -inf
+lel = 1
+burn_t = 0
+burn_heat = 0
+breathe = 1
+haze_from = 0.012

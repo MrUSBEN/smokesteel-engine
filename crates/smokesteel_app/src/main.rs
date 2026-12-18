@@ -9,6 +9,7 @@ mod cols;
 mod dbgview;
 mod debug;
 mod devlog;
+mod editor;
 mod far;
 mod fog;
 mod lod;
@@ -23,6 +24,7 @@ mod occ;
 mod pmesh;
 mod ground;
 mod post;
+mod project;
 mod qa;
 mod render;
 mod settings;
@@ -92,6 +94,9 @@ struct State {
     last: Instant,
     debug: debug::Debug,
     dbg: dbgview::DbgView,
+    editor: editor::Editor,
+    /// Ctrl held (edit mode shortcuts).
+    ctrl: bool,
     fps_cap: Option<f32>,
     timescale: f32,
     /// Fixed-tick accumulator.
@@ -126,9 +131,61 @@ impl State {
         }
     }
 
+    /// Edit-mode keys; true when used (movement keys fall through to the game so you can fly).
+    fn edit_key(&mut self, code: KeyCode, down: bool, repeat: bool) -> bool {
+        use editor::Tool;
+        match code {
+            KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD | KeyCode::Space | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyC if !self.ctrl => return false,
+            KeyCode::Escape | KeyCode::F1 | KeyCode::Backquote | KeyCode::F3 | KeyCode::F4 | KeyCode::F5 | KeyCode::F6 | KeyCode::F7 | KeyCode::F8 => return false,
+            KeyCode::KeyQ => {
+                self.editor.panel_mouse = down;
+                self.sync_grab();
+                return true;
+            }
+            _ => {}
+        }
+        if !down || repeat {
+            return true;
+        }
+        let e = &mut self.editor;
+        let g = &mut self.game;
+        match code {
+            KeyCode::KeyZ if self.ctrl => g.apply(0, Cmd::Undo),
+            KeyCode::KeyY if self.ctrl => g.apply(0, Cmd::Redo),
+            KeyCode::KeyC if self.ctrl => e.copy(g, false),
+            KeyCode::KeyX if self.ctrl => e.copy(g, true),
+            KeyCode::KeyV if self.ctrl => {
+                e.tool = Tool::Paste;
+                e.paste(g);
+            }
+            KeyCode::KeyR => e.rot = (e.rot + 1) % 4,
+            KeyCode::KeyM => e.set_mirror(g),
+            KeyCode::Delete => {
+                if let Some((lo, hi)) = e.sel {
+                    g.apply(0, Cmd::Edit(smokesteel_core::edit::Op::Brush { shape: smokesteel_core::edit::Shape::Box, mode: smokesteel_core::edit::Mode::Carve, mat: 0, lo, hi }));
+                }
+            }
+            KeyCode::BracketLeft | KeyCode::BracketRight => {
+                let k = if code == KeyCode::BracketRight { 1.25 } else { 0.8 };
+                for a in 0..3 {
+                    e.size[a] = ((e.size[a] as f32 * k).round() as i32).clamp(1, 128).max(if k > 1.0 { e.size[a] + 1 } else { 1 }).min(128);
+                }
+                e.radius = ((e.radius as f32 * k).round() as i32).clamp(1, 120);
+            }
+            KeyCode::Digit1 => e.tool = Tool::Brush,
+            KeyCode::Digit2 => e.tool = Tool::Box,
+            KeyCode::Digit3 => e.tool = Tool::Ground,
+            KeyCode::Digit4 => e.tool = Tool::Extrude,
+            KeyCode::Digit5 => e.tool = Tool::Select,
+            KeyCode::Digit6 => e.tool = Tool::Paste,
+            _ => {}
+        }
+        true
+    }
+
     /// Keep mouse capture in step with the game's menus.
     fn sync_grab(&mut self) {
-        let want = self.game.playing && !self.debug.console && !self.dbg.wants_mouse();
+        let want = self.game.playing && !self.debug.console && !self.dbg.wants_mouse() && !(self.editor.on && self.editor.panel_mouse);
         if want != self.grabbed {
             self.set_grab(want);
         }
@@ -207,9 +264,15 @@ impl State {
         };
         let dbg = &mut self.debug;
         let dv = &mut self.dbg;
+        let ed = &mut self.editor;
+        if ed.on {
+            ed.update_aim(&self.game);
+        }
+        let prefab_dir = dv.project.dir("prefabs");
         let mut cmd = None;
         let (out, actions) = self.hud.run(input, &mut self.game, vp, size, true, &mut |ctx, game| {
             dv.ui(ctx, game);
+            ed.ui(ctx, game, prefab_dir.clone());
             cmd = dbg.ui(ctx, &counts);
         });
         if !actions.is_empty() || cmd.is_some() {
@@ -244,8 +307,10 @@ impl State {
         // the demo wing and the walkway in front of it show the heat view by themselves
         let demo_z = (smokesteel_core::level::WING_Z[0] - smokesteel_core::level::WZ) as f32 * smokesteel_core::world::VS;
         self.dbg.zone(self.game.playing && self.game.outskirts.is_none() && self.game.cam_pos.z > demo_z);
+        self.dbg.project.poll(false);
         self.dbg.build(&self.game);
         std::mem::swap(&mut self.renderer.debug, &mut self.dbg.insts);
+        self.editor.preview(&self.game, &mut self.renderer.debug);
         let egui = &mut self.egui;
         self.renderer.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, size));
         if let Some(s) = shown {
@@ -529,6 +594,8 @@ impl ApplicationHandler for App {
             last: Instant::now(),
             debug: debug::Debug::new(),
             dbg: dbgview::DbgView::new(),
+            editor: editor::Editor::default(),
+            ctrl: false,
             fps_cap: None,
             timescale: 1.0,
             clock: Default::default(),
@@ -575,6 +642,12 @@ impl ApplicationHandler for App {
                     st.set_grab(true);
                     return;
                 }
+                if st.editor.on && st.grabbed {
+                    if state == ElementState::Pressed {
+                        st.editor.click(&mut st.game, b == 0);
+                    }
+                    return;
+                }
                 if st.grabbed {
                     match state {
                         ElementState::Pressed => st.game.apply(0, Cmd::MouseDown(b)),
@@ -595,8 +668,21 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(m) => st.ctrl = m.state().control_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed && !event.repeat && code == KeyCode::F2 && st.game.playing && !st.debug.console {
+                    st.editor.toggle(&mut st.game, &mut st.dbg.paused);
+                    let d = st.dbg.project.dir("prefabs");
+                    st.editor.refresh_prefabs(d);
+                    st.game.keys.clear();
+                    st.game.apply(0, Cmd::MouseUp(0));
+                    st.sync_grab();
+                    return;
+                }
+                if st.editor.on && !st.debug.console && st.edit_key(code, event.state == ElementState::Pressed, event.repeat) {
+                    return;
+                }
                 if event.state == ElementState::Pressed && !event.repeat {
                     match code {
                         KeyCode::F3 => {

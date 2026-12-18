@@ -22,6 +22,10 @@ pub enum Cmd {
     Select(usize),
     /// The window lost focus: let go of everything.
     FocusLost,
+    /// Edit mode: change the world (`edit.rs`).
+    Edit(crate::edit::Op),
+    Undo,
+    Redo,
 }
 
 /// A command stamped with the tick it arrived in and who sent it.
@@ -63,6 +67,9 @@ impl Game {
             Cmd::Wheel(d) => self.wheel(d),
             Cmd::Select(i) => self.select(i),
             Cmd::FocusLost => self.focus_lost(),
+            Cmd::Edit(op) => self.edit(op),
+            Cmd::Undo => self.undo_edit(),
+            Cmd::Redo => self.redo_edit(),
         }
     }
 

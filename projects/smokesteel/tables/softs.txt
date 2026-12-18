@@ -1,0 +1,72 @@
+# softs — Smokesteel project table. Edit a number and save: the running game reloads it.
+# Rows and columns are named by the engine; a missing line keeps the built-in value.
+
+[Rope]
+mass = 0.012
+stretch = 1
+bend = 0.02
+pressure = 0
+damping = 0.05
+friction = 0.5
+tear = 3
+burn_j = 2500
+
+[Steel cable]
+mass = 0.03
+stretch = 1
+bend = 0.12
+pressure = 0
+damping = 0.05
+friction = 0.3
+tear = 0
+burn_j = 0
+
+[Chain]
+mass = 0.09
+stretch = 1
+bend = 0
+pressure = 0
+damping = 0.03
+friction = 0.35
+tear = 0
+burn_j = 0
+
+[Curtain]
+mass = 0.006
+stretch = 0.95
+bend = 0.04
+pressure = 0
+damping = 0.4
+friction = 0.7
+tear = 3
+burn_j = 600
+
+[Flag]
+mass = 0.0015
+stretch = 0.95
+bend = 0.02
+pressure = 0
+damping = 0.3
+friction = 0.6
+tear = 3
+burn_j = 300
+
+[Squishy ball]
+mass = 0.02
+stretch = 0.9
+bend = 0
+pressure = 0.5
+damping = 0.02
+friction = 0.8
+tear = 0
+burn_j = 4000
+
+[Jelly]
+mass = 0.02
+stretch = 0.25
+bend = 0
+pressure = 0.08
+damping = 0.6
+friction = 0.9
+tear = 0
+burn_j = 1500

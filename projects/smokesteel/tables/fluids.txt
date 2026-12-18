@@ -1,0 +1,282 @@
+# fluids — Smokesteel project table. Edit a number and save: the running game reloads it.
+# Rows and columns are named by the engine; a missing line keeps the built-in value.
+
+[Water]
+dens = 1000
+visc = 0.04
+yield = 0
+drag = 0.005
+damp = 0
+evap = 8
+melt = 0
+t0 = 15
+cap = 4.18
+cond = 0.6
+latent = 334
+emis = 0.95
+contact = 500
+boil = 100
+vap = 2260
+stiff = 0
+douse = 1
+dry = 0
+
+[Honey]
+dens = 1420
+visc = 0.6
+yield = 0.012
+drag = 0.2
+damp = 80
+evap = 0
+melt = inf
+t0 = NaN
+cap = 3
+cond = 0.5
+latent = 0
+emis = 0.9
+contact = 300
+boil = inf
+vap = 0
+stiff = 0
+douse = 0.5
+dry = 0
+
+[Tar]
+dens = 1150
+visc = 0.3
+yield = 0
+drag = 0.03
+damp = 2.5
+evap = 0
+melt = inf
+t0 = NaN
+cap = 2
+cond = 0.2
+latent = 0
+emis = 0.95
+contact = 300
+boil = inf
+vap = 0
+stiff = 0
+douse = 0
+dry = 0
+
+[Ice cream]
+dens = 550
+visc = 0.75
+yield = 0.3
+drag = 0.7
+damp = 6
+evap = 0
+melt = inf
+t0 = -10
+cap = 3
+cond = 0.5
+latent = 0
+emis = 0.95
+contact = 300
+boil = inf
+vap = 0
+stiff = 0
+douse = 0.6
+dry = 0
+
+[Lava]
+dens = 2600
+visc = 0.5
+yield = 0.02
+drag = 0.3
+damp = 5
+evap = 0
+melt = 1100
+t0 = 1200
+cap = 2.9
+cond = 1.5
+latent = 1080
+emis = 0.9
+contact = 2000
+boil = inf
+vap = 0
+stiff = 18
+douse = 0
+dry = 0
+
+[Molten metal]
+dens = 7000
+visc = 0.12
+yield = 0
+drag = 0.12
+damp = 2.5
+evap = 0
+melt = 1400
+t0 = 1600
+cap = 4.5
+cond = 30
+latent = 2100
+emis = 0.35
+contact = 3000
+boil = inf
+vap = 0
+stiff = 30
+douse = 0
+dry = 0
+
+[Radioactive goo]
+dens = 1300
+visc = 0.25
+yield = 0
+drag = 0.05
+damp = 1.2
+evap = 0
+melt = inf
+t0 = NaN
+cap = 3.5
+cond = 0.6
+latent = 0
+emis = 0.9
+contact = 300
+boil = inf
+vap = 0
+stiff = 0
+douse = 0.3
+dry = 40
+
+[Sand]
+dens = 1600
+visc = 0.1
+yield = 0
+drag = 0.5
+damp = 8
+evap = 0
+melt = inf
+t0 = NaN
+cap = 1.3
+cond = 0.3
+latent = 0
+emis = 0.9
+contact = 200
+boil = inf
+vap = 0
+stiff = 0
+douse = 0.8
+dry = 0
+
+[Molten glass]
+dens = 2400
+visc = 0.55
+yield = 0
+drag = 0.6
+damp = 3
+evap = 0
+melt = 900
+t0 = 1300
+cap = 2.5
+cond = 1.2
+latent = 0
+emis = 0.9
+contact = 1500
+boil = inf
+vap = 0
+stiff = 14
+douse = 0
+dry = 0
+
+[Molten slag]
+dens = 3000
+visc = 0.6
+yield = 0.015
+drag = 0.5
+damp = 5
+evap = 0
+melt = 1150
+t0 = 1350
+cap = 2.6
+cond = 1
+latent = 800
+emis = 0.85
+contact = 1500
+boil = inf
+vap = 0
+stiff = 16
+douse = 0
+dry = 0
+
+[Liquid nitrogen]
+dens = 808
+visc = 0.03
+yield = 0
+drag = 0.05
+damp = 0.5
+evap = 0
+melt = -210
+t0 = -196
+cap = 1.65
+cond = 0.14
+latent = 0
+emis = 0
+contact = 5000
+boil = -196
+vap = 161
+stiff = 0
+douse = 0.6
+dry = 0
+
+[Snow]
+dens = 300
+visc = 0.1
+yield = 0
+drag = 0.6
+damp = 9
+evap = 0
+melt = 0
+t0 = -5
+cap = 0.6
+cond = 0.15
+latent = 100
+emis = 0.97
+contact = 100
+boil = inf
+vap = 0
+stiff = 0
+douse = 0.5
+dry = 0
+
+[Acid]
+dens = 1840
+visc = 0.04
+yield = 0
+drag = 0.005
+damp = 0
+evap = 8
+melt = -30
+t0 = 15
+cap = 4.18
+cond = 0.6
+latent = 334
+emis = 0.95
+contact = 500
+boil = 110
+vap = 2260
+stiff = 0
+douse = 0.3
+dry = 0
+
+[Molten copper]
+dens = 8000
+visc = 0.12
+yield = 0
+drag = 0.12
+damp = 2.5
+evap = 0
+melt = 1085
+t0 = 1200
+cap = 3.9
+cond = 160
+latent = 1830
+emis = 0.3
+contact = 3000
+boil = inf
+vap = 0
+stiff = 30
+douse = 0
+dry = 0

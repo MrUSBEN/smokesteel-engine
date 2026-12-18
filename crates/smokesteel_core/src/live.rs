@@ -135,3 +135,58 @@ pub fn apply(text: &str) -> (usize, Vec<String>) {
     }
     (n, bad)
 }
+
+/// A table's whole content as a project file: one `[row]` block per row, one `knob = value` line per column.
+pub fn write_table(t: &TableView) -> String {
+    let mut s = format!(
+        "# {} — Smokesteel project table. Edit a number and save: the running game reloads it.\n\
+         # Rows and columns are named by the engine; a missing line keeps the built-in value.\n",
+        t.name
+    );
+    let ks = (t.knobs)();
+    for i in 0..(t.rows)() {
+        s += &format!("\n[{}]\n", (t.row_name)(i));
+        for (k, kn) in ks.iter().enumerate() {
+            s += &format!("{} = {}\n", kn, (t.get)(i, k));
+        }
+    }
+    s
+}
+
+/// Reset a table to its built-in values, then apply a project file written like `write_table`. Returns values
+/// applied and lines not understood.
+pub fn load_table(t: &TableView, text: &str) -> (usize, Vec<String>) {
+    let ks = (t.knobs)();
+    for i in 0..(t.rows)() {
+        for k in 0..ks.len() {
+            (t.set)(i, k, (t.get_default)(i, k));
+        }
+    }
+    let (mut n, mut bad) = (0, Vec::new());
+    let mut row: Option<usize> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            row = (0..(t.rows)()).find(|&i| (t.row_name)(i) == name.trim());
+            if row.is_none() {
+                bad.push(line.to_string());
+            }
+            continue;
+        }
+        let ok = (|| {
+            let (k, v) = l.split_once('=')?;
+            let k = ks.iter().position(|&kn| kn == k.trim())?;
+            let v: f32 = v.trim().parse().ok()?;
+            (t.set)(row?, k, v);
+            Some(())
+        })();
+        match ok {
+            Some(()) => n += 1,
+            None => bad.push(line.to_string()),
+        }
+    }
+    (n, bad)
+}

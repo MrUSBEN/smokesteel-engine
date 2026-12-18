@@ -21,6 +21,7 @@ pub mod contact;
 pub mod cutter;
 pub mod character;
 pub mod damage;
+pub mod edit;
 pub mod demos;
 pub mod fire;
 pub mod fireclock;

@@ -1,0 +1,5 @@
+# Smokesteel project: this folder is the game's own data (ENGINE-SPEC [project]).
+# tables/   one file per property table; edit and save while the game runs, it reloads
+# prefabs/  saved voxel pieces from edit mode
+# levels/   generator settings + hand edits
+name = Smokesteel

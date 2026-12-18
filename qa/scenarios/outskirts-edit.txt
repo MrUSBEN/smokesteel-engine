@@ -1,0 +1,41 @@
+# Edit mode (ENGINE-SPEC [editmode]): build a wall, carve a hole, raise a hill, copy and paste, undo and redo in the
+# big world. Everything goes through edit commands.
+outskirts
+gpos 826 988
+gaim 826 31.5 1000
+ready
+edit on
+edit size 60 40 8
+edit mat Brick
+edit click
+expect edit_cells > 5000
+edit tool brush
+edit mode carve
+edit shape sphere
+edit size 20 20 20
+gaim 826 32.5 999.5
+edit click
+expect edit_cells > 500
+edit tool ground
+edit mode fill
+edit radius 40
+edit step 30
+gaim 832 31 996
+edit click
+expect edit_cells > 10000
+edit tool select
+gaim 825 31.3 999.6
+edit click
+gaim 827 32.5 999.6
+edit click
+edit copy
+gaim 822 31 996
+edit paste
+expect edit_undo == 4
+edit undo
+edit undo
+expect edit_redo == 2
+edit redo
+expect edit_undo == 3
+bench 30
+expect nonfinite == 0

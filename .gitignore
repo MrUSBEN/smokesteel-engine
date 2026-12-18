@@ -11,6 +11,7 @@
 !/tools/
 !/assets/
 !/qa/
+!/projects/
 
 # Always private
 /HANDOFF.md
