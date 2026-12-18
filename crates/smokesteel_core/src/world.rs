@@ -307,6 +307,10 @@ impl Layer {
         }
     }
     /// What page-reading code holds to read many cells of one page: the stored page, a generated one, or one value.
+    /// Untouched cells come from a generator (not one constant value).
+    pub fn is_gen(&self) -> bool {
+        matches!(self.def, Def::Gen { .. })
+    }
     pub fn page_ref(&self, i: usize) -> PageRef<'_> {
         let k = page_key(i);
         match self.find(k) {

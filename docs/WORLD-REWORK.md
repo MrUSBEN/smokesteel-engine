@@ -725,11 +725,12 @@ world pages); a village fire 30 MB of world pages. Edited world cells are not wh
 Order:
 1. Break-off without a cell list, store write-through without making chunks again. **Done** (below).
 2. Near meshes without CPU copies: merge cluster buffers on the GPU (buffer-to-buffer copies) and drop `near_cpu`
-   (target −~450 MB); this is the first half of draw-call merging.
+   (target −~450 MB); this is the first half of draw-call merging. **Done** (−~650 MB).
 3. A compact vertex (44 → ~20 bytes: quantised position, packed normal and colour) for world and piece meshes: about
-   half the mesh memory and upload time everywhere.
+   half the mesh memory and upload time everywhere. **Done** (24 bytes).
 4. Block-local bubbles: cold pieces thaw only the touched blocks (the ~45 grid walkers move to a block API).
-5. Quiet edited world pages pack like cold piece cells (small today; after 2–4).
+   **Measured, not needed** (no scene leaves a piece cold).
+5. Quiet edited world pages pack like cold piece cells (small today; after 2–4). **Measured, not needed** (≤36 MB).
 6. Vegetation on the same rule (check what it costs first).
 
 ### Round 12 progress (2026-12-17)
@@ -750,3 +751,20 @@ keep their steps) with corner shade in alpha. Meshers still build `Vertex`; near
 the worker that built them (`MeshData::seal`): packing at upload cost ~3 ms a frame in a burning village. Water
 surfaces keep full vertices (their fields are data). GPU meshes: near merged 471 → 278 MB, LOD 108 → 65, ground
 109 → 75; process at the outskirts load 2.49 → 1.79–1.87 GB. Shots differ in ≤36 of 921,600 pixels (max 30/255).
+Steps 4–5 measured, not built (2026-12-18): no stress scene or rocket test leaves a piece cold (pieces settle into
+the world or stay small: 0–8 MB of piece cells, no thaw over 2 ms), and edited world pages peak at ~36 MB (barrage)
+of ~1.5 GB. Block-local bubbles would move ~45 grid walkers to a block API for nothing measurable; packing quiet
+pages would slow every sim read for ~25 MB. Revisit if a scene shows either (`mem` reports both).
+Instead, rubble-hit spikes (a rocket into a chimney and its rubble: 50–81 ms frames, on the previous build too):
+- Break-off crumbs: a rocket's 2,600 crumbs (10 cells each) took 41 ms in one frame, ~10 µs each making a 16³
+  generated shade page; a crumb's shade now comes from `shade_for` where no shade page is stored (what the store
+  already does; matched the generator on 27,148 cells checked). Draining takes at most `DETACH_MS` (4 ms) a tick in a
+  big world, and a big component (≥ `BLOCKS_FROM`) only goes first in a tick. Dropping emptied cells reads page by
+  page (was ~10 ms for a 1.9M-cell chimney, cell by cell).
+- New big pieces: a 1.9M-cell chimney meshed its 369 groups in one frame (32 ms + join + upload). A piece not drawn
+  yet waits its first frame, then meshes at most `FRESH_GROUPS` (80) groups a frame and draws when all are done; near
+  chunk meshes over it wait meanwhile (`piece_hold`), so the world keeps drawing it: shots frame by frame show no gap.
+- Piece meshes are packed on their mesh workers (`seal`) and join packed: worst join 9–11 → 6 ms, upload 8–9 → 5 ms.
+Result, three runs: worst frames 28–31 ms (were 50–81) over the four phases of the chimney test.
+
+**Next: step 6, vegetation** (own session: the user has more to add to the world first).

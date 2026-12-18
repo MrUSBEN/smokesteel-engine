@@ -118,6 +118,12 @@ struct BodyGroups {
     at: u64,
 }
 
+/// Groups a frame for big pieces not yet drawn: a chimney breaking off is ~370 groups, 32 ms meshed in one frame;
+/// it shows when all are done (a few frames on), the world's own mesh of it held until then (`piece_hold`).
+const FRESH_GROUPS: usize = 80;
+/// Hash kept for a group not meshed yet (`FRESH_GROUPS`).
+const GROUP_LATER: u64 = 0x5EED_0F_1A7E_u64;
+
 /// Frames a big piece's group meshes are kept after its last re-mesh (about 10 s).
 const GROUP_KEEP_FRAMES: u64 = 600;
 
@@ -1052,6 +1058,9 @@ pub struct Renderer {
     /// Near store chunks meshed (opaque drawn through their cluster, `near_cl`; glass per chunk).
     near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<GpuMesh>, Option<GpuMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
+    /// Big new pieces still being meshed (centre, reach in metres): near chunk meshes over them wait, so the world
+    /// keeps drawing what broke off until the piece draws itself.
+    piece_hold: Vec<(Vec3, f32)>,
     /// Opaque near meshes merged per group of 2³ chunks (`NEAR_GROUP`, 3.2 m) into one draw (WORLD-REWORK round 4
     /// step 2: a street of houses was ~300 draws plus their shadows, one per 1.6 m chunk). Only each chunk's vertex
     /// count and indices stay on the CPU: a merge copies vertices on the GPU, from the old merged buffer or a changed
@@ -1737,6 +1746,7 @@ impl Renderer {
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
+            piece_hold: Vec::new(),
             near_idx: std::collections::HashMap::new(),
             near_prime: std::collections::HashSet::new(),
             near_cl: std::collections::HashMap::new(),
@@ -2297,12 +2307,24 @@ impl Renderer {
         }
         // near chunk meshes: all of an edit's at once (no half-updated wall), the rest within a budget
         let t = std::time::Instant::now();
+        let mut held = Vec::new();
+        let ks = smokesteel_core::store::SC as f32 * VS;
         while let Some(m) = self.near_todo.pop() {
+            let lo = Vec3::new(m.key.0 as f32, m.key.1 as f32, m.key.2 as f32) * ks;
+            let near_hold = self.piece_hold.iter().any(|&(c, r)| {
+                let q = c.clamp(lo, lo + Vec3::splat(ks));
+                q.distance_squared(c) <= r * r
+            });
+            if near_hold {
+                held.push(m);
+                continue;
+            }
             self.near_take(m, false);
             if t.elapsed().as_secs_f32() * 1e3 > 3.0 {
                 break;
             }
         }
+        self.near_todo.extend(held);
         self.near_merge(false);
         self.near_handover();
     }
@@ -2740,11 +2762,21 @@ impl Renderer {
                 }
             }
         }
+        // a big piece seen for the first time waits a frame before its groups mesh: it was just cut off in the step (a
+        // chimney: 16 ms), and the world still draws it this frame anyway
+        let first: Vec<bool> = pick
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let b = &game.bodies[i];
+                grouped[k] && !self.bodies.contains_key(&b.id) && !self.body_groups.get(&b.id).is_some_and(|e| e.dims == [b.w, b.h, b.d])
+            })
+            .collect();
         let _t = smokesteel_core::bodies::Tdbg::new("bm_hash");
         let mut hashes: Vec<u64> = vec![0; hjobs.len()];
         smokesteel_core::pool::par_each(&mut hashes, |j, h| {
             let (k, g) = hjobs[j];
-            *h = mesh::group_hash(&game.bodies[pick[k]], g);
+            *h = if first[k] { GROUP_LATER } else { mesh::group_hash(&game.bodies[pick[k]], g) };
         });
         enum Task {
             Slab(usize, usize, i32, i32),
@@ -2754,6 +2786,8 @@ impl Renderer {
         let mut keeps: Vec<Option<Vec<bool>>> = (0..pick.len()).map(|_| None).collect();
         let mut gchanged: Vec<Vec<usize>> = (0..pick.len()).map(|_| Vec::new()).collect();
         let mut gfresh: Vec<bool> = vec![true; pick.len()];
+        let mut deferred: Vec<bool> = vec![false; pick.len()];
+        let mut fresh_left = FRESH_GROUPS;
         let mut j = 0;
         for (k, &i) in pick.iter().enumerate() {
             let b = &game.bodies[i];
@@ -2763,12 +2797,24 @@ impl Renderer {
                 let gd = mesh::group_dims(b.w, b.h, b.d);
                 let n = (gd[0] * gd[1] * gd[2]) as usize;
                 let old = self.body_groups.get(&b.id).filter(|e| e.dims == dims);
+                // not drawn yet: at most `FRESH_GROUPS` groups a frame over all such pieces; a group left for later
+                // keeps a hash no group has, so it is meshed on a coming frame
+                let undrawn = !self.bodies.contains_key(&b.id);
                 for gi in 0..n {
                     if old.map_or(true, |e| e.hash[gi] != hashes[j + gi]) {
+                        if undrawn && (fresh_left == 0 || first[k]) {
+                            hashes[j + gi] = GROUP_LATER;
+                            deferred[k] = true;
+                            continue;
+                        }
+                        if undrawn {
+                            fresh_left -= 1;
+                        }
                         tasks.push(Task::Group(k, hjobs[j + gi].1, gi));
                         gchanged[k].push(gi);
                     }
                 }
+
                 gfresh[k] = old.is_none();
 
                 j += n;
@@ -2788,12 +2834,21 @@ impl Renderer {
         }
         drop(_t);
         let _t = smokesteel_core::bodies::Tdbg::new("bm_mesh");
+        if std::env::var_os("SMOKESTEEL_TDBG").is_some() && tasks.len() > 50 {
+            let ng = tasks.iter().filter(|t| matches!(t, Task::Group(..))).count();
+            let cells: usize = pick.iter().map(|&i| game.bodies[i].grid_len()).sum();
+            println!("BODY MESH {} tasks ({} groups) over {} pieces, {} grid cells", tasks.len(), ng, pick.len(), cells);
+        }
         let mut parts: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..tasks.len()).map(|_| None).collect();
         smokesteel_core::pool::par_each(&mut parts, |t, out| {
-            *out = Some(match tasks[t] {
+            let (mut o, mut g) = match tasks[t] {
                 Task::Slab(k, axis, a0, a1) => mesh::mesh_body_slab(&game.bodies[pick[k]], axis, a0, a1),
                 Task::Group(k, g, _) => mesh::mesh_body_group(&game.bodies[pick[k]], g, keeps[k].as_deref()),
-            });
+            };
+            // packed here, on the worker: joins and uploads then move 24-byte vertices (and kept groups are smaller)
+            o.seal();
+            g.seal();
+            *out = Some((o, g));
         });
         let mut joined: Vec<(Vec<mesh::MeshData>, Vec<mesh::MeshData>)> = (0..pick.len()).map(|_| (Vec::new(), Vec::new())).collect();
         // group results into each piece's kept groups (new or same-size), the hashes with them
@@ -2840,6 +2895,10 @@ impl Renderer {
             let b = &game.bodies[pick[k]];
             if !grouped[k] {
                 outs.push(Some(Out::Whole(mesh::join(o), mesh::join(g))));
+                continue;
+            }
+            if deferred[k] {
+                outs.push(None);
                 continue;
             }
             let Some(e) = self.body_groups.get(&b.id) else {
@@ -2891,6 +2950,13 @@ impl Renderer {
         // group meshes go with their piece, when it goes cold, or after a while unchanged
         self.body_groups.retain(|id, e| seen.contains(id) && frame < e.at + GROUP_KEEP_FRAMES && game.bodies.iter().any(|b| b.id == *id && !b.is_cold()));
         self.bodies.retain(|id, _| seen.contains(id));
+        // big pieces not drawn yet with groups still to mesh: the world keeps their old place drawn (`piece_hold`)
+        self.piece_hold = game
+            .bodies
+            .iter()
+            .filter(|b| !self.bodies.contains_key(&b.id) && self.body_groups.get(&b.id).is_some_and(|e| e.hash.contains(&GROUP_LATER)))
+            .map(|b| (Vec3::new(b.pos.x, b.pos.y, b.pos.z), Vec3::new(b.w as f32, b.h as f32, b.d as f32).length() * VS))
+            .collect();
         let mut seen_p = std::collections::HashSet::new();
         for c in game.chars.iter() {
             for (i, p) in c.parts.iter().enumerate() {

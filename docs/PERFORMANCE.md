@@ -488,3 +488,13 @@ memory (MB): rpg-house 2306 → 1791, street-fire 2350 → 1842, flood-water 228
 barrage 1550 → 1432, nuke 1402 → 1220. First try packed at upload on the frame thread: village-inferno worst frames
 35–48 ms (old 27–38). Packing on the mesh workers, without `round` (a library call per channel): avg 12.9 ms vs 13.7–14.4,
 worst 27–29 vs 26–31 (three runs each).
+
+## Rubble-hit spikes (2026-12-18)
+Chimney test (`outskirts; gpos 748 768; gaim 770 40 790; ready; grocket 5 769 33 788; bench 400; grocket …`), worst
+frame per phase, three runs: before 47–81 / 23–34 / 41–51 / 31–65 ms; after 29–31 / 17–20 / 20–26 / 28–31 ms.
+Causes: break-off crumbs making generated shade pages (41 ms for 2,600 crumbs), a 1.9M-cell chimney checked cell by
+cell and broken off with crumbs in one tick, and its 369 groups meshed in one frame. `SMOKESTEEL_TDBG=1` now also
+prints `DRAIN` (components broken off a tick and each phase's total) and `BODY MESH` (groups meshed a frame).
+QA quick on this machine state: museum and outskirts-walk over baseline, but the previous build measured the same
+side by side (museum 13.7–13.9 new vs 12.1–14.7 old; flood-call worst 11.0–11.4 new vs 19.2–19.9 old). Baselines not
+re-accepted from that run.

@@ -77,6 +77,11 @@ impl MeshData {
         }
     }
 
+    /// Packed (`seal`) and not empty.
+    pub fn is_sealed(&self) -> bool {
+        self.verts.is_empty() && !self.packed.is_empty()
+    }
+
     pub fn vert_count(&self) -> usize {
         self.verts.len().max(self.packed.len())
     }
@@ -561,6 +566,17 @@ pub fn mesh_body_box(b: &Body, lo: [i32; 3], hi: [i32; 3], keep: Option<&[bool]>
 /// Join meshes moved by `off` (metres).
 pub fn join_moved(parts: &[&MeshData], off: [f32; 3]) -> MeshData {
     let mut m = MeshData::default();
+    if parts.iter().any(|p| p.is_sealed()) {
+        // packed parts join packed (the piece meshers seal on their workers)
+        m.packed.reserve(parts.iter().map(|p| p.vert_count()).sum());
+        m.idx.reserve(parts.iter().map(|p| p.idx.len()).sum());
+        for p in parts {
+            let base = m.packed.len() as u32;
+            m.packed.extend(p.gpu_verts().iter().map(|v| GpuVertex { pos: [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]], ..*v }));
+            m.idx.extend(p.idx.iter().map(|i| i + base));
+        }
+        return m;
+    }
     m.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());
     m.idx.reserve(parts.iter().map(|p| p.idx.len()).sum());
     for p in parts {
@@ -575,6 +591,10 @@ pub fn join_moved(parts: &[&MeshData], off: [f32; 3]) -> MeshData {
 pub fn join(mut parts: Vec<MeshData>) -> MeshData {
     if parts.len() == 1 {
         return parts.pop().unwrap();
+    }
+    if parts.iter().any(|p| p.is_sealed()) {
+        let refs: Vec<&MeshData> = parts.iter().collect();
+        return join_moved(&refs, [0.0; 3]);
     }
     let mut m = MeshData::default();
     m.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());

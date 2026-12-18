@@ -152,6 +152,8 @@ pub struct Pop {
 const STAB_GAP: f32 = 4e-6;
 /// Most unsupported cells broken off per tick in a big world (`Game::drain_detach`).
 pub const DETACH_CELLS: usize = 150_000;
+/// Most time a tick spends breaking off queued components in a big world (ms; at least one component).
+pub const DETACH_MS: f32 = 4.0;
 /// Sim ticks between taking a support check's copy of the world and applying what it found (the solve runs on a
 /// worker meanwhile; applied on exactly this tick whatever the worker's speed, so replays match).
 pub const STAB_DELAY: u64 = 6;
@@ -1610,18 +1612,44 @@ impl Game {
     pub(crate) fn drain_detach(&mut self) {
         let budget = if self.outskirts.is_some() { DETACH_CELLS } else { usize::MAX };
         let mut done = 0usize;
+        let t0 = std::time::Instant::now();
+        let _ = crate::bodies::tdbg_sum_take();
+        let _td = crate::bodies::Tdbg::new("drain_detach");
+        let mut ncomp = 0usize;
         while let Some(mut c) = self.detach_q.pop_front() {
-            c.retain(|&i| self.world.mat[i] != 0);
+            // a big component (a chimney: 13 ms) goes first in a tick, never after others
+            if budget != usize::MAX && ncomp > 0 && c.len() >= crate::blocks::BLOCKS_FROM {
+                self.detach_q.push_front(c);
+                break;
+            }
+            // (page by page: a chimney is ~1.9M cells, looked up one by one through the page table it was ~10 ms)
+            {
+                let mat = &self.world.mat;
+                let mut last: Option<(u64, crate::world::PageRef<'_>)> = None;
+                c.retain(|&i| {
+                    let k = crate::world::page_of(i);
+                    if last.as_ref().map_or(true, |l| l.0 != k) {
+                        last = Some((k, mat.page_ref(i)));
+                    }
+                    last.as_ref().unwrap().1.cell(i) != 0
+                });
+            }
             // a cast still forming (ice freezing in a crate, metal setting in a mould) rests on whatever it is
             // forming against; the cast rule lifts it out whole once it has set
             if c.is_empty() || c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
                 continue;
             }
             done += c.len();
+            ncomp += 1;
             self.detach_component(c);
-            if done >= budget {
+            // and at most `DETACH_MS` of work a tick: 2,600 crumbs of a rocket hit (10 cells each) were 41 ms in one
+            // frame by count; they fall a frame or a few later instead
+            if done >= budget || budget != usize::MAX && t0.elapsed().as_secs_f32() * 1000.0 > DETACH_MS {
                 break;
             }
+        }
+        if ncomp > 0 && std::env::var_os("SMOKESTEEL_TDBG").is_some() {
+            println!("DRAIN {ncomp} components {done} cells, {} queued: {}", self.detach_q.len(), crate::bodies::tdbg_sum_take());
         }
     }
 

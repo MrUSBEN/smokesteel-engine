@@ -1526,10 +1526,12 @@ impl Game {
             }
         }
         drop(t);
+        let tl = Tdbg::new("det_log");
         if let Some(&k0) = c.first() {
             let (n, name) = (c.len(), material(self.world.mat[k0 as usize]).name);
             self.events.log(self.now, "Structure", "detach", crate::probe::cell_pos(k0 as usize), || format!("{n} unsupported cells of {name} broke off"));
         }
+        drop(tl);
         let t = Tdbg::new("det_runs");
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut s0 = 0;
@@ -1556,7 +1558,11 @@ impl Game {
             let runs = &runs;
             crate::pool::par_for(&mut read, |r, out| {
                 let (a, b) = runs[r];
-                let (pm, ps, pc, pb) = (w.mat.page_ref(c[a]), w.shade.page_ref(c[a]), w.crack.page_ref(c[a]), w.burn.page_ref(c[a]));
+                let pm = w.mat.page_ref(c[a]);
+                // shade: a stored page, else what the generator gives that material there (`shade_for`, as the store
+                // reads it) without making the whole page: a rocket's 2,600 crumbs each made a 16³ shade page, 30 ms
+                let ps = if w.shade.is_gen() && w.shade.page(c[a]).is_none() { None } else { Some(w.shade.page_ref(c[a])) };
+                let (pc, pb) = (w.crack.page_ref(c[a]), w.burn.page_ref(c[a]));
                 out.reserve(b - a);
                 for &i in &c[a..b] {
                     let m = pm.cell(i);
@@ -1564,7 +1570,8 @@ impl Game {
                         continue;
                     }
                     let (x, y, z) = xyz(i);
-                    out.push(Cell { i: x, j: y, k: z, m, s: ps.cell(i), cr: pc.cell(i), bu: pb.cell(i), heat: f32::NAN, fire: 0.0 });
+                    let sh = ps.as_ref().map_or_else(|| crate::world::shade_for(m, x, y, z), |p| p.cell(i));
+                    out.push(Cell { i: x, j: y, k: z, m, s: sh, cr: pc.cell(i), bu: pb.cell(i), heat: f32::NAN, fire: 0.0 });
                 }
             });
         }
@@ -1591,11 +1598,22 @@ impl Game {
                     }
                 }
             };
-            for (&i, &v) in self.heat.iter() {
-                put(i, Some(v), None);
-            }
-            for (&i, &v) in self.fires.iter() {
-                put(i, None, Some(v));
+            // the smaller side drives: a 10-cell crumb looks its cells up, a chimney walks the maps (a rocket's
+            // 2,000 crumbs each walking a big heat map was a 41 ms frame)
+            if c.len() < self.heat.len() + self.fires.len() {
+                for &i in c.iter() {
+                    let (h, f) = (self.heat.get(&i).copied(), self.fires.get(&i).copied());
+                    if h.is_some() || f.is_some() {
+                        put(i, h, f);
+                    }
+                }
+            } else {
+                for (&i, &v) in self.heat.iter() {
+                    put(i, Some(v), None);
+                }
+                for (&i, &v) in self.fires.iter() {
+                    put(i, None, Some(v));
+                }
             }
         }
         drop(t);
@@ -1665,6 +1683,7 @@ impl Game {
         let at: Vec<(i32, i32, i32)> = cells.iter().map(|c| (c.i, c.j, c.k)).collect();
         self.world.mark_dirty_many(&at);
         drop(t);
+        let _tm = Tdbg::new("det_make");
         if cells.is_empty() {
             return;
         }
@@ -2481,9 +2500,26 @@ impl Tdbg {
         Tdbg(n, std::time::Instant::now())
     }
 }
+/// `Tdbg` totals since the last `tdbg_sum_take` (name, ms, count), with `SMOKESTEEL_TDBG` set.
+pub static TDBG_SUM: std::sync::Mutex<Vec<(&'static str, f32, u32)>> = std::sync::Mutex::new(Vec::new());
+pub fn tdbg_sum_take() -> String {
+    let mut v = std::mem::take(&mut *TDBG_SUM.lock().unwrap());
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.iter().map(|(n, ms, c)| format!("{n} {ms:.1}/{c}")).collect::<Vec<_>>().join(", ")
+}
 impl Drop for Tdbg {
     fn drop(&mut self) {
         let ms = self.1.elapsed().as_secs_f32() * 1000.0;
+        if tdbg_on() {
+            let mut v = TDBG_SUM.lock().unwrap();
+            match v.iter_mut().find(|e| e.0 == self.0) {
+                Some(e) => {
+                    e.1 += ms;
+                    e.2 += 1;
+                }
+                None => v.push((self.0, ms, 1)),
+            }
+        }
         if ms > 2.0 && tdbg_on() {
             println!("TDBG {} {:.1} ms", self.0, ms);
         }
