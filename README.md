@@ -17,13 +17,14 @@ target/release/smokesteel --selftest      # 300 frames in a hidden window, write
 Every run writes a developer log to `logs/` next to the exe (last 3 runs kept; `--nolog` turns it off).
 
 Controls (same as the prototype): WASD move, Shift sprint, Space jump, hold C crouch, mouse aim, left click/hold use the tool,
-right mouse grab and flick (left click throws), E grab loot, B tool shop, 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
+right mouse grab and flick (left click throws), E grab loot, T tool shop, B build mode, 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
 hold V pour water, Esc pause. Clicking Start captures the mouse. Hold right mouse (or Q) on a tool with options for its radial
 menu (RPG warheads up to the heavy missile, cutter heads, blade launcher: plasma slicer, disc, spear).
 Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
 
-Edit mode (big world): F2 on/off, flies; hold Q for the panel; 1–7 tools (brush, box, ground, extrude, select, paste,
-building); left click applies, right click the opposite (building: pick); Ctrl+Z/Y undo/redo, Ctrl+C/X/V, R turn,
+Build mode (big world): B (or F2) on/off, flies; the cursor aims, hold right mouse to look; 1–7 tools (brush, box,
+ground, extrude, select, paste, building); left click applies, hold to paint or drag a box, Ctrl+left the opposite
+(building: pick; the Gallery button places every building kind); Ctrl+Z/Y undo/redo, Ctrl+C/X/V, R turn,
 M mirror, [ ] size. Project tables live in `projects/smokesteel/tables/` and reload when saved.
 
 ## Layout

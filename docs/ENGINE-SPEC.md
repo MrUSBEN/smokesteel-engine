@@ -1224,8 +1224,11 @@ far; the budget picks the block size, so load changes how finely far things brea
    block fires lit at once (107 ms): now at most `BLOCKS_PER_PASS` 6 a pass (frame 10.4 / 25 ms, fire 0.9 ms; stress
    `village-fire`). Tried and reverted: fire ticks 3× as often with a third of the cells (fixed costs per tick:
    worse). Open: a fire tick over budget is ~11 ms every sixth frame (4000 cells at ~2.7 µs); forests (step 8).
-7. Editor controls (B build mode, shop → T, free cursor, hold RMB look, strokes, drag boxes) + procgen preview gallery;
-   kept thin (experimental).
+7. Editor controls + procgen gallery (done 2026-12-18, experimental, thin): B is build mode (F2 too), the tool shop
+   moved to T. The cursor is free and aims (ray through it); hold right mouse to look, WASD fly; left click applies, held
+   it paints a stroke (brush / ground / extrude repeat where the aim moves, one undo step each), Ctrl+left the
+   opposite; Box and Select drag (press → release). No game HUD or tool in hand. Building tool: "Gallery" places every
+   kind × 4 seeds in rows at the aim (towers cut to 40 floors), "Clear gallery" removes them. QA `outskirts-buildmode`.
 8. Flamethrower, remote charges, jeep, vegetation, NPC routines (`[batch13]`, `[density]`).
 
 ## [blocks] Support on bricks (Built 2026-12-18, batch 14 step 2; `coarse.rs`)
@@ -1310,8 +1313,10 @@ far; the budget picks the block size, so load changes how finely far things brea
 - Test: core `tests/project.rs` (every table round-trips exactly; edits apply; missing lines revert; bad lines reported).
 
 ## [editmode] Edit mode, in-world face (Built 2026-12-18, batch 13 step 3)
-- F2 toggles it (in a game). You fly (N speed via the wheel); the sim keeps running (F6 pauses). Left click applies the
-  tool, right click does its opposite (carve / lower / pull in / turn); hold Q to use the panel with the mouse.
+- B (or F2) toggles it (in a game); since batch 14 step 7 it is "build mode": free cursor that aims, hold right mouse
+  to look, left click applies / held paints a stroke / drags a Box or Select, Ctrl+left the opposite (carve / lower /
+  pull in / pick). You fly (N speed via the wheel); the sim keeps running (F6 pauses). Headless: `edit press [ctrl]`,
+  `edit hold`, `edit release`, `edit gallery N`, `edit ungallery`.
 - Every change is `Cmd::Edit(Op)` / `Cmd::Undo` / `Cmd::Redo` (core `edit.rs`): recorded, replayable, MP-ready. Each op
   keeps the old value of every cell it wrote (undo history capped at 16M cells, oldest dropped), at most 4M cells an op.
 - Tools (`editor.rs`, keys 1–6): **Brush** (box / sphere / cylinder; fill / carve / paint / smooth; size in cells,
@@ -1344,7 +1349,7 @@ with gold, cash, jewels behind bars). A new kind of building is a new row.
   damage stays. So a new seed or floor count keeps hand edits.
 - Test plaza: a 25-floor tower, a shop, a bank and a house a short walk from the Outskirts start (`place_plaza`, spots
   found by `find_spot`: flat, dry, off roads, clear of structures).
-- Edit mode tool 7 "Building": kind, seed, floors, size, facing in the panel; left click places at the aim, right click
+- Edit mode tool 7 "Building": kind, seed, floors, size, facing in the panel; left click places at the aim, Ctrl+left
   picks a placed one, Rebuild / Remove picked. Headless: `edit kind|seed|floors|rot N`, `edit place|pick|rebuild|remove`,
   `edit box fill|carve|paint [MAT] x0 y0 z0 x1 y1 z1` (metres); metrics `buildings`, `building_floors`.
 - Tests: tests/buildings.rs (plaza kinds, small ones stand, rebuild keeps hand edits + undo, every kind in every

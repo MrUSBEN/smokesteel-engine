@@ -29,7 +29,10 @@ pub enum Key {
     E,
     F,
     R,
+    /// Build mode (the app's; F2 too).
     B,
+    /// Tool shop.
+    T,
     Esc,
     /// Inventory.
     Tab,
@@ -840,7 +843,7 @@ impl Game {
             self.toggle_inventory();
             return;
         }
-        if k == Key::B && self.started && !self.inv_open {
+        if k == Key::T && self.started && !self.inv_open {
             if self.shop_open {
                 self.close_shop();
             } else {

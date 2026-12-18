@@ -58,7 +58,28 @@ pub struct Editor {
     /// Pause state when entering (the sim keeps running while editing: F6 pauses it).
     pub was_paused: bool,
     pub was_flying: bool,
+    /// Build mode (B, 2026-12-18): the cursor is free and aims; right mouse held looks around (`look`); left held
+    /// paints strokes (`stroke`: the tool again wherever the aim moves) or drags a box.
+    pub look: bool,
+    pub stroke: Option<Stroke>,
+    /// Cursor position in the window (pixels), the window size, and whether egui has the pointer.
+    pub cursor: (f32, f32),
+    pub view: (f32, f32),
+    pub over_panel: bool,
+    /// Buildings the gallery placed (removed together).
+    pub gallery: Vec<usize>,
 }
+
+/// A held left button: the opposite action (Ctrl), the last cell the tool was applied at, and when.
+#[derive(Clone, Copy, Debug)]
+pub struct Stroke {
+    pub primary: bool,
+    pub last: Option<[i32; 3]>,
+    pub at: std::time::Instant,
+}
+
+/// Seconds between the steps of a stroke (each an undoable edit).
+const STROKE_S: f32 = 0.06;
 
 impl Default for Editor {
     fn default() -> Self {
@@ -88,6 +109,12 @@ impl Default for Editor {
             picked: None,
             was_paused: false,
             was_flying: false,
+            look: false,
+            stroke: None,
+            cursor: (0.0, 0.0),
+            view: (1.0, 1.0),
+            over_panel: false,
+            gallery: Vec::new(),
         }
     }
 }
@@ -104,18 +131,109 @@ impl Editor {
             self.was_paused = *paused;
             self.was_flying = g.pl.fly;
             g.pl.fly = true;
-            self.msg = "edit mode: left click applies, right click undoes the tool's opposite, hold Q for the panel, Ctrl+Z / Ctrl+Y".into();
+            self.msg = "build mode: the cursor aims · left click / hold paints · Ctrl+left the opposite · hold right mouse to look · WASD fly · Ctrl+Z / Ctrl+Y".into();
         } else {
             g.pl.fly = self.was_flying;
             let _ = paused;
             self.anchor = None;
             self.panel_mouse = false;
+            self.look = false;
+            self.stroke = None;
+        }
+    }
+
+    /// The aim ray's direction: through the free cursor in build mode, else the crosshair.
+    pub fn aim_dir(&self, g: &Game) -> smokesteel_core::V3 {
+        if self.look || self.view.0 < 2.0 {
+            return g.cam_dir;
+        }
+        let t = (g.fov.to_radians() * 0.5).tan();
+        let (nx, ny) = (self.cursor.0 / self.view.0 * 2.0 - 1.0, 1.0 - self.cursor.1 / self.view.1 * 2.0);
+        let a = self.view.0 / self.view.1;
+        g.cam_q.rot(smokesteel_core::v3(nx * t * a, ny * t, -1.0)).norm()
+    }
+
+    /// Left button down (`primary`: not Ctrl): a stroke starts (brush, ground, extrude), a box or selection starts
+    /// dragging, other tools act once.
+    pub fn press(&mut self, g: &mut Game, primary: bool) {
+        if self.over_panel {
+            return;
+        }
+        match self.tool {
+            Tool::Box | Tool::Select => {
+                self.anchor = self.target(self.tool == Tool::Box && primary && self.mode == Mode::Fill);
+                self.stroke = Some(Stroke { primary, last: None, at: std::time::Instant::now() });
+            }
+            Tool::Brush | Tool::Ground | Tool::Extrude => {
+                self.click(g, primary);
+                self.stroke = Some(Stroke { primary, last: self.aim.map(|a| a.0), at: std::time::Instant::now() });
+            }
+            _ => self.click(g, primary),
+        }
+    }
+
+    /// Left button up: a dragged box or selection is made from the press to here.
+    pub fn release(&mut self, g: &mut Game) {
+        let Some(st) = self.stroke.take() else { return };
+        if matches!(self.tool, Tool::Box | Tool::Select) && self.anchor.is_some() {
+            // (the second corner of the old two-click box)
+            self.click(g, st.primary);
+        }
+    }
+
+    /// Every frame while the left button is held: the stroke goes on where the aim moved.
+    pub fn stroke_step(&mut self, g: &mut Game) {
+        let Some(mut st) = self.stroke else { return };
+        if !matches!(self.tool, Tool::Brush | Tool::Ground | Tool::Extrude) {
+            return;
+        }
+        let Some((c, _)) = self.aim else { return };
+        if st.last == Some(c) || st.at.elapsed().as_secs_f32() < STROKE_S {
+            return;
+        }
+        self.click(g, st.primary);
+        st.last = Some(c);
+        st.at = std::time::Instant::now();
+        self.stroke = Some(st);
+    }
+
+    /// The procgen gallery: every building kind with `seeds` seeds in rows at the aim (one row a kind, spaced by the
+    /// kind's widest), to fly round and compare; `clear_gallery` takes them away.
+    pub fn place_gallery(&mut self, g: &mut Game, seeds: u32) {
+        self.clear_gallery(g);
+        let Some((c, _)) = self.aim else {
+            self.msg = "aim at the ground for the gallery".into();
+            return;
+        };
+        let mut z = c[2];
+        for kind in 0..smokesteel_core::buildings::NB {
+            let ty = &smokesteel_core::buildings::BUILDINGS[kind];
+            let gap = ((ty.width_max.max(ty.depth_max) + 12.0) / VS) as i32;
+            for k in 0..seeds {
+                let mut p = smokesteel_core::buildings::Plan::new(kind, 1 + k * 7919, c[0] + k as i32 * gap, z);
+                // (the tallest kinds cut to 40 floors: a gallery of 160-floor towers is a downtown)
+                p.floors = p.resolved().floors.min(40);
+                if let Some(id) = g.place_building(p) {
+                    self.gallery.push(id);
+                }
+            }
+            z += gap;
+        }
+        self.msg = format!("gallery: {} buildings ({} kinds × {seeds} seeds), rows along +x, kinds along +z", self.gallery.len(), smokesteel_core::buildings::NB);
+    }
+
+    pub fn clear_gallery(&mut self, g: &mut Game) {
+        for id in std::mem::take(&mut self.gallery) {
+            if g.buildings.get(id).copied().flatten().is_some() {
+                g.apply(0, Cmd::Edit(Op::Building { id: id as u16, plan: None }));
+            }
         }
     }
 
     /// Update what the crosshair aims at (call every frame while on).
     pub fn update_aim(&mut self, g: &Game) {
-        self.aim = g.raycast(g.cam_pos, g.cam_dir, 400.0, None).filter(|h| h.body.is_none()).map(|h| ([h.x, h.y, h.z], h.ln));
+        let dir = self.aim_dir(g);
+        self.aim = g.raycast(g.cam_pos, dir, 400.0, None).filter(|h| h.body.is_none()).map(|h| ([h.x, h.y, h.z], h.ln));
     }
 
     /// The cell a placing tool works from: beside the aimed face (fill) or the aimed cell itself (carve, paint).
@@ -421,8 +539,8 @@ impl Editor {
             return;
         }
         use egui::RichText;
-        egui::Window::new("Edit mode (F2)").anchor(egui::Align2::LEFT_TOP, [10.0, 40.0]).resizable(false).interactable(self.panel_mouse).show(ctx, |ui| {
-            ui.label(RichText::new(if self.panel_mouse { "panel active" } else { "hold Q to use this panel" }).weak());
+        egui::Window::new("Build mode (B)").anchor(egui::Align2::LEFT_TOP, [10.0, 40.0]).resizable(false).show(ctx, |ui| {
+            ui.label(RichText::new("left: apply / hold to paint / drag a box · Ctrl+left: opposite · hold right: look · WASD fly").weak());
             ui.horizontal_wrapped(|ui| {
                 for (t, name) in TOOLS {
                     if ui.selectable_label(self.tool == t, name).clicked() {
@@ -549,7 +667,15 @@ impl Editor {
                         ui.selectable_value(&mut self.plan.rot, r, n);
                     }
                 });
-                ui.label(RichText::new("left click places · right click picks a placed one").weak());
+                ui.label(RichText::new("left click places · Ctrl+left picks a placed one").weak());
+                ui.horizontal(|ui| {
+                    if ui.button("Gallery: every kind × 4 seeds").clicked() {
+                        self.place_gallery(g, 4);
+                    }
+                    if ui.add_enabled(!self.gallery.is_empty(), egui::Button::new("Clear gallery")).clicked() {
+                        self.clear_gallery(g);
+                    }
+                });
                 ui.horizontal(|ui| {
                     let picked = self.picked.is_some();
                     if ui.add_enabled(picked, egui::Button::new("Rebuild picked")).clicked() {

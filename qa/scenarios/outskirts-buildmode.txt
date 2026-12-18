@@ -1,0 +1,35 @@
+# Build mode (ENGINE-SPEC [editmode], batch 14 step 7): a brush stroke paints along the aim as it moves, a drag box
+# (press, aim elsewhere, release) fills one box, and the procgen gallery places every kind × 2 seeds, then clears.
+outskirts
+expect buildings == 4
+gpos 790 900
+gaim 790 31.5 915
+ready
+edit on
+edit tool brush
+edit mat brick
+edit size 6 6 6
+edit press
+edit hold
+gaim 792 31.5 915
+edit hold
+gaim 794 31.5 915
+edit hold
+edit release
+expect edit_undo >= 3
+edit tool box
+gaim 786 31.5 912
+edit press
+gaim 788 31.5 914
+edit release
+expect edit_undo >= 4
+edit undo
+gpos 700 820
+gaim 700 31.5 850
+edit gallery 2
+expect buildings >= 16
+bench 60
+edit ungallery
+expect buildings == 4
+bench 30
+expect nonfinite == 0

@@ -52,6 +52,7 @@ pub fn parse_key(s: &str) -> Option<Key> {
         "f" => Key::F,
         "r" => Key::R,
         "b" => Key::B,
+        "t" => Key::T,
         "esc" => Key::Esc,
         "tab" => Key::Tab,
         "l" => Key::F,
@@ -321,6 +322,8 @@ impl Ctx {
         self.r.sync(&mut self.game);
         self.r.settle_exposure(&self.game);
         // one throwaway frame for the view meter, then adapt to it fully
+        let ed_on = self.ed.on;
+        self.r.hide_tool = ed_on;
         self.r.render(&self.game, &mut |_, _, _, _| {});
         self.r.postfx.settle(&self.r.device, &self.r.queue);
         let vp = self.r.view_proj(&self.game);
@@ -335,10 +338,10 @@ impl Ctx {
         let dv = &mut self.dbg;
         let ed = &mut self.ed;
         let pd = dv.project.dir("prefabs");
-        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
-        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
+        let (mut first, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui && !ed_on, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
+        let (o2, _) = self.hud.run(raw.clone(), &mut self.game, vp, (w, h), self.ui && !ed_on, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
         first.textures_delta.append(o2.textures_delta);
-        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
+        let (mut out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui && !ed_on, &mut |c, gm| { dv.ui(c, gm); ed.ui(c, gm, pd.clone()); drop(dbg.ui(c, &counts)) });
         // keep texture uploads (the font atlas) from the settling pass
         first.textures_delta.append(std::mem::take(&mut out.textures_delta));
         out.textures_delta = first.textures_delta;
@@ -939,7 +942,7 @@ impl Ctx {
                             ed.toggle(g, &mut p);
                         }
                     }
-                    "tool" => ed.tool = match b { "box" => Tool::Box, "ground" => Tool::Ground, "extrude" => Tool::Extrude, "select" => Tool::Select, "paste" => Tool::Paste, _ => Tool::Brush },
+                    "tool" => ed.tool = match b { "box" => Tool::Box, "ground" => Tool::Ground, "extrude" => Tool::Extrude, "select" => Tool::Select, "paste" => Tool::Paste, "building" => Tool::Building, _ => Tool::Brush },
                     "mode" => {
                         ed.mode = match b { "carve" => Mode::Carve, "paint" => Mode::Paint, "smooth" => Mode::Smooth, _ => Mode::Fill };
                         ed.ground = match b { "lower" => GroundKind::Lower, "flatten" => GroundKind::Flatten, "smoothground" => GroundKind::Smooth, _ => GroundKind::Raise };
@@ -1005,6 +1008,28 @@ impl Ctx {
                         let mode = match b { "carve" => Mode::Carve, "paint" => Mode::Paint, _ => Mode::Fill };
                         g.apply(0, smokesteel_core::input::Cmd::Edit(smokesteel_core::edit::Op::Brush { shape: Shape::Box, mode, mat, lo, hi }));
                         ed.msg = format!("{} cells changed", g.edits.last_cells);
+                    }
+                    // build mode: gallery N (every kind × N seeds at the aim) | ungallery | press [ctrl] | hold | release
+                    // (a held left button: press, then aim elsewhere with gaim and hold, then release)
+                    "gallery" => {
+                        ed.update_aim(g);
+                        ed.place_gallery(g, f(2).unwrap_or(4.0) as u32);
+                    }
+                    "ungallery" => ed.clear_gallery(g),
+                    "press" => {
+                        ed.update_aim(g);
+                        ed.press(g, b != "ctrl");
+                    }
+                    "hold" => {
+                        ed.update_aim(g);
+                        if let Some(st) = ed.stroke.as_mut() {
+                            st.at -= std::time::Duration::from_secs(1);
+                        }
+                        ed.stroke_step(g);
+                    }
+                    "release" => {
+                        ed.update_aim(g);
+                        ed.release(g);
                     }
                     "rebuild" => ed.change_building(g, false),
                     "remove" => ed.change_building(g, true),

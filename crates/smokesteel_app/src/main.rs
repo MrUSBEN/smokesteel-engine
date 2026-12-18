@@ -58,6 +58,7 @@ fn map_key(c: KeyCode) -> Option<Key> {
         KeyCode::KeyF => Key::F,
         KeyCode::KeyR => Key::R,
         KeyCode::KeyB => Key::B,
+        KeyCode::KeyT => Key::T,
         KeyCode::Escape => Key::Esc,
         KeyCode::ArrowLeft => Key::Left,
         KeyCode::ArrowRight => Key::Right,
@@ -187,7 +188,8 @@ impl State {
 
     /// Keep mouse capture in step with the game's menus.
     fn sync_grab(&mut self) {
-        let want = self.game.playing && !self.debug.console && !self.dbg.wants_mouse() && !(self.editor.on && self.editor.panel_mouse);
+        // (build mode: the cursor stays free and aims; holding the right button looks around)
+        let want = self.game.playing && !self.debug.console && !self.dbg.wants_mouse() && (!self.editor.on || self.editor.look);
         if want != self.grabbed {
             self.set_grab(want);
         }
@@ -268,11 +270,17 @@ impl State {
         let dv = &mut self.dbg;
         let ed = &mut self.editor;
         if ed.on {
+            let sz = self.window.inner_size();
+            ed.view = (sz.width as f32, sz.height as f32);
+            ed.over_panel = self.hud.ctx.is_pointer_over_area();
             ed.update_aim(&self.game);
+            ed.stroke_step(&mut self.game);
         }
         let prefab_dir = dv.project.dir("prefabs");
         let mut cmd = None;
-        let (out, actions) = self.hud.run(input, &mut self.game, vp, size, true, &mut |ctx, game| {
+        // (build mode: no game HUD, no tool in hand)
+        self.renderer.hide_tool = ed.on;
+        let (out, actions) = self.hud.run(input, &mut self.game, vp, size, !ed.on, &mut |ctx, game| {
             dv.ui(ctx, game);
             ed.ui(ctx, game, prefab_dir.clone());
             cmd = dbg.ui(ctx, &counts);
@@ -640,14 +648,22 @@ impl ApplicationHandler for App {
                 if st.debug.console {
                     return;
                 }
-                if st.game.playing && !st.grabbed && state == ElementState::Pressed {
-                    st.set_grab(true);
+                if st.editor.on {
+                    match (b, state) {
+                        (2, ElementState::Pressed) => st.editor.look = true,
+                        (2, ElementState::Released) => st.editor.look = false,
+                        (0, ElementState::Pressed) => {
+                            let primary = !st.ctrl;
+                            st.editor.press(&mut st.game, primary);
+                        }
+                        (0, ElementState::Released) => st.editor.release(&mut st.game),
+                        _ => {}
+                    }
+                    st.sync_grab();
                     return;
                 }
-                if st.editor.on && st.grabbed {
-                    if state == ElementState::Pressed {
-                        st.editor.click(&mut st.game, b == 0);
-                    }
+                if st.game.playing && !st.grabbed && state == ElementState::Pressed {
+                    st.set_grab(true);
                     return;
                 }
                 if st.grabbed {
@@ -658,6 +674,9 @@ impl ApplicationHandler for App {
                 } else if state == ElementState::Released {
                     st.game.apply(0, Cmd::MouseUp(b));
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                st.editor.cursor = (position.x as f32, position.y as f32);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if st.grabbed {
@@ -673,7 +692,9 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => st.ctrl = m.state().control_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                if event.state == ElementState::Pressed && !event.repeat && code == KeyCode::F2 && st.game.playing && !st.debug.console {
+                // build mode: B (F2 too); the tool shop moved to T
+                let build_key = code == KeyCode::F2 || code == KeyCode::KeyB && !st.game.inv_open && !st.game.shop_open && !st.hud.ctx.wants_keyboard_input();
+                if event.state == ElementState::Pressed && !event.repeat && build_key && st.game.playing && !st.debug.console {
                     st.editor.toggle(&mut st.game, &mut st.dbg.paused);
                     let d = st.dbg.project.dir("prefabs");
                     st.editor.refresh_prefabs(d);

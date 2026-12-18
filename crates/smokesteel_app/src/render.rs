@@ -1151,6 +1151,8 @@ pub struct Renderer {
     sprite_buf: wgpu::Buffer,
     sprite_cap: usize,
     vms: Vec<Vec<Part>>,
+    /// Build mode: draw no first-person tool.
+    pub hide_tool: bool,
     flicker: Flicker,
     pub shadows: bool,
     /// Count draws by kind each frame (headless `draws`).
@@ -1889,6 +1891,7 @@ impl Renderer {
             sprite_buf,
             sprite_cap,
             vms: view_models(),
+            hide_tool: false,
             flicker: Flicker(0x9e3779b9),
             shadows: true,
             count_kinds: false,
@@ -3920,7 +3923,9 @@ impl Renderer {
         // first-person tool
         let cam_m = Mat4::from_rotation_translation(cq, gv(game.cam_pos));
         let vm_m = cam_m * Mat4::from_rotation_translation(gq(game.vm_q), gv(game.vm_pos));
-        if !game.armed && game.bare_fist() {
+        if self.hide_tool {
+            // (build mode: no tool in hand)
+        } else if !game.armed && game.bare_fist() {
             // bare hands: a fist low right that jabs forward on a punch or a throw
             let k = (game.punch_t / smokesteel_core::hands::PUNCH_SHOW).clamp(0.0, 1.0);
             let jab = (k * std::f32::consts::PI).sin();
