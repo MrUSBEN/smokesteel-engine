@@ -272,11 +272,15 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
         let t2 = t1;
         let cache_ref = &cache;
         let src = crate::occ::Src { store: &view, occ: &occ };
-        let built = par_map(threads, &req.builds, |&(c, l)| Built { key: c, level: l, mesh: mesh_cluster(cache_ref, c, l, &src) });
+        let built = par_map(threads, &req.builds, |&(c, l)| {
+            let mut mesh = mesh_cluster(cache_ref, c, l, &src);
+            mesh.seal();
+            Built { key: c, level: l, mesh }
+        });
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
         *LAST.lock().unwrap() = ([ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now())], built.len());
         if std::env::var("LODLOG").is_ok() {
-            eprintln!("LODBATCH {:?} need {:.1} ms ({} chunks) verts {}", *LAST.lock().unwrap(), ms(tn, t0), need_n, built.iter().map(|b| b.mesh.verts.len()).sum::<usize>());
+            eprintln!("LODBATCH {:?} need {:.1} ms ({} chunks) verts {}", *LAST.lock().unwrap(), ms(tn, t0), need_n, built.iter().map(|b| b.mesh.vert_count()).sum::<usize>());
         }
         if tx.send(built).is_err() {
             return;

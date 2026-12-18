@@ -481,3 +481,10 @@ Near CPU copies 471 → 46 MB (indices only); outskirts load 2.82 → 2.48 GB. S
 street-fire 2994 → 2350, flood-water 2911 → 2280, village-inferno 3253 → 2558, barrage 1642 → 1550, nuke 1438 → 1402.
 Frame times within noise (flood-water's one 47.5 ms spike in the suite did not repeat: 15.6–16.7 worst in reruns,
 old exe 17.1–17.4).
+
+## Round 12 step 3 (2026-12-18): 24-byte vertices
+GPU meshes: near merged 471 → 278 MB, LOD 108 → 65 MB, ground 109 → 75 MB; outskirts load 2.49 → ~1.8 GB. Stress
+memory (MB): rpg-house 2306 → 1791, street-fire 2350 → 1842, flood-water 2280 → 1764, village-inferno 2558 → 1989,
+barrage 1550 → 1432, nuke 1402 → 1220. First try packed at upload on the frame thread: village-inferno worst frames
+35–48 ms (old 27–38). Packing on the mesh workers, without `round` (a library call per channel): avg 12.9 ms vs 13.7–14.4,
+worst 27–29 vs 26–31 (three runs each).

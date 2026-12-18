@@ -17,10 +17,69 @@ pub struct Vertex {
     pub surf: f32,
 }
 
+/// A vertex as the GPU holds it for lit geometry (24 bytes, `Vertex` is 44): position as is, the normal as signed
+/// 16-bit with the surface row in w (`surf / 256`), colour as the square root of the linear value in 8 bits (dark
+/// shades keep their steps) with corner shade in alpha. Water surfaces use `Vertex` itself (their fields are data).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuVertex {
+    pub pos: [f32; 3],
+    pub nrm: [i16; 4],
+    pub col: [u8; 4],
+}
+
+/// `Vertex` → `GpuVertex`.
+pub fn pack(v: &[Vertex]) -> Vec<GpuVertex> {
+    // (no `round`: a library call per channel here, most of the cost)
+    let sn = |x: f32| {
+        let x = x.clamp(-1.0, 1.0) * 32767.0;
+        (x + if x < 0.0 { -0.5 } else { 0.5 }) as i16
+    };
+    let un = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    v.iter()
+        .map(|v| {
+            // meshers give unit normals; a longer one is scaled back so it is not clipped per axis
+            let l2 = v.nrm[0] * v.nrm[0] + v.nrm[1] * v.nrm[1] + v.nrm[2] * v.nrm[2];
+            let k = if l2 > 1.0001 { 1.0 / l2.sqrt() } else { 1.0 };
+            GpuVertex {
+                pos: v.pos,
+                nrm: [sn(v.nrm[0] * k), sn(v.nrm[1] * k), sn(v.nrm[2] * k), sn(v.surf * (1.0 / 256.0))],
+                col: [un(v.col[0].max(0.0).sqrt()), un(v.col[1].max(0.0).sqrt()), un(v.col[2].max(0.0).sqrt()), un(v.col[3])],
+            }
+        })
+        .collect()
+}
+
 #[derive(Default, Clone)]
 pub struct MeshData {
     pub verts: Vec<Vertex>,
     pub idx: Vec<u32>,
+    /// The vertices packed for the GPU (`seal`, on the worker that built the mesh; `verts` is then empty).
+    pub packed: Vec<GpuVertex>,
+}
+
+impl MeshData {
+    /// Packs the vertices for upload and drops the full ones: done on the worker that built the mesh, so the frame
+    /// thread only uploads (round 12 step 3: packing at upload was ~3 ms a frame in a burning village).
+    pub fn seal(&mut self) {
+        if !self.verts.is_empty() {
+            self.packed = pack(&self.verts);
+            self.verts = Vec::new();
+        }
+    }
+
+    /// Vertices as uploaded.
+    pub fn gpu_verts(&self) -> std::borrow::Cow<'_, [GpuVertex]> {
+        if self.verts.is_empty() {
+            std::borrow::Cow::Borrowed(&self.packed)
+        } else {
+            std::borrow::Cow::Owned(pack(&self.verts))
+        }
+    }
+
+    pub fn vert_count(&self) -> usize {
+        self.verts.len().max(self.packed.len())
+    }
 }
 
 pub struct ChunkMesh {
@@ -640,9 +699,13 @@ mod tests {
     use smokesteel_core::bodies::{Cell, WORLD_FRAME};
     use smokesteel_core::game::Game;
 
+    /// `pmesh::set_style` is global: tests that mesh bodies hold this so one's style switch never lands in another.
+    static STYLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The block-skipping body mesh is the same mesh as the full walk (same triangles), cubes and surfaces both.
     #[test]
     fn big_body_mesh_by_blocks_matches_the_full_walk() {
+        let _style = STYLE.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Game::new_with(1, false);
         let mut cells = Vec::new();
         // a hollow tower with a bite and a lump: 34x60x30 box, over `BLOCKS_FROM` cells
@@ -702,6 +765,8 @@ mod tests {
     /// hash changed gives the same mesh as re-meshing all of them.
     #[test]
     fn big_body_groups_join_into_the_whole_mesh_and_rebuild_only_what_changed() {
+        let _style = STYLE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::pmesh::set_style(0);
         let mut g = Game::new_with(1, false);
         let mut cells = Vec::new();
         for y in 0..64 {
@@ -823,5 +888,28 @@ mod tests {
             blk_rev: 0,
             cold: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    #[test]
+    fn packed_vertices_keep_normal_colour_and_surface() {
+        let v = Vertex { pos: [1.5, -2.0, 3.25], nrm: [0.0, -1.0, 0.0], col: [0.25, 0.0, 1.0, 0.6], surf: 37.0 };
+        let p = pack(&[v])[0];
+        assert_eq!(p.pos, v.pos);
+        assert_eq!([p.nrm[0], p.nrm[1], p.nrm[2]], [0, -32767, 0]);
+        let surf = p.nrm[3] as f32 / 32767.0 * 256.0;
+        assert_eq!((surf + 0.5) as u32, 37);
+        let lin = |c: u8| (c as f32 / 255.0).powi(2);
+        assert!((lin(p.col[0]) - 0.25).abs() < 0.005 && lin(p.col[1]) == 0.0 && lin(p.col[2]) == 1.0);
+        assert!((p.col[3] as f32 / 255.0 - 0.6).abs() < 0.003);
+        let t = std::time::Instant::now();
+        let many = vec![v; 1_000_000];
+        let n = pack(&many).len();
+        eprintln!("pack 1M vertices: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(n, 1_000_000);
     }
 }

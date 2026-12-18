@@ -744,3 +744,9 @@ positions from the group's corner), and builds the index buffer on the CPU. Near
 the outskirts load 2.82 → 2.48 GB; stress rows 600–700 MB lower (rpg-house 2.95 → 2.31 GB). The load shot is
 pixel-identical to before. Indices are ~12% of a mesh; a GPU index rebase (compute) would take the last 46 MB, left
 for the vertex work (step 3).
+Step 3 (2026-12-18): lit geometry is drawn from 24-byte vertices (`mesh::GpuVertex`, was 44): position as f32,
+normal as snorm16 with the surface row in w, colour as the square root of the linear value in unorm8 (dark shades
+keep their steps) with corner shade in alpha. Meshers still build `Vertex`; near, LOD and ground meshes are packed on
+the worker that built them (`MeshData::seal`): packing at upload cost ~3 ms a frame in a burning village. Water
+surfaces keep full vertices (their fields are data). GPU meshes: near merged 471 → 278 MB, LOD 108 → 65, ground
+109 → 75; process at the outskirts load 2.49 → 1.79–1.87 GB. Shots differ in ≤36 of 921,600 pixels (max 30/255).

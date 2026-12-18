@@ -712,11 +712,12 @@ fn build_coarse(t: &Terrain, edited: &HashMap<Key, Chunk>, k: TKey) -> Built {
     finish(k, mesh)
 }
 
-fn finish(k: TKey, mesh: MeshData) -> Built {
+fn finish(k: TKey, mut mesh: MeshData) -> Built {
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for v in &mesh.verts {
         lo = lo.min(v.pos[1]);
         hi = hi.max(v.pos[1]);
     }
+    mesh.seal();
     Built { key: k, mesh, y: (lo, hi) }
 }

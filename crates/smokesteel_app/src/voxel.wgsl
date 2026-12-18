@@ -193,9 +193,10 @@ fn vnoise3(p: vec3<f32>) -> f32 {
     return mix(a, b, u.z);
 }
 
+// packed vertex (`mesh::GpuVertex`): nrm.w = surface row / 256, col.rgb = sqrt of the linear colour
 struct VIn {
     @location(0) pos: vec3<f32>,
-    @location(1) nrm: vec3<f32>,
+    @location(1) nrm: vec4<f32>,
     @location(2) col: vec4<f32>,
     @location(3) m0: vec4<f32>,
     @location(4) m1: vec4<f32>,
@@ -203,7 +204,6 @@ struct VIn {
     @location(6) m3: vec4<f32>,
     @location(7) icol: vec4<f32>,
     @location(8) emis: vec4<f32>,
-    @location(9) surf: f32,
 };
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -223,10 +223,10 @@ fn vs_main(v: VIn) -> VOut {
     let s1 = max(dot(v.m1.xyz, v.m1.xyz), 1e-12);
     let s2 = max(dot(v.m2.xyz, v.m2.xyz), 1e-12);
     o.nrm = v.m0.xyz * (v.nrm.x / s0) + v.m1.xyz * (v.nrm.y / s1) + v.m2.xyz * (v.nrm.z / s2);
-    o.col = vec4<f32>(v.col.rgb * v.icol.rgb, v.col.a * v.icol.a);
+    o.col = vec4<f32>(v.col.rgb * v.col.rgb * v.icol.rgb, v.col.a * v.icol.a);
     o.wpos = wp.xyz;
     o.emis = v.emis;
-    o.surf = u32(v.surf + 0.5);
+    o.surf = u32(v.nrm.w * 256.0 + 0.5);
     var c = g.view_proj * vec4<f32>(wp.xyz, 1.0);
     if (v.emis.w > 0.5) {
         c.z = c.z * 0.01;

@@ -235,7 +235,7 @@ impl Near {
         let (view, fill) = snapshot(store, &keys, origin);
         let occ = crate::occ::Occ::default();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let out = crate::lod::par_map(threads, &keys, |&k| mesh_key(&view, k, &fill, &occ));
+        let out = crate::lod::par_map(threads, &keys, |&k| sealed(mesh_key(&view, k, &fill, &occ)));
         for m in &out {
             self.done.insert(m.key);
         }
@@ -439,7 +439,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<N
     while let Ok(req) = rx.recv() {
         occ.forget(&req.forget);
         let t = Instant::now();
-        let out = crate::lod::par_map(threads, &req.keys, |&k| mesh_key(&req.view, k, &req.fill, &occ));
+        let out = crate::lod::par_map(threads, &req.keys, |&k| sealed(mesh_key(&req.view, k, &req.fill, &occ)));
         *LAST.lock().unwrap() = (t.elapsed().as_secs_f32() * 1e3, out.len());
         if tx.send(out).is_err() {
             return;
@@ -454,6 +454,13 @@ enum Src<'a> {
 }
 
 /// Mesh store chunk `k` in metres from its corner.
+/// Packed for upload on the worker (`MeshData::seal`).
+fn sealed(mut m: NearMesh) -> NearMesh {
+    m.opaque.seal();
+    m.glass.seal();
+    m
+}
+
 fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &crate::occ::Occ) -> NearMesh {
     let mut out = NearMesh { key: k, opaque: MeshData::default(), glass: MeshData::default() };
     let o = [k.0 * SC, k.1 * SC, k.2 * SC];

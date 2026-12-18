@@ -1310,10 +1310,13 @@ impl Renderer {
         let layout_shadow =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[&bgl_shadow], push_constant_ranges: &[] });
 
-        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 9 => Float32];
+        // lit geometry in packed vertices (`mesh::GpuVertex`); water surfaces carry data in full ones (`vlayout_full`)
+        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Unorm8x4];
+        let vattrs_full = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 9 => Float32];
         let iattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
         let sattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4];
-        let vlayout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs };
+        let vlayout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<mesh::GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs };
+        let vlayout_full = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs_full };
         let ilayout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &iattrs };
         let slayout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SpriteInst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &sattrs };
         let additive = wgpu::BlendState {
@@ -1407,7 +1410,7 @@ impl Renderer {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&layout_post),
-                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_wsurf", compilation_options: Default::default(), buffers: &[vlayout.clone()] },
+                vertex: wgpu::VertexState { module: &shader, entry_point: "vs_wsurf", compilation_options: Default::default(), buffers: &[vlayout_full.clone()] },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: fs,
@@ -1665,7 +1668,7 @@ impl Renderer {
 
         let upload = |m: &MeshData| -> GpuMesh {
             GpuMesh {
-                vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX }),
+                vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&mesh::pack(&m.verts)), usage: wgpu::BufferUsages::VERTEX }),
                 ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
                 count: m.idx.len() as u32,
             }
@@ -1880,6 +1883,18 @@ impl Renderer {
             return None;
         }
         Some(GpuMesh {
+            vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.gpu_verts()), usage: wgpu::BufferUsages::VERTEX }),
+            ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
+            count: m.idx.len() as u32,
+        })
+    }
+
+    /// `upload` keeping full vertices: water surfaces (`vs_wsurf` reads their fields as data).
+    fn upload_full(&self, m: &MeshData) -> Option<GpuMesh> {
+        if m.idx.is_empty() {
+            return None;
+        }
+        Some(GpuMesh {
             vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX }),
             ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
             count: m.idx.len() as u32,
@@ -2053,7 +2068,7 @@ impl Renderer {
         if let (Some((a, (m, lake))), Some(_)) = (self.far_done.take(), game.outskirts.as_ref()) {
             let t = std::time::Instant::now();
             self.far = self.upload(&m);
-            self.lake = self.upload(&lake);
+            self.lake = self.upload_full(&lake);
             self.far_anchor = Some(a);
             self.stats.load_ms[2] = t.elapsed().as_secs_f32() * 1e3;
         }
@@ -2063,7 +2078,7 @@ impl Renderer {
     /// Memory held by the renderer's meshes (MB): CPU copies (near chunks, piece groups) and GPU buffers by kind.
     pub fn mem_report(&self) -> String {
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-        let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.idx.len() * 4) as u64;
+        let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.packed.len() * std::mem::size_of::<mesh::GpuVertex>() + m.idx.len() * 4) as u64;
         let gpu = |m: &GpuMesh| m.vbuf.size() + m.ibuf.size();
         let gpu2 = |m: &(Option<GpuMesh>, Option<GpuMesh>)| m.0.as_ref().map_or(0, gpu) + m.1.as_ref().map_or(0, gpu);
         let near_cpu: u64 = self.near_idx.values().map(|v| v.1.len() as u64 * 4).sum();
@@ -2304,7 +2319,8 @@ impl Renderer {
             // positions from the group's corner (the merge copies vertices as they are)
             let sc = smokesteel_core::store::SC;
             let off = [0, 1, 2].map(|a| ([m.key.0, m.key.1, m.key.2][a] - [c.0, c.1, c.2][a] * NEAR_GROUP) as f32 * sc as f32 * VS);
-            for v in op.verts.iter_mut() {
+            op.seal();
+            for v in op.packed.iter_mut() {
                 v.pos = [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]];
             }
             self.near_hot.insert(m.key, self.upload_near(&op));
@@ -2316,7 +2332,7 @@ impl Renderer {
             if op.idx.is_empty() {
                 self.near_idx.remove(&m.key);
             } else {
-                self.near_idx.insert(m.key, (op.verts.len() as u32, std::mem::take(&mut op.idx)));
+                self.near_idx.insert(m.key, (op.packed.len() as u32, std::mem::take(&mut op.idx)));
             }
             self.near_cl_dirty.insert(c, if prime { now - std::time::Duration::from_secs(5) } else { now });
         }
@@ -2333,7 +2349,7 @@ impl Renderer {
             return None;
         }
         Some(GpuMesh {
-            vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC }),
+            vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.gpu_verts()), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC }),
             ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
             count: m.idx.len() as u32,
         })
@@ -2361,7 +2377,7 @@ impl Renderer {
             // each chunk's vertices from its new upload or its run of the old merged buffer, copied on the GPU;
             // the indices, rebased, from the CPU
             let old = self.near_cl.remove(&c);
-            let vsz = std::mem::size_of::<mesh::Vertex>() as u64;
+            let vsz = std::mem::size_of::<mesh::GpuVertex>() as u64;
             let mut copies: Vec<(usize, u64, u64, u64)> = Vec::new(); // (source: 0 old / 1+ hot slot, from vertex, to vertex, vertices)
             let mut hot_src: Vec<GpuMesh> = Vec::new();
             let mut idx: Vec<u32> = Vec::new();
@@ -2484,7 +2500,7 @@ impl Renderer {
         let tops = std::mem::take(&mut self.far_tops);
         let (far, lake) = game.outskirts.as_ref().map(|os| crate::far::build(os, vo, &tops)).unzip();
         self.far = far.and_then(|m| self.upload(&m));
-        self.lake = lake.and_then(|m| self.upload(&m));
+        self.lake = lake.and_then(|m| self.upload_full(&m));
         self.col_meshes.clear();
         self.col_shown.clear();
         self.far_tops = tops;
@@ -3703,7 +3719,7 @@ impl Renderer {
                 out.2 = crate::cols::page_mesh(&cols.pages[i], &shown, cols, crate::cols::spacing(d), &h_of);
             });
             for (k, sig, m) in made {
-                let gm = self.upload(&m);
+                let gm = self.upload_full(&m);
                 self.col_meshes.insert(k, (sig, gm));
                 self.col_built.insert(k, self.frame_no as u64);
             }
