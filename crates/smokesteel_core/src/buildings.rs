@@ -809,6 +809,13 @@ pub fn place_plaza(g: &mut crate::game::Game) {
         let id = g.buildings.len();
         g.set_building(id, Some(p));
     }
+    // two jeeps parked by the start (E to get in)
+    if g.vehicles.is_empty() {
+        for (dx, dz) in [(6.0f32, 4.0f32), (9.0, 4.0)] {
+            let (x, z) = (s.0 + dx, s.1 + dz);
+            g.spawn_vehicle(0, crate::math::v3(x, t.height(x, z), z), 0.0);
+        }
+    }
     // placing the plaza is part of making the map, not an edit to undo
     g.edits = Default::default();
 }

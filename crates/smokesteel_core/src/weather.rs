@@ -95,11 +95,17 @@ pub struct Weather {
     t: f32,
     /// Fires the rain put out (debug counter).
     pub doused: u32,
+    /// Day–night cycle: real minutes per game day (0: the clock stands still). The hour drives the sun, moon and
+    /// sky and the residents' routines (`routines.rs`).
+    pub day_min: f32,
 }
+
+/// The playing game's day length (minutes); tests and headless scripts start with the clock stopped.
+pub const DAY_MIN: f32 = 24.0;
 
 impl Default for Weather {
     fn default() -> Self {
-        Weather { now: CLEAR, target: CLEAR, wet: 0.0, snow_cover: 0.0, t: 0.0, doused: 0 }
+        Weather { now: CLEAR, target: CLEAR, wet: 0.0, snow_cover: 0.0, t: 0.0, doused: 0, day_min: 0.0 }
     }
 }
 
@@ -166,6 +172,12 @@ impl Weather {
         if a.is_empty() {
             return Ok(self.status());
         }
+        if a[0] == "day" {
+            // day length in real minutes (0 or `stop`: the clock stands still)
+            let v = a.get(1).map(|v| if *v == "stop" { Some(0.0) } else { v.parse::<f32>().ok() }).flatten().ok_or("weather day MINUTES|stop")?;
+            self.day_min = v.max(0.0);
+            return Ok(if self.day_min > 0.0 { format!("a day lasts {:.1} min", self.day_min) } else { "clock stopped".into() });
+        }
         if a[0] == "ground" {
             // what has built up on the ground (tests and shots: no waiting for it)
             let v = |i: usize| a.get(i).and_then(|v| v.parse::<f32>().ok()).map(|v| v.clamp(0.0, 1.0));
@@ -198,8 +210,11 @@ impl Weather {
     pub fn status(&self) -> String {
         let s = &self.now;
         format!(
-            "weather {:05.2} h · cloud {:.2} rain {:.2} snow {:.2} · wind {:.1} m/s @ {:.2} rad · fog ground {:.1}/km below {:.0} m, height {:.1}/km @ {:.0} m, banks {:.2}, haze {:.2} · wet {:.2} snow cover {:.2} · doused {}",
-            s.hour, s.cloud, s.rain, s.snow, s.wind, s.wind_dir, s.ground_fog, s.ground_top, s.height_fog, s.height_base, s.banks, s.haze, self.wet, self.snow_cover, self.doused
+            "weather {:05.2} h{} · cloud {:.2} rain {:.2} snow {:.2} · wind {:.1} m/s @ {:.2} rad · fog ground {:.1}/km below {:.0} m, height {:.1}/km @ {:.0} m, banks {:.2}, haze {:.2} · wet {:.2} snow cover {:.2} · doused {}",
+            s.hour,
+            if self.day_min > 0.0 { format!(" (day {:.0} min)", self.day_min) } else { " (clock stopped)".into() },
+            s.cloud,
+            s.rain, s.snow, s.wind, s.wind_dir, s.ground_fog, s.ground_top, s.height_fog, s.height_base, s.banks, s.haze, self.wet, self.snow_cover, self.doused
         )
     }
 
@@ -246,6 +261,12 @@ impl Game {
     /// Weather step: blend toward the target, set the wind, build wetness and snow, rain on fires.
     pub fn weather_step(&mut self, dt: f32) {
         let k = 1.0 - (-dt / BLEND * 3.0).exp();
+        if self.weather.day_min > 0.0 {
+            // the clock runs: now and target move together, so a preset's hour is a jump, not a fight
+            let dh = dt * 24.0 / (self.weather.day_min * 60.0);
+            self.weather.now.hour = (self.weather.now.hour + dh).rem_euclid(24.0);
+            self.weather.target.hour = (self.weather.target.hour + dh).rem_euclid(24.0);
+        }
         let tgt = self.weather.target;
         self.weather.now.toward(&tgt, k);
         self.weather.t += dt;

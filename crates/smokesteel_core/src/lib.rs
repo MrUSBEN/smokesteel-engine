@@ -59,6 +59,7 @@ pub mod gasgun;
 pub mod soft;
 pub mod ragdoll;
 pub mod raycast;
+pub mod routines;
 pub mod rocket;
 pub mod sandbox;
 pub mod sheet;
@@ -69,6 +70,8 @@ pub mod structures;
 pub mod terrain;
 pub mod thermal;
 pub mod tools;
+pub mod vegetation;
+pub mod vehicle;
 pub mod weather;
 pub mod world;
 

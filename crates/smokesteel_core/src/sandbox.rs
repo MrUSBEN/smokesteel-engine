@@ -215,6 +215,7 @@ pub fn radial_options(t: usize) -> Vec<&'static str> {
         crate::tools::RPG => crate::rocket::launcher_rows().into_iter().map(|k| crate::rocket::ROCKETS[k].name).collect(),
         crate::tools::CUTTER => crate::cutter::CUTTERS.iter().map(|c| c.name).collect(),
         crate::tools::SLICER => crate::slicer::SLICERS.iter().map(|c| c.name).collect(),
+        crate::tools::REMOTE => crate::actions::REMOTE_SIZES.iter().map(|c| c.name).collect(),
         _ => Vec::new(),
     }
 }
@@ -230,6 +231,7 @@ pub fn radial_colors(t: usize, light_col: usize) -> Vec<u32> {
         crate::tools::RPG => crate::rocket::launcher_rows().into_iter().map(|k| crate::rocket::ROCKETS[k].glow).collect(),
         crate::tools::CUTTER => crate::cutter::CUTTERS.iter().map(|c| c.icon).collect(),
         crate::tools::SLICER => crate::slicer::SLICERS.iter().map(|c| if c.glow != 0 { c.glow } else { c.col }).collect(),
+        crate::tools::REMOTE => crate::actions::REMOTE_SIZES.iter().map(|c| c.icon).collect(),
         _ => Vec::new(),
     }
 }

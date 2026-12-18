@@ -1,0 +1,20 @@
+# World life (batch 14 step 8): trees and bushes round the start, residents commuting at 7.9 h near the village,
+# nobody out at night, and the day clock moves the hour.
+outskirts
+clock 7.9
+gpos 660 742
+gaim 666.6 33 748.3
+ready
+wait 1
+expect plants > 2000
+expect crowd > 5
+expect walker_d < 15
+weather day 1
+wait 2.5
+expect hour > 8.4
+weather day stop
+clock 23
+wait 0.5
+expect crowd == 0
+bench 30
+expect nonfinite == 0

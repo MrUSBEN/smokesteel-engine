@@ -70,6 +70,7 @@ pub mod item {
     /// Tools past the first fifteen come after the other items (their ids are kept): `tool_item`.
     pub const CUTTER: u16 = 18;
     pub const FLAMER: u16 = 20;
+    pub const REMOTE: u16 = 21;
 }
 
 /// The item that wields tool `t` (the first fifteen tools share their index; later ones follow the other items).
@@ -82,7 +83,7 @@ pub fn tool_item(t: usize) -> u16 {
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 21] = [
+pub static ITEMS: [ItemDef; 22] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -293,6 +294,13 @@ pub static ITEMS: [ItemDef; 21] = [
         use_: Use::Tool(crate::tools::FLAMER),
         stack: 1,
         model: &[bx([-0.18, -0.05, -0.05], [0.1, 0.05, 0.05], 0x4a5a2a), bx([0.1, -0.015, -0.015], [0.32, 0.015, 0.015], 0x555555), lit([0.32, -0.02, -0.02], [0.34, 0.02, 0.02], 0xff8a20, 0.9), bx([-0.12, -0.15, -0.06], [0.0, -0.05, 0.06], 0x8a2a1a)],
+    },
+    ItemDef {
+        name: "Remote charges",
+        desc: "Plant many, then R sets them off in order: controlled demolition.",
+        use_: Use::Tool(crate::tools::REMOTE),
+        stack: 1,
+        model: &[bx([-0.06, -0.09, -0.03], [0.06, 0.09, 0.03], 0x2a2e33), lit([-0.03, 0.03, 0.03], [0.03, 0.06, 0.04], 0xff2200, 1.0), bx([0.03, 0.09, -0.008], [0.045, 0.2, 0.008], 0x111111)],
     },
 ];
 
@@ -544,6 +552,10 @@ impl Game {
 
     /// E: pick up the item under the crosshair, else work the hinged part, else grab loot.
     pub fn interact(&mut self) {
+        // getting into or out of a vehicle first
+        if self.enter_or_exit_vehicle() {
+            return;
+        }
         let (cp, cd) = (self.cam_pos, self.cam_dir);
         let wall = self.raycast(cp, cd, REACH, None).map_or(REACH, |h| h.t);
         if let Some((k, _)) = self.item_on_ray(cp, cd, wall) {

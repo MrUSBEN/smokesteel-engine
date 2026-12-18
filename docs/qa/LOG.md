@@ -154,3 +154,11 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 42 passed, 1 failed, 0 notes (186 s)
   - scenario outskirts-flamethrower: error: unknown command `the`
 - 2026-12-18 — qa quick: 43 passed, 0 failed, 0 notes (189 s)
+- 2026-12-18 — qa quick: 38 passed, 7 failed, 0 notes (472 s)
+  - scenario outskirts-jeep: error: unknown command `E`
+  - scenario outskirts-remote-charges: error: unknown command `R`
+  - perf room: avg 33.11 ms, worst 42.22 ms (baseline 11.08 / 13.97)
+  - perf smoke: avg 50.29 ms, worst 76.28 ms (baseline 14.82 / 18.32)
+  - perf museum: avg 50.81 ms, worst 58.71 ms (baseline 12.73 / 15.08)
+  - perf outskirts-walk: avg 39.82 ms, worst 66.25 ms (baseline 7.71 / 12.23)
+  - perf outskirts-fly: avg 28.85 ms, worst 128.01 ms (baseline 9.36 / 13.46)

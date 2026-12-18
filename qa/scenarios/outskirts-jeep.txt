@@ -1,0 +1,30 @@
+# Jeep (batch 14 step 8): parked, it settles on four wheels - E gets in, it drives over a row of 25 cm concrete curbs
+# at speed and stays upright, corners hard without flipping, and E gets out.
+outskirts
+gpos 821 901
+gaim 822 32 905
+gfillbox concrete 819 31.0 890 825 31.75 890.6
+gfillbox concrete 819 31.0 886 825 31.75 886.6
+gfillbox concrete 819 31.0 882 825 31.75 882.6
+gfillbox concrete 819 31.0 878 825 31.75 878.6
+gfillbox concrete 819 31.0 874 825 31.75 874.6
+gfillbox concrete 819 31.0 870 825 31.75 870.6
+gfillbox concrete 819 31.0 866 825 31.75 866.6
+ready
+jeep 822 903 0
+wait 2
+expect vehicle_wheels == 4
+expect vehicle_speed < 0.3
+tap e
+expect driving == 1
+key w 6
+expect vehicle_z < 868
+expect vehicle_up > 0.8
+expect vehicle_speed > 6
+key d 2
+expect vehicle_up > 0.6
+key s 3
+tap e
+expect driving == 0
+bench 30
+expect nonfinite == 0

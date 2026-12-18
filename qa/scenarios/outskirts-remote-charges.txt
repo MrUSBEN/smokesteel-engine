@@ -1,0 +1,32 @@
+# Remote charges (batch 14 step 8): planted along the plaza tower's south wall with no fuse (they wait), the size picked
+# in the radial menu - R sets them off in order, a fifth of a second apart, and nothing is left hovering.
+outskirts
+gpos 835 842
+gaim 835 33 845
+ready
+tool 19
+opt 1
+gpos 828 840.5
+gaim 828 31.9 844
+fire 0.1
+wait 0.4
+gpos 835 840.5
+gaim 835 31.9 844
+fire 0.1
+wait 0.4
+gpos 842 840.5
+gaim 842 31.9 844
+fire 0.1
+wait 0.4
+expect charges == 3
+wait 3
+expect charges == 3
+gpos 835 800
+gaim 835 40 852
+tap r
+wait 1.5
+expect charges == 0
+wait 5
+bench 30
+expect hovering == 0
+expect nonfinite == 0

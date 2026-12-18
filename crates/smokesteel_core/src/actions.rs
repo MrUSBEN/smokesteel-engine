@@ -39,6 +39,25 @@ pub(crate) fn heading_only(q: crate::math::Quat) -> crate::math::Quat {
     crate::math::Quat { x: 0.0, y: q.y / l, z: 0.0, w: q.w / l }
 }
 
+
+/// A remote charge size (radial menu of the remote charges): blast radius (m), deepest dent (cells), menu colour.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteSize {
+    pub name: &'static str,
+    pub r: f32,
+    pub cap: f32,
+    pub icon: u32,
+}
+
+pub const REMOTE_SIZES: [RemoteSize; 3] = [
+    RemoteSize { name: "Breaching (1 m)", r: 1.05, cap: 12.0, icon: 0x5b6a3a },
+    RemoteSize { name: "Demolition (2.5 m)", r: 2.5, cap: 14.0, icon: 0xc0a040 },
+    RemoteSize { name: "Building charge (5 m)", r: 5.0, cap: 16.0, icon: 0xe05030 },
+];
+
+/// Seconds between charges of a remote chain.
+pub const REMOTE_CHAIN_S: f32 = 0.2;
+
 impl Game {
     fn blocked_hint(&mut self, m: u8) {
         let t = format!("{} is too tough for the {} — {}", material(m).name, low(TOOLS[self.cur].name), low(material(m).how));
@@ -169,7 +188,8 @@ impl Game {
                     let who = &self.chars[c.c];
                     let part = &who.parts[c.part];
                     let on = (who.id, c.part, part.to_local(hp), part.q.conj().rot(c.n));
-                    self.charges.push(Charge { body: None, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: c.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true, on_char: Some(on) });
+                    let (fuse, remote) = self.charge_fuse(tl.fuse);
+                    self.charges.push(Charge { body: None, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: c.n, fuse, beep: 0.0, metal: None, led_on: true, on_char: Some(on), remote });
                     self.fx.beep();
                     self.set_hint("Charge stuck on them", HintKind::Good);
                     return;
@@ -179,7 +199,8 @@ impl Game {
                     return;
                 };
                 let hp = cp + cd * h.t;
-                let mut ch = Charge { body: h.body, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: h.n, fuse: tl.fuse, beep: 0.0, metal: None, led_on: true, on_char: None };
+                let (fuse, remote) = self.charge_fuse(tl.fuse);
+                let mut ch = Charge { body: h.body, lp: V3::ZERO, ln: V3::ZERO, wp: hp, wn: h.n, fuse, beep: 0.0, metal: None, led_on: true, on_char: None, remote };
                 if let Some(bid) = h.body {
                     if let Some(b) = self.body(bid) {
                         ch.lp = b.to_grid(hp) - b.c;
@@ -189,6 +210,10 @@ impl Game {
                     ch.metal = Some(h);
                 }
                 self.charges.push(ch);
+                if remote.is_some() {
+                    let n = self.charges.iter().filter(|c| c.remote.is_some() && c.fuse.is_infinite()).count();
+                    self.set_hint(format!("{n} remote charge{} planted · R sets them off in order", if n == 1 { "" } else { "s" }), HintKind::Good);
+                }
                 self.fx.beep();
                 self.fx.tone(300.0, 200.0, 0.08, 0.15, crate::fx::Wave::Square);
                 self.trauma = (self.trauma + 0.05).min(1.0);
@@ -200,6 +225,31 @@ impl Game {
     fn set_swing_hit(&mut self, hit: bool) {
         if let Some(s) = &mut self.swing {
             s.hit = hit;
+        }
+    }
+
+    /// The fuse a charge is planted with: the tool's own, or none (an armed remote charge of the picked size).
+    fn charge_fuse(&self, fuse: f32) -> (f32, Option<u8>) {
+        if self.cur == crate::tools::REMOTE {
+            (f32::INFINITY, Some(self.opt[crate::tools::REMOTE].min(REMOTE_SIZES.len() - 1) as u8))
+        } else {
+            (fuse, None)
+        }
+    }
+
+    /// R with remote charges: every armed one goes off, in the order planted, `REMOTE_CHAIN_S` apart.
+    pub fn detonate_remote(&mut self) {
+        let mut k = 0;
+        for c in self.charges.iter_mut().filter(|c| c.remote.is_some() && c.fuse.is_infinite()) {
+            c.fuse = 0.05 + k as f32 * REMOTE_CHAIN_S;
+            c.beep = 0.0;
+            k += 1;
+        }
+        if k == 0 {
+            self.set_hint("No remote charges planted: click walls and columns to plant them", HintKind::Plain);
+        } else {
+            self.set_hint(format!("Detonating {k} charge{}", if k == 1 { "" } else { "s" }), HintKind::Bad);
+            self.fx.tone(900.0, 1400.0, 0.1, 0.12, crate::fx::Wave::Square);
         }
     }
 
@@ -391,13 +441,22 @@ impl Game {
             let c = &mut self.charges[i];
             c.wp = wp;
             c.wn = wn;
-            c.led_on = ((c.fuse * if c.fuse < 1.0 { 10.0 } else { 4.0 }) as i32) % 2 == 0;
-            if c.beep <= 0.0 {
+            c.led_on = if c.fuse.is_infinite() { ((self.now * 1.5) as i32) % 2 == 0 } else { ((c.fuse * if c.fuse < 1.0 { 10.0 } else { 4.0 }) as i32) % 2 == 0 };
+            // (an armed remote charge waits in silence)
+            if c.beep <= 0.0 && c.fuse.is_finite() {
                 c.beep = if c.fuse < 1.0 { 0.12 } else { 0.5 };
                 self.fx.beep();
             }
             if self.charges[i].fuse <= 0.0 {
                 let c = self.charges.remove(i);
+                if let Some(s) = c.remote {
+                    let rs = REMOTE_SIZES[(s as usize).min(REMOTE_SIZES.len() - 1)];
+                    let tier = crate::tools::TOOLS[crate::tools::REMOTE].p;
+                    let metal = c.metal.filter(|m| m.win_cell().is_some_and(|k| self.world.owner[k] != 0));
+                    let at = if metal.is_some() { c.wp + c.wn * 0.06 } else if c.on_char.is_some() { c.wp + c.wn * 0.02 } else { c.wp - c.wn * 0.12 };
+                    self.explode_with(at, crate::tools::REMOTE, rs.r, rs.cap, tier, metal);
+                    continue;
+                }
                 match c.metal {
                     Some(m) if m.win_cell().is_some_and(|k| self.world.owner[k] != 0) => self.explode(c.wp + c.wn * 0.06, 4, Some(m)),
                     // on a person it goes off against them, not buried in a wall behind

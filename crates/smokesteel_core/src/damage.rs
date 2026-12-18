@@ -49,6 +49,8 @@ pub struct CarveOpts {
     /// Area detail (`Tool::detail` 1): the hole's edge is rough in `AREA_BLOCK` blocks, up to `AREA_CHUNKS` material-sized
     /// chunks from its rim fly out as real pieces, the rest of the broken mass goes as dust.
     pub area: bool,
+    /// Leave natural ground below this height (m) alone: a big blast's crater is the terrain scar's job.
+    pub ground_below: Option<f32>,
 }
 
 /// Cells per side of an area blast's edge blocks (20 cm) and how far each block's edge wanders (share of the radius).
@@ -71,6 +73,10 @@ pub const MINE_PIECE: i32 = 2;
 fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
 }
+
+/// Blasts this big (m) clear their inside as block voids before the cell pass; the cell pass keeps a rim this thick.
+pub const BIG_BLAST_R: f32 = 2.5;
+pub const BIG_BLAST_RIM: f32 = 1.0;
 
 impl Game {
     /// Forget a sheet voxel that something else removed so redraws never bring it back.
@@ -495,6 +501,9 @@ impl Game {
                 for x in x0..=x1 {
                     let m = mb[bi(x, y, z)];
                     if m == 0 || m == id::BEDROCK {
+                        continue;
+                    }
+                    if o.ground_below.is_some_and(|g| ((y as f32) * VS) < g && crate::edit::natural(m)) {
                         continue;
                     }
                     let (dx, dy, dz) = ((x as f32 + 0.5) * VS - c.x, (y as f32 + 0.5) * VS - c.y, (z as f32 + 0.5) * VS - c.z);
@@ -965,12 +974,32 @@ impl Game {
         tl.cap = cap;
         tl.p = tier;
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
-        let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0 };
+        let mut o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0, ground_below: None };
         self.blast_softs(p, tl.r * 3.0, 18.0);
         // bodies there before the blast (the rim chunks it throws out are not carved again)
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
-        self.carve_world(p, tl.r, t, tl.p, &o);
+        // a big blast in a big world: its inside goes as block voids first (`void_sphere`, what mega missiles do), so
+        // the cell pass only finds the rim (a 5 m building charge carved ~4 M cells on the main thread: 250 ms)
+        // and the part of it under the ground is a crater (the terrain scar, as for big events): carving it cell by
+        // cell was most of the cost (a charge at a wall's foot digs a half sphere of ground)
+        if tl.r >= BIG_BLAST_R && self.outskirts.is_some() {
+            self.void_sphere(p, tl.r - BIG_BLAST_RIM);
+            let y = self.outskirts.as_ref().map_or(p.y, |os| os.store.terrain.height(p.x, p.z));
+            let h = p.y - y;
+            if h < tl.r {
+                let cut = (tl.r * tl.r - h * h).sqrt();
+                self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0 });
+                o.ground_below = Some(y + 0.1);
+            }
+        }
+        {
+            let _t = crate::bodies::Tdbg::new("blast_carve");
+            self.carve_world(p, tl.r, t, tl.p, &o);
+        }
         self.blast_chars(p, tl.r);
+        self.blast_vehicles(p, tl.r);
+        self.blast_vegetation(p, tl.r);
+        self.blast_people(p, tl.r);
         self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0);
         self.alert(p, 25.0);
         for (id, pos, rad) in ids {
@@ -978,6 +1007,7 @@ impl Game {
                 self.carve_body(id, p, tl.r, t, tl.p, &o);
             }
         }
+        let _t2 = crate::bodies::Tdbg::new("blast_rest");
         self.blast_metal_tl(p, tl, primary);
         // solid metal (beams, legs, plates, armour) bends and tears by the blast's strength against its own numbers
         self.blast_solid_metal(p, tl.r, tl.cap);

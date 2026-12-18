@@ -102,6 +102,8 @@ pub struct Charge {
     /// walk, fall or come apart.
     pub on_char: Option<(u32, usize, V3, V3)>,
     pub led_on: bool,
+    /// A remote charge (its `actions::REMOTE_SIZES` row): no fuse until R sets the chain off.
+    pub remote: Option<u8>,
 }
 
 pub struct Tracer {
@@ -441,6 +443,13 @@ pub struct Game {
     /// Far blasts waiting for a window move to finish before they edit the store.
     pub far_blasts: Vec<(V3, usize)>,
     pub charges: Vec<Charge>,
+    /// Cars (`vehicle.rs`) and the one the player drives.
+    pub vehicles: Vec<crate::vehicle::Vehicle>,
+    pub driving: Option<usize>,
+    /// Trees and bushes round the player (`vegetation.rs`).
+    pub veg: crate::vegetation::Vegetation,
+    /// Residents on routines (`routines.rs`; their clock is `weather.now.hour`).
+    pub people: crate::routines::People,
     pub tracers: Vec<Tracer>,
 
     pub hint: String,
@@ -694,6 +703,10 @@ impl Game {
             call_size: 1,
             far_blasts: Vec::new(),
             charges: Vec::new(),
+            vehicles: Vec::new(),
+            driving: None,
+            veg: Default::default(),
+            people: Default::default(),
             tracers: Vec::new(),
             hint: String::new(),
             hint_kind: HintKind::Plain,
@@ -888,6 +901,7 @@ impl Game {
             Key::R if self.cur == crate::tools::LIGHTER => self.cycle_light_color(),
             Key::R if self.cur == crate::tools::RADIO => self.call_size = (self.call_size + 1) % crate::calls::SIZES.len(),
             Key::R if self.cur == crate::tools::PGUN => self.cycle_flow(),
+            Key::R if self.cur == crate::tools::REMOTE => self.detonate_remote(),
             Key::R if self.cur == crate::tools::RIFLE => {
                 if self.ap_owned {
                     self.ammo_ap = !self.ammo_ap;
@@ -1100,6 +1114,9 @@ impl Game {
         self.carry_begin();
         if self.playing {
             self.move_player(dt);
+            self.update_vehicles(dt);
+            self.update_vegetation();
+            self.update_people(dt);
             self.weather_step(dt);
             self.cd -= dt;
             self.beam_on = false;
@@ -1120,7 +1137,7 @@ impl Game {
             } else if self.firing && self.held.is_none() && self.softs.held.is_none() && !self.armed && self.stuff_in_hand().is_some() {
                 self.put_down();
             }
-            if self.firing && self.held.is_none() && self.armed {
+            if self.firing && self.held.is_none() && self.armed && self.driving.is_none() {
                 match t.kind {
                     Kind::Beam => {
                         self.beam_on = true;
@@ -1558,6 +1575,9 @@ impl Game {
         self.cam_pos = v3(self.pl.p.x, self.pl.eye + self.pl.h - 0.1 + self.pl.bob.sin().abs() * 0.025 * bob_a, self.pl.p.z);
         self.cam_q = self.look_q();
         self.cam_dir = self.cam_q.rot(v3(0.0, 0.0, -1.0));
+        if let Some(c) = self.vehicle_camera(self.cam_dir) {
+            self.cam_pos = c;
+        }
         self.fov = self.base_fov + self.fov_k;
     }
 

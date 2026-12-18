@@ -300,6 +300,7 @@ impl State {
                 hud::Action::Outskirts => {
                     let seed = self.game.seed;
                     self.game = Game::new_outskirts(seed);
+                    self.game.weather.day_min = smokesteel_core::weather::DAY_MIN;
                     self.renderer.load_world(&mut self.game);
                     self.hud.settings.apply(&mut self.renderer, Some(&self.audio), &mut self.game);
                     self.game.start(true);
@@ -519,6 +520,7 @@ impl App {
                 if *f == 5 {
                     let seed = st.game.seed;
                     st.game = Game::new_outskirts(seed);
+                    st.game.weather.day_min = smokesteel_core::weather::DAY_MIN;
                     st.renderer.load_world(&mut st.game);
                     st.hud.settings.apply(&mut st.renderer, Some(&st.audio), &mut st.game);
                     st.game.start(true);
@@ -579,6 +581,7 @@ impl ApplicationHandler for App {
                 .expect("create window"),
         );
         let mut game = Game::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1));
+        game.weather.day_min = smokesteel_core::weather::DAY_MIN;
         let mut renderer = render::Renderer::new_window(window.clone());
         renderer.load_world(&mut game);
         println!("smokesteel: GPU {} | {} triangles", renderer.adapter_name, renderer.triangle_count());

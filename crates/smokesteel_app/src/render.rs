@@ -294,6 +294,51 @@ const fn cy(r: f32, h: f32, col: u32, pos: [f32; 3], rx: f32) -> Part {
 }
 const HP: f32 = std::f32::consts::FRAC_PI_2;
 
+/// Instances for every plant: trunks (cylinders), crowns and bushes (balls), conifer tiers (cones).
+fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>) {
+    use smokesteel_core::vegetation::{Form, PLANTS};
+    let (mut cyl, mut sph, mut cone) = (Vec::new(), Vec::new(), Vec::new());
+    for ps in game.veg.tiles.values() {
+        for p in ps {
+            let k = &PLANTS[p.kind as usize];
+            let base = gv(p.pos);
+            let (trunk, leaf) = (hex(k.trunk), hex(k.leaf));
+            let shade = 0.85 + 0.3 * ((p.yaw * 3.7).sin() * 0.5 + 0.5);
+            let leaf = [leaf[0] * shade, leaf[1] * shade, leaf[2] * shade];
+            let q = GQuat::from_rotation_y(p.yaw);
+            let h = p.h;
+            match k.form {
+                Form::Broadleaf => {
+                    let tr = (h * 0.035).max(0.12);
+                    cyl.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(tr, h * 0.62, tr), q, base + Vec3::Y * h * 0.31), trunk, 1.0, [0.0; 3], 0.0));
+                    let cr = h * k.crown;
+                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.45, -0.15, 0.2), 0.72), (Vec3::new(-0.4, -0.1, -0.3), 0.75), (Vec3::new(0.1, 0.35, -0.1), 0.65)] {
+                        let c = base + Vec3::Y * (h - cr * 0.9) + q * (o * cr);
+                        sph.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.85, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
+                    }
+                }
+                Form::Conifer => {
+                    let tr = (h * 0.03).max(0.1);
+                    cyl.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(tr, h * 0.5, tr), q, base + Vec3::Y * h * 0.25), trunk, 1.0, [0.0; 3], 0.0));
+                    let cr = h * k.crown;
+                    for (y, s) in [(0.35f32, 1.0f32), (0.58, 0.75), (0.8, 0.48)] {
+                        let th = h * 0.36;
+                        cone.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, th, cr * s), q, base + Vec3::Y * (h * y + th * 0.2)), leaf, 1.0, [0.0; 3], 0.0));
+                    }
+                }
+                Form::Bush => {
+                    let cr = (h * k.crown).max(0.3);
+                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.6, -0.2, 0.3), 0.7), (Vec3::new(-0.5, -0.25, -0.35), 0.65)] {
+                        let c = base + Vec3::Y * (cr * 0.6) + q * (o * cr);
+                        sph.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.75, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
+                    }
+                }
+            }
+        }
+    }
+    (cyl, sph, cone)
+}
+
 fn view_models() -> Vec<Vec<Part>> {
     vec![
         vec![
@@ -411,6 +456,12 @@ fn view_models() -> Vec<Vec<Part>> {
             bx(0.025, 0.025, 0.025, 0xff8a20, 0xff8a20, [0.0, 0.015, -0.66], 0.0),
             bx(0.06, 0.06, 0.12, 0x8a2a1a, 0, [0.0, -0.06, -0.2], 0.0),
             bx(0.03, 0.08, 0.04, 0x222222, 0, [0.0, -0.07, -0.32], 0.3),
+        ],
+        // Remote charges: a detonator box with a red button and an antenna
+        vec![
+            bx(0.08, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.02, -0.34], 0.0),
+            bx(0.03, 0.02, 0.03, 0xff2200, 0xff2200, [0.0, 0.05, -0.34], 0.0),
+            bx(0.01, 0.12, 0.01, 0x111111, 0, [0.03, 0.1, -0.34], 0.0),
         ],
     ]
 }
@@ -1161,6 +1212,8 @@ pub struct Renderer {
     vms: Vec<Vec<Part>>,
     /// Build mode: draw no first-person tool.
     pub hide_tool: bool,
+    /// Vegetation instances (trunks, balls, cones) for `Vegetation::version`.
+    veg_cache: (u64, (Vec<Inst>, Vec<Inst>, Vec<Inst>), ()),
     flicker: Flicker,
     pub shadows: bool,
     /// Count draws by kind each frame (headless `draws`).
@@ -1900,6 +1953,7 @@ impl Renderer {
             sprite_cap,
             vms: view_models(),
             hide_tool: false,
+            veg_cache: (u64::MAX, (Vec::new(), Vec::new(), Vec::new()), ()),
             flicker: Flicker(0x9e3779b9),
             shadows: true,
             count_kinds: false,
@@ -3904,6 +3958,81 @@ impl Renderer {
             insts.push(inst(base * Mat4::from_scale_rotation_translation(Vec3::new(0.05, 0.03, 0.02), GQuat::IDENTITY, Vec3::new(0.0, 0.0, 0.04)), hex(0x220000), 1.0, hex(led), NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
         }
+        // trees and bushes: instances rebuilt only when the plants change (`veg.version`), then copied each frame
+        if self.veg_cache.0 != game.veg.version {
+            self.veg_cache = (game.veg.version, veg_instances(game), self.veg_cache.2);
+        }
+        {
+            let (_, ref vi, _) = self.veg_cache;
+            let (nc, ns, nk) = (vi.0.len() as u32, vi.1.len() as u32, vi.2.len() as u32);
+            for (list, prim, n) in [(&vi.0, Prim::Cyl, nc), (&vi.1, Prim::Sph86, ns), (&vi.2, Prim::Cone, nk)] {
+                if n == 0 {
+                    continue;
+                }
+                let first = insts.len() as u32;
+                insts.extend_from_slice(list);
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
+            }
+        }
+        // residents walking their routines: legs, body, arms, head as boxes and a ball (one draw each shape)
+        if !game.people.crowd.is_empty() {
+            use smokesteel_core::routines::ROUTINES;
+            let first = insts.len() as u32;
+            let mut heads = Vec::with_capacity(game.people.crowd.len());
+            for w in &game.people.crowd {
+                let rt = &ROUTINES[w.routine as usize];
+                let m0 = Mat4::from_rotation_translation(GQuat::from_rotation_y(w.yaw), gv(w.pos));
+                let sw = w.phase.sin() * 0.45;
+                let part = |c: [f32; 3], s: [f32; 3], swing: f32| m0 * Mat4::from_translation(Vec3::new(c[0], c[1] + s[1] * 0.5, c[2])) * Mat4::from_rotation_x(swing) * Mat4::from_scale_rotation_translation(Vec3::from(s), GQuat::IDENTITY, Vec3::new(0.0, -s[1] * 0.5, 0.0));
+                let (shirt, legs) = (hex(rt.shirt), hex(rt.legs));
+                insts.push(inst(part([-0.1, 0.0, 0.0], [0.13, 0.85, 0.14], sw), legs, 1.0, [0.0; 3], 0.0));
+                insts.push(inst(part([0.1, 0.0, 0.0], [0.13, 0.85, 0.14], -sw), legs, 1.0, [0.0; 3], 0.0));
+                insts.push(inst(part([0.0, 0.85, 0.0], [0.38, 0.62, 0.22], 0.0), shirt, 1.0, [0.0; 3], 0.0));
+                insts.push(inst(part([-0.25, 0.85, 0.0], [0.1, 0.6, 0.1], -sw * 0.8), shirt, 1.0, [0.0; 3], 0.0));
+                insts.push(inst(part([0.25, 0.85, 0.0], [0.1, 0.6, 0.1], sw * 0.8), shirt, 1.0, [0.0; 3], 0.0));
+                heads.push(inst(m0 * Mat4::from_scale_rotation_translation(Vec3::splat(0.12), GQuat::IDENTITY, Vec3::new(0.0, 1.62, 0.0)), hex(0xc89a78), 1.0, [0.0; 3], 0.0));
+            }
+            let n = insts.len() as u32 - first;
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
+            let first = insts.len() as u32;
+            let n = heads.len() as u32;
+            insts.extend(heads);
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Sph86), first, count: n });
+        }
+        // vehicles: the chassis as a few boxes (body, bonnet, roll bar, seats, bumpers, lights) and four wheels
+        for vh in &game.vehicles {
+            let k = vh.def();
+            let m0 = Mat4::from_rotation_translation(gq(vh.q), gv(vh.pos));
+            let [hx, hy, hz] = k.half;
+            let bx = |c: [f32; 3], s: [f32; 3]| m0 * Mat4::from_scale_rotation_translation(Vec3::from(s), GQuat::IDENTITY, Vec3::from(c));
+            let first = insts.len() as u32;
+            let (body, trim) = (hex(k.col), hex(k.trim));
+            insts.push(inst(bx([0.0, -0.05, 0.0], [hx * 2.0, hy * 1.1, hz * 2.0]), body, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, hy * 0.6, -hz * 0.55], [hx * 1.9, hy * 0.35, hz * 0.85]), body, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, hy * 0.75, 0.0], [hx * 1.8, 0.12, 0.1]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([-hx * 0.9, hy + 0.35, 0.3], [0.08, 0.9, 0.08]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([hx * 0.9, hy + 0.35, 0.3], [0.08, 0.9, 0.08]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, hy + 0.8, 0.3], [hx * 1.88, 0.08, 0.08]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, hy * 0.7, 0.45], [hx * 1.4, 0.35, 0.5]), hex(0x3a2a20), 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, -hy * 0.3, -hz - 0.08], [hx * 2.0, 0.2, 0.16]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([0.0, -hy * 0.3, hz + 0.08], [hx * 2.0, 0.2, 0.16]), trim, 1.0, [0.0; 3], NO_RECV));
+            insts.push(inst(bx([-hx * 0.6, hy * 0.2, -hz - 0.02], [0.22, 0.16, 0.05]), hex(0xfff2d0), 1.0, hex(0xfff2d0), NO_RECV));
+            insts.push(inst(bx([hx * 0.6, hy * 0.2, -hz - 0.02], [0.22, 0.16, 0.05]), hex(0xfff2d0), 1.0, hex(0xfff2d0), NO_RECV));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 11 });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 9 });
+            let first = insts.len() as u32;
+            let steer = vh.steer;
+            for wi in 0..4 {
+                let c = gv(vh.wheel_pos(wi));
+                let yaw = if wi < 2 { steer } else { 0.0 };
+                let q = gq(vh.q) * GQuat::from_rotation_y(yaw) * GQuat::from_rotation_x(-vh.spin) * GQuat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(k.wheel_r, 0.16, k.wheel_r), q, c), hex(0x1c1c1e), 1.0, [0.0; 3], NO_RECV));
+            }
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 4 });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cyl), first, count: 4 });
+        }
         // ropes, chains, cloth and blobs: one instance per piece, grouped by shape
         {
             let mut pieces = Vec::new();
@@ -3931,7 +4060,7 @@ impl Renderer {
         // first-person tool
         let cam_m = Mat4::from_rotation_translation(cq, gv(game.cam_pos));
         let vm_m = cam_m * Mat4::from_rotation_translation(gq(game.vm_q), gv(game.vm_pos));
-        if self.hide_tool {
+        if self.hide_tool || game.driving.is_some() {
             // (build mode: no tool in hand)
         } else if !game.armed && game.bare_fist() {
             // bare hands: a fist low right that jabs forward on a punch or a throw

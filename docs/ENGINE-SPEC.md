@@ -1235,6 +1235,46 @@ far; the budget picks the block size, so load changes how finely far things brea
      (900 °C) so it lights what it lies on by the usual contact rule, smokes a little, and is gone after `burn` (7 s);
      burning fuel never joins the water columns. Test `napalm_lights_wood_then_burns_out`, QA
      `outskirts-flamethrower`, stress `flamethrower` (11.1 / 16.1 ms).
+   - Remote charges (built 2026-12-18): tool row 18 (`tools::REMOTE`, item 21). Planted like the breaching charge but
+     with no fuse (`Charge::remote` = its `actions::REMOTE_SIZES` row, picked in the radial menu: breaching 1 m,
+     demolition 2.5 m, building charge 5 m); R sets every armed one off in planting order, `REMOTE_CHAIN_S` (0.2 s)
+     apart. `tools::can_break` lists blast tools by index (the new tool first only broke glass: fixed; a table column
+     would be better). Blasts ≥ `BIG_BLAST_R` (2.5 m) in a big world clear their inside as block voids
+     (`void_sphere`) and their underground half as a terrain scar, the cell pass only cuts the rim and the building
+     (a 5 m charge at a wall's foot carved ~4 M cells, ~250 ms; now ~160 ms, measured while the user played: still
+     over budget, open with the big-hole-on-a-worker item). Test `remote_charges_wait_then_go_off_in_order`, QA
+     `outskirts-remote-charges`, stress `tower-demolition` (26 building charges round and inside the plaza tower).
+     Found: the tower stays up on what is left of its base: support is connectivity and span (`stability.rs`), not
+     load, so a few columns hold 25 floors. Load-based crushing is a follow-up.
+   - Jeep (built 2026-12-18, core `vehicle.rs`, `VEHICLES` row): one rigid chassis box; four wheels are rays down
+     from their mounts against the world and loose pieces (spring + damper + anti-roll), tyres push along their
+     heading (4WD engine, brakes, handbrake on the rear) and kill sideways slip up to a friction limit; steering lock
+     eases off with speed; tyre forces act nearer the centre of mass (`roll_cut` 0.8: hard cornering at 28 m/s
+     rolled it); chassis corners push out of what they hit; air control; rights itself when on its side, roof or
+     hung on its belly. E gets in/out, chase camera orbits with the mouse, blasts throw it. Two park by the start of
+     Outskirts; headless `jeep X Z [YAW]`, metrics `vehicles`, `driving`, `vehicle_speed|up|wheels|x|z`. Test
+     `the_jeep_parks_drives_and_lets_you_out`, QA `outskirts-jeep` (25 cm curbs at speed). Not yet: collision with
+     people and loose pieces (they pass through), damage, sound.
+   - Vegetation, first cut (built 2026-12-18, core `vegetation.rs`, `PLANTS` rows oak, pine, bush, shrub): seeded
+     scatter per 64 m tile (a jittered grid per row, density per 1000 m²), only on grass (not road, water, slopes
+     past the row's limit, or under a structure), kept within `VEG_R` 320 m of the player (2 tiles made a tick,
+     nearest first), nothing stored but the ids of plants a blast cleared. Drawn as instances (trunk cylinders,
+     crown balls, conifer cones) cached per `Vegetation::version`, three draw calls. Blasts clear plants in reach
+     (chips of leaves). Test `plants_grow_on_grass_and_blasts_clear_them`. Not yet: grass blades (GPU), impostors
+     past 320 m, trees as voxels when touched, burning trees.
+   - NPC routines, first cut (built 2026-12-18, core `routines.rs`, `ROUTINES` rows office worker, shopkeeper,
+     retiree): houses and apartment buildings get residents (2 a house, more by floors), each a workplace (a shop,
+     bank, office or skyscraper within 300 m, else a spot 150–250 m out of town). Where someone is is a closed-form
+     function of the hour: home or work → inside, not drawn; commute → walking the streets between the doors (x then
+     z, each leaving at their own moment, arriving by the window's end); stroll → a loop round home. Nothing is
+     stepped per person: only people outdoors within 260 m are placed each tick (boxes + a ball, two draws). A blast
+     kills residents outdoors in reach and sends those nearby (inside too: the alarm) running for 20 s. Test
+     `residents_follow_the_clock_and_flee_blasts` (1180 residents, 0 out at 3 h, 423 at 7.8 h), QA `outskirts-life`.
+     Not yet: near people promoted to full `character.rs` people, sidewalk/lane graphs, traffic, lit windows at night.
+   - Day–night cycle (2026-12-18, user ask): `Weather::day_min` real minutes per game day (`DAY_MIN` 24 in the
+     playing game, 0 = stopped in tests and headless scripts) moves `weather.now.hour` (and the target) each tick; the
+     sun, moon and sky already follow the hour, and the routines read it. Weather tab: run/stop, day length, hour
+     now; console `weather day MIN|stop`, headless `clock H`.
 
 ## [blocks] Support on bricks (Built 2026-12-18, batch 14 step 2; `coarse.rs`)
 - Big world only. Before the 5 cm support solve, `Coarse::find` floods **bricks** (16³ cells, one page, 0.8 m) from

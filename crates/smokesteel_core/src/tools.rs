@@ -115,8 +115,10 @@ pub const CUTTER: usize = 15;
 pub const SLICER: usize = 16;
 /// Flamethrower: a jet of burning fuel (`sandbox::FLAMER_EMIT`).
 pub const FLAMER: usize = 17;
-pub const AP_SHOP: usize = 18;
-pub const NTOOLS: usize = 18;
+/// Remote charges: planted without a fuse, set off together as a timed chain (`actions::REMOTE_SIZES`).
+pub const REMOTE: usize = 18;
+pub const AP_SHOP: usize = 19;
+pub const NTOOLS: usize = 19;
 
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
@@ -137,6 +139,7 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 2.5, desc: "Hold to cut a 5 cm slot where you aim; sweep to draw the cut. Hold right mouse (or Q) to pick the head: angle grinder (6 cm, metal and wood), plasma cutter (15 cm, any metal, fast), diamond saw (35 cm, concrete, stone and brick), water jet (80 cm, anything, slow), wire saw (2.5 m, anything, slowest). What the cut frees falls.", shop: false, ..t("Cutter", 0, Kind::Cut) },
     Tool { range: 60.0, cd: 0.45, p: 5, desc: "Click to fire or throw a blade. Hold right mouse (or Q) to pick: plasma slicer (an energy bolt that cuts a wide slot through anything until its power is spent, then fizzles), disc (a big spinning blade: slices through wood and people, takes limbs, sticks in what it cannot cut), spear (heavy, arcs, punches deep through soft things and sticks). Each cuts as far as the power it has left.", shop: false, ..t("Blade launcher", 0, Kind::Slicer) },
     Tool { range: 18.0, desc: "Hold to throw a jet of burning fuel up to ~18 m. It sticks where it lands and burns about seven seconds at 900 °C: wood, furniture, grass and people catch; masonry and steel only heat. Water doesn't put the fuel out.", ..t("Flamethrower", 1200, Kind::Spray) },
+    Tool { detail: 1, range: 3.0, cd: 0.35, r: 1.05, p: 4, cap: 12.0, dr: 18.0, fire_t: 1600.0, fire_h: 5000.0, desc: "Plant as many as you like (click a wall, column or floor), then press R: they go off one after another in the order you planted them, a fifth of a second apart, for controlled demolition. Hold right mouse (or Q) to pick the size: breaching (1 m), demolition (2.5 m), building charge (5 m).", ..t("Remote charges", 2500, Kind::Place) },
 ]);
 
 pub const AP_PRICE: i64 = 1500;
@@ -180,7 +183,7 @@ pub fn can_break(t: usize, m: u8, p: u8) -> bool {
         return false;
     }
     match t {
-        0 | 1 | 3 | 4 | 12 | 13 => mt.class & class::METAL == 0 && mt.tier <= p,
+        0 | 1 | 3 | 4 | 12 | 13 | REMOTE => mt.class & class::METAL == 0 && mt.tier <= p,
         // what the torch cuts: what burns in its jet or in air
         2 => mt.chem & crate::material::chem::IRON != 0 || mt.burns,
         5 => true,

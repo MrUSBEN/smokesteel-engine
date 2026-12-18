@@ -88,6 +88,26 @@ impl Ctx {
             "people" => g.chars.len() as f64,
             "ragdolls" => g.chars.iter().filter(|c| c.ragdoll).count() as f64,
             "water" => g.water.n as f64,
+            "charges" => g.charges.len() as f64,
+            "vehicles" => g.vehicles.len() as f64,
+            "plants" => g.veg.count as f64,
+            "residents" => g.people.residents.iter().filter(|r| !r.dead).count() as f64,
+            "crowd" => g.people.crowd.len() as f64,
+            // nearest walker to the player (global metres)
+            "walker_x" | "walker_z" | "walker_d" => {
+                let me = g.pl.p;
+                let w = g.people.crowd.iter().min_by(|a, b| a.pos.dist(me).total_cmp(&b.pos.dist(me)));
+                w.map_or(-1.0, |w| match name { "walker_x" => w.pos.x, "walker_z" => w.pos.z, _ => w.pos.dist(me) } as f64)
+            }
+            "fleeing" => g.people.residents.iter().filter(|r| r.flee.is_some()).count() as f64,
+            "plant_tiles" => g.veg.tiles.len() as f64,
+            "driving" => g.driving.is_some() as i32 as f64,
+            "vehicle_speed" => g.driving.map_or(g.vehicles.last(), |i| g.vehicles.get(i)).map_or(0.0, |v| v.speed()) as f64,
+            // (vehicle_*: the one driven, else the last placed) how upright it is (1 wheels down, −1 on its roof) and how many wheels touch
+            "vehicle_up" => g.driving.map_or(g.vehicles.last(), |i| g.vehicles.get(i)).map_or(0.0, |v| v.q.rot(smokesteel_core::math::V3::Y).y) as f64,
+            "vehicle_wheels" => g.driving.map_or(g.vehicles.last(), |i| g.vehicles.get(i)).map_or(0, |v| v.comp.iter().filter(|&&c| c > 0.0).count()) as f64,
+            "vehicle_x" => g.driving.map_or(g.vehicles.last(), |i| g.vehicles.get(i)).map_or(0.0, |v| v.pos.x) as f64,
+            "vehicle_z" => g.driving.map_or(g.vehicles.last(), |i| g.vehicles.get(i)).map_or(0.0, |v| v.pos.z) as f64,
             "napalm_age" => (0..g.water.n).filter(|&i| g.water.kind[i] == smokesteel_core::fluids::fluid::NAPALM).map(|i| g.water.age[i]).fold(0.0f32, f32::max) as f64,
             "napalm" => (0..g.water.n).filter(|&i| g.water.kind[i] == smokesteel_core::fluids::fluid::NAPALM).count() as f64,
             "water_y" => (0..g.water.n).map(|i| g.water.p[i].y as f64).sum::<f64>() / g.water.n.max(1) as f64 + g.world_origin().y as f64,
@@ -608,6 +628,29 @@ impl Ctx {
                 let s = f(1)?;
                 g.mouse_down(0);
                 self.step(s);
+            }
+            // clock H: set the time of day now (hours: sun, sky and the residents' routines)
+            "clock" => {
+                let h = f(1)?.rem_euclid(24.0);
+                g.weather.now.hour = h;
+                g.weather.target.hour = h;
+            }
+            // jeep X Z [YAW]: park a jeep on the ground at global metres (x, z)
+            "jeep" => {
+                let (x, z) = (f(1)?, f(2)?);
+                let y = g.outskirts.as_ref().map_or(1.0, |os| os.store.terrain.height(x, z));
+                g.spawn_vehicle(0, smokesteel_core::math::v3(x, y, z), f(3).unwrap_or(0.0));
+            }
+            // buildings: each placed building's box in metres (to aim at its walls)
+            "buildings" => {
+                let vs = smokesteel_core::world::VS;
+                if let Some(os) = g.outskirts.as_ref() {
+                    for i in 0..g.buildings.len() {
+                        if let Some(s) = os.store.terrain.structures.placed(i) {
+                            self.log.push(format!("building {i}: x {:.1}..{:.1} y {:.1}..{:.1} z {:.1}..{:.1}", s.lo[0] as f32 * vs, s.hi[0] as f32 * vs, s.lo[1] as f32 * vs, s.hi[1] as f32 * vs, s.lo[2] as f32 * vs, s.hi[2] as f32 * vs));
+                        }
+                    }
+                }
             }
             "fire" | "alt" => {
                 let b = if parts[0] == "fire" { 0 } else { 2 };

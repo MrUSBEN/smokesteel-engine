@@ -645,3 +645,87 @@ fn poured_particles_keep_their_water_after_the_player_moved() {
     assert_eq!(lvl, Some(0), "pages beside the player are fine");
     assert!(kept > poured * 0.8, "the water stays (not a film that dries): {kept:.2} of {poured:.2} m³");
 }
+
+/// Vegetation (batch 14 step 8): trees and bushes grow round the start on grass only (none on roads, in water or under
+/// buildings), the same every time (seeded, nothing stored), and a blast clears the ones it reaches for good.
+#[test]
+fn plants_grow_on_grass_and_blasts_clear_them() {
+    use smokesteel_core::math::v3;
+    use smokesteel_core::vegetation::{PLANTS, VEG_R};
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    let n = g.veg.count;
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let all: Vec<_> = g.veg.tiles.values().flatten().copied().collect();
+    let trees = all.iter().filter(|p| PLANTS[p.kind as usize].h_min > 3.0).count();
+    eprintln!("plants {n} ({trees} trees) in {} tiles", g.veg.tiles.len());
+    assert!(n > 2000 && trees > 200, "a green world: {n} plants, {trees} trees");
+    for p in &all {
+        assert_eq!(t.mat_below(&t.column(p.pos.x, p.pos.z), p.pos.x, p.pos.z, 0.01), smokesteel_core::material::id::GRASS, "on grass");
+        assert!(!t.lake(p.pos.x, p.pos.z), "not in water");
+        assert!((p.pos.y - t.height(p.pos.x, p.pos.z)).abs() < 0.05, "on the ground");
+    }
+    let me = g.pl.p;
+    assert!(all.iter().all(|p| v3(p.pos.x - me.x, 0.0, p.pos.z - me.z).len() < VEG_R + 100.0), "only round the player");
+    // a blast where a tree stands clears it (and its neighbours in reach), and it does not grow back
+    let tree = *all.iter().find(|p| PLANTS[p.kind as usize].h_min > 3.0).unwrap();
+    g.blast_vegetation(tree.pos + v3(0.0, 1.0, 0.0), 2.0);
+    let ids: Vec<u64> = g.veg.tiles.values().flatten().map(|p| p.id).collect();
+    assert!(!ids.contains(&tree.id), "cleared");
+    g.veg.tiles.clear();
+    for _ in 0..400 {
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.veg.tiles.values().flatten().all(|p| p.id != tree.id), "stays cleared when its tile is made again");
+}
+
+/// NPC routines (batch 14 step 8): homes get residents and workplaces near them; at night the streets are empty
+/// (everyone home), the morning commute fills them, a blast kills those outdoors in reach and makes the rest run;
+/// the day clock (`weather day`) moves the hour.
+#[test]
+fn residents_follow_the_clock_and_flee_blasts() {
+    use smokesteel_core::math::v3;
+    use smokesteel_core::Game;
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    g.step(1.0 / 60.0);
+    let n = g.people.residents.len();
+    assert!(n > 200, "residents: {n}");
+    let mut outdoors = |g: &mut Game, h: f32| {
+        let mut c = 0;
+        for r in &g.people.residents {
+            if smokesteel_core::routines::outdoors(r, h).is_some() {
+                c += 1;
+            }
+        }
+        c
+    };
+    let night = outdoors(&mut g, 3.0);
+    let rush = outdoors(&mut g, 7.8);
+    eprintln!("residents {n}: outdoors at 3 h {night}, at 7.8 h {rush}");
+    assert_eq!(night, 0, "nobody out at 3 am");
+    assert!(rush > n / 5, "the morning commute: {rush}");
+    // near the player in the rush: walk the crowd to someone, then blast there
+    g.weather.now.hour = 7.8;
+    g.weather.target.hour = 7.8;
+    let r0 = g.people.residents.iter().find(|r| smokesteel_core::routines::outdoors(r, 7.8).is_some()).copied().unwrap();
+    let (p, ..) = smokesteel_core::routines::outdoors(&r0, 7.8).unwrap();
+    g.pl.p = v3(p.x + 20.0, g.pl.p.y, p.z);
+    g.step(1.0 / 60.0);
+    assert!(!g.people.crowd.is_empty(), "people walking round the player");
+    g.blast_people(p, 2.0);
+    let dead = g.people.residents.iter().filter(|r| r.dead).count();
+    let fleeing = g.people.residents.iter().filter(|r| r.flee.is_some()).count();
+    eprintln!("blast: {dead} dead, {fleeing} running");
+    assert!(dead >= 1 && fleeing >= 1);
+    // the day clock
+    g.weather.day_min = 1.0;
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    assert!((g.weather.now.hour - 8.2).abs() < 0.05, "an hour of a 1-minute day per 2.5 s: {}", g.weather.now.hour);
+}

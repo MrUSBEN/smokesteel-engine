@@ -924,6 +924,79 @@ fn lava_ignites_wood_but_cannot_melt_steel() {
     assert!(lit || count_box(&g, WOOD, 305, 308, 4, 12, 44, 56) < 96, "lava set the wood alight");
 }
 
+/// The jeep (batch 14 step 8) settles on its four wheels and stays parked; E gets in, W drives it off along its
+/// heading, it stays upright, and E gets out beside it.
+#[test]
+fn the_jeep_parks_drives_and_lets_you_out() {
+    let mut g = game();
+    let i = g.spawn_vehicle(0, v3(12.0, 0.2, 20.0), 0.0);
+    run(&mut g, 3.0);
+    let vh = &g.vehicles[i];
+    assert_eq!(vh.comp.iter().filter(|&&c| c > 0.0).count(), 4, "on four wheels");
+    assert!(vh.speed() < 0.2, "parked: {}", vh.speed());
+    let start = vh.pos;
+    stand_and_aim(&mut g, 12.0, 22.0, v3(12.0, 0.5, 20.0));
+    g.key_down(Key::E);
+    g.key_up(Key::E);
+    assert_eq!(g.driving, Some(i), "got in");
+    g.key_down(Key::W);
+    run(&mut g, 1.5);
+    g.key_up(Key::W);
+    let vh = &g.vehicles[i];
+    eprintln!("drove {:.2} m, up {:.3}", vh.pos.dist(start), vh.q.rot(V3::Y).y);
+    assert!(vh.pos.z < start.z - 1.0, "drove forward (−z)");
+    assert!(vh.q.rot(V3::Y).y > 0.9, "upright");
+    run(&mut g, 2.0);
+    g.key_down(Key::E);
+    g.key_up(Key::E);
+    assert_eq!(g.driving, None, "got out");
+    assert!(g.pl.p.dist(g.vehicles[i].pos) < 3.0, "beside it");
+}
+
+/// Remote charges wait without a fuse; R sets every one off in the order planted, `REMOTE_CHAIN_S` apart, each with
+/// the size picked when it was planted (batch 14 step 8).
+#[test]
+fn remote_charges_wait_then_go_off_in_order() {
+    use smokesteel_core::actions::{REMOTE_CHAIN_S, REMOTE_SIZES};
+    let mut g = game();
+    for y in 0..16 {
+        for z in 30..70 {
+            for x in 300..306 {
+                g.world.set(x, y, z, CONCRETE);
+            }
+        }
+    }
+    let k = g.inv.find(smokesteel_core::interact::tool_item(REMOTE)).expect("sandbox hands out remote charges");
+    g.inv.swap(k, smokesteel_core::interact::BAR - 1);
+    g.select(REMOTE);
+    run(&mut g, 0.5);
+    for (i, z) in [2.0f32, 2.9].into_iter().enumerate() {
+        g.opt[REMOTE] = i;
+        stand_and_aim(&mut g, 14.0, z, v3(15.0, 0.4, z));
+        g.mouse_down(0);
+        g.step(DT);
+        g.mouse_up(0);
+        run(&mut g, 0.5);
+    }
+    assert_eq!(g.charges.len(), 2, "both planted");
+    assert!(g.charges.iter().all(|c| c.fuse.is_infinite()), "armed charges wait");
+    assert_eq!(g.charges.iter().map(|c| c.remote).collect::<Vec<_>>(), vec![Some(0), Some(1)], "each keeps its size");
+    run(&mut g, 5.0);
+    assert_eq!(g.charges.len(), 2, "nothing goes off by itself");
+    let before = count_box(&g, CONCRETE, 300, 306, 0, 16, 30, 70);
+    g.detonate_remote();
+    assert!((g.charges[1].fuse - g.charges[0].fuse - REMOTE_CHAIN_S).abs() < 1e-4, "chained in order");
+    run(&mut g, 0.15);
+    assert_eq!(g.charges.len(), 1, "the first went off first");
+    run(&mut g, 0.3);
+    assert!(g.charges.is_empty(), "then the second");
+    run(&mut g, 1.5);
+    let after = count_box(&g, CONCRETE, 300, 306, 0, 16, 30, 70);
+    eprintln!("concrete {before} -> {after}, bodies {}", g.bodies.len());
+    assert!(after < before, "the blasts broke the wall");
+    assert!(REMOTE_SIZES[2].r > REMOTE_SIZES[0].r * 4.0);
+}
+
 /// Flamethrower fuel (napalm) stays at its flame temperature while it burns, lights the wood it lies against, then
 /// burns out and is gone (batch 14 step 8).
 #[test]

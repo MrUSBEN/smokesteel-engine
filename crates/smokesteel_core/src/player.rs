@@ -191,6 +191,10 @@ impl Game {
             self.fly(dt);
             return;
         }
+        // (driving: the vehicle moves, the player rides)
+        if self.driving.is_some() {
+            return;
+        }
         let crouched = self.pl.h < STAND - 0.2;
         let heavy = self.cur == LANCE && self.beam_on;
         let sp = (if crouched {

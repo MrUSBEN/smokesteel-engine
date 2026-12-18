@@ -596,6 +596,24 @@ fn weather_ui(ui: &mut egui::Ui, g: &mut Game) {
             }
         }
     });
+    ui.horizontal(|ui| {
+        // the day–night cycle: day length (real minutes), stop / run, and the hour now
+        let run = g.weather.day_min > 0.0;
+        if ui.button(if run { "⏸ Stop clock" } else { "▶ Run clock" }).clicked() {
+            g.weather.day_min = if run { 0.0 } else { smokesteel_core::weather::DAY_MIN };
+        }
+        let mut m = if run { g.weather.day_min } else { smokesteel_core::weather::DAY_MIN };
+        ui.label("day (min)");
+        if ui.add_enabled(run, egui::Slider::new(&mut m, 1.0..=120.0).logarithmic(true).fixed_decimals(0)).changed() {
+            g.weather.day_min = m;
+        }
+        let mut h = g.weather.now.hour;
+        ui.label("now");
+        if ui.add(egui::Slider::new(&mut h, 0.0..=24.0).fixed_decimals(1).suffix(" h")).changed() {
+            g.weather.now.hour = h;
+            g.weather.target.hour = h;
+        }
+    });
     let mut snap = false;
     ui.horizontal(|ui| {
         snap = ui.button("Jump to target now").clicked();

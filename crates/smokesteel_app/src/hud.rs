@@ -373,7 +373,7 @@ fn hud(ctx: &egui::Context, game: &Game) {
 
     // key help
     if !narrow {
-        let lines = ["Right mouse grab (let go: set down) · while holding, hold left click and release to throw · E use / pick up / loot · H holster (bare hands: punch)", "Tab inventory · T tool shop · B build mode · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · N fly (wheel: speed) · Esc pause"];
+        let lines = ["Right mouse grab (let go: set down) · while holding, hold left click and release to throw · E use / pick up / loot · H holster (bare hands: punch)", "Tab inventory · T tool shop · B build mode · E jeep · F flashlight · hold right mouse or Q tool options", "1–0 or wheel quick bar · R ammo / light colour · C crouch · hold V pour water · N fly (wheel: speed) · Esc pause"];
         // sit beside the quick bar when there is room, else above it
         let tw = lines.iter().map(|l| text_size(ctx, l, body(12.0)).x).fold(0.0, f32::max);
         let yb = if x0 + total + 16.0 < scr.right() - 16.0 - tw { scr.bottom() - 18.0 } else { y0 - 48.0 };

@@ -17,7 +17,7 @@ target/release/smokesteel --selftest      # 300 frames in a hidden window, write
 Every run writes a developer log to `logs/` next to the exe (last 3 runs kept; `--nolog` turns it off).
 
 Controls (same as the prototype): WASD move, Shift sprint, Space jump, hold C crouch, mouse aim, left click/hold use the tool,
-right mouse grab and flick (left click throws), E grab loot, T tool shop, B build mode, flamethrower in the backpack (Tab), 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
+right mouse grab and flick (left click throws), E grab loot, T tool shop, B build mode, flamethrower and remote charges (plant many, R sets them off in order) in the backpack (Tab); two jeeps park by the Outskirts start (E get in/out, WASD, Space handbrake); Outskirts has trees and bushes, residents who commute and stroll by the clock, and a day–night cycle (a day in 24 minutes, Weather tab to stop or set it), 1–8 or wheel switch tool (8 = water gun), R rifle ammo,
 hold V pour water, Esc pause. Clicking Start captures the mouse. Hold right mouse (or Q) on a tool with options for its radial
 menu (RPG warheads up to the heavy missile, cutter heads, blade launcher: plasma slicer, disc, spear).
 Debug: F3 performance overlay, ` or F1 console (`help` lists commands).
