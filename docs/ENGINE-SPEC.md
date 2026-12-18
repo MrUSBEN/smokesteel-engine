@@ -1245,7 +1245,11 @@ far; the budget picks the block size, so load changes how finely far things brea
      over budget, open with the big-hole-on-a-worker item). Test `remote_charges_wait_then_go_off_in_order`, QA
      `outskirts-remote-charges`, stress `tower-demolition` (26 building charges round and inside the plaza tower).
      Found: the tower stays up on what is left of its base: support is connectivity and span (`stability.rs`), not
-     load, so a few columns hold 25 floors. Load-based crushing is a follow-up.
+     load, so a few columns hold 25 floors. Load-based crushing is a follow-up. Measured quiet (2026-12-18, stress
+     `tower-demolition`, 26 building charges): 30 ms avg, 406 ms worst; each 5 m charge's `blast_carve` 139 ms avg
+     (184 max: it walks ~4M 5 cm cells, building cells are not voided like terrain), `stab_fill` up to 1.4 s on the
+     worker and `stab_solve` up to 182 ms in a frame. Open: void building cells at block level for big blasts,
+     coarse stability first for big regions.
    - Jeep (built 2026-12-18, core `vehicle.rs`, `VEHICLES` row): one rigid chassis box; four wheels are rays down
      from their mounts against the world and loose pieces (spring + damper + anti-roll), tyres push along their
      heading (4WD engine, brakes, handbrake on the rear) and kill sideways slip up to a friction limit; steering lock
@@ -1260,7 +1264,9 @@ far; the budget picks the block size, so load changes how finely far things brea
      past the row's limit, or under a structure), kept within `VEG_R` 320 m of the player (2 tiles made a tick,
      nearest first), nothing stored but the ids of plants a blast cleared. Drawn as instances (trunk cylinders,
      crown balls, conifer cones) cached per `Vegetation::version`, three draw calls. Blasts clear plants in reach
-     (chips of leaves). Test `plants_grow_on_grass_and_blasts_clear_them`. Not yet: grass blades (GPU), impostors
+     (chips of leaves); the instances stay resident in the instance buffer (uploaded only when tiles change),
+     bushes are one ball past 60 m, gone past 220 m (shrubs 120 m), and cast no shadow: +0.6 ms on the Outskirts
+     walk (9.0 → 9.6 ms, measured against the pre-step-8 build). Test `plants_grow_on_grass_and_blasts_clear_them`. Not yet: grass blades (GPU), impostors
      past 320 m, trees as voxels when touched, burning trees.
    - NPC routines, first cut (built 2026-12-18, core `routines.rs`, `ROUTINES` rows office worker, shopkeeper,
      retiree): houses and apartment buildings get residents (2 a house, more by floors), each a workplace (a shop,

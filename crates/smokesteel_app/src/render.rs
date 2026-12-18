@@ -294,13 +294,23 @@ const fn cy(r: f32, h: f32, col: u32, pos: [f32; 3], rx: f32) -> Part {
 }
 const HP: f32 = std::f32::consts::FRAC_PI_2;
 
+/// Where the resident vegetation block starts in the instance buffer (after the two fixed instances).
+const VEG_AT: usize = 2;
+
 /// Instances for every plant: trunks (cylinders), crowns and bushes (balls), conifer tiers (cones).
-fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>) {
+/// Detail by distance from the player when built (rebuilt as tiles change, every 64 m or so): bushes are one ball
+/// past `BUSH_ONE_M` and gone past `BUSH_FAR_M` (small ones, under 1 m, past `SHRUB_FAR_M`); bushes cast no shadow.
+const BUSH_ONE_M: f32 = 60.0;
+const BUSH_FAR_M: f32 = 220.0;
+const SHRUB_FAR_M: f32 = 120.0;
+fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>, Vec<Inst>) {
     use smokesteel_core::vegetation::{Form, PLANTS};
-    let (mut cyl, mut sph, mut cone) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut cyl, mut sph, mut bush, mut cone) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let me = game.pl.p;
     for ps in game.veg.tiles.values() {
         for p in ps {
             let k = &PLANTS[p.kind as usize];
+            let d = (p.pos.x - me.x).hypot(p.pos.z - me.z);
             let base = gv(p.pos);
             let (trunk, leaf) = (hex(k.trunk), hex(k.leaf));
             let shade = 0.85 + 0.3 * ((p.yaw * 3.7).sin() * 0.5 + 0.5);
@@ -327,16 +337,20 @@ fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>) {
                     }
                 }
                 Form::Bush => {
+                    if d > BUSH_FAR_M || (k.h_max < 1.0 && d > SHRUB_FAR_M) {
+                        continue;
+                    }
                     let cr = (h * k.crown).max(0.3);
-                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.6, -0.2, 0.3), 0.7), (Vec3::new(-0.5, -0.25, -0.35), 0.65)] {
+                    let balls = if d > BUSH_ONE_M { 1 } else { 3 };
+                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.6, -0.2, 0.3), 0.7), (Vec3::new(-0.5, -0.25, -0.35), 0.65)].into_iter().take(balls) {
                         let c = base + Vec3::Y * (cr * 0.6) + q * (o * cr);
-                        sph.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.75, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
+                        bush.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.75, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
                     }
                 }
             }
         }
     }
-    (cyl, sph, cone)
+    (cyl, sph, bush, cone)
 }
 
 fn view_models() -> Vec<Vec<Part>> {
@@ -1213,7 +1227,10 @@ pub struct Renderer {
     /// Build mode: draw no first-person tool.
     pub hide_tool: bool,
     /// Vegetation instances (trunks, balls, cones) for `Vegetation::version`.
-    veg_cache: (u64, (Vec<Inst>, Vec<Inst>, Vec<Inst>), ()),
+    /// Vegetation instances for `Vegetation::version` (trunks, balls, cones back to back, and their counts). They
+    /// sit resident at `VEG_AT` in the instance buffer and are uploaded only when they change (`veg_dirty`).
+    veg_cache: (u64, Vec<Inst>, [u32; 4]),
+    veg_dirty: bool,
     flicker: Flicker,
     pub shadows: bool,
     /// Count draws by kind each frame (headless `draws`).
@@ -1953,7 +1970,8 @@ impl Renderer {
             sprite_cap,
             vms: view_models(),
             hide_tool: false,
-            veg_cache: (u64::MAX, (Vec::new(), Vec::new(), Vec::new()), ()),
+            veg_cache: (u64::MAX, Vec::new(), [0; 4]),
+            veg_dirty: true,
             flicker: Flicker(0x9e3779b9),
             shadows: true,
             count_kinds: false,
@@ -3401,6 +3419,16 @@ impl Renderer {
         // instance 1 draws the window's chunks: in a big world flagged so their ambient is the baked sky light
         let world_flag = if game.outskirts.is_some() { WORLD } else { RECV };
         let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV), inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], world_flag)];
+        // trees and bushes: rebuilt only when the plants change, resident in the buffer (their slots here are
+        // placeholders: the upload skips them unless they changed)
+        if self.veg_cache.0 != game.veg.version {
+            let (c, b, u, k) = veg_instances(game);
+            let n = [c.len() as u32, b.len() as u32, u.len() as u32, k.len() as u32];
+            self.veg_cache = (game.veg.version, [c, b, u, k].concat(), n);
+            self.veg_dirty = true;
+        }
+        let veg_n = self.veg_cache.1.len();
+        insts.resize(VEG_AT + veg_n, <Inst as Zeroable>::zeroed());
         let mut draws: Vec<Draw> = Vec::new();
         let mut shadow_draws: Vec<Draw> = Vec::new();
         // far cascade casters (far terrain, LOD clusters)
@@ -3958,21 +3986,18 @@ impl Renderer {
             insts.push(inst(base * Mat4::from_scale_rotation_translation(Vec3::new(0.05, 0.03, 0.02), GQuat::IDENTITY, Vec3::new(0.0, 0.0, 0.04)), hex(0x220000), 1.0, hex(led), NO_RECV));
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
         }
-        // trees and bushes: instances rebuilt only when the plants change (`veg.version`), then copied each frame
-        if self.veg_cache.0 != game.veg.version {
-            self.veg_cache = (game.veg.version, veg_instances(game), self.veg_cache.2);
-        }
+        // trees and bushes (resident at `VEG_AT`, see above)
         {
-            let (_, ref vi, _) = self.veg_cache;
-            let (nc, ns, nk) = (vi.0.len() as u32, vi.1.len() as u32, vi.2.len() as u32);
-            for (list, prim, n) in [(&vi.0, Prim::Cyl, nc), (&vi.1, Prim::Sph86, ns), (&vi.2, Prim::Cone, nk)] {
-                if n == 0 {
-                    continue;
+            let n = self.veg_cache.2;
+            let mut first = VEG_AT as u32;
+            for (prim, n, shadow) in [(Prim::Cyl, n[0], true), (Prim::Sph86, n[1], true), (Prim::Sph86, n[2], false), (Prim::Cone, n[3], true)] {
+                if n > 0 {
+                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
+                    if shadow {
+                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
+                    }
                 }
-                let first = insts.len() as u32;
-                insts.extend_from_slice(list);
-                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
-                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
+                first += n;
             }
         }
         // residents walking their routines: legs, body, arms, head as boxes and a ball (one draw each shape)
@@ -4504,8 +4529,19 @@ impl Renderer {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.veg_dirty = true;
         }
-        crate::render::wbuf(&self.queue, &self.inst_buf, 0, bytemuck::cast_slice(&insts));
+        // the resident vegetation block is written only when it changed (it is most of the instances)
+        let sz = std::mem::size_of::<Inst>() as u64;
+        let veg_end = VEG_AT + self.veg_cache.1.len();
+        crate::render::wbuf(&self.queue, &self.inst_buf, 0, bytemuck::cast_slice(&insts[..VEG_AT]));
+        if self.veg_dirty && !self.veg_cache.1.is_empty() {
+            crate::render::wbuf(&self.queue, &self.inst_buf, VEG_AT as u64 * sz, bytemuck::cast_slice(&self.veg_cache.1));
+        }
+        self.veg_dirty = false;
+        if insts.len() > veg_end {
+            crate::render::wbuf(&self.queue, &self.inst_buf, veg_end as u64 * sz, bytemuck::cast_slice(&insts[veg_end..]));
+        }
         if sprites.len() > self.sprite_cap {
             self.sprite_cap = sprites.len().next_power_of_two();
             self.sprite_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
