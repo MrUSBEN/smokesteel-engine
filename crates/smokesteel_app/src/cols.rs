@@ -300,5 +300,70 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
             m.idx.extend_from_slice(&[a, b, c, a, c, d]);
         }
     }
+    curtains(pg, shown, cols, &mut m);
     m
+}
+
+/// Least flow (m³/s per metre of edge) over a drop that is drawn as a falling curtain, and the least drop (m).
+const CURTAIN_Q: f32 = 0.01;
+const CURTAIN_DROP: f32 = 1.0;
+
+/// Water running over a drop inside the page (a floor's edge into a stairwell, a roof's edge, a crater's lip) as a
+/// falling white curtain on the face between the two columns, from the upper surface down to the lower one, its foot
+/// thrown out a little along the flow (play-test 2026-12-18: water falling through a building showed no sheet; the
+/// surface itself stops at a drop taller than `MAX_DROP`).
+fn curtains(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: &Columns, m: &mut MeshData) {
+    let n = pg.n;
+    let s = pg.s;
+    let (ox, oz) = pg.origin();
+    let k = pg.key;
+    // a page border's flows live on the page toward -x / -z of it (`bq`, + out of that page), when both pages have
+    // the same columns along it
+    let border = |key: (i32, i32), axis: usize, at: usize| -> Option<f32> {
+        let p = cols.page_at((key.0 as f32 + 0.5) * 16.0, (key.1 as f32 + 0.5) * 16.0)?;
+        (p.key == key && p.n == n && p.bq[axis].len() == n).then(|| p.bq[axis][at])
+    };
+    for c in 0..n * n {
+        if pg.d[c] <= FILM.max(SHOW) {
+            continue;
+        }
+        let (i, j) = (c % n, c / n);
+        let (cx, cz) = pg.centre(i, j);
+        // the four faces: (flow out of c across it, axis x?, face coordinate, + or − along the axis)
+        let faces: [Option<(f32, bool, f32, f32)>; 4] = [
+            if i + 1 < n { Some(pg.qx[c]) } else { border(k, 0, j) }.map(|q| (q, true, ox + (i + 1) as f32 * s, 1.0)),
+            if i > 0 { Some(-pg.qx[c - 1]) } else { border((k.0 - 1, k.1), 0, j).map(|q| -q) }.map(|q| (q, true, ox + i as f32 * s, -1.0)),
+            if j + 1 < n { Some(pg.qz[c]) } else { border(k, 1, i) }.map(|q| (q, false, oz + (j + 1) as f32 * s, 1.0)),
+            if j > 0 { Some(-pg.qz[c - n]) } else { border((k.0, k.1 - 1), 1, i).map(|q| -q) }.map(|q| (q, false, oz + j as f32 * s, -1.0)),
+        ];
+        for (q, along_x, at, sign) in faces.into_iter().flatten() {
+            if q / s < CURTAIN_Q {
+                continue;
+            }
+            // the column it runs into (this page or the next)
+            let (nx, nz) = if along_x { (cx + s * sign, cz) } else { (cx, cz + s * sign) };
+            let Some((tp, to)) = cols.column_at(nx, nz) else { continue };
+            if pg.bed[c] - tp.bed[to] < CURTAIN_DROP {
+                continue;
+            }
+            let top = shown(pg, c);
+            let foot = if tp.d[to] > FILM { shown(tp, to) } else { tp.bed[to] };
+            if top - foot < CURTAIN_DROP {
+                continue;
+            }
+            // thrown out by how fast it leaves (m/s over the edge, ~ a quarter second's fall)
+            let v = (q / s / pg.d[c].max(0.02)).min(6.0);
+            let out = (v * 0.25).min(s * 0.45);
+            let cd = code(pg.kind[c], pg.e[c]);
+            let (u0, u1) = if along_x { (oz + j as f32 * s, oz + (j + 1) as f32 * s) } else { (ox + i as f32 * s, ox + (i + 1) as f32 * s) };
+            let pos = |u: f32, y: f32, o: f32| if along_x { [at + o * sign, y, u] } else { [u, y, at + o * sign] };
+            let base = m.verts.len() as u32;
+            let thick = (q / s * 2.0).clamp(0.05, 0.4);
+            for (u, y, o) in [(u0, top, 0.0), (u1, top, 0.0), (u1, foot, out), (u0, foot, out)] {
+                let (vx, vz) = if along_x { (v * sign, 0.0) } else { (0.0, v * sign) };
+                m.verts.push(Vertex { pos: pos(u, y, o), nrm: [1.0, cd, thick], col: [vx, vz, 0.0, 1.0], surf: 0.0 });
+            }
+            m.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
 }

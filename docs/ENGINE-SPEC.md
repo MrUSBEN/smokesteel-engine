@@ -262,7 +262,11 @@ its edge line (no cracks); two smoothing passes over inner vertices; cells acros
 ground water) are not drawn; foam from speed and slope. A page rebuilds when it or a neighbour changes or eases.
 Particles in a big world join the columns once settled when more than `ABSORB_CROWD` 1500 exist (past 1.5 m from the
 player): moving water stays particles.
-Not yet: spans (a flooded basement under a dry floor), currents pushing bodies.
+Falls (2026-12-18): a face where water runs out over a drop ≥ `CURTAIN_DROP` (1 m) at ≥ `CURTAIN_Q` (0.01 m³/s a metre)
+is drawn as a white curtain from the upper surface to the lower one (or its bed), its foot thrown out by the flow
+speed; border faces read the flows of the page toward −x/−z (`bq`). The columns' focus is set every tick (it went stale
+while idle: first pours made 16 m columns beside the player).
+Not yet: layers (water on a floor above other water, a flooded basement under a dry floor), currents pushing bodies.
 
 ## [fluids] Fluid kinds (Built, Tested)
 All fluids are particles of the one PBF solver; each particle carries a `kind` (row of `FLUIDS`) and a material coordinate `tex`.
@@ -1206,8 +1210,13 @@ far; the budget picks the block size, so load changes how finely far things brea
    near reach adapt to the load; meteor storm call (40 big meteors, 30 m holes). The world was already ±52 km wide and
    52 km high. Not built (moved on, time-boxed): `LIMITS` table (to the step that next changes caps); each big meteor
    still stalls 45–160 ms (hole + shell on the main thread: next, on a worker).
-5. Research, adaptive water: fill per cell, cells split near action and merge when calm, tall cells for deep water,
-   smooth surface, falls inside buildings; every `FLUIDS` liquid.
+5. Research and water (built 2026-12-18, `docs/RESEARCH-SCALE.md` water; `[water]`): the columns already are
+   distance-adaptive tall cells (1–16 m, unbounded depth). Fixed the jagged, vanishing crater fill: the columns' focus
+   went stale while idle, so a pour 25 m away made 16 m columns (a film that dried); now fine pages beside the player,
+   a crater keeps 4.6 of 5 m³ as one smooth pool (test `poured_particles_keep_their_water_after_the_player_moved`).
+   Falls: water running over a drop ≥ 1 m (a roof, a floor's edge, a crater lip) is a white curtain on the column face,
+   inside a page and across page borders (`cols.rs` `curtains`). Not built (time-boxed): layered pages (water on a
+   floor above other water; a ground flood under a wet floor) — design in the research note.
 6. Fire, smoke, gas, heat on the hierarchy (building-sized fire zones, coarse volumes far).
 7. Editor controls (B build mode, shop → T, free cursor, hold RMB look, strokes, drag boxes) + procgen preview gallery;
    kept thin (experimental).
