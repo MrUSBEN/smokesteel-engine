@@ -28,3 +28,4 @@ downtown-fly: outskirts; geye 648 400 1900; gaim 648 200 2600; ready; flyspeed 4
 meteor-storm: outskirts; gpos 648 1900; gaim 648 150 2600; ready; call meteor_storm 1 648 2600; wait 10; bench 30; bench 300; mem; expect hovering == 0; expect nonfinite == 0
 skyscraper-mega: outskirts; gpos 648 2300; gaim 648 300 2598; ready; grocket 6 648 300 2598; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0
 village-fire: outskirts; gpos 826 985; gaim 826.5 36 1013.8; ready; ignite 800 33 985 8; ignite 815 33 1000 8; ignite 830 33 1015 8; ignite 845 33 1030 8; ignite 860 33 985 8; ignite 800 33 1030 8; ignite 845 33 1000 8; ignite 815 33 1030 8; wait 6; bench 30; bench 300; mem; expect blocks > 10; expect nonfinite == 0
+flamethrower: outskirts; gpos 826 1004; gaim 826.5 33.5 1013.8; ready; tool 18; fire 6; wait 4; bench 30; bench 300; mem; expect nonfinite == 0

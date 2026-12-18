@@ -113,8 +113,10 @@ pub const RPG: usize = 13;
 pub const RADIO: usize = 14;
 pub const CUTTER: usize = 15;
 pub const SLICER: usize = 16;
-pub const AP_SHOP: usize = 17;
-pub const NTOOLS: usize = 17;
+/// Flamethrower: a jet of burning fuel (`sandbox::FLAMER_EMIT`).
+pub const FLAMER: usize = 17;
+pub const AP_SHOP: usize = 18;
+pub const NTOOLS: usize = 18;
 
 pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable::new([
     Tool { range: 2.5, r: 0.17, p: 1, cap: 3.0, dr: 5.0, fat: 0.06, wear: 1.5, desc: "Glass, wood and drywall. Dents metal up to 15 cm; only scratches armor. Splitting metal takes a very long time.", ..t("Crowbar", 0, Kind::Melee) },
@@ -134,6 +136,7 @@ pub static TOOLS: crate::live::LiveTable<Tool, NTOOLS> = crate::live::LiveTable:
     Tool { range: 2000.0, cd: 0.6, desc: "Field radio: click to call in what you picked where you aim, up to 2 km away. Hold right mouse (or Q) to pick: artillery barrage, meteor shower, water or lava flood, firestorm, junk drop. R changes the size. The ring (or the column for floods) shows where it lands.", shop: false, ..t("Field radio", 0, Kind::Call) },
     Tool { range: 2.5, desc: "Hold to cut a 5 cm slot where you aim; sweep to draw the cut. Hold right mouse (or Q) to pick the head: angle grinder (6 cm, metal and wood), plasma cutter (15 cm, any metal, fast), diamond saw (35 cm, concrete, stone and brick), water jet (80 cm, anything, slow), wire saw (2.5 m, anything, slowest). What the cut frees falls.", shop: false, ..t("Cutter", 0, Kind::Cut) },
     Tool { range: 60.0, cd: 0.45, p: 5, desc: "Click to fire or throw a blade. Hold right mouse (or Q) to pick: plasma slicer (an energy bolt that cuts a wide slot through anything until its power is spent, then fizzles), disc (a big spinning blade: slices through wood and people, takes limbs, sticks in what it cannot cut), spear (heavy, arcs, punches deep through soft things and sticks). Each cuts as far as the power it has left.", shop: false, ..t("Blade launcher", 0, Kind::Slicer) },
+    Tool { range: 18.0, desc: "Hold to throw a jet of burning fuel up to ~18 m. It sticks where it lands and burns about seven seconds at 900 °C: wood, furniture, grass and people catch; masonry and steel only heat. Water doesn't put the fuel out.", ..t("Flamethrower", 1200, Kind::Spray) },
 ]);
 
 pub const AP_PRICE: i64 = 1500;

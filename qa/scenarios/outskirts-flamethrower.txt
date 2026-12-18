@@ -1,0 +1,15 @@
+# Flamethrower (batch 14 step 8): a jet of burning fuel (fluid row Napalm, `burn` 7 s held at 900 °C) lands on a wood
+# block and lights it by the usual contact heat, and the fuel burns out.
+outskirts
+gpos 826 1000
+gfillbox wood 824 31 1006 829 33 1009
+gaim 826.5 33.5 1008
+ready
+tool 18
+fire 2
+wait 3
+expect fires > 200
+wait 10
+expect napalm == 0
+bench 30
+expect nonfinite == 0

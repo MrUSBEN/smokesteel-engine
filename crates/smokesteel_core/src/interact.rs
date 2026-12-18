@@ -69,6 +69,7 @@ pub mod item {
     pub const COPPER_ORE: u16 = 17;
     /// Tools past the first fifteen come after the other items (their ids are kept): `tool_item`.
     pub const CUTTER: u16 = 18;
+    pub const FLAMER: u16 = 20;
 }
 
 /// The item that wields tool `t` (the first fifteen tools share their index; later ones follow the other items).
@@ -81,7 +82,7 @@ pub fn tool_item(t: usize) -> u16 {
 }
 
 /// Tool items share the tool's index (`ITEMS[i]` wields `TOOLS[i]` for i < NTOOLS).
-pub static ITEMS: [ItemDef; 20] = [
+pub static ITEMS: [ItemDef; 21] = [
     ItemDef {
         name: "Crowbar",
         desc: "Glass, wood, drywall, plaster. Dents metal.",
@@ -285,6 +286,13 @@ pub static ITEMS: [ItemDef; 20] = [
         use_: Use::Tool(crate::tools::SLICER),
         stack: 1,
         model: &[bx([-0.16, -0.04, -0.05], [0.14, 0.04, 0.05], 0x3a3f46), lit([0.14, -0.03, -0.04], [0.18, 0.03, 0.04], 0x60d0ff, 0.9), bx([-0.06, -0.12, -0.02], [-0.02, -0.04, 0.02], 0x222222)],
+    },
+    ItemDef {
+        name: "Flamethrower",
+        desc: "A jet of burning fuel that sticks and burns about seven seconds.",
+        use_: Use::Tool(crate::tools::FLAMER),
+        stack: 1,
+        model: &[bx([-0.18, -0.05, -0.05], [0.1, 0.05, 0.05], 0x4a5a2a), bx([0.1, -0.015, -0.015], [0.32, 0.015, 0.015], 0x555555), lit([0.32, -0.02, -0.02], [0.34, 0.02, 0.02], 0xff8a20, 0.9), bx([-0.12, -0.15, -0.06], [0.0, -0.05, 0.06], 0x8a2a1a)],
     },
 ];
 

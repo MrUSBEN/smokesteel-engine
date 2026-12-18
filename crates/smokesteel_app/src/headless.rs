@@ -88,6 +88,8 @@ impl Ctx {
             "people" => g.chars.len() as f64,
             "ragdolls" => g.chars.iter().filter(|c| c.ragdoll).count() as f64,
             "water" => g.water.n as f64,
+            "napalm_age" => (0..g.water.n).filter(|&i| g.water.kind[i] == smokesteel_core::fluids::fluid::NAPALM).map(|i| g.water.age[i]).fold(0.0f32, f32::max) as f64,
+            "napalm" => (0..g.water.n).filter(|&i| g.water.kind[i] == smokesteel_core::fluids::fluid::NAPALM).count() as f64,
             "water_y" => (0..g.water.n).map(|i| g.water.p[i].y as f64).sum::<f64>() / g.water.n.max(1) as f64 + g.world_origin().y as f64,
             "smoke" => g.smoke.live() as f64,
             "clouds" => g.clouds().len() as f64,
@@ -594,6 +596,11 @@ impl Ctx {
             }
             "tool" => {
                 let n = f(1)? as usize;
+                // (a tool in the backpack is swapped onto the last quick-bar slot first)
+                let it = smokesteel_core::interact::tool_item(n.saturating_sub(1));
+                if let Some(k) = g.inv.find(it).filter(|&k| k >= smokesteel_core::interact::BAR) {
+                    g.inv.swap(k, smokesteel_core::interact::BAR - 1);
+                }
                 g.select(n.saturating_sub(1));
             }
             "firing" => {

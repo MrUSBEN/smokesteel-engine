@@ -82,6 +82,10 @@ pub static EMITTERS: [Emitter; 14] = [
     Emitter { name: "Smoke", emit: Emit::Smoke, rate: 40.0, speed: 2.5, icon: 0x8a8a8c },
 ];
 
+/// The flamethrower's emitter: a jet of burning gelled fuel (`fluid::NAPALM`) that sticks, burns ~7 s and lights
+/// what it lands on.
+pub const FLAMER_EMIT: Emitter = Emitter { name: "Napalm", emit: Emit::Fluid(fluid::NAPALM), rate: 420.0, speed: 17.0, icon: 0xff8a20 };
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
     /// Ellipsoid with half extents `size`.
@@ -373,9 +377,11 @@ impl Game {
 
     /// Particle gun: a steady jet of the selected emitter from the nozzle (inherits the player's motion).
     pub(crate) fn emit_tick(&mut self, dt: f32) {
-        let e = EMITTERS[self.opt[PGUN].min(EMITTERS.len() - 1)];
+        // (the flamethrower is a particle gun with one emitter: burning fuel, always a jet)
+        let flamer = self.cur == crate::tools::FLAMER;
+        let e = if flamer { FLAMER_EMIT } else { EMITTERS[self.opt[PGUN].min(EMITTERS.len() - 1)] };
         let d = self.cam_dir;
-        let nozzle = self.vm_to_world(v3(0.0, 0.02, -0.62));
+        let nozzle = self.vm_to_world(if flamer { v3(0.0, 0.0, -0.7) } else { v3(0.0, 0.02, -0.62) });
         let pv = self.pl.v;
         match e.emit {
             Emit::Fluid(k) => {
@@ -387,7 +393,7 @@ impl Game {
                     return;
                 }
                 let textured = FLUIDS[k as usize].look.tex.is_some();
-                let fl = FLOWS[self.pg_flow.min(FLOWS.len() - 1)];
+                let fl = FLOWS[if flamer { 0 } else { self.pg_flow.min(FLOWS.len() - 1) }];
                 // laying: drops are set down just above whatever the crosshair is on (a fluid surface included),
                 // at rest, so they settle over what is there instead of blasting it aside
                 let lay_at = if fl.lay { Some(self.lay_tick(d, dt)) } else { None };
@@ -806,6 +812,21 @@ impl Game {
             let fd = &FLUIDS[self.water.kind[i] as usize];
             self.water.age[i] += dts;
             let p = self.water.p[i];
+            // burning fuel: held at its flame temperature while it burns (lighting what it lies on), then spent; it
+            // smokes as it burns
+            if fd.burn > 0.0 {
+                if self.water.age[i] > fd.burn {
+                    gone.push(i);
+                    continue;
+                }
+                self.water.temp[i] = crate::thermal::liquid_e(fd.t0, fd.melt, fd.therm.lk());
+                if self.fx.rng.f() < dts * 0.06 {
+                    let r = &mut self.fx.rng;
+                    let g = 0.2 + r.f() * 0.1;
+                    let v = v3(r.r(0.3), 1.2 + r.f(), r.r(0.3));
+                    self.smoke.spawn(p + V3::Y * 0.1, v, [g, g, g], 0.35, 0.15, 1.2, 3.0 + r.f() * 2.0, 0.15);
+                }
+            }
             let (cx, cy, cz) = p.cell();
             if fire_on && fd.douse > 0.0 && self.douse_at(p, fd.douse) && fd.boil.is_finite() && fd.boil > 0.0 && self.fx.rng.f() < 0.3 {
                 boiled.push(i);

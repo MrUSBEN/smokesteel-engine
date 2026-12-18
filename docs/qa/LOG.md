@@ -151,3 +151,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (156 s)
 - 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (155 s)
 - 2026-12-18 — qa quick: 42 passed, 0 failed, 0 notes (186 s)
+- 2026-12-18 — qa quick: 42 passed, 1 failed, 0 notes (186 s)
+  - scenario outskirts-flamethrower: error: unknown command `the`
+- 2026-12-18 — qa quick: 43 passed, 0 failed, 0 notes (189 s)

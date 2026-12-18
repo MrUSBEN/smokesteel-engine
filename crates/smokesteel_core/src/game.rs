@@ -895,7 +895,7 @@ impl Game {
                     let n = if self.ammo_ap { "AP" } else { "FMJ" };
                     self.set_hint(format!("{n} rounds loaded"), HintKind::Good);
                 } else {
-                    self.set_hint("Buy AP rounds in the shop (B) to switch ammo", HintKind::Bad);
+                    self.set_hint("Buy AP rounds in the shop (T) to switch ammo", HintKind::Bad);
                 }
             }
             _ => {}
@@ -1052,7 +1052,7 @@ impl Game {
         match self.inv.find(crate::interact::tool_item(i)) {
             Some(k) if k < crate::interact::BAR => self.select_slot(k),
             Some(_) => self.set_hint(format!("{} is in your backpack — Tab, then drag it to the quick bar", TOOLS[i].name), HintKind::Bad),
-            None => self.set_hint(format!("{} is locked — buy it in the shop (B) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad),
+            None => self.set_hint(format!("{} is locked — buy it in the shop (T) for ${}", TOOLS[i].name, fmt_money(TOOLS[i].price)), HintKind::Bad),
         }
     }
 

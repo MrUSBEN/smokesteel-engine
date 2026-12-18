@@ -1230,6 +1230,11 @@ far; the budget picks the block size, so load changes how finely far things brea
    opposite; Box and Select drag (press → release). No game HUD or tool in hand. Building tool: "Gallery" places every
    kind × 4 seeds in rows at the aim (towers cut to 40 floors), "Clear gallery" removes them. QA `outskirts-buildmode`.
 8. Flamethrower, remote charges, jeep, vegetation, NPC routines (`[batch13]`, `[density]`).
+   - Flamethrower (built 2026-12-18): tool row 17 (`tools::FLAMER`, item 20), a particle-gun jet of `fluid::NAPALM`
+     (`sandbox::FLAMER_EMIT`, 420/s at 17 m/s). New fluid column `burn` (s): a burning particle's heat is held at `t0`
+     (900 °C) so it lights what it lies on by the usual contact rule, smokes a little, and is gone after `burn` (7 s);
+     burning fuel never joins the water columns. Test `napalm_lights_wood_then_burns_out`, QA
+     `outskirts-flamethrower`, stress `flamethrower` (11.1 / 16.1 ms).
 
 ## [blocks] Support on bricks (Built 2026-12-18, batch 14 step 2; `coarse.rs`)
 - Big world only. Before the 5 cm support solve, `Coarse::find` floods **bricks** (16³ cells, one page, 0.8 m) from

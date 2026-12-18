@@ -924,6 +924,42 @@ fn lava_ignites_wood_but_cannot_melt_steel() {
     assert!(lit || count_box(&g, WOOD, 305, 308, 4, 12, 44, 56) < 96, "lava set the wood alight");
 }
 
+/// Flamethrower fuel (napalm) stays at its flame temperature while it burns, lights the wood it lies against, then
+/// burns out and is gone (batch 14 step 8).
+#[test]
+fn napalm_lights_wood_then_burns_out() {
+    use smokesteel_core::fluids::{fluid, FLUIDS};
+    let mut g = game();
+    for y in 4..12 {
+        for z in 44..56 {
+            g.world.set(306, y, z, WOOD);
+        }
+    }
+    for y in 5..8 {
+        for z in 45..55 {
+            for x in 302..306 {
+                g.water.add_kind(v3((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, (z as f32 + 0.5) * 0.05), V3::ZERO, fluid::NAPALM, V3::ZERO);
+            }
+        }
+    }
+    let mut lit = false;
+    let mut hot = true;
+    let burn = FLUIDS[fluid::NAPALM as usize].burn;
+    let mut t = 0.0;
+    while t < burn + 3.0 {
+        run(&mut g, 0.5);
+        t += 0.5;
+        lit |= g.fires.keys().any(|&k| g.world.mat[k] == WOOD);
+        if t < burn - 1.0 {
+            hot &= (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::NAPALM).all(|i| g.water.temp_of(i) > 800.0);
+        }
+    }
+    let left = (0..g.water.n).filter(|&i| g.water.kind[i] == fluid::NAPALM).count();
+    assert!(lit, "napalm set the wood alight");
+    assert!(hot, "burning fuel stays at its flame temperature");
+    assert_eq!(left, 0, "the fuel burned out");
+}
+
 /// Heat changes what things are: sand under the torch fuses into glass.
 #[test]
 fn torch_fuses_sand_into_glass() {

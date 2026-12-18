@@ -94,7 +94,8 @@ pub const FREEZE_CELLS_PER_STEP: usize = 120_000;
 /// Can this fluid kind live in columns? Grains (sand, snow: they set the moment they rest) stay particles.
 pub fn col_ok(k: u8) -> bool {
     let fd = &FLUIDS[k as usize];
-    !(fd.freeze != 0 && !fd.melt.is_finite())
+    // (burning fuel stays particles: it burns out on its own clock)
+    !(fd.freeze != 0 && !fd.melt.is_finite()) && fd.burn <= 0.0
 }
 
 /// Heat content of fluid `k` at `t` °C, liquid (its latent heat in): the `e` columns carry.

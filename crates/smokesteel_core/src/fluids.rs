@@ -601,6 +601,9 @@ pub struct FluidDef {
     pub spent: u8,
     /// Gamma dose rate one particle gives at 1 m (mSv/h; see `radiation`).
     pub activity: f32,
+    /// Burning fuel (napalm): seconds a particle burns (0 = it does not). While it burns its heat is held at `t0`
+    /// (the fuel's flame), so it lights what it lies on by the usual contact heat; then it is spent and gone.
+    pub burn: f32,
     pub look: FluidLook,
 }
 
@@ -653,12 +656,14 @@ pub mod fluid {
     pub const SNOW: u8 = 11;
     pub const ACID: u8 = 12;
     pub const MOLTEN_COPPER: u8 = 13;
+    /// Burning gelled fuel (the flamethrower's).
+    pub const NAPALM: u8 = 14;
 }
 
 /// `FluidDef::thaw` of a fluid that melts into nothing else.
 pub const NO_FLUID: u8 = 255;
 
-pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable::new([
+pub static FLUIDS: crate::live::LiveTable<FluidDef, 15> = crate::live::LiveTable::new([
     FluidDef {
         name: "Water",
         dens: 1000.0,
@@ -684,6 +689,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.125,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x2a7f9e, tex: None, size: 0.085, smooth: 0.04, absorb: [0.9, 0.22, 0.12], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -711,6 +717,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0xd07a10, tex: None, size: 0.095, smooth: 0.075, absorb: [3.0, 14.0, 60.0], refract: 0.025, f0: 0.04, mirror: 0.7, spec_pow: 160.0, spec: 1.4, wrap: 0.35, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -738,6 +745,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x0c0a09, tex: None, size: 0.095, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.05, mirror: 1.0, spec_pow: 260.0, spec: 2.0, wrap: 0.0, foam: 0.0, trail: 0.04, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -765,6 +773,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook {
             col: 0xf4a6c6,
             tex: Some(crate::material::VolTex { a: 0xf2a0c4, b: 0x92cdee, freq: 7.0, warp: 0.45, bands: 1.0, sharp: 0.18 }),
@@ -808,6 +817,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x2a120a, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.15, spec_pow: 50.0, spec: 0.4, wrap: 0.25, foam: 0.0, trail: 0.04, emit: 2.6, glow: 0xff5212 },
     },
     FluidDef {
@@ -835,6 +845,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x5e5650, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xffa040 },
     },
     FluidDef {
@@ -862,6 +873,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 1.0,
+        burn: 0.0,
         look: FluidLook { col: 0x2fc81e, tex: None, size: 0.09, smooth: 0.06, absorb: [45.0, 6.0, 70.0], refract: 0.03, f0: 0.03, mirror: 0.6, spec_pow: 160.0, spec: 1.2, wrap: 0.1, foam: 0.0, trail: 0.04, emit: 1.4, glow: 0x5cff3a },
     },
     FluidDef {
@@ -889,6 +901,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0xd6bd86, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.0, wrap: 0.3, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -917,6 +930,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x7a3a10, tex: None, size: 0.095, smooth: 0.07, absorb: [8.0, 20.0, 60.0], refract: 0.03, f0: 0.04, mirror: 0.8, spec_pow: 200.0, spec: 1.4, wrap: 0.2, foam: 0.0, trail: 0.05, emit: 2.4, glow: 0xffa848 },
     },
     FluidDef {
@@ -945,6 +959,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x2a1a12, tex: None, size: 0.1, smooth: 0.07, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.04, mirror: 0.3, spec_pow: 70.0, spec: 0.6, wrap: 0.2, foam: 0.0, trail: 0.04, emit: 2.0, glow: 0xff6a20 },
     },
     FluidDef {
@@ -973,6 +988,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0xdde9f2, tex: None, size: 0.08, smooth: 0.05, absorb: [1.0, 0.8, 0.6], refract: 0.03, f0: 0.02, mirror: 0.7, spec_pow: 240.0, spec: 1.2, wrap: 0.0, foam: 0.3, trail: 0.05, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -1001,6 +1017,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0xf4f7fb, tex: None, size: 0.06, smooth: 0.01, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.02, mirror: 0.0, spec_pow: 10.0, spec: 0.1, wrap: 0.4, foam: 0.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     // strong acid (hydrochloric-like): runs like water, eats iron (giving hydrogen) and lime (fizzing carbon dioxide)
@@ -1030,6 +1047,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: fluid::WATER,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0x5a7a10, tex: None, size: 0.085, smooth: 0.04, absorb: [6.0, 1.4, 9.0], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.6, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
@@ -1057,7 +1075,36 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 14> = crate::live::LiveTable
         water: 0.0,
         spent: NO_FLUID,
         activity: 0.0,
+        burn: 0.0,
         look: FluidLook { col: 0xb8733a, tex: None, size: 0.09, smooth: 0.06, absorb: [400.0, 400.0, 400.0], refract: 0.0, f0: 0.5, mirror: 0.9, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 0.0, trail: 0.05, emit: 3.2, glow: 0xff9a3a },
+    },
+    FluidDef {
+        name: "Napalm",
+        dens: 900.0,
+        visc: 0.3,
+        yield_v: 0.0,
+        drag: 0.4,
+        damp: 6.0,
+        evap: 0.0,
+        lone_life: 0.0,
+        freeze: 0,
+        melt: NEVER,
+        t0: 900.0,
+        therm: Therm { cap: 2.0, cond: 0.2, latent: 0.0, emis: 0.9 },
+        contact: 1500.0,
+        boil: NEVER,
+        vap: 0.0,
+        thaw: NO_FLUID,
+        dry: 0.0,
+        stiff: 0.0,
+        douse: 0.0,
+        gas: crate::gas::NO_GAS,
+        gas_l: 0.0,
+        water: 0.0,
+        spent: NO_FLUID,
+        activity: 0.0,
+        burn: 7.0,
+        look: FluidLook { col: 0x3a1404, tex: None, size: 0.09, smooth: 0.05, absorb: [300.0, 300.0, 300.0], refract: 0.0, f0: 0.04, mirror: 0.1, spec_pow: 40.0, spec: 0.3, wrap: 0.3, foam: 0.0, trail: 0.05, emit: 3.5, glow: 0xff8a20 },
     },
 ]);
 #[inline]
@@ -2261,7 +2308,7 @@ pub static DEBUG: SystemDebug = SystemDebug {
 };
 
 /// Editable columns of `FLUIDS` (see `live`).
-pub static KNOBS: [crate::live::Knob<FluidDef>; 18] = {
+pub static KNOBS: [crate::live::Knob<FluidDef>; 19] = {
     use crate::live::Knob;
     [
         Knob { name: "dens", get: |f| f.dens, set: |f, v| f.dens = v },
@@ -2282,5 +2329,6 @@ pub static KNOBS: [crate::live::Knob<FluidDef>; 18] = {
         Knob { name: "stiff", get: |f| f.stiff, set: |f, v| f.stiff = v },
         Knob { name: "douse", get: |f| f.douse, set: |f, v| f.douse = v },
         Knob { name: "dry", get: |f| f.dry, set: |f, v| f.dry = v },
+        Knob { name: "burn", get: |f| f.burn, set: |f, v| f.burn = v },
     ]
 };
