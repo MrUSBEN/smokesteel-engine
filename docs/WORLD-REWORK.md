@@ -738,3 +738,9 @@ Step 1: a big component (`BLOCKS_FROM` cells and up) goes from the world's pages
 of neighbour chunks per page). Store write-through takes what the terrain makes from the world's cache of generated
 pages instead of generating each chunk again, and groups world chunks by a map (was a list scan). Chimney break
 frame: detach 33 → 12 ms, store write 19 → 5 ms; the first rocket's worst frame 66 → 12 ms.
+Step 2 (2026-12-18): near meshes keep only each chunk's vertex count and indices on the CPU (`near_idx`). A group
+merge copies vertices on the GPU from its old merged buffer (unchanged chunks) or a changed chunk's own upload (its
+positions from the group's corner), and builds the index buffer on the CPU. Near CPU copies 471 → 46 MB; process at
+the outskirts load 2.82 → 2.48 GB; stress rows 600–700 MB lower (rpg-house 2.95 → 2.31 GB). The load shot is
+pixel-identical to before. Indices are ~12% of a mesh; a GPU index rebase (compute) would take the last 46 MB, left
+for the vertex work (step 3).

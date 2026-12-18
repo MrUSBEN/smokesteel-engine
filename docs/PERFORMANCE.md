@@ -475,3 +475,9 @@ Chimney break: detach 32.9 → 11.9 ms (sort 4, grid 2.4, clear 3, dirty < 2), s
 12.9/36.8), village-inferno 12.8/23.7 (was 15.9/32.8), flood-lava 13.3/19.3, rpg-house 10.0/27.6, street-fire
 10.3/20.9, wreckage-walk 8.6/22.7–25.3 (one run 50.9: not repeated in three reruns), nuke 5.1/7.6. Memory at the
 outskirts load: 2.8 GB with no edits; the renderer keeps 471 MB of near-chunk CPU mesh copies (round 12 step 2).
+
+## Round 12 step 2 (2026-12-18): near meshes without CPU copies
+Near CPU copies 471 → 46 MB (indices only); outskirts load 2.82 → 2.48 GB. Stress memory (MB): rpg-house 2952 → 2306,
+street-fire 2994 → 2350, flood-water 2911 → 2280, village-inferno 3253 → 2558, barrage 1642 → 1550, nuke 1438 → 1402.
+Frame times within noise (flood-water's one 47.5 ms spike in the suite did not repeat: 15.6–16.7 worst in reruns,
+old exe 17.1–17.4).

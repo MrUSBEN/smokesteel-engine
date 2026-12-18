@@ -1052,11 +1052,16 @@ pub struct Renderer {
     /// Near store chunks meshed (opaque drawn through their cluster, `near_cl`; glass per chunk).
     near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<GpuMesh>, Option<GpuMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
-    /// Opaque near meshes kept on the CPU, merged per group of 2³ chunks (`NEAR_GROUP`, 3.2 m) into one draw
-    /// (WORLD-REWORK round 4 step 2: a street of houses was ~300 draws plus their shadows, one per 1.6 m chunk).
-    near_cpu: std::collections::HashMap<smokesteel_core::store::Key, MeshData>,
-    /// Merged group mesh and each chunk's run of its index buffer (key, first index, count), in buffer order.
-    near_cl: std::collections::HashMap<crate::lod::CKey, (GpuMesh, Vec<(smokesteel_core::store::Key, u32, u32)>)>,
+    /// Opaque near meshes merged per group of 2³ chunks (`NEAR_GROUP`, 3.2 m) into one draw (WORLD-REWORK round 4
+    /// step 2: a street of houses was ~300 draws plus their shadows, one per 1.6 m chunk). Only each chunk's vertex
+    /// count and indices stay on the CPU: a merge copies vertices on the GPU, from the old merged buffer or a changed
+    /// chunk's own upload (round 12: whole CPU copies were 471 MB at the outskirts load).
+    near_idx: std::collections::HashMap<smokesteel_core::store::Key, (u32, Vec<u32>)>,
+    /// Merged group mesh and each chunk's run of it (key, first index, index count, first vertex, vertex count), in
+    /// buffer order.
+    near_cl: std::collections::HashMap<crate::lod::CKey, (GpuMesh, Vec<(smokesteel_core::store::Key, u32, u32, u32, u32)>)>,
+    /// Chunks in `near_hot` from a load (`near_take` with `prime`): merged at once, never drawn on their own.
+    near_prime: std::collections::HashSet<smokesteel_core::store::Key>,
     /// Clusters with chunks that changed since their merge, and when the last one did: merged again once still for
     /// `NEAR_SETTLE` s. Until then a changed chunk draws on its own (`near_hot`; None = nothing opaque now).
     near_cl_dirty: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
@@ -1729,7 +1734,8 @@ impl Renderer {
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
-            near_cpu: std::collections::HashMap::new(),
+            near_idx: std::collections::HashMap::new(),
+            near_prime: std::collections::HashSet::new(),
             near_cl: std::collections::HashMap::new(),
             near_cl_dirty: std::collections::HashMap::new(),
             near_hot: std::collections::HashMap::new(),
@@ -2060,7 +2066,8 @@ impl Renderer {
         let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.idx.len() * 4) as u64;
         let gpu = |m: &GpuMesh| m.vbuf.size() + m.ibuf.size();
         let gpu2 = |m: &(Option<GpuMesh>, Option<GpuMesh>)| m.0.as_ref().map_or(0, gpu) + m.1.as_ref().map_or(0, gpu);
-        let near_cpu: u64 = self.near_cpu.values().map(cpu).sum();
+        let near_cpu: u64 = self.near_idx.values().map(|v| v.1.len() as u64 * 4).sum();
+        let near_merged: u64 = self.near_cl.values().map(|v| gpu(&v.0)).sum();
         let groups: u64 = self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum();
         let near: u64 = self.near_mesh.values().map(gpu2).sum();
         let lod: u64 = self.lod_mesh.values().map(gpu).sum::<u64>() + self.lod_old.values().map(|m| gpu(&m.0)).sum::<u64>();
@@ -2068,8 +2075,8 @@ impl Renderer {
         let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
         let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
         format!(
-            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB",
-            mb(near_cpu), self.near_cpu.len(), mb(groups), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks)
+            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB",
+            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks)
         )
     }
 
@@ -2204,7 +2211,7 @@ impl Renderer {
             near.dropped.retain(|k| {
                 if levelled(k.0 as f32 * ks, k.2 as f32 * ks, (k.0 + 1) as f32 * ks, (k.2 + 1) as f32 * ks) {
                     self.near_mesh.remove(k);
-                    if self.near_cpu.remove(k).is_some() {
+                    if self.near_idx.remove(k).is_some() {
                         self.near_hot.insert(*k, None);
                         self.near_cl_dirty.insert(near_group(*k), std::time::Instant::now());
                     }
@@ -2241,7 +2248,7 @@ impl Renderer {
         });
         for k in drop_now {
             self.near_mesh.remove(&k);
-            if self.near_cpu.remove(&k).is_some() {
+            if self.near_idx.remove(&k).is_some() {
                 self.near_hot.insert(k, None);
                 self.near_cl_dirty.insert(near_group(k), std::time::Instant::now());
             }
@@ -2290,26 +2297,46 @@ impl Renderer {
     fn near_take(&mut self, m: crate::near::NearMesh, prime: bool) {
         let glass = self.upload(&m.glass);
         let c = near_group(m.key);
-        let had = self.near_cpu.contains_key(&m.key);
-        if !(had || !m.opaque.idx.is_empty()) {
-            // nothing opaque before or now
-        } else {
+        let had = self.near_idx.contains_key(&m.key);
+        let mut op = m.opaque;
+        if had || !op.idx.is_empty() {
             let now = std::time::Instant::now();
-            if !prime {
-                self.near_hot.insert(m.key, self.upload(&m.opaque));
+            // positions from the group's corner (the merge copies vertices as they are)
+            let sc = smokesteel_core::store::SC;
+            let off = [0, 1, 2].map(|a| ([m.key.0, m.key.1, m.key.2][a] - [c.0, c.1, c.2][a] * NEAR_GROUP) as f32 * sc as f32 * VS);
+            for v in op.verts.iter_mut() {
+                v.pos = [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]];
             }
-            if m.opaque.idx.is_empty() {
-                self.near_cpu.remove(&m.key);
+            self.near_hot.insert(m.key, self.upload_near(&op));
+            if prime {
+                self.near_prime.insert(m.key);
             } else {
-                self.near_cpu.insert(m.key, m.opaque);
+                self.near_prime.remove(&m.key);
+            }
+            if op.idx.is_empty() {
+                self.near_idx.remove(&m.key);
+            } else {
+                self.near_idx.insert(m.key, (op.verts.len() as u32, std::mem::take(&mut op.idx)));
             }
             self.near_cl_dirty.insert(c, if prime { now - std::time::Duration::from_secs(5) } else { now });
         }
-        if glass.is_none() && !self.near_cpu.contains_key(&m.key) {
+        if glass.is_none() && !self.near_idx.contains_key(&m.key) {
             self.near_mesh.remove(&m.key);
         } else {
             self.near_mesh.insert(m.key, (None, glass));
         }
+    }
+
+    /// `upload` for a near chunk's opaque mesh: its vertices can be copied into a merged group buffer.
+    fn upload_near(&self, m: &MeshData) -> Option<GpuMesh> {
+        if m.idx.is_empty() {
+            return None;
+        }
+        Some(GpuMesh {
+            vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC }),
+            ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
+            count: m.idx.len() as u32,
+        })
     }
 
     /// Merge again the clusters whose chunks have been still for `NEAR_SETTLE` s (all of them with `all`), within
@@ -2318,47 +2345,71 @@ impl Renderer {
         if self.near_cl_dirty.is_empty() {
             return;
         }
-        let sc = smokesteel_core::store::SC;
         let cl = NEAR_GROUP;
         let now = std::time::Instant::now();
         let t0 = now;
         let mut ready: Vec<(crate::lod::CKey, std::time::Instant)> =
             self.near_cl_dirty.iter().filter(|(_, t)| all || (now - **t).as_secs_f32() > NEAR_SETTLE).map(|(c, t)| (*c, *t)).collect();
         ready.sort_by_key(|r| r.1);
+        let mut enc: Option<wgpu::CommandEncoder> = None;
+        let mut done: Vec<Option<GpuMesh>> = Vec::new();
         for (c, _) in ready {
             if !all && t0.elapsed().as_secs_f32() * 1e3 > NEAR_MERGE_MS {
                 break;
             }
             self.near_cl_dirty.remove(&c);
-            let mut md = MeshData::default();
+            // each chunk's vertices from its new upload or its run of the old merged buffer, copied on the GPU;
+            // the indices, rebased, from the CPU
+            let old = self.near_cl.remove(&c);
+            let vsz = std::mem::size_of::<mesh::Vertex>() as u64;
+            let mut copies: Vec<(usize, u64, u64, u64)> = Vec::new(); // (source: 0 old / 1+ hot slot, from vertex, to vertex, vertices)
+            let mut hot_src: Vec<GpuMesh> = Vec::new();
+            let mut idx: Vec<u32> = Vec::new();
             let mut runs = Vec::new();
+            let mut nv: u32 = 0;
             for y in 0..cl {
                 for z in 0..cl {
                     for x in 0..cl {
                         let k = (c.0 * cl + x, c.1 * cl + y, c.2 * cl + z);
-                        self.near_hot.remove(&k);
-                        let Some(m) = self.near_cpu.get(&k) else { continue };
-                        let off = [(x * sc) as f32 * VS, (y * sc) as f32 * VS, (z * sc) as f32 * VS];
-                        let base = md.verts.len() as u32;
-                        runs.push((k, md.idx.len() as u32, m.idx.len() as u32));
-                        md.verts.extend(m.verts.iter().map(|v| {
-                            let mut v = *v;
-                            v.pos = [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]];
-                            v
-                        }));
-                        md.idx.extend(m.idx.iter().map(|i| i + base));
+                        self.near_prime.remove(&k);
+                        let src = match self.near_hot.remove(&k) {
+                            Some(Some(h)) => {
+                                hot_src.push(h);
+                                Some((hot_src.len(), 0u32))
+                            }
+                            Some(None) => None,
+                            None => old.as_ref().and_then(|o| o.1.iter().find(|r| r.0 == k)).map(|r| (0, r.3)),
+                        };
+                        let Some((from, v0)) = src else { continue };
+                        let Some((vn, ix)) = self.near_idx.get(&k) else { continue };
+                        copies.push((from, v0 as u64, nv as u64, *vn as u64));
+                        runs.push((k, idx.len() as u32, ix.len() as u32, nv, *vn));
+                        idx.extend(ix.iter().map(|i| i + nv));
+                        nv += vn;
                     }
                 }
             }
-            match self.upload(&md) {
-                Some(g) => {
-                    self.near_cl.insert(c, (g, runs));
-                }
-                None => {
-                    self.near_cl.remove(&c);
-                }
+            if idx.is_empty() {
+                done.push(old.map(|o| o.0));
+                done.extend(hot_src.into_iter().map(Some));
+                continue;
             }
+            let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: nv as u64 * vsz, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+            let enc = enc.get_or_insert_with(|| self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("near merge") }));
+            for (from, v0, to, n) in copies {
+                let src = if from == 0 { &old.as_ref().unwrap().0.vbuf } else { &hot_src[from - 1].vbuf };
+                enc.copy_buffer_to_buffer(src, v0 * vsz, &vbuf, to * vsz, n * vsz);
+            }
+            self.near_cl.insert(c, (GpuMesh { vbuf, ibuf, count: idx.len() as u32 }, runs));
+            done.push(old.map(|o| o.0));
+            done.extend(hot_src.into_iter().map(Some));
         }
+        if let Some(enc) = enc {
+            self.queue.submit(Some(enc.finish()));
+        }
+        // (sources dropped after the copies are submitted)
+        drop(done);
     }
 
     /// Per cluster: drawn near once every chunk of it is meshed and it is inside the near reach; the far mesh fades
@@ -2452,7 +2503,8 @@ impl Renderer {
         self.near = None;
         self.near_mesh.clear();
         self.near_todo.clear();
-        self.near_cpu.clear();
+        self.near_idx.clear();
+        self.near_prime.clear();
         self.near_cl.clear();
         self.near_cl_dirty.clear();
         self.near_hot.clear();
@@ -3117,8 +3169,8 @@ impl Renderer {
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
                 let mut spans: Vec<(u32, u32)> = Vec::new();
-                for &(k, s, n) in runs {
-                    if self.near_hot.contains_key(&k) {
+                for &(k, s, n, _, _) in runs {
+                    if self.near_hot.contains_key(&k) && !self.near_prime.contains(&k) {
                         continue;
                     }
                     match spans.last_mut() {
@@ -3141,12 +3193,15 @@ impl Renderer {
             }
             // chunks changing right now: on their own until their cluster is merged again
             for (&k, m) in &self.near_hot {
-                if m.is_none() {
+                if m.is_none() || self.near_prime.contains(&k) {
                     continue;
                 }
                 let Some(fade) = fade_of(&crate::lod::cluster_of(k)) else { continue };
                 let lo = Vec3::new((k.0 * sc) as f32, (k.1 * sc) as f32, (k.2 * sc) as f32) * VS;
                 let hi = lo + Vec3::splat(sc as f32 * VS);
+                // (its vertices are from its group's corner)
+                let g = near_group(k);
+                let lo = Vec3::new((g.0 * NEAR_GROUP * sc) as f32, (g.1 * NEAR_GROUP * sc) as f32, (g.2 * NEAR_GROUP * sc) as f32) * VS;
                 let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
