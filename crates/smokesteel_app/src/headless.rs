@@ -95,6 +95,8 @@ impl Ctx {
             "edit_cells" => g.edits.last_cells as f64,
             "buildings" => g.buildings.iter().flatten().count() as f64,
             // resting pieces with nothing under them (must be 0: nothing hangs)
+            "coarse" => g.coarse_made as f64,
+            "voids" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.void_count()) as f64,
             "hovering" => (0..g.bodies.len()).filter(|&i| g.bodies[i].sleep && !g.has_support(i)).count() as f64,
             "building_floors" => g.buildings.iter().flatten().last().map_or(0.0, |p| p.floors as f64),
             "edit_undo" => g.edits.history().0 as f64,
@@ -533,6 +535,27 @@ impl Ctx {
                 }
                 self.log.push(format!("heatstat world {} fires {} · {:?}", g.heat.len(), g.fires.len(), by));
             }
+            "pieces" => {
+                // the 20 heaviest pieces: id, scale, mass (cells), awake, position (global m), speed
+                let om = g.world_origin();
+                let mut v: Vec<&smokesteel_core::bodies::Body> = g.bodies.iter().collect();
+                v.sort_by(|a, b| b.m.total_cmp(&a.m));
+                for b in v.into_iter().take(20) {
+                    let p = b.pos + om;
+                    self.log.push(format!("piece #{} scale {} mass {:.0} {} at {:.1} {:.1} {:.1} v {:.1}", b.id, b.scale, b.m, if b.sleep { "asleep" } else { "awake" }, p.x, p.y, p.z, b.v.len()));
+                }
+            }
+            "hovers" => {
+                // every sleeping piece without support: id, scale, cells, position (global m), age, still
+                let om = g.world_origin();
+                for i in 0..g.bodies.len() {
+                    if g.bodies[i].sleep && !g.has_support(i) {
+                        let b = &g.bodies[i];
+                        let p = b.pos + om;
+                        self.log.push(format!("hover #{} scale {} mass {:.0} rad {:.2} at {:.1} {:.1} {:.1} age {:.1} still {:.1} debris {}", b.id, b.scale, b.m, b.rad, p.x, p.y, p.z, b.age, b.still, b.debris));
+                    }
+                }
+            }
             "rockets" => {
                 let line = format!("rockets {} {:?} · last boom {:?} origin {:?} · puffs {} · store chunks {}", g.rockets.len(), g.rockets.iter().map(|r| (r.p, r.age)).collect::<Vec<_>>(), g.last_boom, g.world_origin(), g.puffs.len(), g.outskirts.as_ref().map_or(0, |o| o.store.edited.len())) + &format!(" · newest puffs {:?}", g.puffs.iter().rev().take(4).map(|p| (p.kind, p.p, p.age, p.r, p.alpha())).collect::<Vec<_>>());
                 self.log.push(line);
@@ -760,6 +783,17 @@ impl Ctx {
                 let t0 = std::time::Instant::now();
                 g.rocket_blast(v3(f(2)?, f(3)?, f(4)?), v3(0.0, 1.0, 0.0), f(1)? as usize);
                 self.log.push(format!("grocket {} took {:.1} ms", smokesteel_core::rocket::ROCKETS[f(1)? as usize].name, t0.elapsed().as_secs_f32() * 1e3));
+            }
+            "tower" => {
+                // tower FLOORS X Z [SEED]: an apartment tower of FLOORS floors at global metres X Z (1500 floors: ~4.5 km)
+                let vs = smokesteel_core::world::VS;
+                let mut p = smokesteel_core::buildings::Plan::new(smokesteel_core::buildings::TOWER, f(4).unwrap_or(7.0) as u32, (f(2)? / vs) as i32, (f(3)? / vs) as i32);
+                p.floors = f(1)? as i32;
+                let id = g.buildings.len() as u16;
+                g.apply(0, smokesteel_core::input::Cmd::Edit(smokesteel_core::edit::Op::Building { id, plan: Some(p) }));
+                if let Some(s) = g.outskirts.as_ref().and_then(|o| o.store.terrain.structures.placed(id as usize)) {
+                    self.log.push(format!("tower {} floors: {:.0}..{:.0} m high, x {:.0}..{:.0} z {:.0}..{:.0}", p.floors, s.lo[1] as f32 * vs, s.hi[1] as f32 * vs, s.lo[0] as f32 * vs, s.hi[0] as f32 * vs, s.lo[2] as f32 * vs, s.hi[2] as f32 * vs));
+                }
             }
             "gboom" => {
                 let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();

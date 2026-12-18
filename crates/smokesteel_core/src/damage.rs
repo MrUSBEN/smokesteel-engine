@@ -712,17 +712,17 @@ impl Game {
         let mut fxs: Vec<(V3, [f32; 3], V3)> = Vec::new();
         {
             let b: &mut Body = &mut self.bodies[bi];
-            let l = b.to_grid(c);
-            let x0 = ((l.x - rr) / VS).floor().max(0.0) as i32;
-            let x1 = (((l.x + rr) / VS).floor() as i32).min(b.w - 1);
-            let y0 = ((l.y - rr) / VS).floor().max(0.0) as i32;
-            let y1 = (((l.y + rr) / VS).floor() as i32).min(b.h - 1);
-            let z0 = ((l.z - rr) / VS).floor().max(0.0) as i32;
-            let z1 = (((l.z + rr) / VS).floor() as i32).min(b.d - 1);
+            let (l, bvs) = (b.to_grid(c), b.vs());
+            let x0 = ((l.x - rr) / bvs).floor().max(0.0) as i32;
+            let x1 = (((l.x + rr) / bvs).floor() as i32).min(b.w - 1);
+            let y0 = ((l.y - rr) / bvs).floor().max(0.0) as i32;
+            let y1 = (((l.y + rr) / bvs).floor() as i32).min(b.h - 1);
+            let z0 = ((l.z - rr) / bvs).floor().max(0.0) as i32;
+            let z1 = (((l.z + rr) / bvs).floor() as i32).min(b.d - 1);
             for y in y0..=y1 {
                 for z in z0..=z1 {
                     for x in x0..=x1 {
-                        let (dx, dy, dz) = ((x as f32 + 0.5) * VS - l.x, (y as f32 + 0.5) * VS - l.y, (z as f32 + 0.5) * VS - l.z);
+                        let (dx, dy, dz) = ((x as f32 + 0.5) * bvs - l.x, (y as f32 + 0.5) * bvs - l.y, (z as f32 + 0.5) * bvs - l.z);
                         let d2 = dx * dx + dy * dy + dz * dz;
                         if d2 > r2_out {
                             continue;
@@ -736,7 +736,7 @@ impl Game {
                         if d2 <= r2 && can_break(t, m, pw) {
                             let odds = if material(m).glass { 0.4 } else if o.chunks > 0.0 { o.chunks } else { 0.5 };
                             if self.fx.rng.f() < odds * CHP {
-                                let wp = b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS));
+                                let wp = b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * bvs);
                                 let ln = d2.sqrt().max(1e-6);
                                 let dirw = b.q.rot(v3(dx / ln, dy / ln, dz / ln));
                                 fxs.push((wp, b.color(k), dirw));

@@ -448,7 +448,9 @@ pub fn mesh_body_slab(b: &Body, axis: usize, a0: i32, a1: i32) -> (MeshData, Mes
     lo[axis] = a0;
     hi[axis] = a1;
     let keep = b.blk.as_deref().filter(|_| b.blk_rev == b.rev).map(|bl| bl.surface_blocks(b.w, b.h, b.d));
-    mesh_body_box(b, lo, hi, keep.as_deref(), [-b.c.x, -b.c.y, -b.c.z])
+    // grid space in cells of `VS`: a coarse piece's instance scales it up (`scale`)
+    let s = b.scale as f32;
+    mesh_body_box(b, lo, hi, keep.as_deref(), [-b.c.x / s, -b.c.y / s, -b.c.z / s])
 }
 
 /// Cells a side of a big piece's mesh group (1 m): its mesh is kept per group and a change re-meshes only the groups
@@ -907,6 +909,7 @@ mod tests {
             blk: None,
             blk_rev: 0,
             cold: None,
+            scale: b.scale,
         }
     }
 }

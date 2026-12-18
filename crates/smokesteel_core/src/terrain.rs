@@ -235,6 +235,18 @@ pub struct Terrain {
     /// shared terrain. `scar_n` is the quick check (most columns never look at the list).
     scars: std::sync::RwLock<Vec<Scar>>,
     scar_n: std::sync::atomic::AtomicUsize,
+    /// Bricks (16³ cells, one page) a coarse break-off took out of the generator (batch 14, `coarse.rs`): they read
+    /// as air from then on. A falling 100 m chunk is a few thousand keys, not millions of cleared cells.
+    voids: std::sync::RwLock<std::collections::HashSet<(u8, [i32; 3])>>,
+    void_n: std::sync::atomic::AtomicUsize,
+}
+
+/// Is brick `b` inside a voided block of any level?
+fn void_in(v: &std::collections::HashSet<(u8, [i32; 3])>, b: [i32; 3]) -> bool {
+    (0..=crate::coarse::MAX_L).any(|l| {
+        let n = crate::coarse::side(l);
+        v.contains(&(l, [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)]))
+    })
 }
 
 /// A big event's mark on the land, as coarse as it is big (S2e "big events at their own size"): a bowl-shaped crater
@@ -269,7 +281,7 @@ impl Scar {
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default() };
+        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default() };
         t.structures = crate::structures::place(&t, t.d.start);
         t
     }
@@ -427,9 +439,67 @@ impl Terrain {
         self.scar_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Changes to the generator so far (scars): anything caching what it gives starts again when this moves.
+    /// Changes to the generator so far (scars, voids): anything caching what it gives starts again when this moves.
     pub fn version(&self) -> usize {
-        self.scar_n.load(std::sync::atomic::Ordering::Relaxed)
+        self.scar_n.load(std::sync::atomic::Ordering::Relaxed) + self.void_n.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Take blocks out of the generator (level `l`, coordinates in blocks of 4^l bricks of 16 cells, `coarse.rs`):
+    /// air from now on.
+    pub fn add_voids(&self, b: &[(u8, [i32; 3])]) {
+        if b.is_empty() {
+            return;
+        }
+        self.voids.write().unwrap().extend(b.iter().copied());
+        self.void_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Is brick `b` taken out?
+    #[inline]
+    pub fn is_void(&self, b: [i32; 3]) -> bool {
+        self.void_n.load(std::sync::atomic::Ordering::Relaxed) != 0 && void_in(&self.voids.read().unwrap(), b)
+    }
+    /// Is block `b` (level, coordinates) taken out, itself or inside a bigger voided block?
+    pub fn is_void_blk(&self, b: (u8, [i32; 3])) -> bool {
+        if self.void_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let v = self.voids.read().unwrap();
+        let n0 = crate::coarse::side(b.0);
+        (b.0..=crate::coarse::MAX_L).any(|l| {
+            let k = crate::coarse::side(l) / n0;
+            v.contains(&(l, [b.1[0].div_euclid(k), b.1[1].div_euclid(k), b.1[2].div_euclid(k)]))
+        })
+    }
+    /// Bricks taken out so far.
+    pub fn void_count(&self) -> usize {
+        self.voids.read().unwrap().len()
+    }
+    /// Clear the voided bricks of a generated box at global cell `o`, `n` cells a side, index `x + n0 (z + n2 y)`.
+    pub fn void_filter(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        if self.void_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let v = self.voids.read().unwrap();
+        let b = crate::world::CS;
+        let lo = [0, 1, 2].map(|a| o[a].div_euclid(b));
+        let hi = [0, 1, 2].map(|a| (o[a] + n[a] - 1).div_euclid(b));
+        for by in lo[1]..=hi[1] {
+            for bz in lo[2]..=hi[2] {
+                for bx in lo[0]..=hi[0] {
+                    if !void_in(&v, [bx, by, bz]) {
+                        continue;
+                    }
+                    let a0 = [(bx * b - o[0]).max(0), (by * b - o[1]).max(0), (bz * b - o[2]).max(0)];
+                    let a1 = [((bx + 1) * b - o[0]).min(n[0]), ((by + 1) * b - o[1]).min(n[1]), ((bz + 1) * b - o[2]).min(n[2])];
+                    for y in a0[1]..a1[1] {
+                        for z in a0[2]..a1[2] {
+                            let r = (n[0] * (z + n[2] * y)) as usize;
+                            out[r + a0[0] as usize..r + a1[0] as usize].fill(0);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The scars so far.
@@ -509,6 +579,10 @@ impl Terrain {
 
     /// Material of the 5 cm cell (cx, cy, cz) in global cell coordinates.
     pub fn cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
+        let cs = crate::world::CS;
+        if self.is_void([cx.div_euclid(cs), cy.div_euclid(cs), cz.div_euclid(cs)]) {
+            return 0;
+        }
         let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
         if let Some(m) = self.structures.cell(cx, cy, cz) {
             let levelled = self.scar_cut(x, z, self.height(x, z)).is_some_and(|cut| (cy as f32 + 0.5) * VS > cut);

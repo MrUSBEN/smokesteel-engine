@@ -1198,8 +1198,9 @@ far; the budget picks the block size, so load changes how finely far things brea
    to 1.9 km. Metric `hovering` (must be 0); stress row `tower-heavy`. Test `a_resting_piece_whose_support_goes_falls`.
 2. Research (`docs/RESEARCH-SCALE.md`) and support on bricks (built 2026-12-18, `[blocks]`). `LIMITS` table (every cap
    and block size per distance band, F3 shows hits) moves to step 3, where the caps change.
-3. Coarse destruction: support on blocks, pieces of blocks (100 m–km far), sliced detach, impact breakup by
-   energy, mega missiles (50–500 m blasts); stress: 25-floor, 1 km, 5 km towers.
+3. Coarse destruction (built 2026-12-18, `[coarse]`): support on blocks up to 819 m, coarse pieces (cells up to 51 m),
+   mega missiles (50 / 150 / 400 m holes), coarse pieces break on landing; stress rows `km-tower`, `giga-tower`.
+   `LIMITS` table moves to step 4 with the map-size caps; far LOD of km towers builds slowly (step 4).
 4. Bigger world (map size, km height) and dense skyscraper districts (generator recipes, stand-ins far); meteor storm.
 5. Research, adaptive water: fill per cell, cells split near action and merge when calm, tall cells for deep water,
    smooth surface, falls inside buildings; every `FLUIDS` liquid.
@@ -1223,6 +1224,29 @@ far; the budget picks the block size, so load changes how finely far things brea
 - Measured (test `a_tower_cut_at_its_base_comes_down`, 25 floors, 46.8 M cells): falls after 5 ticks instead of 26;
   finding it ~0.8 s instead of 6.5 s (still reading every cell of the falling part — pieces of blocks, step 3, remove
   that); the detach of 46.8 M cells is the other 2.3 s. Timers `stab_coarse`, `stab_fill`, `stab_solve` (TDBG).
+
+## [coarse] Blocks, coarse pieces, mega missiles (Built 2026-12-18, batch 14 step 3; `coarse.rs`)
+- Blocks: level l is 4^l bricks a side (l ≤ `MAX_L` 5: 0.8, 3.2, 12.8, 51, 205, 819 m). The support flood
+  (`Coarse::find`) uses the biggest block whose box is ≥ `NEAR`·side from every change (2:1 balance), bricks and split
+  bricks next to it; a block is solid if a structure shape or a stored page is in it, anchored below the ground.
+- Break-off: a component under `COARSE_FROM` (3 M cells) detaches cell by cell as before; a bigger one becomes a
+  **coarse piece** (`Body::scale` = world cells per grid cell, doubled until the grid ≤ 1.5 M cells): stored pages read
+  exactly, shapes rasterised per block, then its blocks become **voids** in the generator (`Terrain::voids`, air from
+  then on; `store.generate`, `gen_box`, far LOD all skip them). Mass and inertia count world cells (`cell_w`).
+- Coarse pieces: contacts ask block occupancy first (`Coarse::maybe_solid_at`, block size ≈ the piece's cell; ≥ 0.8 m
+  cells collide on blocks alone), so a fall never makes pages; settling skips empty bricks (`drop_gap`); a landing
+  breaks them on their grid (`impact_fracture`), at most `COARSE_PIECES` (48) coarse pieces at once.
+- Mega missiles: `BIG` rows with `air_r` (Mega 50 m, Tower breaker 150 m, Titan 400 m; launcher rows in `ROCKETS`
+  with `big`). `Game::void_sphere` voids the biggest blocks inside the sphere (rim no finer than r/16), clears stored
+  pages there, then floods from the shell (top-down: only blocks that hold something) and breaks off what hangs.
+- Measured: 1 km tower holed by a tower breaker: event 17 ms (was 161: shell seeds asked one by one), ticks after
+  ≤ 34 ms; 4.5 km tower holed by a titan at 2.2 km: event ~26 ms, worst frame 9 ms (far LOD forgets whole clusters on
+  the worker: 87 → 6 ms). Tests `a_one_km_tower_cut_in_the_middle_falls`, `a_five_km_tower_…`,
+  `a_mega_missile_holes_a_one_km_tower`, `a_titan_missile_holes_a_five_km_tower`. Headless `tower FLOORS X Z [SEED]`,
+  `pieces`, `hovers`; metrics `coarse`, `voids`.
+- Not yet: far LOD of km towers (20–80 cm only; a 1 km tower takes ~15 s to appear from afar), coarse pieces' looks
+  (blocky at scale 32), coarse water/fire on them (steps 5–6). Flaky: `tower-heavy` left one piece hovering in 2 of 4
+  suite runs, never alone (time-boxed).
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one

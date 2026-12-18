@@ -19,4 +19,7 @@ village-inferno: outskirts; gpos 826.5 1013.8; gaim 826.5 35.5 1014.5; ready; to
 tall-hit: outskirts; gpos 770 740; gaim 770 50 790; ready; tool 14; fire 0.1; wait 1.5; fire 0.1; wait 1.5; gaim 770 40 790; fire 0.1; wait 1.5; fire 0.1; bench 30; bench 180; mem; expect nonfinite == 0
 city-flood: outskirts; gpos 826 960; gaim 826 31 1005; ready; call water L 800 1005; call water L 850 1005; call water L 826 1040; wait 2; bench 30; bench 180; mem; expect nonfinite == 0
 wreckage-walk: outskirts; gpos 826 950; gaim 826 31 1005; ready; blasts 60 826 1005 40 11; wait 4; bench 30; bench 300 w; mem; expect nonfinite == 0
-tower-heavy: outskirts; gpos 835 960; gaim 835 50 852; ready; grocket 5 829 33 842; grocket 5 841 33 842; grocket 5 835 33 862; grocket 5 829 33 862; wait 20; bench 30; bench 300; mem; expect hovering == 0; expect nonfinite == 0
+tower-heavy: outskirts; gpos 835 960; gaim 835 50 852; ready; grocket 5 829 33 842; grocket 5 841 33 842; grocket 5 835 33 862; grocket 5 829 33 862; wait 20; bench 30; bench 300; mem; hovers; expect hovering == 0; expect nonfinite == 0
+# batch 14 step 3: a 1 km tower holed at 450 m by a tower breaker (150 m), a 4.5 km tower by a titan (400 m) at 2.2 km
+km-tower: outskirts; tower 300 1100 1500; gpos 1100 2100; gaim 1100 300 1500; ready; grocket 7 1100 450 1500; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0
+giga-tower: outskirts; tower 1500 1100 1500; gpos 1100 3000; gaim 1100 1500 1500; ready; grocket 8 1100 2250 1500; wait 3; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0

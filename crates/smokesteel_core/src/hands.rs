@@ -120,7 +120,7 @@ impl Game {
             let (i, j, k) = (c % 2 - 1, c / 4 - 1, (c / 2) % 2 - 1);
             cells.push(crate::bodies::Cell { i, j, k, m, s: crate::world::shade_for(m, i + 7, j + 3, k + 5), cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
         }
-        let f = crate::bodies::Frame { pos: p, q: crate::math::Quat::IDENTITY, c: V3::ZERO };
+        let f = crate::bodies::Frame { pos: p, q: crate::math::Quat::IDENTITY, c: V3::ZERO, scale: 1 };
         self.build_body(&cells, f, Some(cd * 0.5), Some(V3::ZERO));
         self.fx.drop();
         self.punch_t = PUNCH_SHOW;

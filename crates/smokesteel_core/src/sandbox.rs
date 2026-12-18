@@ -464,7 +464,7 @@ impl Game {
         let cells = shape_cells(o, &mut || self.fx.rng.f());
         let q = Quat::from_axis_angle(V3::Y, yaw);
         // cells are centred on the grid origin; the frame puts their centre at p
-        let id = self.build_body(&cells, Frame { pos: p, q, c: V3::ZERO }, v, Some(V3::ZERO));
+        let id = self.build_body(&cells, Frame { pos: p, q, c: V3::ZERO, scale: 1 }, v, Some(V3::ZERO));
         if o.fill > 0 {
             let (hx, hz) = (o.size[0] - VS * 2.0, o.size[2] - VS * 2.0);
             for k in 0..o.fill {

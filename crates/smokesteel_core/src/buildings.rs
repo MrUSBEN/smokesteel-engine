@@ -329,7 +329,7 @@ pub fn generate(t: &Terrain, plan: &Plan) -> Structure {
     let wall = (ty.wall as i32).max(2);
     let slab = (ty.slab as i32).max(2);
     let storey = c(ty.storey).max(40);
-    let floors = p.floors.clamp(1, 60);
+    let floors = p.floors.clamp(1, 2000);
     let top = fy + floors * storey;
     let mats: Vec<u8> = [ty.wall_a, ty.wall_b, ty.wall_c].iter().map(|&m| m as u8).filter(|&m| m != 0).collect();
     let wall_mat = if mats.is_empty() { id::BRICK } else { mats[(r(1) * mats.len() as f32) as usize % mats.len()] };

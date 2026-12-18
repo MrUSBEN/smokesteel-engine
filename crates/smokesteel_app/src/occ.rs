@@ -70,6 +70,10 @@ impl Occ {
             m.remove(k);
         }
     }
+    /// Keep only the chunks `keep` says.
+    pub fn retain(&self, keep: impl Fn(&Key) -> bool) {
+        self.map.write().unwrap().retain(|k, _| keep(k));
+    }
     pub fn clear(&self) {
         self.map.write().unwrap().clear();
     }

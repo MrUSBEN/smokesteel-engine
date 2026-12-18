@@ -1,30 +1,89 @@
 //! Block hierarchy, support level (ENGINE-SPEC `[blocks]`, research in docs/RESEARCH-SCALE.md). Support is found on
-//! **bricks** of 16³ cells (one world page, 0.8 m) instead of 5 cm cells: a brick far from any change is one node
-//! (solid or not, anchored in the ground or not), read from the generator's shapes, the terrain or a stored page and
-//! cached; a brick near a change is split into its cell-connected parts, each a node with the cells it shows on each
-//! face. Island detection (Blast's support graph, Chaos clusters) floods from the changed bricks: a part that
-//! reaches the ground stands, one that cannot is an unsupported component, found in milliseconds where the 5 cm solve
-//! over everything stacked on the change took seconds (a 25-floor tower: 255 M cells).
+//! **blocks** instead of 5 cm cells: a brick is 16³ cells (one world page, 0.8 m) and a block of level `l` is 4^l
+//! bricks a side (3.2 m, 12.8 m, 51 m, 205 m, 819 m). The level of each place follows its distance from the change
+//! (`level_of`: a block is used whole when it is at least `NEAR` of its own sizes away), so a flood over a 5 km tower
+//! is a few thousand nodes, not millions. Bricks next to a change are split into their cell-connected parts (exact
+//! bonds: cells touching across a face); every other block is one node, solid / anchored, read without generating
+//! pages: the terrain (anchored where it reaches under the ground), samples inside each structure shape overlapping
+//! it, a stored page (exactly for a brick; any stored page makes a bigger block solid). Island detection (Blast's
+//! support graph, Chaos clusters) floods from the changed bricks, down first: a part that reaches an anchor stands;
+//! one that cannot is an unsupported component, found in milliseconds where the 5 cm solve over everything stacked
+//! on the change took seconds.
 //!
-//! Bonds are generous away from the change (two solid bricks side by side hold each other): a far brick's inside is
-//! not looked at, and holding a little too much beats dropping a wall that stands. Near the change bonds are exact
-//! (cells touching across the face). Spans (how far a floor may reach from its support) stay the 5 cm solve's job,
-//! inside the change's reach.
-use std::collections::{HashMap, VecDeque};
+//! Bonds are generous away from the change (two solid blocks side by side hold each other): holding a little too much
+//! beats dropping a wall that stands. Spans stay the 5 cm solve's job, inside the change's reach. Neighbouring levels
+//! differ by at most one (the distance rule keeps it so), so a block finds every neighbour by sampling its face at
+//! the next level down's size.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::bodies::{Frame, Grids};
+use crate::game::Game;
+use crate::math::{Quat, V3};
 use crate::terrain::Terrain;
-use crate::world::{idx, World, CS, VS};
+use crate::world::{idx, shade_for, xyz, World, CS, VS};
+
+/// Fx-style hash for small integer keys (bricks, flood nodes): SipHash was half the flood's time.
+#[derive(Default)]
+pub struct Fx(u64);
+impl Hasher for Fx {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.write_u64(x as u64);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.write_u64(v as u32 as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
+
 
 /// Brick size (cells): one world page.
 pub const B: i32 = CS;
 const B3: usize = (B * B * B) as usize;
-/// At most this many nodes per flood; a bigger structure counts as standing (it is checked again, coarser, when
-/// the block hierarchy grows levels above bricks).
-pub const MAX_NODES: usize = 2_000_000;
+/// Highest block level (4^5 bricks = 819 m a side).
+pub const MAX_L: u8 = 5;
+/// A block is used whole only this many of its own sizes (Chebyshev) from every change.
+pub const NEAR: i32 = 2;
+/// At most this many nodes per flood; a bigger structure counts as standing.
+pub const MAX_NODES: usize = 400_000;
 
-/// Occupancy of a far brick: bit 0 solid, bit 1 anchored (holds solid ground: part of the terrain body).
+/// Occupancy bits: solid, anchored (holds solid ground: part of the terrain body).
 const SOLID: u8 = 1;
 const ANCHOR: u8 = 2;
+
+/// Bricks a side of a level-`l` block.
+#[inline]
+pub fn side(l: u8) -> i32 {
+    1 << (2 * l as i32)
+}
+
+/// A block: level and coordinates in blocks of that level.
+pub type Blk = (u8, [i32; 3]);
 
 /// One cell-connected part of a brick near a change.
 struct Part {
@@ -42,189 +101,389 @@ struct Fine {
 
 #[derive(Default)]
 pub struct Coarse {
-    /// Far bricks' occupancy (bits `SOLID`, `ANCHOR`), valid while `gen` matches the generator's version.
-    cache: HashMap<[i32; 3], u8>,
+    /// Far blocks' occupancy (bits `SOLID`, `ANCHOR`), valid while `gen` matches the generator's version.
+    cache: FxMap<Blk, u8>,
+    /// Ground height range under each brick column (cells), same lifetime as `cache`.
+    cols: FxMap<[i32; 2], (i32, i32)>,
     gen: usize,
-    /// Bricks looked at and nodes flooded in the last `find` (F3 / tests).
-    pub last_bricks: usize,
+    /// Blocks of each level 1.. holding a stored page, and the page count they were made at.
+    stored: Vec<FxSet<[i32; 3]>>,
+    stored_n: usize,
+    /// Nodes flooded in the last `find`, and of them blocks above bricks (F3 / tests).
     pub last_nodes: usize,
+    pub last_big: usize,
 }
 
-/// An unsupported component: global cell indices.
-pub type Comp = Vec<usize>;
+/// An unsupported component: the cells of its parts near the change, and the blocks it holds whole.
+#[derive(Default, Debug)]
+pub struct Comp {
+    pub cells: Vec<usize>,
+    pub blocks: Vec<Blk>,
+}
+
+impl Comp {
+    /// Cells it may hold at most (a whole block counts full).
+    pub fn bound(&self) -> usize {
+        self.cells.len() + self.blocks.iter().map(|b| (side(b.0) as usize).pow(3) * B3).sum::<usize>()
+    }
+}
+
+/// Solid cells of block `b`, as global indices (small blocks only: a component that small takes the 5 cm path).
+pub fn block_cells(w: &World, b: Blk, out: &mut Vec<usize>) {
+    let n = side(b.0);
+    let mut m = vec![0u8; B3];
+    for y in 0..n {
+        for z in 0..n {
+            for x in 0..n {
+                let o = [(b.1[0] * n + x) * B, (b.1[1] * n + y) * B, (b.1[2] * n + z) * B];
+                w.mat.read_box(o, [B; 3], &mut m);
+                for (c, &v) in m.iter().enumerate() {
+                    if v != 0 && v != 1 {
+                        let c = c as i32;
+                        out.push(idx(o[0] + c % B, o[1] + c / (B * B), o[2] + (c / B) % B));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Flood node: a block (`l`, `k`), and for a split brick its part.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Node {
+    l: u8,
+    k: [i32; 3],
+    p: u16,
+}
 
 impl Coarse {
     /// Forget cached occupancy (the generator changed: a building placed, a void cut).
     pub fn clear(&mut self) {
         self.cache.clear();
     }
-    /// A stored page changed: its brick is read again.
-    pub fn touch(&mut self, x: i32, y: i32, z: i32) {
-        self.cache.remove(&[x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)]);
-    }
 
-    /// Unsupported components around the changed boxes `fine` (inclusive global cell boxes x0, x1, z0, z1, y0, y1,
-    /// as `World::stab_boxes`), each grown by `reach` cells: bricks touching a grown box are split into parts, the
-    /// rest are read coarse. Every part of a changed brick that cannot reach the ground is returned with everything
-    /// it holds up.
+    /// Unsupported components around the changed boxes (inclusive global cell boxes x0, x1, z0, z1, y0, y1, as
+    /// `World::stab_boxes`), each grown by `reach` cells: bricks touching a grown box are split into parts, the rest
+    /// are read as blocks of the level their distance gives. Every part of a changed brick that cannot reach the
+    /// ground is returned with everything it holds up.
     pub fn find(&mut self, w: &World, t: &Terrain, boxes: &[[i32; 6]], reach: i32) -> Vec<Comp> {
-        let ver = t.structures.version() + t.version();
-        if ver != self.gen {
-            self.cache.clear();
-            self.gen = ver;
-        }
-        // the changed bricks
-        let mut fine: HashMap<[i32; 3], Fine> = HashMap::new();
+        self.refresh(w, t);
+        // the changed bricks, and the boxes in bricks for the level rule
+        let tsplit = crate::bodies::Tdbg::new("coarse_split");
+        let mut keys: FxSet<[i32; 3]> = FxSet::default();
+        let mut near: Vec<[i32; 6]> = Vec::new();
         for b in boxes {
             let lo = [(b[0] - reach).div_euclid(B), (b[4] - reach).max(0).div_euclid(B), (b[2] - reach).div_euclid(B)];
             let hi = [(b[1] + reach).div_euclid(B), (b[5] + reach).div_euclid(B), (b[3] + reach).div_euclid(B)];
+            near.push([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
             for by in lo[1]..=hi[1] {
                 for bz in lo[2]..=hi[2] {
                     for bx in lo[0]..=hi[0] {
-                        let k = [bx, by, bz];
-                        if !fine.contains_key(&k) {
-                            fine.insert(k, split(w, t, k));
-                            self.cache.remove(&k);
-                        }
+                        keys.insert([bx, by, bz]);
                     }
                 }
             }
         }
-        // flood from every part of every changed brick
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        struct Node {
-            b: [i32; 3],
-            /// Part index for a fine brick; 0 for a far one.
-            p: u16,
+        // split on every core
+        let keys: Vec<[i32; 3]> = keys.into_iter().collect();
+        let mut parts: Vec<Option<Fine>> = (0..keys.len()).map(|_| None).collect();
+        crate::pool::par_each(&mut parts, |q, out| *out = Some(split(w, t, keys[q])));
+        let mut fine: FxMap<[i32; 3], Fine> = FxMap::default();
+        for (k, f) in keys.into_iter().zip(parts) {
+            self.cache.remove(&(0, k));
+            fine.insert(k, f.unwrap());
         }
-        let mut held: HashMap<Node, bool> = HashMap::new();
+        drop(tsplit);
+        let seeds: Vec<Node> = fine.iter().flat_map(|(k, f)| (0..f.parts.len()).map(move |p| Node { l: 0, k: *k, p: p as u16 })).collect();
+        let near: Vec<([i32; 6], u8)> = near.into_iter().map(|b| (b, 0)).collect();
+        self.flood(w, t, &fine, &near, seeds)
+    }
+
+    /// Unsupported components around a hole of radius `rr` cells at cell `c` whose rim is blocks of level `lb`
+    /// (`void_sphere`): solid blocks of that level along the rim are the seeds; detail around the hole is `lb`.
+    pub fn find_shell(&mut self, w: &World, t: &Terrain, c: [i32; 3], rr: i32, lb: u8) -> Vec<Comp> {
+        self.refresh(w, t);
+        let n = side(lb) * B;
+        let reach = rr + n * 2;
+        let lo = [0, 1, 2].map(|a| (c[a] - reach).div_euclid(n));
+        let hi = [0, 1, 2].map(|a| (c[a] + reach).div_euclid(n));
+        let nb = side(lb);
+        let near = vec![([lo[0] * nb, (lo[1] * nb).max(0), lo[2] * nb, hi[0] * nb + nb - 1, hi[1] * nb + nb - 1, hi[2] * nb + nb - 1], lb)];
+        // rim candidates: blocks of level lb within the shell that hold a structure or a stored page, found top-down
+        // (a 150 m hole's shell is ~80k level-1 blocks, nearly all sky: 135 ms when each was asked)
+        let mut seeds = Vec::new();
+        let (r_in, r_out) = (rr as f32 - n as f32, rr as f32 + n as f32 * 1.8);
+        let ltop = (lb + 3).min(MAX_L);
+        let nt = side(ltop) * B;
+        let mut stack: Vec<Blk> = Vec::new();
+        for by in (c[1] - reach).max(0).div_euclid(nt)..=(c[1] + reach).div_euclid(nt) {
+            for bz in (c[2] - reach).div_euclid(nt)..=(c[2] + reach).div_euclid(nt) {
+                for bx in (c[0] - reach).div_euclid(nt)..=(c[0] + reach).div_euclid(nt) {
+                    stack.push((ltop, [bx, by, bz]));
+                }
+            }
+        }
+        let d = |p: [i32; 3]| (((p[0] - c[0]) as f32).powi(2) + ((p[1] - c[1]) as f32).powi(2) + ((p[2] - c[2]) as f32).powi(2)).sqrt();
+        while let Some(b) = stack.pop() {
+            let m = side(b.0) * B;
+            let o = [b.1[0] * m, b.1[1] * m, b.1[2] * m];
+            if b.0 == lb {
+                let dc = d([o[0] + m / 2, o[1] + m / 2, o[2] + m / 2]);
+                if dc >= r_in && dc <= r_out && self.occ(w, t, b) & SOLID != 0 {
+                    seeds.push(Node { l: lb, k: b.1, p: 0 });
+                }
+                continue;
+            }
+            // the block misses the shell (all of it nearer than r_in or farther than r_out), or holds nothing
+            let near_p = [0, 1, 2].map(|a| c[a].clamp(o[a], o[a] + m - 1));
+            let far_p = [0, 1, 2].map(|a| if (c[a] - o[a]).abs() > (c[a] - (o[a] + m - 1)).abs() { o[a] } else { o[a] + m - 1 });
+            if d(near_p) > r_out + m as f32 || d(far_p) + (m as f32) < r_in || o[1] + m <= 0 {
+                continue;
+            }
+            if self.occ(w, t, b) & SOLID == 0 {
+                continue;
+            }
+            for y in 0..4 {
+                for z in 0..4 {
+                    for x in 0..4 {
+                        stack.push((b.0 - 1, [b.1[0] * 4 + x, b.1[1] * 4 + y, b.1[2] * 4 + z]));
+                    }
+                }
+            }
+        }
+        self.flood(w, t, &FxMap::default(), &near, seeds)
+    }
+
+    /// Drop caches the generator or the stored pages outdated.
+    fn refresh(&mut self, w: &World, t: &Terrain) {
+        let ver = t.structures.version() + t.version();
+        if ver != self.gen {
+            self.cache.clear();
+            self.cols.clear();
+            self.gen = ver;
+        }
+        if self.stored_n != w.mat.page_count() || self.stored.is_empty() {
+            self.stored = (0..=MAX_L).map(|_| FxSet::default()).collect();
+            for c in w.mat.page_ids() {
+                let (x, y, z) = xyz(c);
+                let b = [x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)];
+                for l in 1..=MAX_L {
+                    let n = side(l);
+                    self.stored[l as usize].insert([b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)]);
+                }
+            }
+            self.stored_n = w.mat.page_count();
+        }
+    }
+
+    /// Flood from `seeds` over split bricks `fine` and blocks whose level follows the distance to `near` (boxes in
+    /// bricks, inclusive, each with the finest level used next to it).
+    fn flood(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, near: &[([i32; 6], u8)], seeds: Vec<Node>) -> Vec<Comp> {
+        let _tf = crate::bodies::Tdbg::new("coarse_flood");
+        // the level of the block holding brick b: the biggest whose box is far enough from every change (or no finer
+        // than that change's own level)
+        let level_of = |b: [i32; 3]| -> u8 {
+            for l in (1..=MAX_L).rev() {
+                let n = side(l);
+                let lo = [b[0].div_euclid(n) * n, b[1].div_euclid(n) * n, b[2].div_euclid(n) * n];
+                let ok = near.iter().all(|(c, lb)| {
+                    l <= *lb || (0..3).map(|a| (c[a] - (lo[a] + n - 1)).max(lo[a] - c[a + 3]).max(0)).max().unwrap_or(0) >= NEAR * n
+                });
+                if ok {
+                    return l;
+                }
+            }
+            0
+        };
+        let node_of = |b: [i32; 3]| -> Node {
+            let l = level_of(b);
+            let n = side(l);
+            Node { l, k: [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)], p: 0 }
+        };
+        let mut held: FxMap<Node, bool> = FxMap::default();
         let mut out = Vec::new();
-        let seeds: Vec<Node> = fine.iter().flat_map(|(k, f)| (0..f.parts.len()).map(move |p| Node { b: *k, p: p as u16 })).collect();
-        let mut nodes = 0usize;
+        let (mut nodes, mut big) = (0usize, 0usize);
         const DIRS: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+        let mut nbs: Vec<[i32; 3]> = Vec::new();
         for seed in seeds {
             if held.contains_key(&seed) {
                 continue;
             }
             let mut seen: Vec<Node> = vec![seed];
             let mut q = VecDeque::from([seed]);
-            let mut local: std::collections::HashSet<Node> = [seed].into_iter().collect();
+            let mut local: FxSet<Node> = FxSet::default();
+            local.insert(seed);
             let mut stands = false;
             while let Some(n) = q.pop_front() {
-                let anchor = match fine.get(&n.b) {
+                let split_here = if n.l == 0 { fine.get(&n.k) } else { None };
+                let anchor = match split_here {
                     Some(f) => f.parts[n.p as usize].anchor,
-                    None => self.occ(w, t, n.b) & ANCHOR != 0,
+                    None => self.occ(w, t, (n.l, n.k)) & ANCHOR != 0,
                 };
                 if anchor || held.get(&n) == Some(&true) || seen.len() > MAX_NODES {
                     stands = true;
                     break;
                 }
+                let sz = side(n.l);
+                let st = if n.l == 0 { 1 } else { side(n.l - 1) };
+                let lo = [n.k[0] * sz, n.k[1] * sz, n.k[2] * sz];
                 for (f, d) in DIRS.iter().enumerate() {
-                    let nb = [n.b[0] + d[0], n.b[1] + d[1], n.b[2] + d[2]];
-                    if nb[1] < 0 {
-                        stands = true;
+                    let ax = f / 2;
+                    let at = if d[ax] < 0 { lo[ax] - 1 } else { lo[ax] + sz };
+                    if ax == 1 && at < 0 {
                         continue;
                     }
+                    let (ua, va) = match ax {
+                        0 => (2, 1),
+                        1 => (0, 2),
+                        _ => (0, 1),
+                    };
                     let opp = f ^ 1;
-                    let my_face = fine.get(&n.b).map(|fb| &fb.parts[n.p as usize].faces[f]);
-                    if let Some(fb) = fine.get(&nb) {
-                        for (pi, part) in fb.parts.iter().enumerate() {
-                            let touch = match my_face {
-                                Some(mf) => (0..16).any(|r| mf[r] & part.faces[opp][r] != 0),
-                                None => part.faces[opp].iter().any(|&r| r != 0),
-                            };
-                            let m = Node { b: nb, p: pi as u16 };
-                            if touch && local.insert(m) {
-                                seen.push(m);
-                                if f == 2 {
-                                    q.push_front(m);
-                                } else {
-                                    q.push_back(m);
+                    let my_face = split_here.map(|fb| &fb.parts[n.p as usize].faces[f]);
+                    if my_face.is_some_and(|mf| mf.iter().all(|&r| r == 0)) {
+                        continue;
+                    }
+                    // neighbour bricks across this face, one per next-level-down block
+                    nbs.clear();
+                    let mut u = 0;
+                    while u < sz {
+                        let mut v = 0;
+                        while v < sz {
+                            let mut b = lo;
+                            b[ax] = at;
+                            b[ua] += u;
+                            b[va] += v;
+                            nbs.push(b);
+                            v += st;
+                        }
+                        u += st;
+                    }
+                    for &b in nbs.iter() {
+                        let m = node_of(b);
+                        if m.l == 0 {
+                            if let Some(fb) = fine.get(&b) {
+                                for (pi, part) in fb.parts.iter().enumerate() {
+                                    let touch = match my_face {
+                                        Some(mf) => (0..16).any(|r| mf[r] & part.faces[opp][r] != 0),
+                                        None => part.faces[opp].iter().any(|&r| r != 0),
+                                    };
+                                    let m = Node { l: 0, k: b, p: pi as u16 };
+                                    if touch && local.insert(m) {
+                                        seen.push(m);
+                                        if f == 2 {
+                                            q.push_front(m);
+                                        } else {
+                                            q.push_back(m);
+                                        }
+                                    }
                                 }
+                                continue;
                             }
                         }
-                    } else {
-                        let open = my_face.map_or(true, |mf| mf.iter().any(|&r| r != 0));
-                        if open && self.occ(w, t, nb) & SOLID != 0 {
-                            let m = Node { b: nb, p: 0 };
-                            if local.insert(m) {
-                                seen.push(m);
-                                // down first: a standing structure finds the ground in about its height, not a
-                                // sphere of that radius
-                                if f == 2 {
-                                    q.push_front(m);
-                                } else {
-                                    q.push_back(m);
-                                }
-                            }
+                        if local.contains(&m) || self.occ(w, t, (m.l, m.k)) & SOLID == 0 {
+                            continue;
+                        }
+                        local.insert(m);
+                        seen.push(m);
+                        // down first: a standing structure finds the ground in about its height
+                        if f == 2 {
+                            q.push_front(m);
+                        } else {
+                            q.push_back(m);
                         }
                     }
-                }
-                if stands {
-                    break;
                 }
             }
             nodes += seen.len();
+            big += seen.iter().filter(|n| n.l > 0).count();
             if stands {
                 for n in seen {
                     held.insert(n, true);
                 }
                 continue;
             }
-            // unsupported: every cell of every node
-            let mut cells = Vec::new();
+            // unsupported: the parts' cells, the far blocks whole (a changed brick whose every part falls goes whole
+            // too: only bricks split between standing and falling are taken cell by cell)
+            let mut comp = Comp::default();
+            let mut split_parts: FxMap<[i32; 3], Vec<u16>> = FxMap::default();
             for n in &seen {
                 held.insert(*n, false);
-                let o = [n.b[0] * B, n.b[1] * B, n.b[2] * B];
-                match fine.get(&n.b) {
-                    Some(f) => {
-                        for &c in &f.parts[n.p as usize].cells {
-                            let c = c as i32;
-                            cells.push(idx(o[0] + c % B, o[1] + c / (B * B), o[2] + (c / B) % B));
-                        }
-                    }
-                    None => {
-                        let mut m = vec![0u8; B3];
-                        w.mat.read_box(o, [B; 3], &mut m);
-                        for (c, &v) in m.iter().enumerate() {
-                            if v != 0 && v != 1 {
-                                let c = c as i32;
-                                cells.push(idx(o[0] + c % B, o[1] + c / (B * B), o[2] + (c / B) % B));
-                            }
-                        }
+                if n.l == 0 && fine.contains_key(&n.k) {
+                    split_parts.entry(n.k).or_default().push(n.p);
+                } else {
+                    comp.blocks.push((n.l, n.k));
+                }
+            }
+            for (b, ps) in split_parts {
+                let f = &fine[&b];
+                if ps.len() == f.parts.len() {
+                    comp.blocks.push((0, b));
+                    continue;
+                }
+                let o = [b[0] * B, b[1] * B, b[2] * B];
+                for p in ps {
+                    for &c in &f.parts[p as usize].cells {
+                        let c = c as i32;
+                        comp.cells.push(idx(o[0] + c % B, o[1] + c / (B * B), o[2] + (c / B) % B));
                     }
                 }
             }
-            if !cells.is_empty() {
-                out.push(cells);
+            if comp.bound() > 0 {
+                out.push(comp);
             }
         }
-        self.last_bricks = fine.len() + self.cache.len();
         self.last_nodes = nodes;
+        self.last_big = big;
         out
     }
 
-    /// Occupancy of a far brick (cached).
-    fn occ(&mut self, w: &World, t: &Terrain, b: [i32; 3]) -> u8 {
-        // a stored page is read every time (rubble settling, fire, edits change it without a support check); only
-        // what the generator gives is cached
-        if w.mat.has_page(idx(b[0] * B, b[1] * B, b[2] * B)) {
-            return occ(w, t, b);
+    /// Occupancy of a far block (cached; a brick with a stored page is read every time: rubble settling, fire and
+    /// edits change it without a support check).
+    /// Whether block occupancy may hold anything at cell (x, y, z) (false: surely empty, no page needs making to know
+    /// it), read from the block of the biggest level no bigger than `cells` a side (a body whose cells are 6 m asks
+    /// 3.2 m blocks, not 4096 generated cells per brick). For coarse bodies, whose samples sweep hundreds of metres of
+    /// fresh pages a second.
+    pub(crate) fn maybe_solid_at(&mut self, w: &World, t: &Terrain, x: i32, y: i32, z: i32, cells: i32) -> bool {
+        let mut l = 0u8;
+        while l < MAX_L && side(l + 1) * B <= cells {
+            l += 1;
         }
-        if let Some(&v) = self.cache.get(&b) {
+        let n = side(l) * B;
+        self.occ(w, t, (l, [x.div_euclid(n), y.div_euclid(n), z.div_euclid(n)])) & SOLID != 0
+    }
+
+    pub(crate) fn occ(&mut self, w: &World, t: &Terrain, b: Blk) -> u8 {
+        if b.0 == 0 {
+            let g = *self.cols.entry([b.1[0], b.1[2]]).or_insert_with(|| ground(t, b.1));
+            if w.mat.has_page(idx(b.1[0] * B, b.1[1] * B, b.1[2] * B)) {
+                return occ_brick(w, t, b.1, g);
+            }
+            if let Some(&v) = self.cache.get(&b) {
+                return v;
+            }
+            let v = occ_brick(w, t, b.1, g);
+            self.cache.insert(b, v);
             return v;
         }
-        let v = occ(w, t, b);
+        let stored = if self.stored[b.0 as usize].contains(&b.1) { SOLID } else { 0 };
+        if let Some(&v) = self.cache.get(&b) {
+            return v | stored;
+        }
+        let v = occ_block(t, b);
         self.cache.insert(b, v);
-        v
+        v | stored
     }
 }
 
 /// Ground height (cells) under a brick: lowest and highest of its corners and centre.
 fn ground(t: &Terrain, b: [i32; 3]) -> (i32, i32) {
-    let (x0, z0) = (b[0] * B, b[2] * B);
+    ground_box(t, b[0] * B, b[2] * B, B)
+}
+
+/// Ground height range (cells) over an `n`-cell square at (x0, z0): corners and centre.
+fn ground_box(t: &Terrain, x0: i32, z0: i32, n: i32) -> (i32, i32) {
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-    for (dx, dz) in [(0, 0), (B, 0), (0, B), (B, B), (B / 2, B / 2)] {
+    for (dx, dz) in [(0, 0), (n, 0), (0, n), (n, n), (n / 2, n / 2)] {
         let h = (t.height((x0 + dx) as f32 * VS, (z0 + dz) as f32 * VS) / VS).floor() as i32;
         lo = lo.min(h);
         hi = hi.max(h);
@@ -232,12 +491,32 @@ fn ground(t: &Terrain, b: [i32; 3]) -> (i32, i32) {
     (lo, hi)
 }
 
+/// Is any structure shape solid at a few points inside its overlap with box `o..hi` (cells), outside voided bricks?
+fn shapes_in(t: &Terrain, o: [i32; 3], hi: [i32; 3]) -> bool {
+    for s in t.structures.overlapping(o, hi) {
+        for p in s.prims_in(o, hi) {
+            if p.mat == 0 {
+                continue;
+            }
+            let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
+            let z = [p.hi[0].min(hi[0]) - 1, p.hi[1].min(hi[1]) - 1, p.hi[2].min(hi[2]) - 1];
+            let m = [(a[0] + z[0]) / 2, (a[1] + z[1]) / 2, (a[2] + z[2]) / 2];
+            // the structure's own cell (an opening carved later in its list clears it); scars ignored here
+            for q in [m, a, z, [a[0], m[1], z[2]], [z[0], m[1], a[2]]] {
+                if s.cell(q[0], q[1], q[2]).is_some_and(|c| c != 0) && !t.is_void([q[0].div_euclid(B), q[1].div_euclid(B), q[2].div_euclid(B)]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Occupancy of a brick, without reading its cells where the generator can tell: stored page → exact; else the
 /// terrain (anchor where the brick reaches under the ground) and samples inside each shape of a structure overlapping
 /// it (a 5 cm wall inside a 0.8 m brick is found).
-fn occ(w: &World, t: &Terrain, b: [i32; 3]) -> u8 {
+fn occ_brick(w: &World, t: &Terrain, b: [i32; 3], (glo, ghi): (i32, i32)) -> u8 {
     let o = [b[0] * B, b[1] * B, b[2] * B];
-    let (glo, ghi) = ground(t, b);
     if let Some(p) = w.mat.page(idx(o[0], o[1], o[2])) {
         let mut v = 0;
         for (c, &m) in p.iter().enumerate() {
@@ -250,6 +529,9 @@ fn occ(w: &World, t: &Terrain, b: [i32; 3]) -> u8 {
             }
         }
         return v;
+    }
+    if t.is_void(b) {
+        return 0;
     }
     let mut v = 0;
     // under the ground: solid ground anchors
@@ -264,24 +546,29 @@ fn occ(w: &World, t: &Terrain, b: [i32; 3]) -> u8 {
             }
         }
     }
-    // shapes of structures overlapping the brick
-    let hi = [o[0] + B, o[1] + B, o[2] + B];
-    for s in t.structures.overlapping(o, hi) {
-        for p in s.prims_in(o, hi) {
-            if p.mat == 0 {
-                continue;
-            }
-            let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
-            let z = [p.hi[0].min(hi[0]) - 1, p.hi[1].min(hi[1]) - 1, p.hi[2].min(hi[2]) - 1];
-            let m = [(a[0] + z[0]) / 2, (a[1] + z[1]) / 2, (a[2] + z[2]) / 2];
-            for q in [m, a, z, [a[0], m[1], z[2]], [z[0], m[1], a[2]]] {
-                if w.mat.gen_cell(q[0], q[1], q[2]) != 0 {
-                    return v | SOLID;
-                }
-            }
-        }
+    if shapes_in(t, o, [o[0] + B, o[1] + B, o[2] + B]) {
+        v |= SOLID;
     }
     v
+}
+
+/// Occupancy of a block above bricks: anchored where its bottom is under the ground anywhere (solid there), solid
+/// where a structure shape is (stored pages are added by the caller).
+fn occ_block(t: &Terrain, b: Blk) -> u8 {
+    if t.is_void_blk(b) {
+        return 0;
+    }
+    let n = side(b.0) * B;
+    let o = [b.1[0] * n, b.1[1] * n, b.1[2] * n];
+    let (_, ghi) = ground_box(t, o[0], o[2], n);
+    if o[1] < ghi {
+        return SOLID | ANCHOR;
+    }
+    if shapes_in(t, o, [o[0] + n, o[1] + n, o[2] + n]) {
+        SOLID
+    } else {
+        0
+    }
 }
 
 /// A brick near a change, split into its cell-connected parts (6-neighbour, inside the brick).
@@ -333,4 +620,343 @@ fn split(w: &World, t: &Terrain, b: [i32; 3]) -> Fine {
         parts.push(p);
     }
     Fine { parts }
+}
+
+/// A component bigger than this (cells, whole blocks counted full) breaks off as a coarse piece: grid cells of 2 to
+/// 1024 world cells, read from the generator's shapes, the world losing it as voided blocks. Smaller ones take the
+/// 5 cm path (every cell moved).
+pub const COARSE_FROM: usize = 3_000_000;
+/// Most grid cells a coarse piece's grid box holds: the scale grows until it fits.
+pub const COARSE_GRID: usize = 1_500_000;
+
+impl Game {
+    /// Break off what `Coarse::find` left unsupported: small components cell by cell (`detach_q`), huge ones as coarse
+    /// pieces (`detach_coarse`).
+    pub(crate) fn break_off(&mut self, comps: Vec<Comp>) {
+        for c in comps {
+            if c.bound() >= COARSE_FROM && self.outskirts.is_some() {
+                self.detach_coarse(c);
+            } else {
+                let mut cells = c.cells;
+                for b in &c.blocks {
+                    block_cells(&self.world, *b, &mut cells);
+                }
+                if !cells.is_empty() {
+                    self.detach_q.push_back(cells);
+                }
+            }
+        }
+        if !self.detach_q.is_empty() {
+            self.drain_detach();
+        }
+    }
+
+    /// One coarse piece from a huge component: its grid (scale `s` world cells a side per grid cell) filled from
+    /// stored pages where there are any and from the generator's shapes elsewhere (each shape's box laid onto the
+    /// grid in the structure's order: carved openings clear only grid cells they cover whole); the world loses the
+    /// whole blocks as voids and the parts' cells one by one. Then it breaks on its grid like any big piece.
+    fn detach_coarse(&mut self, c: Comp) {
+        let _t = crate::bodies::Tdbg::new("detach_coarse");
+        let t = self.outskirts.as_ref().unwrap().store.terrain.clone();
+        let bx = |b: &Blk| {
+            let n = side(b.0) * B;
+            ([b.1[0] * n, b.1[1] * n, b.1[2] * n], n)
+        };
+        // box (cells), aligned to bricks
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for b in &c.blocks {
+            let (o, n) = bx(b);
+            for a in 0..3 {
+                lo[a] = lo[a].min(o[a]);
+                hi[a] = hi[a].max(o[a] + n);
+            }
+        }
+        for &i in &c.cells {
+            let (x, y, z) = xyz(i);
+            for (a, v) in [x, y, z].into_iter().enumerate() {
+                lo[a] = lo[a].min(v.div_euclid(B) * B);
+                hi[a] = hi[a].max(v.div_euclid(B) * B + B);
+            }
+        }
+        let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let mut s = 2;
+        while s < 1024 && ext.iter().map(|&e| ((e + s - 1) / s) as usize).product::<usize>() > COARSE_GRID {
+            s *= 2;
+        }
+        // grid origin on a multiple of the scale (bricks are, up to 16; past that the grid may start inside a brick)
+        let lo = [0, 1, 2].map(|a| lo[a].div_euclid(s) * s);
+        let (gw, gh, gd) = ((hi[0] - lo[0] + s - 1) / s, (hi[1] - lo[1] + s - 1) / s, (hi[2] - lo[2] + s - 1) / s);
+        let n = (gw * gh * gd) as usize;
+        let mut g = Grids { w: gw, h: gh, d: gd, gm: vec![0; n], gs: vec![0; n], gc: vec![0; n], gb: vec![0; n], heat: Default::default(), fire: Default::default() };
+        let gi = |x: i32, y: i32, z: i32| ((x - lo[0]) / s + gw * ((z - lo[2]) / s + gd * ((y - lo[1]) / s))) as usize;
+        let tr = crate::bodies::Tdbg::new("dc_raster");
+        // stored pages inside the component's blocks: read exactly, cleared after
+        let blocks: FxSet<Blk> = c.blocks.iter().copied().collect();
+        let in_comp = |b: [i32; 3]| (0..=MAX_L).any(|l| {
+            let n = side(l);
+            blocks.contains(&(l, [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)]))
+        });
+        let pages: Vec<usize> = self
+            .world
+            .mat
+            .page_ids()
+            .filter(|&p| {
+                let (x, y, z) = xyz(p);
+                (0..3).all(|a| [x, y, z][a] >= lo[a] && [x, y, z][a] < hi[a]) && in_comp([x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)])
+            })
+            .collect();
+        let mut page = vec![0u8; B3];
+        for &p in &pages {
+            let (x, y, z) = xyz(p);
+            self.world.mat.read_box([x, y, z], [B; 3], &mut page);
+            for (k, &m) in page.iter().enumerate() {
+                if m != 0 && m != 1 {
+                    let k = k as i32;
+                    let gk = gi(x + k % B, y + k / (B * B), z + (k / B) % B);
+                    if g.gm[gk] == 0 {
+                        g.gm[gk] = m;
+                    }
+                }
+            }
+        }
+        let stored: FxSet<[i32; 3]> = pages.iter().map(|&p| {
+            let (x, y, z) = xyz(p);
+            [x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)]
+        }).collect();
+        for b in &c.blocks {
+            if b.0 == 0 && stored.contains(&b.1) {
+                continue;
+            }
+            let (o, nn) = bx(b);
+            let bh = [o[0] + nn, o[1] + nn, o[2] + nn];
+            for st in t.structures.overlapping(o, bh) {
+                for p in st.prims_in(o, bh) {
+                    let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
+                    let z = [p.hi[0].min(bh[0]), p.hi[1].min(bh[1]), p.hi[2].min(bh[2])];
+                    if p.mat != 0 {
+                        // every grid cell the shape reaches
+                        for y in (a[1] - lo[1]) / s..=(z[1] - 1 - lo[1]) / s {
+                            for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
+                                for x in (a[0] - lo[0]) / s..=(z[0] - 1 - lo[0]) / s {
+                                    g.gm[(x + gw * (zz + gd * y)) as usize] = p.mat;
+                                }
+                            }
+                        }
+                    } else {
+                        // an opening: grid cells it covers whole
+                        let c0 = [0, 1, 2].map(|k| (a[k] - lo[k] + s - 1) / s);
+                        let c1 = [0, 1, 2].map(|k| (z[k] - lo[k]) / s);
+                        for y in c0[1]..c1[1] {
+                            for zz in c0[2]..c1[2] {
+                                for x in c0[0]..c1[0] {
+                                    g.gm[(x + gw * (zz + gd * y)) as usize] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &i in &c.cells {
+            let m = self.world.mat[i];
+            if m != 0 && m != 1 {
+                let (x, y, z) = xyz(i);
+                let gk = gi(x, y, z);
+                if g.gm[gk] == 0 {
+                    g.gm[gk] = m;
+                }
+            }
+        }
+        let (mut solid, mut m0) = (0usize, 0u8);
+        for k in 0..n {
+            let m = g.gm[k];
+            if m != 0 {
+                solid += 1;
+                if m0 == 0 {
+                    m0 = m;
+                }
+                let k = k as i32;
+                let (x, y, z) = (lo[0] + (k % gw) * s, lo[1] + (k / (gw * gd)) * s, lo[2] + ((k / gw) % gd) * s);
+                g.gs[k as usize] = shade_for(m, x, y, z);
+            }
+        }
+        drop(tr);
+        let tw = crate::bodies::Tdbg::new("dc_world");
+        // the world loses it: parts' cells one by one, whole blocks as voids (stored pages and chunks cleared too)
+        self.world.clear_many(&c.cells);
+        self.drop_blocks(&t, &c.blocks, &pages, lo, hi);
+        drop(tw);
+        if solid == 0 {
+            return;
+        }
+        // the piece, then broken on its grid by distance (far: a few huge blocks; near: smaller)
+        let f = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO, scale: s };
+        let Some(id) = self.push_grid_body(g, [lo[0] / s, lo[1] / s, lo[2] / s], f, None, Some(V3::ZERO)) else { return };
+        self.coarse_made += 1;
+        let made = match self.body_index(id) {
+            Some(bi) => {
+                let b = &self.bodies[bi];
+                let long = b.w.max(b.h).max(b.d) as f32 * b.vs();
+                let k = crate::bodies::fracture_max(b.pos.dist(self.pl.p), long);
+                self.fracture_body(bi, k).unwrap_or_else(|| vec![id])
+            }
+            None => Vec::new(),
+        };
+        let total = solid * (s * s * s) as usize;
+        self.finish_detach(made, total, m0);
+    }
+
+    /// Air cells below cell (x, y, z) down to the first solid one (at most `max`; past the world's floor too): bricks
+    /// the block occupancy says are empty are skipped whole, the rest read cell by cell.
+    pub(crate) fn drop_gap(&mut self, x: i32, y: i32, z: i32, max: i32) -> i32 {
+        let t = self.outskirts.as_ref().map(|o| o.store.terrain.clone());
+        let mut g = 0;
+        while g < max && y - g >= 0 {
+            let cy = y - g;
+            if let Some(t) = &t {
+                let b = [x.div_euclid(B), cy.div_euclid(B), z.div_euclid(B)];
+                if self.coarse.occ(&self.world, t, (0, b)) & SOLID == 0 {
+                    g += cy - b[1] * B + 1;
+                    continue;
+                }
+            }
+            if self.world.solid(x, cy, z) {
+                break;
+            }
+            g += 1;
+        }
+        g
+    }
+
+    /// Take whole blocks out of the world: voids in the generator, stored pages `pages` (inside them) and stored
+    /// chunks cleared, caches and water columns redone over `lo..hi`, the renderer told (`scar_boxes`).
+    fn drop_blocks(&mut self, t: &Terrain, blocks: &[Blk], pages: &[usize], lo: [i32; 3], hi: [i32; 3]) {
+        t.add_voids(blocks);
+        for &p in pages {
+            for layer in [&mut self.world.mat, &mut self.world.shade, &mut self.world.crack, &mut self.world.burn] {
+                if layer.has_page(p) {
+                    layer.page_mut(p).fill(0);
+                }
+            }
+            // (generated blocks need no marks: the renderer rebuilds the region, `scar_boxes`, as for scars)
+            let (x, y, z) = xyz(p);
+            self.world.mark_dirty(x, y, z);
+            self.world.mark_dirty(x + B - 1, y + B - 1, z + B - 1);
+        }
+        {
+            use crate::store::{Chunk, SC};
+            let os = self.outskirts.as_mut().unwrap();
+            let keys: Vec<crate::store::Key> = os.store.edited.keys().copied().filter(|k| (0..3).all(|a| [k.0, k.1, k.2][a] * SC < hi[a] && [k.0, k.1, k.2][a] * SC + SC > lo[a])).collect();
+            for k in keys {
+                let mut v = os.store.edited[&k].to_vec();
+                let before = v.iter().filter(|&&m| m != 0).count();
+                t.void_filter([k.0 * SC, k.1 * SC, k.2 * SC], [SC, SC, SC], &mut v);
+                if v.iter().filter(|&&m| m != 0).count() != before {
+                    os.store.edited.insert(k, Chunk::compact(v));
+                    os.store.saved.push(k);
+                }
+            }
+        }
+        self.world.mat.regen();
+        self.world.shade.regen();
+        let _tc = crate::bodies::Tdbg::new("dc_cols");
+        self.cols.scar(&self.world, lo, hi);
+        self.scar_boxes.push((lo, hi));
+    }
+
+    /// Blow a hole of radius `r` m at global point `c` through everything built (a mega missile, `BIG` rows with
+    /// `air_r`): the biggest blocks inside the sphere that hold anything above the ground go as voids (ground is the
+    /// crater's job), the rim's blocks no finer than `r`/16, then what lost its support breaks off. Returns blocks
+    /// taken.
+    pub fn void_sphere(&mut self, c: V3, r: f32) -> usize {
+        let _t = crate::bodies::Tdbg::new("void_sphere");
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return 0 };
+        let cc = [(c.x / VS) as i32, (c.y / VS) as i32, (c.z / VS) as i32];
+        let rr = (r / VS) as i32;
+        let mut lmin = 0u8;
+        while lmin < MAX_L && side(lmin + 1) * B * 16 <= rr {
+            lmin += 1;
+        }
+        let mut ltop = lmin;
+        while ltop < MAX_L && side(ltop) * B < rr {
+            ltop += 1;
+        }
+        self.coarse.refresh(&self.world, &t);
+        let d2 = |p: [i32; 3]| ((p[0] - cc[0]) as f32).powi(2) + ((p[1] - cc[1]) as f32).powi(2) + ((p[2] - cc[2]) as f32).powi(2);
+        let r2 = (rr as f32).powi(2);
+        let mut stack: Vec<Blk> = Vec::new();
+        let nt = side(ltop) * B;
+        for by in (cc[1] - rr).max(0).div_euclid(nt)..=(cc[1] + rr).div_euclid(nt) {
+            for bz in (cc[2] - rr).div_euclid(nt)..=(cc[2] + rr).div_euclid(nt) {
+                for bx in (cc[0] - rr).div_euclid(nt)..=(cc[0] + rr).div_euclid(nt) {
+                    stack.push((ltop, [bx, by, bz]));
+                }
+            }
+        }
+        let mut voids: Vec<Blk> = Vec::new();
+        let _t1 = crate::bodies::Tdbg::new("vs_decomp");
+        while let Some(b) = stack.pop() {
+            let n = side(b.0) * B;
+            let o = [b.1[0] * n, b.1[1] * n, b.1[2] * n];
+            let near = [0, 1, 2].map(|a| cc[a].clamp(o[a], o[a] + n - 1));
+            if d2(near) > r2 || t.is_void_blk(b) {
+                continue;
+            }
+            let stored = if b.0 == 0 { self.world.mat.has_page(idx(o[0], o[1], o[2])) } else { self.coarse.stored[b.0 as usize].contains(&b.1) };
+            if !stored && !shapes_in(&t, o, [o[0] + n, o[1] + n, o[2] + n]) {
+                continue;
+            }
+            let far = [0, 1, 2].map(|a| if (cc[a] - o[a]).abs() > (cc[a] - (o[a] + n - 1)).abs() { o[a] } else { o[a] + n - 1 });
+            let inside = d2(far) <= r2;
+            let (_, ghi) = ground_box(&t, o[0], o[2], n);
+            let above = o[1] >= ghi;
+            if inside && above {
+                voids.push(b);
+            } else if b.0 > lmin {
+                let k = 4;
+                for y in 0..k {
+                    for z in 0..k {
+                        for x in 0..k {
+                            stack.push((b.0 - 1, [b.1[0] * k + x, b.1[1] * k + y, b.1[2] * k + z]));
+                        }
+                    }
+                }
+            } else if above && d2([o[0] + n / 2, o[1] + n / 2, o[2] + n / 2]) <= r2 {
+                voids.push(b);
+            }
+        }
+        drop(_t1);
+        if voids.is_empty() {
+            return 0;
+        }
+        let _t2 = crate::bodies::Tdbg::new("vs_drop");
+        let (lo, hi) = ([cc[0] - rr, (cc[1] - rr).max(0), cc[2] - rr], [cc[0] + rr + 1, cc[1] + rr + 1, cc[2] + rr + 1]);
+        let set: FxSet<Blk> = voids.iter().copied().collect();
+        let in_set = |b: [i32; 3]| (0..=MAX_L).any(|l| {
+            let n = side(l);
+            set.contains(&(l, [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)]))
+        });
+        let pages: Vec<usize> = self
+            .world
+            .mat
+            .page_ids()
+            .filter(|&p| {
+                let (x, y, z) = xyz(p);
+                (0..3).all(|a| [x, y, z][a] >= lo[a] && [x, y, z][a] < hi[a]) && in_set([x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)])
+            })
+            .collect();
+        self.drop_blocks(&t, &voids, &pages, lo, hi);
+        // loose pieces inside the hole go with it
+        let gone: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) < r).map(|b| b.id).collect();
+        for id in gone {
+            self.remove_body(id);
+        }
+        drop(_t2);
+        let _t3 = crate::bodies::Tdbg::new("vs_shell");
+        let comps = self.coarse.find_shell(&self.world, &t, cc, rr, lmin);
+        if !comps.is_empty() {
+            self.break_off(comps);
+        }
+        voids.len()
+    }
 }

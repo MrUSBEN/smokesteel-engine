@@ -299,6 +299,8 @@ pub struct Game {
     pub prof_hover: u64,
     /// Support on bricks (`coarse.rs`): big unsupported components found without the 5 cm solve.
     pub coarse: crate::coarse::Coarse,
+    /// Coarse pieces made so far (`detach_coarse`).
+    pub coarse_made: u64,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
@@ -654,6 +656,7 @@ impl Game {
             detach_q: Default::default(),
             prof_hover: 0,
             coarse: Default::default(),
+            coarse_made: 0,
             fire_big: false,
             shows: Vec::new(),
             blast_fires: Vec::new(),
@@ -1585,8 +1588,7 @@ impl Game {
             let _tc = crate::bodies::Tdbg::new("stab_coarse");
             let comps = self.coarse.find(&self.world, &t, &boxes, crate::coarse::B);
             if !comps.is_empty() {
-                self.detach_q.extend(comps);
-                self.drain_detach();
+                self.break_off(comps);
             }
         }
         let mut work = 0.0;

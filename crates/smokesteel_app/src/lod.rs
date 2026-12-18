@@ -58,6 +58,7 @@ struct Req {
     builds: Vec<(CKey, u8)>,
     edited: HashMap<Key, Chunk>,
     forget: Vec<Key>,
+    forget_cl: HashSet<CKey>,
 }
 
 pub struct Built {
@@ -82,6 +83,7 @@ pub struct Lod {
     stale: HashSet<CKey>,
     /// Chunks to drop from the worker's cache with the next request.
     forget: Vec<Key>,
+    forget_cl: HashSet<CKey>,
     /// Number of structures the content set was built from (a new map rebuilds it).
     planned: Option<usize>,
 }
@@ -94,7 +96,7 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || worker(terrain, wrx, wtx))
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
@@ -109,18 +111,12 @@ impl Lod {
                 (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
             })
             .collect();
+        // whole clusters (with their ring) are forgotten on the worker: a 400 m hole through a 4 km tower hit 1500
+        // clusters, and listing their 324k chunk keys here cost 36-50 ms on the main thread
         for c in hit {
             self.stale.insert(c);
-            for y in -1..=CL {
-                for z in -1..=CL {
-                    for x in -1..=CL {
-                        self.forget.push((c.0 * CL + x, c.1 * CL + y, c.2 * CL + z));
-                    }
-                }
-            }
+            self.forget_cl.insert(c);
         }
-        self.forget.sort_unstable();
-        self.forget.dedup();
     }
 
     /// Does cluster `c` get a far mesh (a structure or an edit reaches into it)?
@@ -186,7 +182,7 @@ impl Lod {
                     want.push((if stale { d - 1e5 } else { d }, c, l));
                 }
             }
-            if !want.is_empty() || !self.forget.is_empty() {
+            if !want.is_empty() || !self.forget.is_empty() || !self.forget_cl.is_empty() {
                 want.sort_by(|a, b| a.0.total_cmp(&b.0));
                 // small batches so a change (a big-event scar) waits at most one short batch: changed clusters go on
                 // their own (round 11: 96 a batch took 0.3-0.7 s, and a scar's houses stood that long behind it)
@@ -207,7 +203,7 @@ impl Lod {
                         }
                     }
                 }
-                let req = Req { builds: want.iter().map(|w| (w.1, w.2)).collect(), edited, forget: std::mem::take(&mut self.forget) };
+                let req = Req { builds: want.iter().map(|w| (w.1, w.2)).collect(), edited, forget: std::mem::take(&mut self.forget), forget_cl: std::mem::take(&mut self.forget_cl) };
                 if self.tx.send(req).is_ok() {
                     self.busy = true;
                 }
@@ -245,6 +241,15 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<B
             cache.remove(k);
         }
         occ.forget(&req.forget);
+        if !req.forget_cl.is_empty() {
+            // a chunk goes when its cluster or a neighbour of it was forgotten (its ring is read by that cluster's mesh)
+            let hit = |k: &Key| {
+                let c = cluster_of(*k);
+                (-1..=1).any(|y| (-1..=1).any(|z| (-1..=1).any(|x| req.forget_cl.contains(&(c.0 + x, c.1 + y, c.2 + z)))))
+            };
+            cache.retain(|k, _| !hit(k));
+            occ.retain(|k| !hit(k));
+        }
         let view = Store { terrain: terrain.clone(), edited: req.edited, saved: Vec::new(), marks: Default::default() };
         // reduce the chunks not cached yet, in parallel (a set: a batch's rings hold ~20k keys, a list scan was quadratic)
         let tn = std::time::Instant::now();
@@ -350,11 +355,20 @@ fn reduce(view: &Store, k: Key) -> Grid {
                 t.scar_cut(wx, wz, t.height(wx, wz))
             })
             .collect();
+        // bricks a coarse break-off or a mega missile took out (`coarse.rs` voids)
+        let bs = smokesteel_core::coarse::B;
+        let nb = SC / bs;
+        let void: Vec<bool> = (0..nb * nb * nb)
+            .map(|i| t.is_void([x0.div_euclid(bs) + i % nb, y0.div_euclid(bs) + i / (nb * nb), z0.div_euclid(bs) + (i / nb) % nb]))
+            .collect();
         // structures alone: sampled every other cell (any wall or beam is at least 3 cells thick)
         for y in (0..SC).step_by(2) {
             for z in (0..SC).step_by(2) {
                 for x in (0..SC).step_by(2) {
                     if cuts[(x / 2 + SC / 2 * (z / 2)) as usize].is_some_and(|c| (y0 + y) as f32 * VS > c) {
+                        continue;
+                    }
+                    if void[(x / bs + nb * (z / bs + nb * (y / bs))) as usize] {
                         continue;
                     }
                     let mut m = None;

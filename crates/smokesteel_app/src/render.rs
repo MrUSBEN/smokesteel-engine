@@ -2277,6 +2277,7 @@ impl Renderer {
         let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
         // big-event scars (`terrain::Scar`): the generator changed over a whole area: everything built from it there
         // is rebuilt (near meshes, far LOD clusters, ground tiles, the far terrain)
+        let _ta = smokesteel_core::bodies::Tdbg::new("lod_scars");
         let scars = std::mem::take(&mut game.scar_boxes);
         let rings = if scars.is_empty() { Vec::new() } else { os.store.terrain.scars() };
         // a footprint (global metres) wholly inside a levelled ring holds no more than stumps: its old meshes go at
@@ -2341,6 +2342,7 @@ impl Renderer {
                 self.near_cl_dirty.insert(near_group(k), std::time::Instant::now());
             }
         }
+        drop(_ta);
         let done = lod.step(&mut os.store, cam);
         // (popped from the back: the newest batch's nearest first)
         self.lod_todo.extend(done.into_iter().rev());
@@ -3018,7 +3020,7 @@ impl Renderer {
             .bodies
             .iter()
             .filter(|b| !self.bodies.contains_key(&b.id) && self.body_groups.get(&b.id).is_some_and(|e| e.hash.contains(&GROUP_LATER)))
-            .map(|b| (Vec3::new(b.pos.x, b.pos.y, b.pos.z), Vec3::new(b.w as f32, b.h as f32, b.d as f32).length() * VS))
+            .map(|b| (Vec3::new(b.pos.x, b.pos.y, b.pos.z), Vec3::new(b.w as f32, b.h as f32, b.d as f32).length() * b.vs()))
             .collect();
         let mut seen_p = std::collections::HashSet::new();
         for c in game.chars.iter() {
@@ -3540,7 +3542,8 @@ impl Renderer {
             let first = insts.len() as u32;
             if let Some(gb) = self.bodies.get(&b.id).filter(|gb| !gb.pages.is_empty()) {
                 // paged: grid-space meshes moved by the centre of mass
-                let m = Mat4::from_rotation_translation(gq(b.q), gv(b.pos)) * Mat4::from_translation(Vec3::new(-b.c.x, -b.c.y, -b.c.z));
+                let s = b.scale as f32;
+                let m = Mat4::from_scale_rotation_translation(Vec3::splat(s), gq(b.q), gv(b.pos)) * Mat4::from_translation(Vec3::new(-b.c.x, -b.c.y, -b.c.z) / s);
                 insts.push(inst(m, [1.0; 3], 1.0, [0.0; 3], RECV));
                 for (p, (o, gl)) in gb.pages.iter().enumerate() {
                     if o.is_some() {
@@ -3553,7 +3556,7 @@ impl Renderer {
                 }
                 continue;
             }
-            insts.push(inst(Mat4::from_rotation_translation(gq(b.q), gv(b.pos)), [1.0; 3], 1.0, [0.0; 3], RECV));
+            insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::splat(b.scale as f32), gq(b.q), gv(b.pos)), [1.0; 3], 1.0, [0.0; 3], RECV));
             if let Some(gb) = self.bodies.get(&b.id) {
                 if gb.opaque.is_some() {
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::BodyOpaque(b.id), first, count: 1 });

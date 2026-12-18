@@ -28,11 +28,18 @@ pub struct BigKind {
     pub fires: u32,
     /// Spectacle recipe (`SHOWS` row).
     pub show: usize,
+    /// Air burst: a hole of this radius (m) through everything built, where it goes off (not on the ground under
+    /// it: a mega missile hitting a tower's 40th floor holes the tower there, `Game::void_sphere`). Where the sphere
+    /// reaches the ground it leaves a crater sized to its cut instead of the crater and ring columns. 0: none.
+    pub air_r: f32,
 }
 
-pub static BIG: [BigKind; 2] = [
-    BigKind { name: "Nuke", desc: "100 m blast: 40 m crater, everything levelled to 100 m, fires to 140 m, mushroom cloud", crater_r: 40.0, depth: 14.0, level_r: 100.0, stump: 0.6, push_r: 220.0, kill_r: 130.0, burn_r: 140.0, fires: 80, show: 0 },
-    BigKind { name: "Fuel depot", desc: "25 m blast: 10 m crater, levelled to 25 m, fireball", crater_r: 10.0, depth: 3.0, level_r: 25.0, stump: 1.2, push_r: 60.0, kill_r: 35.0, burn_r: 40.0, fires: 30, show: 1 },
+pub static BIG: [BigKind; 5] = [
+    BigKind { name: "Nuke", desc: "100 m blast: 40 m crater, everything levelled to 100 m, fires to 140 m, mushroom cloud", crater_r: 40.0, depth: 14.0, level_r: 100.0, stump: 0.6, push_r: 220.0, kill_r: 130.0, burn_r: 140.0, fires: 80, show: 0, air_r: 0.0 },
+    BigKind { name: "Fuel depot", desc: "25 m blast: 10 m crater, levelled to 25 m, fireball", crater_r: 10.0, depth: 3.0, level_r: 25.0, stump: 1.2, push_r: 60.0, kill_r: 35.0, burn_r: 40.0, fires: 30, show: 1, air_r: 0.0 },
+    BigKind { name: "Mega missile", desc: "50 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 140.0, kill_r: 70.0, burn_r: 80.0, fires: 30, show: 2, air_r: 50.0 },
+    BigKind { name: "Tower breaker", desc: "150 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 380.0, kill_r: 200.0, burn_r: 220.0, fires: 60, show: 3, air_r: 150.0 },
+    BigKind { name: "Titan missile", desc: "400 m hole through anything built where it hits", crater_r: 0.0, depth: 0.0, level_r: 0.0, stump: 0.6, push_r: 900.0, kill_r: 500.0, burn_r: 520.0, fires: 80, show: 4, air_r: 400.0 },
 ];
 
 /// How a big event looks (all lengths m, times s, colours linear rgb).
@@ -60,9 +67,12 @@ pub struct ShowRow {
     pub dust: [f32; 3],
 }
 
-pub static SHOWS: [ShowRow; 2] = [
+pub static SHOWS: [ShowRow; 5] = [
     ShowRow { name: "mushroom cloud", flash: 60.0, reach: 120.0, ball_r: 45.0, ball_s: 4.0, cap_h: 420.0, cap_r: 150.0, rise_s: 22.0, stem_r: 28.0, ring_v: 160.0, ring_r: 380.0, life: 70.0, fire: [1.0, 0.55, 0.2], smoke: [0.42, 0.36, 0.32], dust: [0.5, 0.45, 0.38] },
     ShowRow { name: "fireball", flash: 20.0, reach: 40.0, ball_r: 14.0, ball_s: 2.5, cap_h: 90.0, cap_r: 30.0, rise_s: 10.0, stem_r: 6.0, ring_v: 60.0, ring_r: 70.0, life: 35.0, fire: [1.0, 0.5, 0.15], smoke: [0.2, 0.18, 0.17], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "mega fireball", flash: 35.0, reach: 90.0, ball_r: 45.0, ball_s: 3.0, cap_h: 200.0, cap_r: 80.0, rise_s: 14.0, stem_r: 0.0, ring_v: 90.0, ring_r: 160.0, life: 45.0, fire: [1.0, 0.5, 0.15], smoke: [0.26, 0.23, 0.21], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "tower-breaker fireball", flash: 60.0, reach: 160.0, ball_r: 130.0, ball_s: 4.5, cap_h: 520.0, cap_r: 220.0, rise_s: 22.0, stem_r: 0.0, ring_v: 160.0, ring_r: 420.0, life: 70.0, fire: [1.0, 0.5, 0.15], smoke: [0.3, 0.27, 0.24], dust: [0.5, 0.45, 0.38] },
+    ShowRow { name: "titan fireball", flash: 90.0, reach: 300.0, ball_r: 340.0, ball_s: 7.0, cap_h: 1400.0, cap_r: 600.0, rise_s: 30.0, stem_r: 0.0, ring_v: 260.0, ring_r: 1000.0, life: 90.0, fire: [1.0, 0.5, 0.15], smoke: [0.33, 0.29, 0.26], dust: [0.5, 0.45, 0.38] },
 ];
 
 /// A spectacle running.
@@ -95,7 +105,8 @@ impl Game {
             Some(os) => os.store.terrain.height(at.x, at.z),
             None => at.y,
         };
-        let g = v3(at.x, y, at.z);
+        // an air burst goes off where it hit; the rest on the ground under it
+        let g = if k.air_r > 0.0 { v3(at.x, at.y.max(y), at.z) } else { v3(at.x, y, at.z) };
         self.events.log(self.now, "Big", "event", g, || format!("{} at ({:.0}, {:.0}): {}", k.name, at.x, at.z, k.desc));
         // landing in water throws it up before the crater opens under it (on the shore it throws ground, not lake)
         if let Some((l, ..)) = self.cols.surface(at.x, at.z) {
@@ -103,7 +114,15 @@ impl Game {
         }
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
-        if self.outskirts.is_some() {
+        if self.outskirts.is_some() && k.air_r > 0.0 {
+            self.void_sphere(g, k.air_r);
+            // the part of the sphere under the ground: a crater the size of its cut
+            let h = g.y - y;
+            if h < k.air_r {
+                let cut = (k.air_r * k.air_r - h * h).sqrt();
+                split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: cut * 0.8, depth: (k.air_r - h) * 0.5, level_r: cut, stump: k.stump });
+            }
+        } else if self.outskirts.is_some() {
             split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump });
         }
         let t1 = std::time::Instant::now();
@@ -111,7 +130,7 @@ impl Game {
         let ids: Vec<(u32, V3)> = self.bodies.iter().map(|b| (b.id, b.pos)).collect();
         for (id, p) in ids {
             let d = hdist(p, g);
-            if d < k.level_r {
+            if d < k.level_r && k.air_r == 0.0 {
                 self.remove_body(id);
             } else if d < k.push_r {
                 if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {

@@ -123,6 +123,7 @@ impl Store {
             }
         }
         self.terrain.scar_filter([x0, y0, z0], [SC, SC, SC], &mut v);
+        self.terrain.void_filter([x0, y0, z0], [SC, SC, SC], &mut v);
         Chunk::compact(v)
     }
 
@@ -499,4 +500,5 @@ pub fn gen_box(t: &Terrain, o: [i32; 3], n: i32, out: &mut [u8]) {
         s.stamp(o, [n, n, n], out);
     }
     t.scar_filter(o, [n, n, n], out);
+    t.void_filter(o, [n, n, n], out);
 }

@@ -32,6 +32,8 @@ pub struct Frame {
     pub pos: V3,
     pub q: Quat,
     pub c: V3,
+    /// Cells per grid cell along each side (1: 5 cm; a coarse piece's 2, 4, 8 or 16).
+    pub scale: i32,
 }
 /// A body's grids, ready to become one (`push_grid_body`).
 pub(crate) struct Grids {
@@ -48,7 +50,7 @@ pub(crate) struct Grids {
 /// No part (an empty cell) in `cut_parts`.
 pub(crate) const NO_PART: u32 = u32::MAX;
 
-pub const WORLD_FRAME: Frame = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO };
+pub const WORLD_FRAME: Frame = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO, scale: 1 };
 
 pub struct Body {
     pub id: u32,
@@ -110,6 +112,10 @@ pub struct Body {
     /// (`get`, `color`) decode one cell, and anything that changes or walks the cells thaws it first (`thaw`, and
     /// every `wake`). Frozen by `Game::freeze_shells`.
     pub cold: Option<Box<crate::blocks::Cold>>,
+    /// World cells per grid cell along each side: 1 (5 cm) for every piece but the coarse ones a huge break-off
+    /// makes (`coarse.rs`, batch 14 step 3): 2, 4, 8 or 16 (0.8 m), so a 100 m chunk is thousands of cells, not
+    /// tens of millions. Grid space is metres either way (`vs()` per cell); mass `m` counts world cells.
+    pub scale: i32,
 }
 
 impl Body {
@@ -172,6 +178,21 @@ impl Body {
         let k = k as i32;
         (k % self.w, k / (self.w * self.d), (k / self.w) % self.d)
     }
+    /// Whole-piece work on 25 cm blocks (`blocks.rs`): big 5 cm pieces only (a coarse piece's cells are already big).
+    #[inline]
+    pub fn uses_blocks(&self) -> bool {
+        self.scale == 1 && self.gm.len() >= crate::blocks::BLOCKS_FROM
+    }
+    /// Size of one grid cell (m): `VS` times `scale`.
+    #[inline]
+    pub fn vs(&self) -> f32 {
+        VS * self.scale as f32
+    }
+    /// World cells one grid cell stands for (`scale`³).
+    #[inline]
+    pub fn cell_w(&self) -> f32 {
+        (self.scale * self.scale * self.scale) as f32
+    }
     /// World point to grid space (metres).
     #[inline]
     pub fn to_grid(&self, p: V3) -> V3 {
@@ -185,14 +206,14 @@ impl Body {
     /// Is the world point inside a solid voxel of this body?
     #[inline]
     pub fn contains(&self, p: V3) -> bool {
-        let l = self.to_grid(p);
-        self.get((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32) != 0
+        let (l, vs) = (self.to_grid(p), self.vs());
+        self.get((l.x / vs).floor() as i32, (l.y / vs).floor() as i32, (l.z / vs).floor() as i32) != 0
     }
     /// Has a solid cell within `r` (whole cells, at least one) of world point `p`?
     pub fn touches(&self, p: V3, r: f32) -> bool {
-        let l = self.to_grid(p);
-        let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
-        let n = ((r / VS).ceil() as i32).max(1);
+        let (l, vs) = (self.to_grid(p), self.vs());
+        let (cx, cy, cz) = ((l.x / vs).floor() as i32, (l.y / vs).floor() as i32, (l.z / vs).floor() as i32);
+        let n = ((r / vs).ceil() as i32).max(1);
         if cx + n < 0 || cy + n < 0 || cz + n < 0 || cx - n >= self.w || cy - n >= self.h || cz - n >= self.d {
             return false;
         }
@@ -382,7 +403,8 @@ impl Game {
         if n < CRUMB {
             for c in cells {
                 if self.fx.rng.f() < 0.5 {
-                    let p = f.q.rot(v3((c.i as f32 + 0.5) * VS, (c.j as f32 + 0.5) * VS, (c.k as f32 + 0.5) * VS) - f.c) + f.pos;
+                    let fv = VS * f.scale as f32;
+                    let p = f.q.rot(v3((c.i as f32 + 0.5) * fv, (c.j as f32 + 0.5) * fv, (c.k as f32 + 0.5) * fv) - f.c) + f.pos;
                     let col = color_of(c.m, c.s, c.cr, c.bu);
                     let (a, b) = (self.fx.rng.r(1.0), self.fx.rng.r(1.0));
                     self.fx.chunk(p, col, a, 0.3, b, 0.6);
@@ -432,7 +454,7 @@ impl Game {
 
     /// A new body from ready grids whose cell (0,0,0) sits at cell `lo` of frame `f`'s grid (pieces of a body keep
     /// their place: same frame, offset grid). Mass, centre and samples come from `refresh_body`.
-    fn push_grid_body(&mut self, g: Grids, lo: [i32; 3], f: Frame, v: Option<V3>, w: Option<V3>) -> Option<u32> {
+    pub(crate) fn push_grid_body(&mut self, g: Grids, lo: [i32; 3], f: Frame, v: Option<V3>, w: Option<V3>) -> Option<u32> {
         let wv = match w {
             Some(w) => w,
             None => {
@@ -454,7 +476,7 @@ impl Game {
             gb,
             // grid origin as the provisional centre: `refresh_body` moves both to the centre of mass
             c: V3::ZERO,
-            pos: f.q.rot(v3(lo[0] as f32 * VS, lo[1] as f32 * VS, lo[2] as f32 * VS) - f.c) + f.pos,
+            pos: f.q.rot(v3(lo[0] as f32, lo[1] as f32, lo[2] as f32) * (VS * f.scale as f32) - f.c) + f.pos,
             q: f.q,
             v: v.unwrap_or(V3::ZERO),
             wv,
@@ -482,6 +504,7 @@ impl Game {
             blk: None,
             blk_rev: 0,
             cold: None,
+            scale: f.scale,
         };
         self.bodies.push(b);
         let idx = self.bodies.len() - 1;
@@ -511,7 +534,7 @@ impl Game {
         let _tdbg = crate::bodies::Tdbg::new("cut_parts");
         let (bw, bh, bd, f) = {
             let b = &self.bodies[idx];
-            (b.w, b.h, b.d, Frame { pos: b.pos, q: b.q, c: b.c })
+            (b.w, b.h, b.d, Frame { pos: b.pos, q: b.q, c: b.c, scale: b.scale })
         };
         // each part's box: a slab of rows per task, then merged
         let rows = 8i32;
@@ -631,7 +654,7 @@ impl Game {
     pub fn refresh_body(&mut self, idx: usize) {
         self.bodies[idx].thaw();
         let _tdbg = crate::bodies::Tdbg::new("refresh_body");
-        if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
+        if self.bodies[idx].uses_blocks() {
             self.refresh_blocks(idx);
             return;
         }
@@ -666,10 +689,11 @@ impl Game {
         }
         b.e = es / n as f32;
         b.rho = rs / n as f32;
-        let cn = v3(((sx / nf) as f32 + 0.5) * VS, ((sy / nf) as f32 + 0.5) * VS, ((sz / nf) as f32 + 0.5) * VS);
+        let vs = b.vs();
+        let cn = v3(((sx / nf) as f32 + 0.5) * vs, ((sy / nf) as f32 + 0.5) * vs, ((sz / nf) as f32 + 0.5) * vs);
         b.pos += b.q.rot(cn - b.c);
         b.c = cn;
-        b.m = n as f32;
+        b.m = n as f32 * b.cell_w();
         let (mut ix, mut iy, mut iz, mut rad) = (0f32, 0f32, 0f32, 0f32);
         let mut smp = Vec::new();
         for y in 0..h {
@@ -678,22 +702,24 @@ impl Game {
                     if b.gm[(x + w * (z + d * y)) as usize] == 0 {
                         continue;
                     }
-                    let (lx, ly, lz) = ((x as f32 + 0.5) * VS - cn.x, (y as f32 + 0.5) * VS - cn.y, (z as f32 + 0.5) * VS - cn.z);
+                    let (lx, ly, lz) = ((x as f32 + 0.5) * vs - cn.x, (y as f32 + 0.5) * vs - cn.y, (z as f32 + 0.5) * vs - cn.z);
                     ix += ly * ly + lz * lz;
                     iy += lx * lx + lz * lz;
                     iz += lx * lx + ly * ly;
                     rad = rad.max(lx * lx + ly * ly + lz * lz);
                     for (fx, fy, fz) in FACES {
                         if b.get(x + fx, y + fy, z + fz) == 0 {
-                            smp.push(v3(lx + fx as f32 * 0.45 * VS, ly + fy as f32 * 0.45 * VS, lz + fz as f32 * 0.45 * VS));
+                            smp.push(v3(lx + fx as f32 * 0.45 * vs, ly + fy as f32 * 0.45 * vs, lz + fz as f32 * 0.45 * vs));
                         }
                     }
                 }
             }
         }
-        let e = n as f32 * VS * VS / 6.0;
-        b.inv = [1.0 / (ix + e), 1.0 / (iy + e), 1.0 / (iz + e)];
-        b.rad = rad.sqrt() + VS;
+        // inertia in world cells: each grid cell weighs `cell_w`
+        let cw = b.cell_w();
+        let e = n as f32 * vs * vs / 6.0;
+        b.inv = [1.0 / ((ix + e) * cw), 1.0 / ((iy + e) * cw), 1.0 / ((iz + e) * cw)];
+        b.rad = rad.sqrt() + vs;
         let cnt = smp.len();
         let step = (cnt.div_ceil(380)).max(1);
         b.samp = smp.into_iter().step_by(step).collect();
@@ -766,7 +792,7 @@ impl Game {
         self.bodies[idx].thaw();
         // a zoned fire goes back to cells first, so every part keeps burning where it did
         crate::burnzone::unzone(&mut self.bodies[idx]);
-        let comps = if self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
+        let comps = if self.bodies[idx].uses_blocks() {
             let b = &self.bodies[idx];
             let n18: Vec<_> = nb18().collect();
             let metal = |m: u8| material(m).class & class::METAL != 0;
@@ -812,7 +838,7 @@ impl Game {
             comps
         };
         let left = comps.iter().map(|c| c.len()).max().unwrap_or(0);
-        if comps.len() > 1 && self.bodies[idx].gm.len() >= crate::blocks::BLOCKS_FROM {
+        if comps.len() > 1 && self.bodies[idx].uses_blocks() {
             // a big piece: the biggest part stays, crumbs burst into chips (`create_body`), the other parts leave
             // grid to grid (`cut_parts`)
             let mut comps = comps;
@@ -823,7 +849,7 @@ impl Game {
             };
             let f = {
                 let b = &self.bodies[idx];
-                Frame { pos: b.pos, q: b.q, c: b.c }
+                Frame { pos: b.pos, q: b.q, c: b.c, scale: b.scale }
             };
             let crumbs: Vec<Cell> = {
                 let b = &mut self.bodies[idx];
@@ -857,7 +883,7 @@ impl Game {
             comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
             let (f, bv, bw, bpos, debris) = {
                 let b = &self.bodies[idx];
-                (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.pos, b.debris)
+                (Frame { pos: b.pos, q: b.q, c: b.c, scale: b.scale }, b.v, b.wv, b.pos, b.debris)
             };
             for c in comps.iter().skip(1) {
                 // making a body may drop others (the body cap): find this one again each time
@@ -911,7 +937,7 @@ impl Game {
             .filter(|&k| b.gm[k] != 0)
             .map(|k| {
                 let (x, y, z) = b.cell_of(k);
-                (b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)), b.color(k))
+                (b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * b.vs()), b.color(k))
             })
             .collect();
         let keep = (24.0 / chips.len().max(1) as f32).min(0.5);
@@ -1015,7 +1041,25 @@ impl Game {
         let mut strikes: Vec<(V3, V3, f32)> = Vec::new();
         {
             let (w, os) = (&self.world, self.outskirts.as_deref());
-            let sol = |x: i32, y: i32, z: i32| solid_at(w, os, x, y, z);
+            // a coarse body asks the brick occupancy first: its samples sweep hundreds of metres of air a second, and
+            // making each page they pass through cost 11 ms a tick after a tower breaker
+            let coarse = std::cell::RefCell::new(&mut self.coarse);
+            let t = os.filter(|_| self.bodies[bi].scale > 1).map(|o| o.store.terrain.clone());
+            // a body whose cells are a brick or more (0.8 m) collides with bricks alone: the cells inside a 4 km
+            // tower's stump it slides down are pages of a 87k-shape generator (30 ms a tick)
+            let sc = self.bodies[bi].scale;
+            let bricks = sc >= crate::coarse::B;
+            let sol = |x: i32, y: i32, z: i32| {
+                if let Some(t) = &t {
+                    if !coarse.borrow_mut().maybe_solid_at(w, t, x, y, z, sc) {
+                        return false;
+                    }
+                    if bricks {
+                        return true;
+                    }
+                }
+                solid_at(w, os, x, y, z)
+            };
             let b = &mut self.bodies[bi];
             for k in 0..b.samp.len() {
                 let p = b.q.rot(b.samp[k]) + b.pos;
@@ -1087,13 +1131,14 @@ impl Game {
                 (&mut r[0], &mut l[bi])
             };
             let reach = (b.rad + VS) * (b.rad + VS);
+            let bvs = b.vs();
             for k in 0..a.bsamp.len() {
                 let p = a.q.rot(a.bsamp[k]) + a.pos;
                 if p.dist_sq(b.pos) > reach {
                     continue;
                 }
                 let l = b.to_grid(p);
-                let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                let (cx, cy, cz) = ((l.x / bvs).floor() as i32, (l.y / bvs).floor() as i32, (l.z / bvs).floor() as i32);
                 if b.get(cx, cy, cz) == 0 {
                     continue;
                 }
@@ -1101,7 +1146,8 @@ impl Game {
                 let (dep, nl) = {
                     let bb = &*b;
                     let sol = |x: i32, y: i32, z: i32| bb.get(x, y, z) != 0;
-                    exit_normal(&sol, cx, cy, cz, l.x / VS - cx as f32, l.y / VS - cy as f32, l.z / VS - cz as f32)
+                    let (d, n) = exit_normal(&sol, cx, cy, cz, l.x / bvs - cx as f32, l.y / bvs - cy as f32, l.z / bvs - cz as f32);
+                    (d * bb.scale as f32, n)
                 };
                 let nw = b.q.rot(nl);
                 let r = p - a.pos;
@@ -1203,8 +1249,8 @@ impl Game {
         }
         let own = self.body_index(id).and_then(|bi| {
             let b = &self.bodies[bi];
-            let l = b.to_grid(p - d * 0.03);
-            let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+            let (l, bvs) = (b.to_grid(p - d * 0.03), b.vs());
+            let (cx, cy, cz) = ((l.x / bvs).floor() as i32, (l.y / bvs).floor() as i32, (l.z / bvs).floor() as i32);
             if b.get(cx, cy, cz) != 0 {
                 Some(crate::raycast::Hit { body: Some(id), x: cx, y: cy, z: cz, t: 0.0, n, ln: [0; 3] })
             } else {
@@ -1250,7 +1296,8 @@ impl Game {
             }
         }
         let (m, c) = count.iter().enumerate().max_by_key(|x| *x.1).map(|(m, c)| (m as u8, *c)).unwrap();
-        if (c as f32) < n * 0.5 {
+        // (grid cells weigh `cell_w` world cells each in a coarse piece)
+        if (c as f32) * b.cell_w() < n * 0.5 {
             return false;
         }
         let over = e / (material(m).impact_j.max(1.0) * CRACK_K * n.powf(2.0 / 3.0));
@@ -1260,8 +1307,14 @@ impl Game {
         if self.now - self.piece_burst.0 > PIECE_BURST_S {
             self.piece_burst = (self.now, 0);
         }
-        let room = PIECES_PER_EVENT.saturating_sub(self.piece_burst.1) as usize;
-        let long = b.w.max(b.h).max(b.d) as f32 * VS;
+        let mut room = PIECES_PER_EVENT.saturating_sub(self.piece_burst.1) as usize;
+        if b.scale > 1 {
+            // coarse pieces (hundreds of metres of tower) break while few: each costs what a whole house of pieces
+            // would in contacts (129 of them after a tower breaker: 21 ms a tick)
+            let coarse = self.bodies.iter().filter(|o| o.scale > 1).count();
+            room = room.min((COARSE_PIECES + 1).saturating_sub(coarse));
+        }
+        let long = b.w.max(b.h).max(b.d) as f32 * b.vs();
         let k = (over.sqrt().round() as usize + 1).min(fracture_max(b.pos.dist(self.pl.p), long)).min(room).min(8);
         if k < 2 {
             return false;
@@ -1269,7 +1322,7 @@ impl Game {
         let id = b.id;
         crate::burnzone::unzone(&mut self.bodies[bi]);
         let b = &mut self.bodies[bi];
-        let (f, v, w, debris) = (Frame { pos: b.pos, q: b.q, c: b.c }, b.v, b.wv, b.debris);
+        let (f, v, w, debris) = (Frame { pos: b.pos, q: b.q, c: b.c, scale: b.scale }, b.v, b.wv, b.debris);
         let at = f.pos;
         let now = self.now;
         let spread = |nb: &mut Body| {
@@ -1279,8 +1332,8 @@ impl Game {
             nb.debris = debris;
             nb.bump = now;
         };
-        if b.gm.len() >= crate::blocks::BLOCKS_FROM {
-            // a big piece breaks on its grid (no list of its cells)
+        if b.uses_blocks() || b.scale > 1 {
+            // a big piece (or a coarse one, `coarse.rs`) breaks on its grid (no list of its cells)
             let Some(ids) = self.fracture_body(bi, k) else { return false };
             self.piece_burst.1 += ids.len() as u32;
             let np = ids.len();
@@ -1427,6 +1480,7 @@ impl Game {
             }
             // (a hit can shatter a body or split it: the list may shrink as we go)
             let mut i = 0;
+            let _tw = Tdbg::new("ub_world");
             while i < self.bodies.len() {
                 if !self.bodies[i].sleep {
                     let n = self.world_contacts(i);
@@ -1436,6 +1490,8 @@ impl Game {
                 }
                 i += 1;
             }
+            drop(_tw);
+            let _tb = Tdbg::new("ub_pairs");
             let n = self.bodies.len();
             for i in 0..n {
                 for j in i + 1..n {
@@ -1789,7 +1845,7 @@ impl Game {
 
     /// The pieces a detach made: counted, marked debris, their neighbours woken, and the crumble and dust of the
     /// biggest.
-    fn finish_detach(&mut self, made: Vec<u32>, total: usize, m0: u8) {
+    pub(crate) fn finish_detach(&mut self, made: Vec<u32>, total: usize, m0: u8) {
         let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
         for id in made {
             self.gov.pieces_made += 1;
@@ -2024,7 +2080,7 @@ impl Game {
             self.piece_burst = (self.now, 0);
         }
         let burst = self.piece_burst.1 >= PIECES_PER_EVENT;
-        let (at, long) = self.body(id).map_or((V3::ZERO, 0.0), |b| (b.pos, b.w.max(b.h).max(b.d) as f32 * VS));
+        let (at, long) = self.body(id).map_or((V3::ZERO, 0.0), |b| (b.pos, b.w.max(b.h).max(b.d) as f32 * b.vs()));
         let kmax = fracture_max(at.dist(self.pl.p), long);
         let bi = self.body_index(id)?;
         let made = match self.fracture_body(bi, if burst { far_k(&self.bodies[bi]) } else { kmax }) {
@@ -2228,12 +2284,35 @@ impl Game {
         }
         // gap under the piece: the least over its lowest cell in each column (searched to `DROP_MAX` cells)
         const DROP_MAX: i32 = 600;
-        let cells = body_cells(&self.bodies[bi]);
         let mut low: HashMap<(i32, i32), i32> = HashMap::new();
-        for &(x, y, z, _) in &cells {
-            let e = low.entry((x, z)).or_insert(y);
-            *e = (*e).min(y);
+        let b = &self.bodies[bi];
+        if b.scale == 1 {
+            for (x, y, z, _) in body_cells(b) {
+                let e = low.entry((x, z)).or_insert(y);
+                *e = (*e).min(y);
+            }
+        } else {
+            // a coarse piece: one point per grid cell, at the bottom of it (its world cells are millions)
+            let (vs, hs) = (b.vs(), b.vs() * 0.5);
+            for k in 0..b.grid_len() {
+                if b.gm[k] == 0 {
+                    continue;
+                }
+                let (x, y, z) = b.cell_of(k);
+                let p = b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * vs) - v3(0.0, hs, 0.0);
+                let (cx, cy, cz) = p.cell();
+                let e = low.entry((cx, cz)).or_insert(cy);
+                *e = (*e).min(cy);
+            }
+            // at most 64 columns, the lowest first (behind the camera: a coarse landing need not be exact)
+            if low.len() > 64 {
+                let mut v: Vec<((i32, i32), i32)> = low.into_iter().collect();
+                v.sort_by_key(|e| (e.1, e.0));
+                let step = v.len() / 64;
+                low = v.into_iter().enumerate().filter(|(i, _)| *i < 16 || i % step == 0).map(|(_, e)| e).collect();
+            }
         }
+        let stride = self.bodies[bi].scale;
         // (a piece high up — a tower's top half — searches on down in `DROP_MAX` steps: it must not be left hanging)
         let mut total = 0;
         for _ in 0..64 {
@@ -2242,9 +2321,15 @@ impl Game {
             for (&(x, z), &y) in &low {
                 let y = y - total;
                 let mut g = 0;
-                while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
-                    g += 1;
+                if stride > 1 {
+                    // a coarse piece: empty bricks skipped whole (no page made for every cell of a 400 m fall)
+                    g = self.drop_gap(x, y - 1, z, gap);
+                } else {
+                    while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
+                        g += 1;
+                    }
                 }
+                g = g.min(gap);
                 if y - 1 - g < 0 {
                     continue;
                 }
@@ -2286,6 +2371,10 @@ impl Game {
             self.bodies[bi].thaw();
         }
         let Some(b) = self.body(id) else { return false };
+        // a coarse piece stays a piece (its cells stand for up to 4096 world cells each)
+        if b.scale > 1 {
+            return false;
+        }
         let out = body_cells(b);
         // rests on the world: some baked cell sits right above solid world that is not part of this piece
         let set: std::collections::HashSet<(i32, i32, i32)> = out.iter().map(|c| (c.0, c.1, c.2)).collect();
@@ -2330,7 +2419,7 @@ fn body_cells(b: &Body) -> Vec<(i32, i32, i32, usize)> {
     // world box of the rotated grid
     let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
     for k in 0..8 {
-        let l = v3(if k & 1 != 0 { w as f32 } else { 0.0 }, if k & 2 != 0 { h as f32 } else { 0.0 }, if k & 4 != 0 { d as f32 } else { 0.0 }) * VS;
+        let l = v3(if k & 1 != 0 { w as f32 } else { 0.0 }, if k & 2 != 0 { h as f32 } else { 0.0 }, if k & 4 != 0 { d as f32 } else { 0.0 }) * b.vs();
         let p = b.q.rot(l - b.c) + b.pos;
         lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
         hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
@@ -2343,7 +2432,8 @@ fn body_cells(b: &Body) -> Vec<(i32, i32, i32, usize)> {
             for x in x0..=x1 {
                 let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                 let l = inv.rot(p - b.pos) + b.c;
-                let (lx, ly, lz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                let bvs = b.vs();
+                let (lx, ly, lz) = ((l.x / bvs).floor() as i32, (l.y / bvs).floor() as i32, (l.z / bvs).floor() as i32);
                 if lx < 0 || ly < 0 || lz < 0 || lx >= w || ly >= h || lz >= d {
                     continue;
                 }
@@ -2394,12 +2484,14 @@ pub fn fracture_max(d: f32, long: f32) -> usize {
 /// Pieces a big component breaks into once the event's piece cap (`PIECES_PER_EVENT`) is spent: pieces of the far
 /// size (`PIECE_FAR_M`), so a tower cut near still comes down as a few big blocks, not one piece standing on its stub.
 fn far_k(b: &Body) -> usize {
-    ((b.w.max(b.h).max(b.d) as f32 * VS / PIECE_FAR_M).ceil() as usize).clamp(1, 16)
+    ((b.w.max(b.h).max(b.d) as f32 * b.vs() / PIECE_FAR_M).ceil() as usize).clamp(1, 16)
 }
 /// Largest piece a break-off makes at `d` m (1 m at `FRACTURE_NEAR_M`, growing with distance to `PIECE_FAR_M`).
 pub fn piece_m(d: f32) -> f32 {
     (d / FRACTURE_NEAR_M).clamp(1.0, PIECE_FAR_M)
 }
+/// Most coarse pieces (`Body::scale` > 1) impacts break things into: past it a coarse piece lands whole.
+pub const COARSE_PIECES: usize = 48;
 pub const FRACTURE_NEAR_M: f32 = 30.0;
 pub const FRACTURE_FAR_M: f32 = 150.0;
 pub const PIECE_FAR_M: f32 = 10.0;
@@ -2508,7 +2600,7 @@ fn fracture(cells: Vec<Cell>, kmax: usize, rng: &mut crate::math::Rng) -> Vec<Ve
 use crate::probe::{box_edges, CounterDef, Shape, ShapeDef, SystemDebug, Target, View};
 
 fn body_corners(b: &Body) -> [V3; 8] {
-    let s = VS;
+    let s = b.vs();
     [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
         b.to_world(crate::math::v3(
             if i & 1 != 0 { b.w as f32 * s } else { 0.0 },

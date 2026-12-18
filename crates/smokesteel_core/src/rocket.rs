@@ -118,6 +118,8 @@ pub struct RocketKind {
     pub size: f32,
     pub col: u32,
     pub glow: u32,
+    /// A big event it sets off instead of a blast (`bigevent::BIG` row; -1: none): the mega missiles.
+    pub big: i8,
 }
 
 pub const RPG_ROCKET: usize = 0;
@@ -130,19 +132,22 @@ pub const HEAVY_MISSILE: usize = 5;
 
 /// Defaults for a row: what it carries comes from its tool.
 const fn rk(name: &'static str, tool: usize) -> RocketKind {
-    RocketKind { name, launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool, blast_r: 0.0, cap: 0.0, tier: 0, launcher: false, drop_from: 0.0, slant: 0.0, size: 0.7, col: 0x4b5a32, glow: 0xffbf66 }
+    RocketKind { name, launch: 70.0, thrust: 170.0, top: 250.0, burn: 6.0, life: 9.0, sag: 2.5, trail: puff::TRAIL, spacing: 0.5, tool, blast_r: 0.0, cap: 0.0, tier: 0, launcher: false, drop_from: 0.0, slant: 0.0, size: 0.7, col: 0x4b5a32, glow: 0xffbf66, big: -1 }
 }
 
 /// Every warhead is a row: blast radius, metal strength (`cap`: an RPG's 12 rips steel plate at its centre and bends
 /// it around; a bunker buster's 60 bends armour plate and tears it close in; a heavy missile's 110 bends even vault
 /// steel, which tears only after repeated hits), tier, flight and look.
-pub static ROCKETS: [RocketKind; 6] = [
+pub static ROCKETS: [RocketKind; 9] = [
     RocketKind { launcher: true, ..rk("RPG rocket", crate::tools::RPG) },
     RocketKind { launch: 260.0, thrust: 0.0, top: 300.0, life: 6.0, sag: 9.8, trail: puff::BACKBLAST, spacing: 10.0, blast_r: 2.2, drop_from: 320.0, slant: 0.35, size: 0.9, col: 0x3d4130, glow: 0xfff0c0, ..rk("Artillery shell", crate::tools::RPG) },
     RocketKind { launch: 300.0, thrust: 0.0, top: 400.0, burn: 9.0, sag: 9.8, trail: puff::FIRE_SMOKE, spacing: 8.0, blast_r: 3.2, cap: 30.0, drop_from: 520.0, slant: 0.6, size: 1.4, col: 0x2a2420, glow: 0xff7a20, ..rk("Meteor", crate::tools::CHARGE) },
     RocketKind { launcher: true, launch: 55.0, thrust: 140.0, top: 220.0, blast_r: 2.6, cap: 28.0, tier: 4, size: 1.1, col: 0x5b6048, ..rk("HE missile", crate::tools::RPG) },
     RocketKind { launcher: true, launch: 50.0, thrust: 160.0, top: 240.0, blast_r: 1.7, cap: 60.0, tier: 5, size: 1.3, col: 0x3b3f44, glow: 0xffe0a0, ..rk("Bunker buster", crate::tools::RPG) },
     RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 200.0, sag: 3.5, spacing: 0.7, blast_r: 3.6, cap: 110.0, tier: 5, size: 2.0, col: 0x6a6e70, glow: 0xffd070, ..rk("Heavy missile", crate::tools::RPG) },
+    RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 220.0, sag: 3.0, spacing: 0.8, size: 2.6, col: 0x7a2c22, glow: 0xffc060, big: 2, ..rk("Mega missile", crate::tools::RPG) },
+    RocketKind { launcher: true, launch: 40.0, thrust: 120.0, top: 240.0, sag: 3.0, spacing: 1.0, size: 3.4, col: 0x40425a, glow: 0xffd080, big: 3, ..rk("Tower breaker", crate::tools::RPG) },
+    RocketKind { launcher: true, launch: 40.0, thrust: 140.0, top: 260.0, life: 14.0, sag: 2.5, spacing: 1.4, size: 4.5, col: 0x202020, glow: 0xfff0c0, big: 4, ..rk("Titan missile", crate::tools::RPG) },
 ];
 
 /// The launcher's warheads (rows of `ROCKETS` with `launcher`), in order: its radial menu.
@@ -306,6 +311,10 @@ impl Game {
     pub fn rocket_blast(&mut self, gp: V3, n: V3, kind: usize) {
         let _ = n;
         let k = &ROCKETS[kind];
+        if k.big >= 0 && self.outskirts.is_some() {
+            self.big_event(k.big as usize, gp);
+            return;
+        }
         let tl = crate::tools::TOOLS[k.tool];
         let r = if k.blast_r > 0.0 { k.blast_r } else { tl.r };
         let cap = if k.cap > 0.0 { k.cap } else { tl.cap };

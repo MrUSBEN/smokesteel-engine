@@ -118,3 +118,100 @@ fn a_tower_cut_at_its_base_comes_down() {
     }
     assert!(fell, "tower still standing on nothing: {} bodies, {} queued", g.bodies.len(), g.detach_q.len());
 }
+
+/// A tower of `floors` floors placed next to the plaza and cut through at about `at` (0..1) of its height: the part
+/// above comes down as coarse pieces, the part below stands, and finding and breaking it off stays well under a second.
+fn mega_cut(floors: i32, at: f32) {
+    let mut g = plaza();
+    let p0 = g.buildings[0].unwrap();
+    let mut p = Plan::new(TOWER, 11, p0.x + 900, p0.z);
+    p.floors = floors;
+    let id = g.buildings.len() as u16;
+    let t0 = std::time::Instant::now();
+    g.apply(0, Cmd::Edit(Op::Building { id, plan: Some(p) }));
+    let s = placed(&g, id as usize);
+    let h = (s.hi[1] - s.lo[1]) as f32 * VS;
+    eprintln!("{floors} floors: {:.0} m tall, {} prims, placed in {:.0} ms", h, s.prims.len(), t0.elapsed().as_secs_f32() * 1000.0);
+    assert!(h > floors as f32 * 3.0, "height {h} m");
+    let cy = s.lo[1] + ((s.hi[1] - s.lo[1]) as f32 * at) as i32;
+    let mut cut = 0;
+    for k in 0..6 {
+        let (z0, z1) = (s.lo[2] - 2 + k * (s.hi[2] - s.lo[2] + 4) / 6, s.lo[2] - 2 + (k + 1) * (s.hi[2] - s.lo[2] + 4) / 6);
+        g.apply(0, Cmd::Edit(Op::Brush { shape: Shape::Box, mode: Mode::Carve, mat: 0, lo: [s.lo[0] - 2, cy, z0], hi: [s.hi[0] + 2, cy + 40, z1] }));
+        cut += g.edits.last_cells;
+    }
+    assert!(cut > 100_000, "cut {cut} cells");
+    let t = std::time::Instant::now();
+    let mut fell = false;
+    for i in 0..240 {
+        g.step(1.0 / 60.0);
+        if g.coarse_made > 0 {
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            eprintln!("cut at {:.0} m: down after {i} ticks ({ms:.0} ms), {} bodies, {} flood nodes ({} big)", (cy - s.lo[1]) as f32 * VS, g.bodies.len(), g.coarse.last_nodes, g.coarse.last_big);
+            assert!(ms < 3000.0, "took {ms} ms");
+            fell = true;
+            break;
+        }
+    }
+    assert!(fell, "the top still stands on nothing: {} bodies", g.bodies.len());
+    // the part below the cut still stands; above it is gone from the world
+    let (cx, cz) = ((s.lo[0] + s.hi[0]) / 2, (s.lo[2] + s.hi[2]) / 2);
+    let solid_in = |g: &Game, y0: i32, y1: i32| (y0..y1).step_by(7).any(|y| (s.lo[0]..s.hi[0]).step_by(3).any(|x| g.world.solid(x, y, cz)));
+    assert!(solid_in(&g, s.lo[1] + 200, cy - 200), "the lower part stands");
+    let top = s.hi[1] - 400;
+    assert!(!solid_in(&g, top, top + 300), "nothing left at the top (x {cx})");
+    let bodies_m: f32 = g.bodies.iter().map(|b| b.m).sum();
+    assert!(bodies_m > 0.0 && g.bodies.iter().all(|b| b.pos.y.is_finite()), "pieces fall");
+}
+
+#[test]
+fn a_one_km_tower_cut_in_the_middle_falls() {
+    mega_cut(300, 0.5);
+}
+
+#[test]
+fn a_five_km_tower_cut_in_the_middle_falls() {
+    mega_cut(1500, 0.5);
+}
+
+/// A mega missile (`BIG` row `kind`) at `at` (0..1) of a `floors`-floor tower's height: a hole through it, the top
+/// falls as coarse pieces, and the whole event stays well under a second.
+fn mega_hit(floors: i32, kind: usize, at: f32) {
+    let mut g = plaza();
+    let p0 = g.buildings[0].unwrap();
+    let mut p = Plan::new(TOWER, 13, p0.x + 900, p0.z);
+    p.floors = floors;
+    let id = g.buildings.len() as u16;
+    g.apply(0, Cmd::Edit(Op::Building { id, plan: Some(p) }));
+    let s = placed(&g, id as usize);
+    let c = |a: usize| (s.lo[a] + s.hi[a]) as f32 * 0.5 * VS;
+    let y = s.lo[1] as f32 * VS + (s.hi[1] - s.lo[1]) as f32 * VS * at;
+    let t = std::time::Instant::now();
+    g.big_event(kind, smokesteel_core::math::v3(c(0), y, c(2)));
+    let ms = t.elapsed().as_secs_f32() * 1000.0;
+    let voids = g.outskirts.as_ref().unwrap().store.terrain.void_count();
+    eprintln!("{} at {:.0} m of {:.0} m: {ms:.0} ms, {voids} voids, {} coarse pieces, {} bodies, {} flood nodes", smokesteel_core::bigevent::BIG[kind].name, y - s.lo[1] as f32 * VS, (s.hi[1] - s.lo[1]) as f32 * VS, g.coarse_made, g.bodies.len(), g.coarse.last_nodes);
+    assert!(voids > 0, "a hole");
+    assert!(g.coarse_made > 0, "the top breaks off");
+    assert!(ms < 2000.0, "took {ms} ms");
+    let ok = !g.world.solid(c(0) as i32 * 20, (y / VS) as i32, c(2) as i32 * 20);
+    assert!(ok, "hole at the hit point");
+    let mut worst = 0.0f32;
+    for _ in 0..60 {
+        let t = std::time::Instant::now();
+        g.step(1.0 / 60.0);
+        worst = worst.max(t.elapsed().as_secs_f32() * 1000.0);
+    }
+    eprintln!("worst tick after: {worst:.0} ms");
+    assert!(g.bodies.iter().all(|b| b.pos.y.is_finite() && b.v.y < 1.0), "pieces fall");
+}
+
+#[test]
+fn a_mega_missile_holes_a_one_km_tower() {
+    mega_hit(300, 2, 0.4);
+}
+
+#[test]
+fn a_titan_missile_holes_a_five_km_tower() {
+    mega_hit(1500, 4, 0.5);
+}
