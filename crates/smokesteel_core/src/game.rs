@@ -295,6 +295,8 @@ pub struct Game {
     pub(crate) contact_due: bool,
     /// Unsupported components waiting to break off (`drain_detach`).
     pub detach_q: std::collections::VecDeque<Vec<usize>>,
+    /// Resting pieces found hanging and woken (`wake_unsupported`), since the start.
+    pub prof_hover: u64,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
@@ -648,6 +650,7 @@ impl Game {
             blocks: Default::default(),
             vapour_l: 0.0,
             detach_q: Default::default(),
+            prof_hover: 0,
             fire_big: false,
             shows: Vec::new(),
             blast_fires: Vec::new(),

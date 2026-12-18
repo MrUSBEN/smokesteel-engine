@@ -315,6 +315,48 @@ impl Game {
     pub fn body_index(&self, id: u32) -> Option<usize> {
         self.bodies.iter().position(|b| b.id == id)
     }
+    /// Nothing hangs: a resting piece with nothing under it (what held it was cut, burnt, settled or fell away)
+    /// wakes and falls. Each resting piece is looked at every `AUDIT_TICKS` ticks (by id), so the cost is spread.
+    pub(crate) fn wake_unsupported(&mut self) {
+        let held = self.held.as_ref().map(|h| h.body);
+        let tick = self.tick;
+        let due: Vec<usize> = (0..self.bodies.len())
+            .filter(|&i| {
+                let b = &self.bodies[i];
+                b.sleep && Some(b.id) != held && (b.id as u64 + tick) % AUDIT_TICKS == 0
+            })
+            .collect();
+        for bi in due {
+            if !self.has_support(bi) {
+                self.bodies[bi].wake();
+                self.prof_hover += 1;
+            }
+        }
+    }
+
+    /// Whether a piece has something under it: the world or another piece just below its lowest samples.
+    pub fn has_support(&self, bi: usize) -> bool {
+        let b = &self.bodies[bi];
+        if b.samp.is_empty() {
+            return true;
+        }
+        let pts: Vec<V3> = b.samp.iter().map(|s| b.q.rot(*s) + b.pos).collect();
+        let lo = pts.iter().fold(f32::MAX, |a, p| a.min(p.y));
+        let low: Vec<V3> = pts.into_iter().filter(|p| p.y < lo + SUPPORT_BAND).collect();
+        let (w, os) = (&self.world, self.outskirts.as_deref());
+        for p in &low {
+            for d in [0.04, 0.09, 0.14] {
+                let (x, y, z) = (*p - v3(0.0, d, 0.0)).cell();
+                if solid_at(w, os, x, y, z) {
+                    return true;
+                }
+            }
+        }
+        self.bodies.iter().enumerate().any(|(j, o)| {
+            j != bi && o.pos.dist(b.pos) < o.rad + b.rad + 0.3 && low.iter().any(|p| o.touches(*p - v3(0.0, 0.1, 0.0), 0.12))
+        })
+    }
+
     /// Wake sleeping pieces within `r` of `p`. A small wake (a cell burning out, melting, a grain going: `r` up to
     /// `WAKE_TOUCH_M`) wakes only a piece with a cell within `r` of the point, not every piece whose bounding sphere
     /// reaches it: a burning house drops a cell every few milliseconds, and a collapsed roof piece metres across would
@@ -915,10 +957,15 @@ impl Game {
             } else if debris && m < CAP_CRUMBLE {
                 self.crumble_body(id);
             } else if v < CAP_REST_V {
-                if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
+                // only where something holds it up: a piece just broken off is slow too, and was frozen in mid-air
+                let bi = self.bodies.iter().position(|b| b.id == id).unwrap();
+                if self.has_support(bi) {
+                    let b = &mut self.bodies[bi];
                     b.sleep = true;
                     b.v = V3::ZERO;
                     b.wv = V3::ZERO;
+                } else {
+                    self.drop_and_settle(id);
                 }
             } else {
                 continue;
@@ -1462,6 +1509,7 @@ impl Game {
                 b.still += dt;
             }
         }
+        self.wake_unsupported();
         // twice a second: resting rubble settles back into the world
         if self.tick % 30 == 0 {
             self.settle_rubble(false);
@@ -2031,6 +2079,10 @@ pub const CRUMB: usize = 20;
 /// Awake-cap (`cap_awake_pieces`): rubble under this many cells crumbles, slower than this (m/s) rests; most a tick.
 pub const CAP_CRUMBLE: f32 = 150.0;
 pub const CAP_REST_V: f32 = 1.5;
+/// A resting piece is checked for something under it every this many ticks.
+pub const AUDIT_TICKS: u64 = 16;
+/// Samples this close (m) above a piece's lowest one count as its underside.
+pub const SUPPORT_BAND: f32 = 0.3;
 pub const CAP_PER_TICK: usize = 16;
 
 /// `Game::wake_near` radius up to which a piece must really touch the point to wake.
@@ -2182,19 +2234,33 @@ impl Game {
             let e = low.entry((x, z)).or_insert(y);
             *e = (*e).min(y);
         }
-        let mut gap = DROP_MAX;
-        for (&(x, z), &y) in &low {
-            let mut g = 0;
-            while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
-                g += 1;
+        // (a piece high up — a tower's top half — searches on down in `DROP_MAX` steps: it must not be left hanging)
+        let mut total = 0;
+        for _ in 0..64 {
+            let mut gap = DROP_MAX;
+            let mut any = false;
+            for (&(x, z), &y) in &low {
+                let y = y - total;
+                let mut g = 0;
+                while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
+                    g += 1;
+                }
+                if y - 1 - g < 0 {
+                    continue;
+                }
+                any = true;
+                gap = gap.min(g);
             }
-            if y - 1 - g < 0 {
-                continue;
+            if !any {
+                break;
             }
-            gap = gap.min(g);
+            total += gap;
+            if gap < DROP_MAX {
+                break;
+            }
         }
-        if gap > 0 && gap < DROP_MAX {
-            self.bodies[bi].pos.y -= gap as f32 * VS;
+        if total > 0 {
+            self.bodies[bi].pos.y -= total as f32 * VS;
         }
         let debris = self.bodies[bi].debris;
         let shell = self.bodies[bi].blk.is_some() && self.bodies.iter().filter(|b| b.is_shell()).count() < MAX_SHELLS;

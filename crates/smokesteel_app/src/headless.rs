@@ -94,6 +94,8 @@ impl Ctx {
             "blocks" => g.blocks.on.len() as f64,
             "edit_cells" => g.edits.last_cells as f64,
             "buildings" => g.buildings.iter().flatten().count() as f64,
+            // resting pieces with nothing under them (must be 0: nothing hangs)
+            "hovering" => (0..g.bodies.len()).filter(|&i| g.bodies[i].sleep && !g.has_support(i)).count() as f64,
             "building_floors" => g.buildings.iter().flatten().last().map_or(0.0, |p| p.floors as f64),
             "edit_undo" => g.edits.history().0 as f64,
             "edit_redo" => g.edits.history().1 as f64,

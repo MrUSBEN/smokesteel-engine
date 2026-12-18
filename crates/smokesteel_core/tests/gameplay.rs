@@ -3008,3 +3008,49 @@ fn a_resting_big_piece_goes_cold_reads_the_same_and_thaws_when_carved() {
     let m1 = g.bodies.iter().map(|b| b.m).fold(0.0, f32::max);
     assert!(m1 < m0, "the carve took cells: {m0} -> {m1}");
 }
+
+#[test]
+fn a_resting_piece_whose_support_goes_falls() {
+    // nothing hangs: a piece asleep on a pillar falls when the pillar goes, even with nothing waking it
+    use smokesteel_core::bodies::{Cell, WORLD_FRAME};
+    let mut g = game();
+    stand_and_aim(&mut g, 2.0, 2.0, v3(3.0, 1.0, 3.0));
+    let (cx, cz) = (240, 240);
+    let mut y0 = 160;
+    while y0 > 0 && g.world.get(cx, y0 - 1, cz) == 0 {
+        y0 -= 1;
+    }
+    let ph = 30;
+    for y in y0..y0 + ph {
+        for z in cz - 3..cz + 3 {
+            for x in cx - 3..cx + 3 {
+                g.world.set(x, y, z, BRICK);
+            }
+        }
+    }
+    let mut cells = Vec::new();
+    for j in 0..4 {
+        for k in 0..10 {
+            for i in 0..10 {
+                cells.push(Cell { i: cx - 5 + i, j: y0 + ph + j, k: cz - 5 + k, m: WOOD, s: 0, cr: 0, bu: 0, heat: f32::NAN, fire: 0.0 });
+            }
+        }
+    }
+    let id = g.create_body(&cells, WORLD_FRAME, Some(V3::ZERO), Some(V3::ZERO)).unwrap();
+    run(&mut g, 2.0);
+    let b = g.body(id).expect("piece");
+    assert!(b.sleep, "rests on the pillar");
+    let y_rest = b.pos.y;
+    // the pillar goes without any wake (as a far resolve, a scar or a settle could take it)
+    for y in y0..y0 + ph {
+        for z in cz - 3..cz + 3 {
+            for x in cx - 3..cx + 3 {
+                g.world.set(x, y, z, 0);
+            }
+        }
+    }
+    run(&mut g, 2.0);
+    let b = g.body(id).expect("piece");
+    assert!(y_rest - b.pos.y > ph as f32 * 0.05 * 0.8, "fell to the floor: {y_rest} -> {}", b.pos.y);
+    assert!(g.prof_hover > 0, "found hanging by the audit");
+}

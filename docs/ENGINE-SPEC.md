@@ -1185,6 +1185,28 @@ stress-test the buildings): flamethrower, remote charges, jeep.
 - **Jeep:** arcade raycast-wheel vehicle (suspension springs per wheel against the voxel world, grip curves, anti-roll,
   air control, self-righting), smooth on rough terrain and rubble; one rigid body, damage later. Numbers in a `VEHICLES` row.
 
+## [batch14] Grand scale: block hierarchy for every sim (Planned 2026-12-18, user agreed; working through all 8)
+Goal: worlds of any size (5 km towers, skyscraper cities, meteor storms, mega missiles) can be built, broken, flooded
+and lived in at ≥ 60 fps, no frame over 33 ms, on weak machines. Cause today: every system works at 5 cm everywhere,
+so cost follows size (a 25-floor tower: 46.6 M cells, ~9 s stall). Fix: one block hierarchy with no top size — things
+split into small blocks only where something happens near the player and stay huge blocks (up to km) where calm or
+far; the budget picks the block size, so load changes how finely far things break, never the frame rate.
+1. No hovering (built 2026-12-18): a piece rests only on something (`Game::has_support`: world or a piece just under
+   its lowest samples); over the awake cap an unsupported slow piece drops and settles instead of freezing in mid-air
+   (the floating tower chunk of play-test 2026-12-18); each resting piece is re-checked every `AUDIT_TICKS` (16) and
+   wakes when nothing holds it (`wake_unsupported`, count `prof_hover`); `drop_and_settle` searches down in 30 m steps
+   to 1.9 km. Metric `hovering` (must be 0); stress row `tower-heavy`. Test `a_resting_piece_whose_support_goes_falls`.
+2. Research, `LIMITS` table (every cap and block size per distance band, F3 shows hits), the block hierarchy.
+3. Coarse destruction: support on blocks, pieces of blocks (100 m–km far), sliced detach, impact breakup by
+   energy, mega missiles (50–500 m blasts); stress: 25-floor, 1 km, 5 km towers.
+4. Bigger world (map size, km height) and dense skyscraper districts (generator recipes, stand-ins far); meteor storm.
+5. Research, adaptive water: fill per cell, cells split near action and merge when calm, tall cells for deep water,
+   smooth surface, falls inside buildings; every `FLUIDS` liquid.
+6. Fire, smoke, gas, heat on the hierarchy (building-sized fire zones, coarse volumes far).
+7. Editor controls (B build mode, shop → T, free cursor, hold RMB look, strokes, drag boxes) + procgen preview gallery;
+   kept thin (experimental).
+8. Flamethrower, remote charges, jeep, vegetation, NPC routines (`[batch13]`, `[density]`).
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.
