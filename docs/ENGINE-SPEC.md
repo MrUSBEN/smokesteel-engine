@@ -1217,7 +1217,13 @@ far; the budget picks the block size, so load changes how finely far things brea
    Falls: water running over a drop ≥ 1 m (a roof, a floor's edge, a crater lip) is a white curtain on the column face,
    inside a page and across page borders (`cols.rs` `curtains`). Not built (time-boxed): layered pages (water on a
    floor above other water; a ground flood under a wet floor) — design in the research note.
-6. Fire, smoke, gas, heat on the hierarchy (building-sized fire zones, coarse volumes far).
+6. Fire, smoke, gas, heat on the hierarchy (measured 2026-12-18): already coarse where it counts — far fires resolved
+   with stand-in plumes, hidden ones fast-forwarded, 1 m block fires, 30 cm burn zones on pieces, 2 m fire clocks,
+   warm air on 1.6 m cells, fire exhaust as puff columns (never grid gas). Downtown towers do not burn (concrete,
+   steel, glass, no furniture). A village fire lit at 20 points: frame 11.5 / 31 ms, fire 1.3 ms; its spike was ~50
+   block fires lit at once (107 ms): now at most `BLOCKS_PER_PASS` 6 a pass (frame 10.4 / 25 ms, fire 0.9 ms; stress
+   `village-fire`). Tried and reverted: fire ticks 3× as often with a third of the cells (fixed costs per tick:
+   worse). Open: a fire tick over budget is ~11 ms every sixth frame (4000 cells at ~2.7 µs); forests (step 8).
 7. Editor controls (B build mode, shop → T, free cursor, hold RMB look, strokes, drag boxes) + procgen preview gallery;
    kept thin (experimental).
 8. Flamethrower, remote charges, jeep, vegetation, NPC routines (`[batch13]`, `[density]`).

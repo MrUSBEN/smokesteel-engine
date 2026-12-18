@@ -87,6 +87,8 @@ pub fn oxygen_factor(b: f32) -> f32 {
 pub const SCORCH_LAYER: u8 = 9;
 /// Most burning voxels stepped per tick (the rest wait their turn).
 const BUDGET: usize = 4000;
+/// Most block fires started from one per-block count (`burn_world`).
+const BLOCKS_PER_PASS: usize = 6;
 /// Burning cells past which a fire's smoke goes to plume clouds instead of the gas grid (and back under `OFF`).
 pub const BIG_FIRE_ON: usize = 6000;
 pub const BIG_FIRE_OFF: usize = 4000;
@@ -219,7 +221,10 @@ impl Game {
             }
             let mut take: Vec<crate::blockfire::BKey> = per.into_iter().filter(|&(_, n)| n >= crate::blockfire::TAKE).map(|(k, _)| k).collect();
             take.sort_unstable();
-            for bk in take {
+            // at most `BLOCKS_PER_PASS` a pass (the rest are counted again in half a second): a village fire took ~50
+            // blocks at once, ~2 ms each, a 107 ms step (2026-12-18)
+            let _t = crate::bodies::Tdbg::new("fw_blocks");
+            for bk in take.into_iter().take(BLOCKS_PER_PASS) {
                 self.light_block(bk);
             }
         }
