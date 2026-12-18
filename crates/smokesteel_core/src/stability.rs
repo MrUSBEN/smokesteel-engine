@@ -63,17 +63,21 @@ impl Snap {
 /// The generator runs there for pages never stored (10+ ms over a fresh building, 15 ms for a barrage's tops).
 pub struct SnapSrc {
     b: [i32; 6],
+    bounded: bool,
     mat: Layer,
     crack: Layer,
     burn: Layer,
 }
 
 impl SnapSrc {
-    pub fn take(w: &World, b: [i32; 6]) -> Self {
+    /// `bounded`: the box stops at the change's reach above it (the big world, where `coarse.rs` has already
+    /// broken off whatever lost its path to the ground); otherwise it reaches up to the first all-air layer.
+    pub fn take(w: &World, b: [i32; 6], bounded: bool) -> Self {
         let m = MAX_SPAN as i32 + 2;
         let lo = [b[0] - m - 1, (b[4] - m).max(0) - 1, b[2] - m - 1];
-        let n = [b[1] - b[0] + 2 * m + 3, b[5] + MAX_UP + 2 - lo[1], b[3] - b[2] + 2 * m + 3];
-        SnapSrc { b, mat: w.mat.snapshot(lo, n), crack: w.crack.snapshot(lo, n), burn: w.burn.snapshot(lo, n) }
+        let up = if bounded { m } else { MAX_UP };
+        let n = [b[1] - b[0] + 2 * m + 3, b[5] + up + 2 - lo[1], b[3] - b[2] + 2 * m + 3];
+        SnapSrc { b, bounded, mat: w.mat.snapshot(lo, n), crack: w.crack.snapshot(lo, n), burn: w.burn.snapshot(lo, n) }
     }
     /// Columns the check covers.
     pub fn columns(&self) -> usize {
@@ -86,7 +90,12 @@ impl SnapSrc {
         self.columns() * (self.b[5] - self.b[4] + m + 120) as usize
     }
     pub fn fill(self) -> Snap {
-        let r = Region::around_in(&self.mat, self.b);
+        let r = if self.bounded {
+            let (b, m) = (self.b, MAX_SPAN as i32 + 2);
+            Region { x0: b[0] - m, x1: b[1] + m, z0: b[2] - m, z1: b[3] + m, y0: (b[4] - m).max(0), y1: b[5] + m }
+        } else {
+            Region::around_in(&self.mat, self.b)
+        };
         snap_from(&self.mat, &self.crack, &self.burn, r)
     }
 }

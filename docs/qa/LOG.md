@@ -141,3 +141,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 39 passed, 2 failed, 0 notes (172 s)
   - view village: mean diff 5.54, changed 6.7 % (diff-village.png; `--qa accept` if intended)
   - view weather-storm: mean diff 2.82, changed 3.4 % (diff-weather-storm.png; `--qa accept` if intended)
+- 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (170 s)
+- 2026-12-18 — qa full: 56 passed, 2 failed, 1 notes (369 s)
+  - stress flood-call: avg 7.3 ms, worst 19.4 ms, gpu 4.9 ms, mem 1758 MB (5 s) · step water 0.14, cols 0.14, tools 0.10 ms (baseline 8.7 / 9.6)
+  - stress tall-hit: avg 8.3 ms, worst 11.8 ms, gpu 6.6 ms, mem 1772 MB (6 s) · step tools 0.09 ms (baseline 5.5 / 7.4)

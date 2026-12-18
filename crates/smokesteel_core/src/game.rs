@@ -297,6 +297,8 @@ pub struct Game {
     pub detach_q: std::collections::VecDeque<Vec<usize>>,
     /// Resting pieces found hanging and woken (`wake_unsupported`), since the start.
     pub prof_hover: u64,
+    /// Support on bricks (`coarse.rs`): big unsupported components found without the 5 cm solve.
+    pub coarse: crate::coarse::Coarse,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
@@ -651,6 +653,7 @@ impl Game {
             vapour_l: 0.0,
             detach_q: Default::default(),
             prof_hover: 0,
+            coarse: Default::default(),
             fire_big: false,
             shows: Vec::new(),
             blast_fires: Vec::new(),
@@ -1574,13 +1577,25 @@ impl Game {
     fn launch_stability(&mut self) -> f32 {
         let boxes = std::mem::take(&mut self.world.stab_boxes);
         let _tl = crate::bodies::Tdbg::new("stab_launch");
+        // big world: what the changes left with no path to the ground is found on bricks first (`coarse.rs`) and
+        // broken off now; the 5 cm solve then only covers each change's reach (spans, small pieces), not everything
+        // stacked on it
+        let bounded = self.outskirts.is_some();
+        if let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) {
+            let _tc = crate::bodies::Tdbg::new("stab_coarse");
+            let comps = self.coarse.find(&self.world, &t, &boxes, crate::coarse::B);
+            if !comps.is_empty() {
+                self.detach_q.extend(comps);
+                self.drain_detach();
+            }
+        }
         let mut work = 0.0;
         // only the stored pages are copied here; the worker generates the rest and solves
         let mut cells = 0usize;
         let snaps: Vec<crate::stability::SnapSrc> = boxes
             .into_iter()
             .map(|b| {
-                let sn = crate::stability::SnapSrc::take(&self.world, b);
+                let sn = crate::stability::SnapSrc::take(&self.world, b, bounded);
                 work += sn.columns() as f32;
                 cells += sn.cells_guess();
                 sn
@@ -1592,7 +1607,17 @@ impl Game {
             .name("smokesteel-stability".into())
             .spawn(move || {
                 crate::pool::serial_here();
-                let comps: Vec<Vec<usize>> = snaps.into_iter().flat_map(|s| stab.solve(s.fill())).collect();
+                let comps: Vec<Vec<usize>> = snaps
+                    .into_iter()
+                    .flat_map(|s| {
+                        let f = {
+                            let _t = crate::bodies::Tdbg::new("stab_fill");
+                            s.fill()
+                        };
+                        let _t = crate::bodies::Tdbg::new("stab_solve");
+                        stab.solve(f)
+                    })
+                    .collect();
                 let _ = tx.send((stab, comps));
             })
             .expect("spawn stability worker");

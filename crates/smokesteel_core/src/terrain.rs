@@ -427,6 +427,11 @@ impl Terrain {
         self.scar_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Changes to the generator so far (scars): anything caching what it gives starts again when this moves.
+    pub fn version(&self) -> usize {
+        self.scar_n.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The scars so far.
     pub fn scars(&self) -> Vec<Scar> {
         if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {

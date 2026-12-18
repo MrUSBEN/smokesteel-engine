@@ -306,6 +306,15 @@ impl Layer {
             Def::Gen { .. } => self.gen_page(page_key(i))[page_off(i)],
         }
     }
+    /// The generator's value of one cell without making (or caching) its page: for sparse samples over large areas
+    /// (`coarse.rs` reading a tower's bricks), where generating whole pages cost seconds.
+    #[inline]
+    pub fn gen_cell(&self, x: i32, y: i32, z: i32) -> u8 {
+        match &self.def {
+            Def::Const(v) => *v,
+            Def::Gen { cell, .. } => cell(x, y, z),
+        }
+    }
     /// What page-reading code holds to read many cells of one page: the stored page, a generated one, or one value.
     /// Untouched cells come from a generator (not one constant value).
     pub fn is_gen(&self) -> bool {

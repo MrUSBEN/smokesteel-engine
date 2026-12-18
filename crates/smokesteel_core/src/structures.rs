@@ -105,6 +105,25 @@ impl Structure {
     }
     /// What the structure puts in global cell (x, y, z), if anything (`Some(AIR)` carves the ground).
     #[inline]
+    /// Shapes overlapping box `lo..hi` (exclusive), found through the height bands.
+    pub fn prims_in(&self, lo: [i32; 3], hi: [i32; 3]) -> impl Iterator<Item = &Prim> + '_ {
+        let nb = self.bands.len() as i32;
+        let a = ((lo[1] - self.lo[1]) / BAND).clamp(0, nb - 1);
+        let b = ((hi[1] - 1 - self.lo[1]) / BAND).clamp(0, nb - 1);
+        let mut seen = Vec::new();
+        for k in a..=b {
+            for &i in &self.bands[k as usize] {
+                let p = &self.prims[i as usize];
+                if (0..3).all(|ax| p.lo[ax] < hi[ax] && p.hi[ax] > lo[ax]) {
+                    seen.push(i);
+                }
+            }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        seen.into_iter().map(move |i| &self.prims[i as usize])
+    }
+
     pub fn cell(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         if x < self.lo[0] || y < self.lo[1] || z < self.lo[2] || x >= self.hi[0] || y >= self.hi[1] || z >= self.hi[2] {
             return None;

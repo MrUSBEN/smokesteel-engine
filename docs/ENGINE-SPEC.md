@@ -1196,7 +1196,8 @@ far; the budget picks the block size, so load changes how finely far things brea
    (the floating tower chunk of play-test 2026-12-18); each resting piece is re-checked every `AUDIT_TICKS` (16) and
    wakes when nothing holds it (`wake_unsupported`, count `prof_hover`); `drop_and_settle` searches down in 30 m steps
    to 1.9 km. Metric `hovering` (must be 0); stress row `tower-heavy`. Test `a_resting_piece_whose_support_goes_falls`.
-2. Research, `LIMITS` table (every cap and block size per distance band, F3 shows hits), the block hierarchy.
+2. Research (`docs/RESEARCH-SCALE.md`) and support on bricks (built 2026-12-18, `[blocks]`). `LIMITS` table (every cap
+   and block size per distance band, F3 shows hits) moves to step 3, where the caps change.
 3. Coarse destruction: support on blocks, pieces of blocks (100 m–km far), sliced detach, impact breakup by
    energy, mega missiles (50–500 m blasts); stress: 25-floor, 1 km, 5 km towers.
 4. Bigger world (map size, km height) and dense skyscraper districts (generator recipes, stand-ins far); meteor storm.
@@ -1206,6 +1207,22 @@ far; the budget picks the block size, so load changes how finely far things brea
 7. Editor controls (B build mode, shop → T, free cursor, hold RMB look, strokes, drag boxes) + procgen preview gallery;
    kept thin (experimental).
 8. Flamethrower, remote charges, jeep, vegetation, NPC routines (`[batch13]`, `[density]`).
+
+## [blocks] Support on bricks (Built 2026-12-18, batch 14 step 2; `coarse.rs`)
+- Big world only. Before the 5 cm support solve, `Coarse::find` floods **bricks** (16³ cells, one page, 0.8 m) from
+  the changed boxes: bricks within 16 cells of a change are split into their cell-connected parts (exact bonds: cells
+  touching across a face); every other brick is one node, solid / anchored, read without generating pages — a stored
+  page exactly, else terrain samples (anchor below the ground) and samples inside each structure shape overlapping it
+  (`Structure::prims_in`, height bands; `Layer::gen_cell` reads one generated cell). Far bonds are generous (two solid
+  bricks side by side hold). The flood goes down first; a part that reaches an anchor stands; a component that cannot
+  is detached at once (all its cells). Cached far bricks reset when structures or scars change
+  (`Terrain::version`); stored-page bricks are always read fresh. Over `MAX_NODES` (2 M) counts as standing (levels
+  above bricks come with km towers, step 3).
+- The 5 cm solve then covers only the change's reach (box ± `MAX_SPAN`+2, no climb to the first all-air layer):
+  `SnapSrc::take(.., bounded)`. Spans and small pieces stay its job.
+- Measured (test `a_tower_cut_at_its_base_comes_down`, 25 floors, 46.8 M cells): falls after 5 ticks instead of 26;
+  finding it ~0.8 s instead of 6.5 s (still reading every cell of the falling part — pieces of blocks, step 3, remove
+  that); the detach of 46.8 M cells is the other 2.3 s. Timers `stab_coarse`, `stab_fill`, `stab_solve` (TDBG).
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
