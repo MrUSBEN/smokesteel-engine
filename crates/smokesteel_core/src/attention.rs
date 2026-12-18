@@ -84,6 +84,14 @@ impl Eye {
         }
     }
 
+    /// In front of the camera (within `VIEW_COS` of the view direction), at any distance.
+    #[inline]
+    pub fn in_front(&self, q: V3) -> bool {
+        let (dx, dz) = (q.x - self.p.x, q.z - self.p.z);
+        let d = (dx * dx + dz * dz).sqrt();
+        d < 1e-3 || self.dir == (0.0, 0.0) || (dx * self.dir.0 + dz * self.dir.1) / d >= VIEW_COS
+    }
+
     /// Rate multiplier for a class (Far work does not step; it is resolved).
     #[inline]
     pub fn rate(a: Att) -> f32 {

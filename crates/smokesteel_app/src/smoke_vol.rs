@@ -22,6 +22,13 @@ pub const SIGMA_MAX: f32 = 60.0;
 const BRICK: usize = 8;
 /// More separate boxes than this and they are worked as one (each box is its own upload).
 const MAX_BOXES: usize = 12;
+/// Most voxels made again a frame (splat, sun and upload; ~1.2 ms per 100k on 16 threads). A bigger cloud is made in
+/// slabs of `SLAB` voxels across the level axis the sun lies least along, over a few frames; each slab splats the
+/// smoke on its sun side too, as far as the march reaches along that axis (`SUN_STEPS` × `SUN_STEP` = 4 m times the
+/// sun's part on it), so its sun shading is whole. A heavy missile's cloud after a few hits was ~1-5 M voxels: 8-50
+/// ms a frame.
+const VOX_FRAME: usize = 250_000;
+const SLAB: usize = 32;
 /// The march toward the sun for each voxel's light: step (m) and most steps (4 m).
 const SUN_STEP: f32 = 2.0 * G;
 const SUN_STEPS: usize = 20;
@@ -64,6 +71,8 @@ pub struct SmokeVol {
     pub outside: Vec<(V3, f32, [f32; 4])>,
     /// (centre, radius, peak extinction, albedo) per puff; kept between frames so the hot path does not allocate.
     sp: Vec<(V3, f32, f32, [f32; 3])>,
+    /// Where the next slab starts (voxel, on the slab axis) when a cloud is made over several frames (`VOX_FRAME`).
+    slab_z: usize,
 }
 
 impl SmokeVol {
@@ -96,6 +105,7 @@ impl SmokeVol {
             parts: Vec::new(),
             outside: Vec::new(),
             sp: Vec::new(),
+            slab_z: 0,
         }
     }
 
@@ -246,9 +256,45 @@ impl SmokeVol {
             }
         }
         merge(&mut regions);
-        for r in &regions {
-            let mine: Vec<usize> = (0..sp.len()).filter(|&i| self.pbox[i].overlaps(r)).collect();
-            self.region(queue, *r, &sp, &mine, sun_dir);
+        let total: usize = regions.iter().map(|r| r.size().iter().product::<usize>()).sum();
+        if total <= VOX_FRAME {
+            for r in &regions {
+                let mine: Vec<usize> = (0..sp.len()).filter(|&i| self.pbox[i].overlaps(r)).collect();
+                self.region(queue, *r, (2, r.lo[2], r.hi[2]), &sp, &mine, sun_dir);
+            }
+        } else {
+            // a big cloud: slabs from where the last frame stopped, up to the budget (at least one)
+            let ax = if sun_dir.x.abs() < sun_dir.z.abs() { 0 } else { 2 };
+            let sc = if ax == 0 { sun_dir.x } else { sun_dir.z };
+            let reach = ((SUN_STEPS as f32 * SUN_STEP * sc.abs()) / G).ceil() as usize + 1;
+            let mut slabs: Vec<(usize, usize, usize)> = Vec::new(); // (a0, a1, region)
+            for (ri, r) in regions.iter().enumerate() {
+                let mut a = r.lo[ax];
+                while a < r.hi[ax] {
+                    slabs.push((a, (a + SLAB).min(r.hi[ax]), ri));
+                    a += SLAB;
+                }
+            }
+            slabs.sort_unstable();
+            let start = slabs.iter().position(|s| s.0 >= self.slab_z).unwrap_or(0);
+            let mut used = 0;
+            for n in 0..slabs.len() {
+                let (a0, a1, ri) = slabs[(start + n) % slabs.len()];
+                let r = regions[ri];
+                let mut splat = r;
+                // its own slices, and the march's reach toward the sun
+                let (lo, hi) = if sc >= 0.0 { (a0, a1 + reach) } else { (a0.saturating_sub(reach), a1) };
+                splat.lo[ax] = lo.max(r.lo[ax]);
+                splat.hi[ax] = hi.min(r.hi[ax]);
+                let cost = splat.size().iter().product::<usize>();
+                if n > 0 && used + cost > VOX_FRAME {
+                    break;
+                }
+                used += cost;
+                let mine: Vec<usize> = (0..sp.len()).filter(|&i| self.pbox[i].overlaps(&splat)).collect();
+                self.region(queue, splat, (ax, a0, a1), &sp, &mine, sun_dir);
+                self.slab_z = a1;
+            }
         }
         for r in stale {
             let [sx, sy, sz] = r.size();
@@ -265,8 +311,9 @@ impl SmokeVol {
         Some((v3(c.lo[0] as f32 * G, c.lo[1] as f32 * G, c.lo[2] as f32 * G) + o, v3(c.hi[0] as f32 * G, c.hi[1] as f32 * G, c.hi[2] as f32 * G) + o))
     }
 
-    /// Splat the puffs `mine` (of `sp`) into box `region`, shade it and upload it.
-    fn region(&mut self, queue: &wgpu::Queue, region: Box3, sp: &[(V3, f32, f32, [f32; 3])], mine: &[usize], sun_dir: V3) {
+    /// Splat the puffs `mine` (of `sp`) into box `region`, shade it and upload its slices `keep` (axis, from, to; the
+    /// rest is smoke around them, for their sun shading).
+    fn region(&mut self, queue: &wgpu::Queue, region: Box3, keep: (usize, usize, usize), sp: &[(V3, f32, f32, [f32; 3])], mine: &[usize], sun_dir: V3) {
         let [sx, sy, sz] = region.size();
         let n = sx * sy * sz;
         // (the buffers only grow; each task clears its own row)
@@ -276,6 +323,7 @@ impl SmokeVol {
             self.out.resize(n, [0; 4]);
             self.out_tint.resize(n, [0; 4]);
         }
+        let _ts = smokesteel_core::bodies::Tdbg::new("sm_splat");
         // which puffs reach each z-slice, then splat one row per task
         let mut by_z: Vec<Vec<u32>> = vec![Vec::new(); sz];
         for &i in mine {
@@ -317,6 +365,8 @@ impl SmokeVol {
                 }
             });
         }
+        drop(_ts);
+        let _ts = smokesteel_core::bodies::Tdbg::new("sm_sun");
         // sun transmittance through the smoke, then encode
         {
             let (sig, alb) = (&self.sig, &self.alb);
@@ -331,6 +381,9 @@ impl SmokeVol {
             let mut rows: Vec<(&mut [[u8; 4]], &mut [[u8; 4]])> = self.out[..n].chunks_mut(sx).zip(self.out_tint[..n].chunks_mut(sx)).collect();
             par_for(&mut rows, |ri, (o, ot)| {
                 let (y, z) = (ri % sy, ri / sy);
+                if keep.0 == 2 && (z + region.lo[2] < keep.1 || z + region.lo[2] >= keep.2) {
+                    return;
+                }
                 let py = ((y + region.lo[1]) as f32 + 0.5) * G;
                 let pz = ((z + region.lo[2]) as f32 + 0.5) * G;
                 o.fill([0; 4]);
@@ -361,8 +414,28 @@ impl SmokeVol {
                 }
             });
         }
-        upload(queue, &self.tex, region, &self.out[..n]);
-        upload(queue, &self.tint, region, &self.out_tint[..n]);
+        drop(_ts);
+        let _ts = smokesteel_core::bodies::Tdbg::new("sm_upload");
+        if keep.0 == 2 {
+            // z slices are whole runs of the buffer
+            let (a, b) = ((keep.1 - region.lo[2]) * sx * sy, (keep.2 - region.lo[2]) * sx * sy);
+            let ub = Box3 { lo: [region.lo[0], region.lo[1], keep.1], hi: [region.hi[0], region.hi[1], keep.2] };
+            upload(queue, &self.tex, ub, &self.out[a..b]);
+            upload(queue, &self.tint, ub, &self.out_tint[a..b]);
+        } else {
+            // x slices: gathered row by row
+            let (x0, x1) = (keep.1 - region.lo[0], keep.2 - region.lo[0]);
+            let w = x1 - x0;
+            let mut o = Vec::with_capacity(w * sy * sz);
+            let mut t = Vec::with_capacity(w * sy * sz);
+            for row in 0..sy * sz {
+                o.extend_from_slice(&self.out[row * sx + x0..row * sx + x1]);
+                t.extend_from_slice(&self.out_tint[row * sx + x0..row * sx + x1]);
+            }
+            let ub = Box3 { lo: [keep.1, region.lo[1], region.lo[2]], hi: [keep.2, region.hi[1], region.hi[2]] };
+            upload(queue, &self.tex, ub, &o);
+            upload(queue, &self.tint, ub, &t);
+        }
     }
 }
 

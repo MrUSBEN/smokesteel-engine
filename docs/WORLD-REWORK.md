@@ -343,6 +343,11 @@ and acid simmer for minutes.
    **Built 2026-12-14** (ENGINE-SPEC `[levels]`): support checks moved to the worker (main thread ≤ 2.3 ms), pieces by
    distance (16 near → whole past 150 m), near draws merged per 3.2 m group, crater ground as churned soil/clay/stones
    with streaks. Resting rubble already bakes back into the world (S2b), so it rides the merged near draws.
+   **Changed 2026-12-18** (seen in play: a chimney hit from 240 m stood unmoved): pieces are capped by size too, 1 m
+   near growing to 10 m at 300 m (`piece_m`), so a long component past 150 m still breaks into a few big blocks; once an
+   event's piece cap is spent, big components still break at the 10 m size (`far_k`). Far pieces in front of the
+   camera keep falling under the full rules (the awake-piece cap bounds the cost); behind the camera, or at rest,
+   they still drop and settle as before.
 3. **Smoke, gas, clouds.** Cell size by event size and distance (20 cm leak near, 10–20 m nuke, one blob far), hard cell
    cap; drawn as a lit ray-marched volume with world-pinned noise, lit from inside by fire and blasts. Mushroom cloud
    rebuilt on it (fireball core, stem, rolling cap, skirt ring). Fixes the street fire's single-gas-box spike.

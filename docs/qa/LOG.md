@@ -128,3 +128,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 37 passed, 2 failed, 0 notes (188 s)
   - perf museum: avg 14.54 ms, worst 17.72 ms (baseline 11.20 / 13.77)
   - perf outskirts-walk: avg 10.18 ms, worst 15.60 ms (baseline 7.33 / 15.51)
+- 2026-12-18 — qa quick: 39 passed, 0 failed, 0 notes (155 s)

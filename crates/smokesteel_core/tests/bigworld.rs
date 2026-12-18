@@ -341,13 +341,17 @@ fn a_cut_far_away_drops_what_it_held_and_settles() {
     }
     let left = count_in(&g, [x0 - 8, y0 + 30, z0 - 8], [x0 + 12, y0 + 31, z0 + 12], |m| m == CONCRETE);
     assert_eq!(left, 0, "slab came loose");
-    // far (attention Far): the loose slab is not simulated falling — it drops straight onto what is below and
-    // settles into the world there
-    for _ in 0..60 {
+    // far (attention Far): a loose slab in view falls under the full rules (what you can see, you can bring down),
+    // one out of view drops straight down; either way, once at rest it settles into the world there
+    for _ in 0..900 {
         g.step(1.0 / 60.0);
+        if g.resolved.pieces > 0 && g.bodies.len() <= n0 {
+            break;
+        }
     }
     assert!(g.resolved.pieces > 0 && g.bodies.len() <= n0, "it dropped and settled: {} resolved, {} bodies (was {n0})", g.resolved.pieces, g.bodies.len());
-    let low = count_in(&g, [x0 - 8, y0 + 10, z0 - 8], [x0 + 12, y0 + 30, z0 + 12], |m| m == CONCRETE);
+    // (it falls for real now, so it may tip off its post: look around it, down to the ground)
+    let low = count_in(&g, [x0 - 40, y0, z0 - 40], [x0 + 44, y0 + 30, z0 + 44], |m| m == CONCRETE) - 4 * 4 * 10;
     assert!(low > 300, "the slab lies lower down now: {low} cells");
 }
 

@@ -899,7 +899,7 @@ impl Game {
             .bodies
             .iter()
             .filter(|b| !b.sleep && Some(b.id) != held)
-            .map(|b| (if eye.class(b.pos) == Att::View { 1 } else { 0 }, eye.d2(b.pos), b.id))
+            .map(|b| (if eye.class(b.pos) == Att::View || eye.class(b.pos) == Att::Far && eye.in_front(b.pos) { 1 } else { 0 }, eye.d2(b.pos), b.id))
             .collect();
         cand.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
         let mut over = awake - cap;
@@ -1214,7 +1214,8 @@ impl Game {
             self.piece_burst = (self.now, 0);
         }
         let room = PIECES_PER_EVENT.saturating_sub(self.piece_burst.1) as usize;
-        let k = (over.sqrt().round() as usize + 1).min(fracture_max(b.pos.dist(self.pl.p))).min(room).min(8);
+        let long = b.w.max(b.h).max(b.d) as f32 * VS;
+        let k = (over.sqrt().round() as usize + 1).min(fracture_max(b.pos.dist(self.pl.p), long)).min(room).min(8);
         if k < 2 {
             return false;
         }
@@ -1697,7 +1698,9 @@ impl Game {
         let (sx, sy, sz) = cells.iter().fold((0.0f32, 0.0f32, 0.0f32), |a, r| (a.0 + r.i as f32, a.1 + r.j as f32, a.2 + r.k as f32));
         let nc = cells.len() as f32;
         let at = v3((sx / nc + 0.5) * VS, (sy / nc + 0.5) * VS, (sz / nc + 0.5) * VS);
-        let kmax = fracture_max(at.dist(self.pl.p));
+        let (lo, hi) = cells.iter().fold(([i32::MAX; 3], [i32::MIN; 3]), |(lo, hi), c| ([lo[0].min(c.i), lo[1].min(c.j), lo[2].min(c.k)], [hi[0].max(c.i), hi[1].max(c.j), hi[2].max(c.k)]));
+        let long = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap_or(1) as f32 * VS;
+        let kmax = fracture_max(at.dist(self.pl.p), long);
         let burst = self.piece_burst.1 >= PIECES_PER_EVENT;
         let (mut big_pos, mut big_rad, mut big_m) = (V3::ZERO, 0.0, 0.0);
         let mut made: Vec<u32> = Vec::new();
@@ -1705,7 +1708,7 @@ impl Game {
             // a big component: one body straight from its cells, then broken on its grid (`fracture_body`)
             if let Some(id) = self.create_body(&cells, WORLD_FRAME, None, None) {
                 let bi = self.body_index(id).unwrap();
-                match if burst { None } else { self.fracture_body(bi, kmax) } {
+                match self.fracture_body(bi, if burst { far_k(&self.bodies[bi]) } else { kmax }) {
                     Some(ids) => made = ids,
                     None => made.push(id),
                 }
@@ -1973,10 +1976,10 @@ impl Game {
             self.piece_burst = (self.now, 0);
         }
         let burst = self.piece_burst.1 >= PIECES_PER_EVENT;
-        let at = self.body(id).map_or(V3::ZERO, |b| b.pos);
-        let kmax = fracture_max(at.dist(self.pl.p));
+        let (at, long) = self.body(id).map_or((V3::ZERO, 0.0), |b| (b.pos, b.w.max(b.h).max(b.d) as f32 * VS));
+        let kmax = fracture_max(at.dist(self.pl.p), long);
         let bi = self.body_index(id)?;
-        let made = match if burst { None } else { self.fracture_body(bi, kmax) } {
+        let made = match self.fracture_body(bi, if burst { far_k(&self.bodies[bi]) } else { kmax }) {
             Some(ids) => ids,
             None => vec![id],
         };
@@ -2132,6 +2135,11 @@ impl Game {
             .iter()
             .filter(|b| Some(b.id) != held && !b.is_shell())
             .filter_map(|b| match eye.class(b.pos) {
+                // a far piece in view keeps falling under the full rules (what you can see, you can bring down:
+                // a chimney cut 240 m off was dropped 0 cm and written back standing); the awake-piece cap
+                // (`cap_awake_pieces`) bounds what that costs. Behind the camera, at rest or burning it is
+                // finished as before.
+                Att::Far if !b.sleep && b.fire.is_empty() && eye.in_front(b.pos) => None,
                 Att::Far if !b.sleep || !b.fire.is_empty() || b.debris && b.still > 2.0 => Some((eye.d2(b.pos), b.id)),
                 Att::Hidden if b.debris && b.sleep && b.fire.is_empty() && b.still > 0.5 => Some((eye.d2(b.pos), b.id)),
                 _ => None,
@@ -2308,17 +2316,27 @@ fn spread_pick(pts: &[V3], n: usize) -> Vec<V3> {
 /// Cut a broken-off piece into chunks by its materials' `frag` sizes: random seeds about `frag` apart, every cell
 /// goes to its nearest seed (distance jittered per cell, so the cracks wander), then each chunk is split into its
 /// connected parts. Metal, wood and anything with `frag` 0 stay whole (rebar rides with the chunk around it).
-/// Most pieces a component breaks into at `d` m from the player: 16 within `FRACTURE_NEAR_M`, then fewer (bigger)
-/// with distance, whole past `FRACTURE_FAR_M` (WORLD-REWORK round 4 step 2: piece size by distance).
-pub fn fracture_max(d: f32) -> usize {
-    if d >= FRACTURE_FAR_M {
-        1
-    } else {
-        ((16.0 * FRACTURE_NEAR_M / d.max(FRACTURE_NEAR_M)).round() as usize).clamp(2, 16)
-    }
+/// Most pieces a component `long` m along its longest side breaks into at `d` m from the player: 16 within
+/// `FRACTURE_NEAR_M`, then fewer (bigger) with distance, and never pieces bigger than `piece_m(d)` (1 m near up to
+/// 10 m far, `PIECE_FAR_M`), so anything you can see breaks into a few big blocks you can watch fall (a chimney cut
+/// 240 m off stayed one piece standing on its stub; WORLD-REWORK round 4 step 2, sizes 1-10 m by distance).
+pub fn fracture_max(d: f32, long: f32) -> usize {
+    let by_count = if d >= FRACTURE_FAR_M { 1 } else { ((16.0 * FRACTURE_NEAR_M / d.max(FRACTURE_NEAR_M)).round() as usize).clamp(2, 16) };
+    let by_size = (long / piece_m(d)).ceil() as usize;
+    by_count.max(by_size).clamp(1, 16)
+}
+/// Pieces a big component breaks into once the event's piece cap (`PIECES_PER_EVENT`) is spent: pieces of the far
+/// size (`PIECE_FAR_M`), so a tower cut near still comes down as a few big blocks, not one piece standing on its stub.
+fn far_k(b: &Body) -> usize {
+    ((b.w.max(b.h).max(b.d) as f32 * VS / PIECE_FAR_M).ceil() as usize).clamp(1, 16)
+}
+/// Largest piece a break-off makes at `d` m (1 m at `FRACTURE_NEAR_M`, growing with distance to `PIECE_FAR_M`).
+pub fn piece_m(d: f32) -> f32 {
+    (d / FRACTURE_NEAR_M).clamp(1.0, PIECE_FAR_M)
 }
 pub const FRACTURE_NEAR_M: f32 = 30.0;
 pub const FRACTURE_FAR_M: f32 = 150.0;
+pub const PIECE_FAR_M: f32 = 10.0;
 
 fn fracture(cells: Vec<Cell>, kmax: usize, rng: &mut crate::math::Rng) -> Vec<Vec<Cell>> {
     let _tdbg = crate::bodies::Tdbg::new("fracture");

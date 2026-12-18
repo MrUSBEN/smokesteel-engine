@@ -3062,12 +3062,16 @@ impl Renderer {
         };
         self.big_sky = big;
         let t_sv = std::time::Instant::now();
+        let _tsv = smokesteel_core::bodies::Tdbg::new("rec_smoke_vol");
         let smoke_box = self.smoke_vol.update(&self.queue, &game.smoke, smokesteel_core::math::v3(sd.x, sd.y, sd.z), self.vo_m());
         self.stats.smoke_vol_ms = t_sv.elapsed().as_secs_f32() * 1000.0;
+        drop(_tsv);
         let sky = hex(SKY);
         // dynamic lights, nearest first
         let cp = game.cam_pos;
+        let tl = smokesteel_core::bodies::Tdbg::new("rec_game_lights");
         let mut ls = game.lights();
+        drop(tl);
         ls.sort_by(|a, b| (a.pos - cp).len().total_cmp(&(b.pos - cp).len()));
         ls.truncate(MAX_LIGHTS);
         let rows: Vec<[f32; 12]> = ls
@@ -3082,8 +3086,12 @@ impl Renderer {
         }
         self.stats.lights = rows.len() as u32;
         let steady: Vec<bool> = ls.iter().map(|l| l.steady).collect();
+        let tl = smokesteel_core::bodies::Tdbg::new("rec_lshadow");
         self.lshadow.update(&self.queue, &rows, &steady);
+        drop(tl);
+        let tl = smokesteel_core::bodies::Tdbg::new("rec_fog");
         let has_fog = self.fog.update(&self.queue, game, rows.len());
+        drop(tl);
         // ground tiles cover everything: the far heightfield only draws its water
         let ground_ready = self.ground.as_ref().is_some_and(|g| g.complete);
         let g = Globals {

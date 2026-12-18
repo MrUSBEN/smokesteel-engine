@@ -498,3 +498,15 @@ prints `DRAIN` (components broken off a tick and each phase's total) and `BODY M
 QA quick on this machine state: museum and outskirts-walk over baseline, but the previous build measured the same
 side by side (museum 13.7–13.9 new vs 12.1–14.7 old; flood-call worst 11.0–11.4 new vs 19.2–19.9 old). Baselines not
 re-accepted from that run.
+
+## Heavy-missile smoke spike (2026-12-18)
+After a few heavy missiles (`ROCKETS[5]`) the smoke volume (10 cm grid, re-made from every puff each frame on the
+CPU: splat, sun march, upload) covered 0.5–1.9 M voxels: 5–12 ms a frame (play log: "record lights" up to 52 ms with
+the GPU at 7–11 ms). Now at most `VOX_FRAME` = 250k voxels are made a frame; a bigger cloud is made in 32-voxel slabs
+over a few frames (each slab splats its sun side too, so shading has no seams). Four-hit replay: frames over 2 ms in
+the smoke update 440 → 0; QA smoke view worst 26 → 18 ms; the look is the same (shots side by side). Applies to every
+smoke source (fires, gas, any blast), not one weapon.
+
+Far hits (same day): a far piece in view now falls under the full rules instead of being dropped and baked at once,
+which also took the 300 ms bake hitch seen after a 240 m chimney hit out of play (bake happens when it comes to rest).
+
