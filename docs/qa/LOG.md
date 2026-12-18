@@ -168,3 +168,5 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view weather-storm: mean diff 2.60, changed 3.6 % (diff-weather-storm.png; `--qa accept` if intended)
   - perf outskirts-walk: avg 11.79 ms, worst 17.84 ms (baseline 7.71 / 12.23)
   - perf outskirts-fly: avg 13.45 ms, worst 18.09 ms (baseline 9.36 / 13.46)
+- 2026-12-18 — qa quick: 46 passed, 0 failed, 0 notes (195 s)
+- 2026-12-18 — release v0.9.0: QA sweep quick (user asked to release; baselines re-stored quiet the same day), 46/46 passed.
