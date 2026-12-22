@@ -220,3 +220,8 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view mountains: mean diff 5.24, changed 2.9 % (diff-mountains.png; `--qa accept` if intended)
   - view weather-fog: mean diff 5.76, changed 3.9 % (diff-weather-fog.png; `--qa accept` if intended)
   - view weather-storm: mean diff 5.54, changed 8.5 % (diff-weather-storm.png; `--qa accept` if intended)
+- 2026-12-22 — qa quick: 44 passed, 4 failed, 0 notes (191 s)
+  - view village: mean diff 9.77, changed 8.4 % (diff-village.png; `--qa accept` if intended)
+  - view mountains: mean diff 5.23, changed 2.9 % (diff-mountains.png; `--qa accept` if intended)
+  - view weather-fog: mean diff 5.70, changed 3.8 % (diff-weather-fog.png; `--qa accept` if intended)
+  - view weather-storm: mean diff 5.25, changed 8.3 % (diff-weather-storm.png; `--qa accept` if intended)

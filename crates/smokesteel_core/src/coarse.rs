@@ -72,6 +72,8 @@ pub const NEAR: i32 = 2;
 /// Neighbours a waiting search (`Search`) looks at a tick, over all of them; one not known yet counts `SEARCH_NEW`.
 const SEARCH_WORK: usize = 24_000;
 const SEARCH_NEW: usize = 12;
+/// And each building shape looked at to see what goes across a face.
+const SEARCH_LOOK: usize = 12;
 /// At most this many nodes per flood; a bigger structure counts as standing.
 pub const MAX_NODES: usize = 400_000;
 /// Work a tick may spend breaking off huge components (blocks, and 64 loose cells as one) before the rest wait.
@@ -148,6 +150,17 @@ pub struct Coarse {
     /// Blocks of each level 1.. holding a stored page, and the page count they were made at.
     stored: Vec<FxSet<[i32; 3]>>,
     stored_n: usize,
+    /// Blocks of each level 1.. with a smaller voided block inside, and how many voids they were made from.
+    cut: Vec<FxSet<[i32; 3]>>,
+    cut_n: usize,
+    /// Blocks reaching into more than one structure (`shared`), and what goes across a block's faces (`touches`).
+    shared: FxMap<Blk, bool>,
+    shared_v: usize,
+    faces: FxMap<(Blk, u8), bool>,
+    /// The same where an edited page was read: good until the world moves on, so for one `search` call only.
+    faces_now: FxMap<(Blk, u8), bool>,
+    /// Shapes looked at by `touches` and `shared` so far: counted as search work.
+    looked: usize,
     /// Holes whose rim is still to be searched for what they left hanging (`void_sphere`): cell, radius, rim level.
     pub(crate) shells: VecDeque<([i32; 3], i32, u8)>,
     /// Searches under way, oldest first.
@@ -205,6 +218,7 @@ impl Coarse {
     /// Forget cached occupancy (the generator changed: a building placed, a void cut).
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.faces.clear();
     }
 
     /// Blocks inside cells `lo..hi` became voids, which took the generator from version `was` to `now`: forget what was
@@ -217,6 +231,10 @@ impl Coarse {
         self.cache.retain(|b, _| {
             let n = side(b.0) * B;
             (0..3).any(|a| b.1[a] * n >= hi[a] || (b.1[a] + 1) * n <= lo[a])
+        });
+        self.faces.retain(|(b, _), _| {
+            let n = side(b.0) * B;
+            (0..3).any(|a| b.1[a] * n > hi[a] || (b.1[a] + 1) * n < lo[a])
         });
         self.gen = now;
     }
@@ -358,7 +376,12 @@ impl Coarse {
         if ver != self.gen {
             self.cache.clear();
             self.cols.clear();
+            self.faces.clear();
             self.gen = ver;
+        }
+        if self.shared_v != t.structures.version() {
+            self.shared.clear();
+            self.shared_v = t.structures.version();
         }
         if self.stored_n != w.mat.page_count() || self.stored.is_empty() {
             self.stored = (0..=MAX_L).map(|_| FxSet::default()).collect();
@@ -372,6 +395,109 @@ impl Coarse {
             }
             self.stored_n = w.mat.page_count();
         }
+        if self.cut_n != t.void_count() || self.cut.is_empty() {
+            self.cut = (0..=MAX_L).map(|_| FxSet::default()).collect();
+            self.note_cut(&t.voids());
+            self.cut_n = t.void_count();
+        }
+    }
+
+    /// The level of the block holding brick `b` in a search: the biggest whose box is far enough from every change in
+    /// `near` (or no finer than that change's own level) and holds no edit or part of a hole.
+    fn level_of(&mut self, t: &Terrain, near: &[([i32; 6], u8)], b: [i32; 3]) -> u8 {
+        for l in (1..=MAX_L).rev() {
+            let n = side(l);
+            let k = b.map(|v| v.div_euclid(n));
+            let lo = k.map(|v| v * n);
+            let ok = near.iter().all(|(c, lb)| {
+                l <= *lb || (0..3).map(|a| (c[a] - (lo[a] + n - 1)).max(lo[a] - c[a + 3]).max(0)).max().unwrap_or(0) >= NEAR * n
+            });
+            if ok && !self.mixed(t, l, k) {
+                return l;
+            }
+        }
+        0
+    }
+
+    /// Note voided blocks `b` in `cut`.
+    fn note_cut(&mut self, b: &[Blk]) {
+        for &(v, k) in b {
+            for l in v + 1..=MAX_L {
+                // (known: then all above it are too)
+                if !self.cut[l as usize].insert(k.map(|c| c.div_euclid(side(l - v)))) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Does block (`l`, `k`) reach into more than one structure? The street between them is air: taken whole, it
+    /// carried a hanging tower on its neighbour.
+    fn shared(&mut self, t: &Terrain, l: u8, k: [i32; 3]) -> bool {
+        *self.shared.entry((l, k)).or_insert_with(|| {
+            self.looked += 1;
+            let n = side(l) * B;
+            let o = k.map(|v| v * n);
+            t.structures.overlapping(o, o.map(|v| v + n)).len() > 1
+        })
+    }
+
+    /// Does anything built go across face `f` (`DIRS`) of block `b`, solid cell against solid cell?
+    fn touches(&mut self, w: &World, t: &Terrain, b: Blk, f: usize) -> bool {
+        if let Some(&v) = self.faces.get(&(b, f as u8)).or_else(|| self.faces_now.get(&(b, f as u8))) {
+            return v;
+        }
+        let mut looked = 2;
+        let n = side(b.0) * B;
+        let o = b.1.map(|v| v * n);
+        let ax = f / 2;
+        // the last cell on this side, the first on the other
+        let (own, far) = if f % 2 == 0 { (o[ax], o[ax] - 1) } else { (o[ax] + n - 1, o[ax] + n) };
+        let (mut lo, mut hi) = (o, o.map(|v| v + n));
+        (lo[ax], hi[ax]) = (own.min(far), own.max(far) + 1);
+        let mut edited = false;
+        let v = {
+            let gone = t.void_test();
+            let mut solid = |q: [i32; 3]| {
+                if let Some(p) = w.mat.page(idx(q[0], q[1], q[2])) {
+                    edited = true;
+                    let c = q.map(|v| v.rem_euclid(B));
+                    return p[(c[0] + B * (c[2] + B * c[1])) as usize] != 0;
+                }
+                !gone(q.map(|v| v.div_euclid(B))) && t.structures.cell(q[0], q[1], q[2]).map_or_else(|| (q[1] as f32 + 0.5) * VS < t.height((q[0] as f32 + 0.5) * VS, (q[2] as f32 + 0.5) * VS), |c| c != 0)
+            };
+            let mut across = |mut q: [i32; 3]| {
+                q[ax] = own;
+                solid(q) && {
+                    q[ax] = far;
+                    solid(q)
+                }
+            };
+            let (u, v) = ((ax + 1) % 3, (ax + 2) % 3);
+            t.structures.overlapping(lo, hi).iter().any(|s| {
+                s.prims_in(lo, hi).filter(|p| p.mat != 0).any(|p| {
+                    looked += 1;
+                    let a = [0, 1, 2].map(|k| p.lo[k].max(lo[k]));
+                    let z = [0, 1, 2].map(|k| p.hi[k].min(hi[k]) - 1);
+                    (0..9).any(|i| {
+                        let mut q = a;
+                        q[u] = a[u] + (z[u] - a[u]) * (i % 3) / 2;
+                        q[v] = a[v] + (z[v] - a[v]) * (i / 3) / 2;
+                        across(q)
+                    }) || p.any_skin(a, z, &mut across)
+                })
+            })
+        };
+        self.looked += looked;
+        if edited { &mut self.faces_now } else { &mut self.faces }.insert((b, f as u8), v);
+        v
+    }
+
+    /// Is block (`l`, `k`) not as built inside: an edited page or part of a hole in it? A search opens such a block up
+    /// instead of taking it whole: a gap shot through a chimney is empty pages, and read as one solid block it held up
+    /// everything over it.
+    fn mixed(&mut self, t: &Terrain, l: u8, k: [i32; 3]) -> bool {
+        l > 0 && (self.stored[l as usize].contains(&k) || self.cut[l as usize].contains(&k) || self.shared(t, l, k))
     }
 
     /// Flood from `seeds` over split bricks `fine` and blocks whose level follows the distance to `near` (boxes in
@@ -387,34 +513,26 @@ impl Coarse {
     fn search(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, s: &mut Search, work: &mut usize) -> bool {
         let _tf = crate::bodies::Tdbg::new("coarse_flood");
         let Search { near, seeds, held, out, front, nodes, big } = s;
-        // the level of the block holding brick b: the biggest whose box is far enough from every change (or no finer
-        // than that change's own level)
-        let level_of = |b: [i32; 3]| -> u8 {
-            for l in (1..=MAX_L).rev() {
-                let n = side(l);
-                let lo = [b[0].div_euclid(n) * n, b[1].div_euclid(n) * n, b[2].div_euclid(n) * n];
-                let ok = near.iter().all(|(c, lb)| {
-                    l <= *lb || (0..3).map(|a| (c[a] - (lo[a] + n - 1)).max(lo[a] - c[a + 3]).max(0)).max().unwrap_or(0) >= NEAR * n
-                });
-                if ok {
-                    return l;
-                }
-            }
-            0
-        };
-        let node_of = |b: [i32; 3]| -> Node {
-            let l = level_of(b);
-            let n = side(l);
-            Node { l, k: [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)], p: 0 }
-        };
         const DIRS: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
-        let mut nbs: Vec<[i32; 3]> = Vec::new();
+        self.faces_now.clear();
+        let mut nbs: Vec<([i32; 3], u8)> = Vec::new();
+        let mut open: Vec<Blk> = Vec::new();
         loop {
             let Front { mut seen, mut q, mut local } = match front.take() {
                 Some(f) => f,
                 None => {
                     let Some(seed) = seeds.pop() else { break };
                     if held.contains_key(&seed) {
+                        continue;
+                    }
+                    if seed.l > 0 && self.level_of(t, near, seed.k.map(|v| v * side(seed.l))) < seed.l {
+                        for i in 0..64 {
+                            let k = [seed.k[0] * 4 + i % 4, seed.k[1] * 4 + i / 16, seed.k[2] * 4 + i / 4 % 4];
+                            if self.occ(w, t, (seed.l - 1, k)) & SOLID != 0 {
+                                seeds.push(Node { l: seed.l - 1, k, p: 0 });
+                            }
+                        }
+                        *work = work.saturating_sub(64);
                         continue;
                     }
                     Front { seen: vec![seed], q: VecDeque::from([seed]), local: FxSet::from_iter([seed]) }
@@ -437,7 +555,6 @@ impl Coarse {
                     break;
                 }
                 let sz = side(n.l);
-                let st = if n.l == 0 { 1 } else { side(n.l - 1) };
                 let lo = [n.k[0] * sz, n.k[1] * sz, n.k[2] * sz];
                 for (f, d) in DIRS.iter().enumerate() {
                     let ax = f / 2;
@@ -455,24 +572,32 @@ impl Coarse {
                     if my_face.is_some_and(|mf| mf.iter().all(|&r| r == 0)) {
                         continue;
                     }
-                    // neighbour bricks across this face, one per next-level-down block
+                    // what lies across this face: the block of this size, or where the search looks closer (a change near,
+                    // an edit or a hole inside) the smaller ones along the face
                     nbs.clear();
-                    let mut u = 0;
-                    while u < sz {
-                        let mut v = 0;
-                        while v < sz {
-                            let mut b = lo;
-                            b[ax] = at;
-                            b[ua] += u;
-                            b[va] += v;
-                            nbs.push(b);
-                            v += st;
+                    let mut across = lo;
+                    across[ax] = at;
+                    open.push((n.l, across));
+                    while let Some((l, b)) = open.pop() {
+                        let at = self.level_of(t, near, b);
+                        if at >= l {
+                            nbs.push((b, at));
+                            continue;
                         }
-                        u += st;
+                        let st = side(l - 1);
+                        for u in 0..4 {
+                            for v in 0..4 {
+                                let mut c = b;
+                                c[ua] += u * st;
+                                c[va] += v * st;
+                                open.push((l - 1, c));
+                            }
+                        }
                     }
                     let known = self.cache.len();
-                    for &b in nbs.iter() {
-                        let m = node_of(b);
+                    let looked = self.looked;
+                    for &(b, l) in nbs.iter() {
+                        let m = Node { l, k: b.map(|v| v.div_euclid(side(l))), p: 0 };
                         if m.l == 0 {
                             if let Some(fb) = fine.get(&b) {
                                 for (pi, part) in fb.parts.iter().enumerate() {
@@ -496,6 +621,10 @@ impl Coarse {
                         if local.contains(&m) || self.occ(w, t, (m.l, m.k)) & SOLID == 0 {
                             continue;
                         }
+                        // (bricks side by side are near enough; between bigger blocks something has to go across)
+                        if (n.l > 0 || m.l > 0) && !if m.l < n.l { self.touches(w, t, (m.l, m.k), f ^ 1) } else { self.touches(w, t, (n.l, n.k), f) } {
+                            continue;
+                        }
                         local.insert(m);
                         seen.push(m);
                         // down first: a standing structure finds the ground in about its height
@@ -505,7 +634,7 @@ impl Coarse {
                             q.push_back(m);
                         }
                     }
-                    *work = work.saturating_sub(nbs.len() + (self.cache.len() - known) * SEARCH_NEW);
+                    *work = work.saturating_sub(nbs.len() + (self.cache.len() - known) * SEARCH_NEW + (self.looked - looked) * SEARCH_LOOK);
                 }
             }
             *nodes += seen.len();
@@ -630,11 +759,12 @@ fn shapes_in(t: &Terrain, o: [i32; 3], hi: [i32; 3]) -> bool {
             let z = [p.hi[0].min(hi[0]) - 1, p.hi[1].min(hi[1]) - 1, p.hi[2].min(hi[2]) - 1];
             let m = [(a[0] + z[0]) / 2, (a[1] + z[1]) / 2, (a[2] + z[2]) / 2];
             // the structure's own cell (an opening carved later in its list clears it); scars ignored here
-            for q in [m, a, z, [a[0], m[1], z[2]], [z[0], m[1], a[2]]] {
+            let holds = |q: [i32; 3]| {
                 // (gone first: in a blown-out block every shape was looked up in the building before being skipped, 100 ms)
-                if !gone([q[0].div_euclid(B), q[1].div_euclid(B), q[2].div_euclid(B)]) && s.cell(q[0], q[1], q[2]).is_some_and(|c| c != 0) {
-                    return true;
-                }
+                !gone([q[0].div_euclid(B), q[1].div_euclid(B), q[2].div_euclid(B)]) && s.cell(q[0], q[1], q[2]).is_some_and(|c| c != 0)
+            };
+            if [m, a, z, [a[0], m[1], z[2]], [z[0], m[1], a[2]]].into_iter().any(holds) || p.any_skin(a, z, holds) {
+                return true;
             }
         }
     }
@@ -1037,6 +1167,10 @@ impl Game {
             }
         }
         self.coarse.forget(a, b, was, ver());
+        if !self.coarse.cut.is_empty() {
+            self.coarse.note_cut(blocks);
+            self.coarse.cut_n = t.void_count();
+        }
         self.world.mat.regen_box(a, b);
         self.world.shade.regen_box(a, b);
         let _tc = crate::bodies::Tdbg::new("dc_cols");
@@ -1046,21 +1180,24 @@ impl Game {
         self.note_load(a, b);
     }
 
-    /// Take bricks `list` (inside cells `lo..hi`) out of the world and break off what they alone held up.
-    pub(crate) fn take_blocks(&mut self, t: &Terrain, list: &[Blk], lo: [i32; 3], hi: [i32; 3], foot: Option<([i32; 3], [i32; 3])>, lean: V3) {
-        let set: FxSet<Blk> = list.iter().copied().collect();
+    /// Take bricks `list` (inside cells `lo..hi`) out of the world and, with `foot`, break off what they and the rest of
+    /// their `storey` (gone in earlier ticks) alone held up.
+    pub(crate) fn take_blocks(&mut self, t: &Terrain, list: &[Blk], lo: [i32; 3], hi: [i32; 3], foot: Option<([i32; 3], [i32; 3])>, storey: &[[i32; 3]], lean: V3) {
+        let set: FxSet<[i32; 3]> = storey.iter().copied().chain(list.iter().map(|b| b.1)).collect();
         let mut pages: Vec<usize> = list.iter().map(|b| idx(b.1[0] * B, b.1[1] * B, b.1[2] * B)).filter(|&p| self.world.mat.has_page(p)).collect();
         pages.sort_unstable();
-        self.drop_blocks(t, list, &pages, lo, hi);
+        if !list.is_empty() {
+            self.drop_blocks(t, list, &pages, lo, hi);
+        }
         let Some(foot) = foot else { return };
         self.coarse.refresh(&self.world, t);
         // what touches them, brick by brick
         let mut seeds = Vec::new();
         let mut seen: FxSet<[i32; 3]> = FxSet::default();
-        for b in list {
+        for b in &set {
             for d in [[0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]] {
-                let k = [b.1[0] + d[0], b.1[1] + d[1], b.1[2] + d[2]];
-                if !set.contains(&(0, k)) && seen.insert(k) && self.coarse.occ(&self.world, t, (0, k)) & SOLID != 0 {
+                let k = [b[0] + d[0], b[1] + d[1], b[2] + d[2]];
+                if !set.contains(&k) && seen.insert(k) && self.coarse.occ(&self.world, t, (0, k)) & SOLID != 0 {
                     seeds.push(Node { l: 0, k, p: 0 });
                 }
             }

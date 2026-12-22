@@ -74,6 +74,41 @@ impl Prim {
         Prim { lo, hi, shape, mat }
     }
     #[inline]
+    /// Does `f` say yes at a cell of this shape's skin inside cells `a..=z`? Round and sloped shapes only: what is
+    /// hollowed out of one (a chimney, a silo, a roof) leaves just the skin, which the box's corners and middle miss.
+    pub fn any_skin(&self, a: [i32; 3], z: [i32; 3], mut f: impl FnMut([i32; 3]) -> bool) -> bool {
+        const GAP: i32 = 6;
+        let (lo, hi) = (self.lo, self.hi);
+        match self.shape {
+            Shape::Box => false,
+            Shape::Cyl => {
+                let (r, cx, cz) = ((hi[0] - lo[0]) as f32 * 0.5, (lo[0] + hi[0]) as f32 * 0.5, (lo[2] + hi[2]) as f32 * 0.5);
+                let n = ((std::f32::consts::TAU * r) as i32 / GAP).clamp(8, 512);
+                (0..n).any(|k| {
+                    let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+                    let (x, w) = ((cx + c * (r - 1.0)).floor() as i32, (cz + s * (r - 1.0)).floor() as i32);
+                    x >= a[0] && x <= z[0] && w >= a[2] && w <= z[2] && [(a[1] + z[1]) / 2, a[1], z[1]].into_iter().any(|y| f([x, y, w]))
+                })
+            }
+            _ => {
+                // the top cell of each column
+                let step = |k: usize| ((z[k] - a[k]) / 24).max(GAP - 2) as usize;
+                (a[2]..=z[2]).step_by(step(2)).any(|w| {
+                    (a[0]..=z[0]).step_by(step(0)).any(|x| {
+                        let (dx, dz) = ((2 * x + 1 - lo[0] - hi[0]).abs(), (2 * w + 1 - lo[2] - hi[2]).abs());
+                        let up = match self.shape {
+                            Shape::Cone => hi[0] - lo[0] - ((dx * dx + dz * dz) as f32).sqrt().ceil() as i32,
+                            Shape::GableX => hi[2] - lo[2] - dz,
+                            Shape::GableZ => hi[0] - lo[0] - dx,
+                            _ => return false,
+                        };
+                        let y = (lo[1] + up.div_euclid(2)).min(hi[1] - 1);
+                        up >= 0 && y >= a[1] && y <= z[1] && f([x, y, w])
+                    })
+                })
+            }
+        }
+    }
     pub fn contains(&self, x: i32, y: i32, z: i32) -> bool {
         let (lo, hi) = (self.lo, self.hi);
         if x < lo[0] || y < lo[1] || z < lo[2] || x >= hi[0] || y >= hi[1] || z >= hi[2] {

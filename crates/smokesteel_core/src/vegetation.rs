@@ -74,7 +74,7 @@ pub struct Vegetation {
 
 impl Default for Vegetation {
     fn default() -> Vegetation {
-        Vegetation { on: true, tiles: HashMap::new(), cleared: HashSet::new(), count: 0, version: 0 }
+        Vegetation { on: false, tiles: HashMap::new(), cleared: HashSet::new(), count: 0, version: 0 }
     }
 }
 

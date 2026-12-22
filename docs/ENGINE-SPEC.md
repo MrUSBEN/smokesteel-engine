@@ -1529,6 +1529,13 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
   `SMASH_GAP` ticks. A hole forgets the occupancy known around it only (`Coarse::forget`), not the whole city's.
   `meteor-storm`: 24-35 ms average (66 before), worst 57-105 (281). **Still over the 33 ms target**, as is `titan-downtown`
   (one 80-100 ms frame).
+- **What a search calls joined (Built 2026-12-22, night).** Chimney tops and tower parts stayed in the air because the search
+  thought they stood. Now: a block is taken whole only if nothing in it is edited or voided and it reaches into one structure
+  (`Coarse::mixed`, `shared`); between blocks above bricks something solid must go across the face, cell against cell
+  (`touches`) - before, a cut tower was carried by its neighbour across the street; round and sloped shapes are sampled on
+  their skin (`Prim::any_skin`) - a hollow chimney read as air; a crushed storey asks what stood on all its stages, not the
+  last one's. Known rest: a scrap under ~1 m3 inside one 3.2 m rim block may stay. Tests `a_chimney_shot_through_*`,
+  `a_*_hole_*leaves_nothing_in_the_air` (they flood the world cell by cell, not through `coarse.rs`).
 - `has_support` asks a coarse piece about bricks, which is what it rests on; before, resting pieces were woken for ever.
 - The far mesh cache (`LOD_MB`) trims by its overshoot and waits for the result (`TALL_SETTLE`): it used to drop and rebuild
   ~100 MB of downtown in a loop.

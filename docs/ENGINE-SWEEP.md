@@ -133,3 +133,19 @@ target machine is several times weaker.
 | 7 | Residents near the player as full people, then vegetation: a complete redo of how both look | the earlier order, moved behind this |
 
 Each step ends with a test, a QA scenario, a shot and its cost in F3.
+
+## 11. Asked for after play-test 2026-12-22 (night)
+In this order; the user's words in brackets.
+1. **Nothing is lost when it breaks** ("conserve the mass ... with no performance loss"). Mass that does not survive as a chunk
+   (blast holes, crushed storeys, crumpled ends, pieces a hole swallows, crumbs) becomes rubble: crude falling blocks metres
+   across, in the material they came from, that settle as mounds on the first surface they meet, roofs too, and grow as more
+   lands. Pieces that survive stay as they are. A fixed budget a tick; over it, rubble merges into fewer and bigger blocks.
+   Way: falling blocks as a small list, settled mounds as placed structures (cones), so they are solid, breakable, carried by
+   the roof under them and drawn at every distance.
+2. **Bedrock kilometres down** ("deep digging is something i would surely want"). The world ends at height 0, ~33 m under the
+   fields. A Titan's bowl is worked out to ~-150 m but cut off at 0; the next missile bursts at 0, far above that ground, and
+   digs nothing. Also: big missiles write a preset bowl (`BIG`, `Scar`) whatever they hit; small blasts already go by energy
+   against strength (`[blast]`). Both should.
+3. **Surfaces first** ("this should be everywhere"). Everything built loads its outer layer only; what is inside is made when
+   something opens the surface or someone gets close enough to see in. Measure first what interiors cost to load.
+4. **Residents and plants that belong in this world.** Better, but not there; plants are off until then (`veg on`).

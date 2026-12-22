@@ -477,7 +477,7 @@ pub const HELP: &[&str] = &[
     "weather [PRESET|KEY V] [now]  weather: presets clear/overcast/storm/foggy morning/blizzard/dusk; keys as in the panel",
     "hour H [now]             time of day",
     "gpos X Z                 Outskirts: go to global metres X Z (river: 1128 1000, village: 826 1000)",
-    "veg [on|off]             trees and bushes (on by default)",
+    "veg [on|off]             trees and bushes (off by default)",
     "god [on|off]             nobody can hurt the player (guards still shoot)",
     "sandbox                  all tools",
     "money N                  set money",

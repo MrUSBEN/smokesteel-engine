@@ -691,7 +691,7 @@ impl Ctx {
                     }
                 }
             }
-            // veg [off]: the vegetation layer (on by default)
+            // veg [off]: the vegetation layer (off by default)
             "veg" => g.veg.on = parts.get(1) != Some(&"off"),
             // jeep X Z [YAW]: park a jeep on the ground at global metres (x, z)
             "jeep" => {

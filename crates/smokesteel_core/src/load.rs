@@ -372,10 +372,9 @@ impl Game {
             f.at = end;
             f.next = tick + STEP;
             let done = end >= f.bricks.len();
-            if done {
-                self.loads.falls.swap_remove(i);
-            }
-            self.crush(part, lean, foot, done);
+            // (all its stages: a corner that stood on the first one alone was never asked about)
+            let storey = if done { self.loads.falls.swap_remove(i).bricks } else { Vec::new() };
+            self.crush(part, lean, foot, done, &storey);
             return;
         }
         let Some(i) = self.loads.checks.iter().position(|c| c.due <= tick) else { return };
@@ -446,27 +445,28 @@ impl Game {
             self.loads.falls.push(Fall { bricks, at: 0, each: n.div_ceil(STAGES), next: tick, lean: v.lean, foot: (s.lo, s.hi) });
         } else {
             self.loads.crushed += bricks.len();
-            self.crush(bricks, v.lean, (s.lo, s.hi), true);
+            self.crush(bricks, v.lean, (s.lo, s.hi), true, &[]);
         }
     }
 
     /// Crush bricks of a storey: they burst into dust and grit, and (`last`: a storey still going has parts left that
     /// hold) what they alone held breaks off leaning `lean`.
-    fn crush(&mut self, bricks: Vec<[i32; 3]>, lean: V3, foot: ([i32; 3], [i32; 3]), last: bool) {
+    fn crush(&mut self, bricks: Vec<[i32; 3]>, lean: V3, foot: ([i32; 3], [i32; 3]), last: bool, storey: &[[i32; 3]]) {
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
         let bricks: Vec<Blk> = bricks.into_iter().filter(|b| self.coarse.occ(&self.world, &t, (0, *b)) & 1 != 0).map(|b| (0, b)).collect();
-        if bricks.is_empty() {
+        // (the last of a storey already gone some other way: what stood on it is still to be asked about)
+        if bricks.is_empty() && storey.is_empty() {
             return;
         }
         let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
-        for b in &bricks {
+        for b in bricks.iter().map(|b| &b.1).chain(storey) {
             for a in 0..3 {
-                lo[a] = lo[a].min(b.1[a] * B);
-                hi[a] = hi[a].max(b.1[a] * B + B);
+                lo[a] = lo[a].min(b[a] * B);
+                hi[a] = hi[a].max(b[a] * B + B);
             }
         }
         let n = side(0) * B;
-        let every = bricks.len().div_ceil(14);
+        let every = bricks.len().div_ceil(14).max(1);
         for b in bricks.iter().step_by(every) {
             let c = v3((b.1[0] * n + n / 2) as f32, (b.1[1] * n + n / 2) as f32, (b.1[2] * n + n / 2) as f32) * VS;
             let m = self.world.get(b.1[0] * n + n / 2, b.1[1] * n + n / 2, b.1[2] * n + n / 2);
@@ -474,6 +474,6 @@ impl Game {
             let out = v3(c.x - (lo[0] + hi[0]) as f32 * 0.5 * VS, 0.3, c.z - (lo[2] + hi[2]) as f32 * 0.5 * VS).norm();
             self.fx.feedback(crate::feedback::Act::Break, m, c, out, 3.0);
         }
-        self.take_blocks(&t, &bricks, lo, hi, last.then_some(foot), lean * LEAN);
+        self.take_blocks(&t, &bricks, lo, hi, last.then_some(foot), storey, lean * LEAN);
     }
 }

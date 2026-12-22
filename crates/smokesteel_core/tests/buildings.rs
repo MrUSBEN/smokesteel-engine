@@ -412,3 +412,179 @@ fn offices_stand_as_built() {
 fn blocks_of_flats_stand_as_built() {
     stand(6..7);
 }
+
+/// What of `s` hovers: blocks of `k` cells a side (in its box grown by 1 m) that hold something solid and that no path of
+/// touching blocks ties to the ground or to the box's sides: the biggest such piece, its blocks and its box (cells). It reads the world itself
+/// and knows nothing of the engine's own search. `k` 1 for small things; for towers 4 (a gap thinner than that is missed).
+/// Only heights `y0..y1` (cells) are looked at: what goes on below them stands.
+fn hanging(g: &Game, s: &smokesteel_core::structures::Structure, k: i32, (y0, y1): (i32, i32)) -> (usize, [i32; 3], [i32; 3]) {
+    let lo = [s.lo[0] - 20, s.lo[1].max(y0), s.lo[2] - 20];
+    let hi = [s.hi[0] + 20, (s.hi[1] + 20).min(y1), s.hi[2] + 20];
+    if hi[1] <= lo[1] {
+        return (0, lo, hi);
+    }
+    let n = [0, 1, 2].map(|a| (hi[a] - lo[a] + k - 1) / k);
+    let layer = (n[0] * n[2]) as usize;
+    let mut m = vec![false; layer * n[1] as usize];
+    let mat = &g.world.mat;
+    let rows = 16 / k as usize;
+    let mut parts: Vec<(usize, &mut [bool])> = m.chunks_mut(layer * rows).enumerate().collect();
+    smokesteel_core::pool::par_each(&mut parts, |_, (y, out)| {
+        let b = [n[0] * k, (out.len() / layer) as i32 * k, n[2] * k];
+        let mut c = vec![0u8; (b[0] * b[1] * b[2]) as usize];
+        mat.read_box([lo[0], lo[1] + (*y * rows) as i32 * k, lo[2]], b, &mut c);
+        for (i, _) in c.iter().enumerate().filter(|(_, &v)| v != 0) {
+            let i = i as i32;
+            out[(i % b[0] / k + n[0] * (i / b[0] % b[2] / k + n[2] * (i / (b[0] * b[2]) / k))) as usize] = true;
+        }
+    });
+    let at = |x: i32, y: i32, z: i32| (x + n[0] * (z + n[2] * y)) as usize;
+    let mut stack = Vec::new();
+    for y in 0..n[1] {
+        for z in 0..n[2] {
+            for x in 0..n[0] {
+                if (y == 0 || x == 0 || z == 0 || x == n[0] - 1 || z == n[2] - 1) && std::mem::take(&mut m[at(x, y, z)]) {
+                    stack.push((x, y, z));
+                }
+            }
+        }
+    }
+    while let Some((x, y, z)) = stack.pop() {
+        for (a, b, c) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            let (x, y, z) = (x + a, y + b, z + c);
+            if x >= 0 && y >= 0 && z >= 0 && x < n[0] && y < n[1] && z < n[2] && std::mem::take(&mut m[at(x, y, z)]) {
+                stack.push((x, y, z));
+            }
+        }
+    }
+    // the biggest thing left
+    let mut best = (0, lo, lo);
+    for i0 in 0..m.len() as i32 {
+        if !std::mem::take(&mut m[i0 as usize]) {
+            continue;
+        }
+        let (mut c, mut a, mut b) = (0, [i32::MAX; 3], [i32::MIN; 3]);
+        stack.push((i0 % n[0], i0 / (n[0] * n[2]), i0 / n[0] % n[2]));
+        while let Some((x, y, z)) = stack.pop() {
+            c += 1;
+            for (j, v) in [x, y, z].into_iter().enumerate() {
+                a[j] = a[j].min(lo[j] + v * k);
+                b[j] = b[j].max(lo[j] + v * k + k);
+            }
+            for (a, b, c) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                let (x, y, z) = (x + a, y + b, z + c);
+                if x >= 0 && y >= 0 && z >= 0 && x < n[0] && y < n[1] && z < n[2] && std::mem::take(&mut m[at(x, y, z)]) {
+                    stack.push((x, y, z));
+                }
+            }
+        }
+        if c > best.0 {
+            best = (c, a, b);
+        }
+    }
+    best
+}
+
+/// Stand `g`'s window and player on the ground at global (x, z).
+fn go(g: &mut Game, x: f32, z: f32) {
+    use smokesteel_core::math::v3;
+    let h = g.outskirts.as_ref().unwrap().store.terrain.height(x, z);
+    g.move_window(smokesteel_core::outskirts::window_origin(v3(x, h, z)));
+    let om = g.outskirts.as_ref().unwrap().origin_m();
+    g.pl.p = g.top_of_column(v3(x, 0.0, z) - om);
+}
+
+/// Big holes in the country and downtown: no building near one keeps a part in the air (in a street 16 m wide a cut
+/// tower's top was taken to rest on the tower across it).
+fn big_hole(name: &str, at: [f32; 3], from: (f32, f32)) {
+    let at = smokesteel_core::math::v3(at[0], at[1], at[2]);
+    let kind = smokesteel_core::bigevent::BIG.iter().position(|k| k.name == name).unwrap();
+    let r = smokesteel_core::bigevent::BIG[kind].air_r;
+    let reach = r * 1.3 + 20.0;
+    let mut bad = Vec::new();
+    let t0 = std::time::Instant::now();
+    {
+        let mut g = plaza();
+        go(&mut g, from.0, from.1);
+        g.step(1.0 / 60.0);
+        g.big_event(kind, at);
+        eprintln!("{name}: hit at {:.1} s", t0.elapsed().as_secs_f32());
+        for _ in 0..600 {
+            g.step(1.0 / 60.0);
+        }
+        eprintln!("{name}: 10 s later at {:.1} s", t0.elapsed().as_secs_f32());
+        let c = |v: f32| (v / VS) as i32;
+        let list = g.outskirts.as_ref().unwrap().store.terrain.structures.overlapping([c(at.x - reach), 0, c(at.z - reach)], [c(at.x + reach), 40000, c(at.z + reach)]);
+        let mut n = 0;
+        for s in &list {
+            let ext = [0, 1, 2].map(|a| (s.hi[a] - s.lo[a]) as i64);
+            let k = if ext.iter().product::<i64>() < 20_000_000 { 1 } else { 4 };
+            let (h, a, b) = hanging(&g, s, k, (c(at.y - r - 15.0), c(at.y + r + 15.0)));
+            n += 1;
+            // (a scrap within one of the 3.2 m blocks a hole's rim is searched in may stay)
+            if h * (k * k * k) as usize > 10_000 {
+                bad.push(format!("{name}: {} at {} {}: {h} blocks of {k}, x {} z {}, y {:.1}..{:.1} m of {:.1}..{:.1}", s.kind, s.lo[0] / 20, s.lo[2] / 20, format!("{:.1}..{:.1}", a[0] as f32 * VS, b[0] as f32 * VS), format!("{:.1}..{:.1}", a[2] as f32 * VS, b[2] as f32 * VS), a[1] as f32 * VS, b[1] as f32 * VS, s.lo[1] as f32 * VS, s.hi[1] as f32 * VS));
+            }
+        }
+        println!("{name}: {n} buildings looked at, {} bodies, {:.1} s", g.bodies.len(), t0.elapsed().as_secs_f32());
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn a_titan_hole_leaves_nothing_in_the_air() {
+    big_hole("Titan missile", [576.5, 33.1, 560.7], (700.0, 1100.0));
+}
+#[test]
+fn a_mega_hole_downtown_leaves_nothing_in_the_air() {
+    big_hole("Mega missile", [760.0, 90.0, 2600.0], (760.0, 2300.0));
+}
+#[test]
+fn a_tower_breaker_hole_leaves_nothing_in_the_air() {
+    big_hole("Tower breaker", [681.4, 194.6, 2598.9], (700.0, 2200.0));
+}
+
+/// Brick chimneys shot through with heavy missiles: whatever is cut off comes down, also when a second hit follows
+/// while the first is still being worked out.
+#[test]
+fn a_chimney_shot_through_leaves_nothing_in_the_air() {
+    use smokesteel_core::math::v3;
+    let heavy = smokesteel_core::rocket::ROCKETS.iter().position(|k| k.name == "Heavy missile").unwrap();
+    let mut bad = Vec::new();
+    for (case, hits) in [
+                vec![(1478.5, 46.5, 1343.4, 0), (1486.3, 36.4, 1343.3, 335)],
+        vec![(1478.0, 40.0, 1343.4, 0), (1478.0, 46.0, 1343.4, 20)],
+        vec![(1476.5, 38.0, 1345.0, 0), (1479.5, 44.0, 1345.0, 5), (1478.0, 41.0, 1346.6, 40)],
+        vec![(1478.0, 50.0, 1346.6, 0), (1478.0, 34.0, 1343.4, 60), (1478.0, 42.0, 1345.0, 90)],
+    ].into_iter().enumerate() {
+        let mut g = plaza();
+        let h = g.outskirts.as_ref().unwrap().store.terrain.height(1490.0, 1310.0);
+        g.move_window(smokesteel_core::outskirts::window_origin(v3(1490.0, h, 1310.0)));
+        let om = g.outskirts.as_ref().unwrap().origin_m();
+        g.pl.p = g.top_of_column(v3(1490.0, 0.0, 1310.0) - om);
+        let mut tick = 0;
+        for (x, y, z, at) in hits {
+            while tick < at {
+                g.step(1.0 / 60.0);
+                tick += 1;
+            }
+            g.rocket_blast(v3(x, y, z), v3(0.0, 1.0, 0.0), heavy);
+        }
+        for _ in 0..600 {
+            g.step(1.0 / 60.0);
+        }
+        let list = g.outskirts.as_ref().unwrap().store.terrain.structures.overlapping([1470 * 20, 0, 1335 * 20], [1492 * 20, 2000, 1355 * 20]);
+        for s in list.iter().filter(|s| s.kind == "chimney") {
+            let (n, a, b) = hanging(&g, s, 1, (0, i32::MAX));
+            println!("case {case} chimney x {}: {n} cells hang, y {:.1}..{:.1} m", s.lo[0] / 20, a[1] as f32 * VS, b[1] as f32 * VS);
+            if n > 200 {
+                bad.push(format!("case {case}: {n} cells, {a:?}..{b:?}"));
+            }
+        }
+        for (i, b) in g.bodies.iter().enumerate().filter(|(i, b)| b.sleep && b.still > 0.5 && b.rad > 1.0 && !g.has_support(*i)) {
+            bad.push(format!("case {case}: piece {i} asleep on nothing at {:?} rad {}", b.pos, b.rad));
+        }
+        println!("case {case}: {} bodies, high ones: {:?}", g.bodies.len(), g.bodies.iter().filter(|b| b.rad > 1.0 && b.pos.y > h + 6.0).map(|b| (b.pos, b.rad, b.sleep, b.scale)).collect::<Vec<_>>());
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

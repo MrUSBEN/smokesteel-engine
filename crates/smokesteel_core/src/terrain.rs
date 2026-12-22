@@ -852,6 +852,10 @@ impl Terrain {
             v.contains(&(l, [b.1[0].div_euclid(k), b.1[1].div_euclid(k), b.1[2].div_euclid(k)]))
         })
     }
+    /// The blocks taken out so far.
+    pub fn voids(&self) -> Vec<(u8, [i32; 3])> {
+        self.voids.read().unwrap().iter().copied().collect()
+    }
     /// Bricks taken out so far.
     pub fn void_count(&self) -> usize {
         self.voids.read().unwrap().len()
