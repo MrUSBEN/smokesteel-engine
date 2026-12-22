@@ -40,14 +40,12 @@ fn code_mix(c: f32) -> f32 {
 }
 
 const NEAR: f32 = 0.02;
-// far plane from the globals (60 m in the test room, kilometres in a big world)
+// reversed depth (`Renderer::view_proj`): NEAR / distance; the sky (0) reads as the far distance from the globals
 fn lin_depth(z: f32) -> f32 {
-    let far = g.fog_far.w;
-    return NEAR * far / (far - z * (far - NEAR));
+    return min(NEAR / max(z, 1e-9), g.fog_far.w);
 }
 fn ndc_depth(l: f32) -> f32 {
-    let far = g.fog_far.w;
-    return far * (l - NEAR) / (l * (far - NEAR));
+    return NEAR / max(l, NEAR);
 }
 
 struct FOut {

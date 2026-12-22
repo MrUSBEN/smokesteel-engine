@@ -671,13 +671,30 @@ impl Game {
             // the rest of the broken mass: dust in the material's colour, more for a bigger hole
             if let Some((&m, _)) = mass.iter().max_by_key(|e| *e.1) {
                 let total: u32 = mass.values().sum();
-                self.fx.dust(c, mat_rgb(m), ((total / 300) as usize).clamp(4, 40), r, 0.6);
+                // what it was made of, thrown out in shares of what broke
+                let mut by: Vec<(u32, u8)> = mass.iter().map(|(&m, &n)| (n, m)).collect();
+                by.sort_unstable_by(|a, b| b.cmp(a));
+                let amount = (total as f32 / 40.0).clamp(10.0, 160.0);
+                for &(n, bm) in by.iter().take(3) {
+                    let k = n as f32 / total as f32;
+                    self.throw(c, r, 9.0 + 5.0 * r.sqrt(), bm, (amount * k) as usize, (amount * k * 0.25) as usize);
+                }
+                if by.is_empty() {
+                    self.fx.dust(c, mat_rgb(m), 6, r, 0.6);
+                }
             }
         }
         if res.n > 0 {
             self.wake_near(c, rr + 0.3);
         }
         res
+    }
+
+    /// Something of radius `r` made of `mat` broke at `p`: shards fly at up to about `speed` m/s and dust hangs
+    /// (`debris.rs`; drawn only).
+    pub fn throw(&mut self, p: V3, r: f32, speed: f32, mat: u8, shards: usize, dust: usize) {
+        let t = self.outskirts.as_ref().map(|o| o.store.terrain.clone());
+        self.fx.debris.burst(crate::debris::Burst { p, r, speed, dir: V3::ZERO, up: 0.45, mat, shards, dust }, t.as_deref());
     }
 
     /// Mined cells come away as pieces to pick up: each material on its own (ore apart from the rock around it), cut

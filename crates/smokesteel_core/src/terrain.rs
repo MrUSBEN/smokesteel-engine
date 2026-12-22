@@ -247,6 +247,9 @@ pub struct Terrain {
     /// as air from then on. A falling 100 m chunk is a few thousand keys, not millions of cleared cells.
     voids: std::sync::RwLock<std::collections::HashSet<(u8, [i32; 3])>>,
     void_n: std::sync::atomic::AtomicUsize,
+    /// Water standing in the craters (`Pool`), and a count that moves with them.
+    pools: std::sync::RwLock<Vec<Pool>>,
+    pool_n: std::sync::atomic::AtomicUsize,
 }
 
 /// Is brick `b` inside a voided block of any level?
@@ -273,23 +276,77 @@ pub struct Scar {
     pub stump: f32,
 }
 
+/// Craters from this radius (m) up make the hills round them slump: the slope (rise per metre) that holds, and how far
+/// out it reaches (× the crater's radius).
+const SLUMP_FROM: f32 = 12.0;
+const SLUMP: f32 = 1.15;
+const SLUMP_R: f32 = 2.2;
+
+/// Craters from this radius (m) hold their own water (`Pool`); in smaller ones a lake just closes over again.
+const POOL_R: f32 = 4.0;
+/// How fast water gets through the loose rim (m/s per metre of head, over the wet part of the rim's length), and how much
+/// faster where the rim is under the water line.
+const SEEP: f32 = 1.5;
+const BREACH: f32 = 4.0;
+
+/// The water in one crater: a single level, so it can neither blow up nor run away. The blast throws the lake out;
+/// then it comes back through and over the rim until it stands as high as the water around it, or stays dry when there
+/// is none. `columns` waves and spills run on top of it near the player.
+#[derive(Clone, Copy, Debug)]
+pub struct Pool {
+    pub x: f32,
+    pub z: f32,
+    pub r: f32,
+    /// Lowest ground in it, and the level now (m; at the floor = dry).
+    pub floor: f32,
+    pub top: f32,
+    pub level: f32,
+    /// Share of the rim with open water behind it (breached parts count `BREACH` times).
+    pub feed: f32,
+}
+
+impl Pool {
+    /// Water in it (m³): a bowl up to the level.
+    pub fn volume(&self) -> f32 {
+        let h = (self.level - self.floor).max(0.0);
+        0.5 * std::f32::consts::PI * self.r_at(self.level).powi(2) * h
+    }
+
+    /// Bowl radius (m) at height `y`.
+    pub fn r_at(&self, y: f32) -> f32 {
+        self.r * ((y - self.floor) / (self.top - self.floor).max(0.1)).clamp(0.0, 1.0).sqrt()
+    }
+    pub fn wet(&self) -> bool {
+        self.level > self.floor + 0.05
+    }
+}
+
 impl Scar {
     /// Horizontal distance from the centre.
     #[inline]
     pub fn dist(&self, x: f32, z: f32) -> f32 {
         ((x - self.x).powi(2) + (z - self.z).powi(2)).sqrt()
     }
+    /// Horizontal reach (m): the levelled ring, the thrown-out rim, or for a big one the slopes that slump into it.
+    pub fn reach(&self) -> f32 {
+        self.level_r.max(self.r * if self.r >= SLUMP_FROM { SLUMP_R } else { 1.3 })
+    }
+    /// Height (m) ground at `d` m from the centre stands to at most: past the bowl's edge a slope at rest.
+    #[inline]
+    fn slump(&self, d: f32) -> f32 {
+        if self.r >= SLUMP_FROM && d < self.r * SLUMP_R { self.y + (d - self.r) * SLUMP } else { f32::MAX }
+    }
     /// Global cell box (lo inclusive, hi exclusive) it can change.
     pub fn cell_box(&self) -> ([i32; 3], [i32; 3]) {
-        let r = self.level_r.max(self.r * 1.3);
+        let r = self.reach();
         let c = |v: f32| (v / VS).floor() as i32;
-        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + 60.0), c(self.z + r) + 1])
+        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + 60.0 + if self.r >= SLUMP_FROM { self.r * SLUMP_R } else { 0.0 }), c(self.z + r) + 1])
     }
 }
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default() };
+        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default(), pools: Default::default(), pool_n: Default::default() };
         t.structures = crate::structures::place(&t, t.d.start);
         t
     }
@@ -366,11 +423,108 @@ impl Terrain {
     /// lies below the water line)? Water does not appear in a crater just because it is deep: only `columns` water
     /// that flows there fills it.
     pub fn lake(&self, x: f32, z: f32) -> bool {
+        !self.in_pool(x, z) && self.natural_lake(x, z)
+    }
+
+    /// Is (x, z) inside a crater with its own water level (dry or not)?
+    pub fn in_pool(&self, x: f32, z: f32) -> bool {
+        self.pool_version() != 0 && self.pools.read().unwrap().iter().any(|p| (p.x - x).hypot(p.z - z) < p.r)
+    }
+
+    /// Level of the open water over (x, z): the lake's, or that of the water in a crater.
+    pub fn open_level(&self, x: f32, z: f32) -> Option<f32> {
+        if self.pool_version() != 0 {
+            let l = self.pools.read().unwrap().iter().filter(|p| (p.x - x).hypot(p.z - z) < p.r).map(|p| if p.wet() { p.level } else { f32::MIN }).reduce(f32::max);
+            if let Some(l) = l {
+                return (l > f32::MIN).then_some(l);
+            }
+        }
+        self.natural_lake(x, z).then_some(self.d.water_y)
+    }
+
+    pub fn pools(&self) -> Vec<Pool> {
+        if self.pool_version() == 0 { Vec::new() } else { self.pools.read().unwrap().clone() }
+    }
+    pub fn pool_version(&self) -> usize {
+        self.pool_n.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A new crater's water: none yet, and how much of its rim the lake reaches.
+    fn add_pool(&self, sc: &Scar) {
+        let floor = sc.y - sc.depth;
+        if sc.r < POOL_R || floor > self.d.water_y - 0.5 {
+            return;
+        }
+        let n = 48;
+        let mut feed = 0.0;
+        for k in 0..n {
+            let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+            let at = |f: f32| (sc.x + c * sc.r * f, sc.z + s * sc.r * f);
+            let q = at(1.35);
+            if self.open_level(q.0, q.1).is_none() {
+                continue;
+            }
+            let over = [1.03, 1.1, 1.2, 1.3].iter().all(|&f| self.height(at(f).0, at(f).1) < self.d.water_y - 0.1);
+            feed += if over { BREACH } else { 1.0 } / n as f32;
+        }
+        let mut v = self.pools.write().unwrap();
+        // (craters this one swallowed)
+        v.retain(|p| (p.x - sc.x).hypot(p.z - sc.z) + p.r > sc.r);
+        v.push(Pool { x: sc.x, z: sc.z, r: sc.r, floor, top: sc.y, level: floor, feed });
+        drop(v);
+        self.pool_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Crater water, one step of `dt` s: in from the lake, and between craters that cut into each other. Returns whether
+    /// a level moved. A level only ever moves part of the way to where it is going, so any step is stable.
+    pub fn step_pools(&self, dt: f32) -> bool {
+        if self.pool_version() == 0 {
+            return false;
+        }
+        let mut v = self.pools();
+        let wy = self.d.water_y;
+        let mut moved = false;
+        for p in v.iter_mut().filter(|p| p.feed > 0.0 && p.level < wy - 0.01) {
+            // through 2πr of rim into πr² of water
+            let k = 1.0 - (-dt * 2.0 * SEEP * p.feed * p.r / p.r_at(p.level + 1.0).max(1.0).powi(2)).exp();
+            p.level += (wy - p.level) * k;
+            moved = true;
+        }
+        for i in 0..v.len() {
+            for j in i + 1..v.len() {
+                let (a, b) = (v[i], v[j]);
+                let d = (a.x - b.x).hypot(a.z - b.z);
+                if d >= a.r + b.r || (a.level - b.level).abs() < 0.02 {
+                    continue;
+                }
+                // the ridge between them, where the two circles meet
+                let t = ((d * d + a.r * a.r - b.r * b.r) / (2.0 * d.max(0.1)) / d.max(0.1)).clamp(0.0, 1.0);
+                let ridge = self.height(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t);
+                let (hi, lo) = if a.level > b.level { (i, j) } else { (j, i) };
+                if v[hi].level <= ridge + 0.02 {
+                    continue;
+                }
+                let (ah, al) = (v[hi].r_at(v[hi].level).max(1.0).powi(2), v[lo].r_at(v[lo].level + 1.0).max(1.0).powi(2));
+                let even = ((v[hi].level * ah + v[lo].level * al) / (ah + al)).max(ridge);
+                let k = 1.0 - (-dt * 0.5f32).exp();
+                let dh = (v[hi].level - even) * k;
+                v[hi].level -= dh;
+                v[lo].level = (v[lo].level + dh * ah / al).min(v[hi].level);
+                moved = true;
+            }
+        }
+        if moved {
+            *self.pools.write().unwrap() = v;
+        }
+        moved
+    }
+
+    fn natural_lake(&self, x: f32, z: f32) -> bool {
         self.column_with(x, z, false).h < self.d.water_y - 0.05
     }
 
     fn column_with(&self, x: f32, z: f32, scars: bool) -> Column {
-        let (mut h, river, strip, lift) = self.natural_full(x, z);
+        let (mut h, river, mut strip, lift) = self.natural_full(x, z);
         let mut top = if river && h < self.d.water_y { id::GRAVEL } else if h > lift.2 { id::SNOW } else { 0 };
         let mut top_d = 0.6;
         for r in &self.d.roads {
@@ -415,6 +569,12 @@ impl Terrain {
                         };
                         top_d = 0.4;
                     }
+                } else if h > sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0 {
+                    // a mountainside over the hole slides down to a slope that holds, its inside laid bare
+                    let to = sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0;
+                    strip = strip.max(h - to);
+                    h = to;
+                    top = 0;
                 } else if d < sc.r * 1.3 {
                     // the thrown-out rim
                     let k = (d - sc.r) / (sc.r * 0.3);
@@ -445,6 +605,7 @@ impl Terrain {
     pub fn add_scar(&self, sc: Scar) {
         self.scars.write().unwrap().push(sc);
         self.scar_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.add_pool(&sc);
     }
 
     /// Changes to the generator so far (scars, voids): anything caching what it gives starts again when this moves.
@@ -544,7 +705,7 @@ impl Terrain {
         let (x0, x1) = (o[0] as f32 * VS, (o[0] + n[0]) as f32 * VS);
         let (z0, z1) = (o[2] as f32 * VS, (o[2] + n[2]) as f32 * VS);
         if !scars.iter().any(|sc| {
-            let r = sc.level_r.max(sc.r * 1.3);
+            let r = sc.reach();
             sc.x + r > x0 && sc.x - r < x1 && sc.z + r > z0 && sc.z - r < z1
         }) {
             return;
@@ -607,5 +768,51 @@ impl Terrain {
         let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
         let c = self.column(x, z);
         self.mat_below(&c, x, z, c.h - (cy as f32 + 0.5) * VS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crater in the lake is dry at first, then fills to the lake's level and stays there, whatever the step
+    /// (play-test 2026-12-22: the old lake stood in the crater as towers of endless water).
+    #[test]
+    fn craters_fill_from_the_lake_and_stay_stable() {
+        for dt in [0.1f32, 5.0, 100.0] {
+            let t = Terrain::new(TerrainDesc::outskirts());
+            let wy = t.d.water_y;
+            // the lake south of downtown the play-test hit
+            let l = (602.0, 1500.0);
+            t.add_scar(Scar { x: l.0, z: l.1, y: t.height(l.0, l.1), r: 180.0, depth: 70.0, level_r: 230.0, stump: 0.0 });
+            assert!(!t.lake(l.0, l.1) && t.open_level(l.0, l.1).is_none(), "the blast throws the water out");
+            let mut last = f32::MIN;
+            for _ in 0..(1500.0 / dt) as usize {
+                t.step_pools(dt);
+                let p = t.pools()[0];
+                assert!(p.level >= last && p.level <= wy + 1e-3, "level {} after {last}", p.level);
+                last = p.level;
+            }
+            assert!(wy - last < 2.0, "filled to {last}");
+        }
+    }
+
+    /// A big enough crater takes the mountainside over it down: past its rim nothing stands steeper than the slope
+    /// that holds (a titan missile left sheer cliffs).
+    #[test]
+    fn mountains_slump_into_big_craters() {
+        let t = Terrain::new(TerrainDesc::outskirts());
+        let (x, z, r) = (490.0, -98.0, 150.0);
+        let before = t.height(x, z);
+        let sc = Scar { x, z, y: before - 60.0, r, depth: 70.0, level_r: 180.0, stump: 0.6 };
+        t.add_scar(sc);
+        assert!(t.height(x, z) < before - 100.0);
+        for k in 0..64 {
+            let (s, c) = (k as f32 * 0.0982).sin_cos();
+            for d in [1.05f32, 1.3, 1.7, 2.1] {
+                let h = t.height(x + c * r * d, z + s * r * d);
+                assert!(h <= sc.y + r * (d - 1.0) * SLUMP + 14.0 + sc.depth * 0.12, "{h} at {d} r");
+            }
+        }
     }
 }

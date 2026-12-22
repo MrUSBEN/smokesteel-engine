@@ -1028,6 +1028,12 @@ impl Game {
             }
         });
         self.fx.dust(p, mat_rgb(m), ((2.0 + speed * mass / 1600.0) as usize).min(12), 0.1, 0.4);
+        if mass > 300.0 && speed > 3.5 {
+            // chips and a skirt of dust, by how much came down how hard
+            let r = (mass * VS * VS * VS).cbrt().min(12.0);
+            let k = ((speed / 12.0).min(1.5) * (6.0 + r * 9.0)) as usize;
+            self.throw(p, r * 0.7, speed * 0.55, m, k, k / 3 + 1);
+        }
         if speed > 5.0 && mass > 500.0 {
             self.trauma = (self.trauma + 0.12 * (mass / 3000.0).min(1.0) * (1.0 - p.dist(self.cam_pos) / 8.0).max(0.0)).min(1.0);
         }
@@ -1296,8 +1302,9 @@ impl Game {
             }
         }
         let (m, c) = count.iter().enumerate().max_by_key(|x| *x.1).map(|(m, c)| (m as u8, *c)).unwrap();
-        // (grid cells weigh `cell_w` world cells each in a coarse piece)
-        if (c as f32) * b.cell_w() < n * 0.5 {
+        // (grid cells weigh `cell_w` world cells each in a coarse piece: a stretch of building, which breaks as its
+        // structure does however much glass and steel hangs on it)
+        if c == 0 || (c as f32) * b.cell_w() < n * if b.scale > 1 { 0.05 } else { 0.5 } {
             return false;
         }
         let over = e / (material(m).impact_j.max(1.0) * CRACK_K * n.powf(2.0 / 3.0));
@@ -1317,6 +1324,20 @@ impl Game {
         let long = b.w.max(b.h).max(b.d) as f32 * b.vs();
         let k = (over.sqrt().round() as usize + 1).min(fracture_max(b.pos.dist(self.pl.p), long)).min(room).min(8);
         if k < 2 {
+            // no more pieces allowed: one that lands far past its strength is crushed to rubble and dust, and what stood
+            // on it comes down next (towers stacked up whole on the crater floor)
+            if b.scale > 1 && over > CRUSH_OVER {
+                let (id, at, r) = (b.id, b.pos, long * 0.5);
+                let low = b.pos.y - r * 0.6;
+                let v = b.v.len().min(60.0);
+                self.throw(v3(at.x, low, at.z), r * 0.8, 6.0 + v * 0.5, m, 90, 26);
+                self.throw(at, r * 0.8, 4.0 + v * 0.3, m, 40, 14);
+                self.fx.at_reach(at, 6.0, |fx| fx.crumble(1.0));
+                let mt = material(m).name;
+                self.events.log(self.now, "Bodies", "impact", at, || format!("{mt} piece {long:.0} m long was crushed ({over:.0} times what cracking it takes)"));
+                self.remove_body(id);
+                return true;
+            }
             return false;
         }
         let id = b.id;
@@ -2495,6 +2516,8 @@ pub fn piece_m(d: f32) -> f32 {
 }
 /// Most coarse pieces (`Body::scale` > 1) impacts break things into: past it a coarse piece lands whole.
 pub const COARSE_PIECES: usize = 48;
+/// Past that cap, or its event's, a coarse piece landing with this many times the energy that cracks it is crushed.
+const CRUSH_OVER: f32 = 6.0;
 pub const FRACTURE_NEAR_M: f32 = 30.0;
 pub const FRACTURE_FAR_M: f32 = 150.0;
 pub const PIECE_FAR_M: f32 = 10.0;

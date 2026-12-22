@@ -644,6 +644,24 @@ pub fn cube(sx: f32, sy: f32, sz: f32) -> MeshData {
     m
 }
 
+/// A broken lump about 1 across: a cube's corners pulled about and its faces split, flat-shaded.
+pub fn rock() -> MeshData {
+    let c: [[f32; 3]; 8] = [[-0.42, -0.5, -0.36], [0.5, -0.4, -0.45], [0.36, -0.46, 0.5], [-0.5, -0.36, 0.4], [-0.34, 0.44, -0.5], [0.42, 0.32, -0.36], [0.46, 0.5, 0.32], [-0.38, 0.36, 0.46]];
+    let faces: [[usize; 4]; 6] = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]];
+    let mut m = MeshData::default();
+    for f in faces {
+        for t in [[f[0], f[1], f[2]], [f[0], f[2], f[3]]] {
+            let p = t.map(|i| c[i]);
+            let (u, v) = ([0, 1, 2].map(|k| p[1][k] - p[0][k]), [0, 1, 2].map(|k| p[2][k] - p[0][k]));
+            let n = norm([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
+            let b = m.verts.len() as u32;
+            m.verts.extend(p.map(|pos| Vertex { pos, nrm: n, col: [1.0; 4], surf: 0.0 }));
+            m.idx.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+    }
+    m
+}
+
 /// Cylinder along y (three.js CylinderGeometry), radii top/bottom, open ends optional.
 pub fn cylinder(rt: f32, rb: f32, h: f32, seg: u32, caps: bool) -> MeshData {
     let mut m = MeshData::default();

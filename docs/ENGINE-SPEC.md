@@ -1405,6 +1405,31 @@ far; the budget picks the block size, so load changes how finely far things brea
   `tower-demolition` 32 / 348). `skyscraper-mega` sometimes catches the tower top asleep between two support audits
   (`hovering` 1, gone 3 s later). One ~800 ms GPU frame while the outskirts load, cause unknown.
 
+## [playtest4] Repairs after the 2026-12-22 play-test (Built 2026-12-22)
+Seven findings on `fa3b4d7`; what comes next is in `docs/ENGINE-SWEEP.md`.
+- **Ground tiles** (`ground.rs`): two worker lanes, tiles over edits (12 a batch) and plain ones (64), so edits never
+  hold up missing ground. `edits_in` skips edited chunks above the natural surface unless they hold ground: a tower's
+  damage 400 m up had stretched its tiles to 19 s a batch, now ~50 ms.
+- **Voids up close**: `near.rs` and `occ.rs` run `Terrain::void_filter` after stamping structures, so a hole blown from
+  far off is still there when the player arrives.
+- **Depth**: main view is reversed with an infinite far plane (near 0.02 m, cleared to 0, `Greater`); `fluid.wgsl`
+  converts both ways. Both shadow maps keep the normal direction (cleared to 1, `Less`). A new detail level is drawn
+  solid at once and the old one fades out over it.
+- **Slices** leave out a damaged cluster only once its own mesh is there (`Lod::own_mesh`).
+- **Scars** (`terrain.rs`): from 12 m radius the ground outside slumps to a slope of 1.15 (`SLUMP*`).
+- **Crater water** (`Pool`): a crater from 4 m radius owns one water level. It starts dry, fills through its rim from the
+  lake (`SEEP`, `BREACH`) and evens out with craters it overlaps; the step is an exponential, stable at any size.
+  `open_level(x, z)` replaces the single map-wide water height. Column pages take their level from it near the player
+  and do not follow spills into a crater far off. `far.rs` draws the surface. Metric `pool_volume`.
+- **Debris** (`debris.rs`): `THROWS` rows (masonry, glass, metal, wood, earth, soft); `Game::throw` sends shards and dust
+  from carving, big voids, craters and heavy landings. Looks only: 900 shards and 700 puffs at most.
+- **Coarse landings**: a falling piece takes its real material (window glass was written over the concrete, and glass
+  pieces never broke). Past the piece caps a landing over `CRUSH_OVER` times the cracking energy crushes the piece.
+- Tests: `craters_fill_from_the_lake_and_stay_stable`, `mountains_slump_into_big_craters`,
+  `voided_bricks_stay_gone_up_close`, `only_ground_edits_stretch_a_tile`, `debris_is_capped_and_ends`. QA scenario
+  `outskirts-titan-lake`, stress row `titan-downtown`.
+- Lesson: one queue with one slow item stalls everything behind it; give slow work its own lane.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.

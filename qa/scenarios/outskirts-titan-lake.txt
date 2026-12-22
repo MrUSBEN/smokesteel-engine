@@ -1,0 +1,13 @@
+# A titan missile in the lake: the crater is dry at first, then fills with one calm level and no runaway water, and the
+# distant ground keeps updating (play-test 2026-12-22).
+outskirts
+geye 700 170 1180
+gaim 602 10 1500
+ready
+grocket 8 602 20 1500
+wait 20
+expect scars > 0
+expect cols_pages < 300
+expect pool_volume > 1000
+expect hovering == 0
+expect nonfinite == 0

@@ -236,7 +236,7 @@ fn vs_main(v: VIn) -> VOut {
     o.surf = u32(v.nrm.w * 256.0 + 0.5);
     var c = g.view_proj * vec4<f32>(wp.xyz, 1.0);
     if (v.emis.w > 0.5) {
-        c.z = c.z * 0.01;
+        c.z = 0.5 * (c.w + c.z);
     }
     o.clip = c;
     return o;
@@ -491,7 +491,7 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     let y = f32(i & 2u);
     var o: SkyOut;
     let p = vec2<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0);
-    o.clip = vec4<f32>(p, 1.0, 1.0);
+    o.clip = vec4<f32>(p, 0.0, 1.0);
     o.ndc = p;
     return o;
 }

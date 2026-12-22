@@ -237,6 +237,12 @@ impl Lod {
         }
     }
 
+    /// Is cluster `c` drawn on its own (damaged, and its own mesh is in)? Until that mesh arrives its slice draws it: a
+    /// slice rebuilt sooner left the cluster out, and a meteor storm (thousands waiting) blanked whole tower sides.
+    fn own_mesh(&self, c: &CKey) -> bool {
+        self.content.contains(c) && self.level.contains_key(c)
+    }
+
     /// The renderer lets go of slice `s`'s clusters (damaged ones, built on their own, stay).
     fn drop_clusters(&mut self, s: &Seg) {
         for y in s.a[1]..=s.b[1] {
@@ -255,13 +261,17 @@ impl Lod {
     fn seg_step(&mut self, store: &Store, cam: [f32; 3], dir: [f32; 3], out: &mut Vec<Built>) {
         while let Some(d) = self.work.take() {
             self.seg_ms = d.ms;
+            // (a damaged cluster, or one holding a sloped roof too, is `lod.rs`'s own)
+            let mut built = d.built;
+            if let crate::segments::Slice::Clusters(v) = &mut built {
+                v.retain(|b| !self.own_mesh(&b.key));
+            }
             let Some(s) = self.segs.get_mut(&d.id) else { continue };
             s.out = None;
             s.level = Some(d.level);
-            // (a damaged cluster, or one holding a sloped roof too, is `lod.rs`'s own)
-            match d.built {
+            match built {
                 crate::segments::Slice::Clusters(v) => {
-                    out.extend(v.into_iter().filter(|b| !self.content.contains(&b.key)));
+                    out.extend(v);
                     self.whole.push((d.id, None));
                 }
                 crate::segments::Slice::Whole(m) => {
@@ -346,7 +356,7 @@ impl Lod {
             let mut skip = HashSet::new();
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
-                    skip.extend((a[0]..=b[0]).map(|x| (x, y, z)).filter(|c| self.content.contains(c)));
+                    skip.extend((a[0]..=b[0]).map(|x| (x, y, z)).filter(|c| self.own_mesh(c)));
                 }
             }
             self.work.send(crate::segments::Job { id, a, b, level: l, skip });
@@ -407,8 +417,16 @@ impl Lod {
             self.seg_step(store, cam, dir, &mut out);
         }
         // note what arrived before choosing the next batch (else the same clusters were asked for twice)
+        let now = Instant::now();
         for b in &out {
-            self.level.insert(b.key, b.level);
+            // (a damaged cluster's first own mesh: its slice, which drew it so far, is built again without it)
+            if self.level.insert(b.key, b.level).is_none() && self.content.contains(&b.key) && self.seg_cl.contains(&b.key) {
+                for s in self.segs.values_mut() {
+                    if b.key.0 >= s.a[0] && b.key.0 <= s.b[0] && b.key.1 >= s.a[1] && b.key.1 <= s.b[1] && b.key.2 >= s.a[2] && b.key.2 <= s.b[2] && s.level.or(s.out).is_some() {
+                        s.dirty.get_or_insert(now + SEG_WAIT / 3);
+                    }
+                }
+            }
         }
         if !self.busy {
             // the memory cap: tall structures turn into stand-ins nearer or farther

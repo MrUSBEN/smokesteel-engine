@@ -203,6 +203,8 @@ impl Ctx {
             "bodies_rising" => g.bodies.iter().filter(|b| !b.sleep && b.v.y > 0.2 && body_gap(g, b) > 2.0).count() as f64,
             "shows" => g.shows.len() as f64,
             "cols_volume" => g.cols.volume(None) as f64,
+            // water standing in craters (their own level, wherever the player is)
+            "pool_volume" => g.outskirts.as_ref().map_or(0.0, |o| o.store.terrain.pools().iter().map(|p| p.volume() as f64).sum()),
             "cols_lava" => g.cols.volume(Some(smokesteel_core::fluids::fluid::LAVA)) as f64,
             "cols_pages" => g.cols.pages.len() as f64,
             "cols_quenched" => g.cols.stats.quenched as f64,

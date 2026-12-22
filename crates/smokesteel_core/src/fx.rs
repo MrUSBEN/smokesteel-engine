@@ -8,6 +8,8 @@ use crate::world::World;
 
 /// A particle pool (ring buffer, oldest overwritten), one per render style.
 pub struct Particles {
+    /// Drawn stretched along their flight (sparks), as an eye or a camera sees something that fast.
+    pub streak: bool,
     pub max: usize,
     head: usize,
     pub pos: Vec<V3>,
@@ -50,6 +52,7 @@ impl Particles {
     pub fn new(max: usize) -> Self {
         Particles {
             max,
+            streak: false,
             head: 0,
             pos: vec![V3::ZERO; max],
             vel: vec![V3::ZERO; max],
@@ -126,6 +129,18 @@ impl Particles {
             if s <= 0.0 {
                 continue;
             }
+            if self.streak && !self.grow[i] {
+                let v = self.vel[i];
+                let l = v.len();
+                if l > 0.5 {
+                    let q = Quat::from_unit_vectors(V3::Y, v * (1.0 / l));
+                    // cooling as it dies
+                    let c = self.col[i];
+                    let h = k.sqrt();
+                    out.push((q.compose(self.pos[i], V3 { x: s * 0.45, y: s + l * STREAK_S, z: s * 0.45 }), [c[0] * 1.6 * h, c[1] * 1.6 * h * h, c[2] * 1.6 * h * h * h]));
+                    continue;
+                }
+            }
             let q = Quat::from_euler_xyz(self.rot[i].x, self.rot[i].y, self.rot[i].z);
             out.push((q.compose(self.pos[i], V3 { x: s, y: s, z: s }), self.col[i]));
         }
@@ -134,6 +149,9 @@ impl Particles {
         self.life.iter_mut().for_each(|l| *l = 0.0);
     }
 }
+
+/// Seconds of flight a spark's streak covers.
+const STREAK_S: f32 = 0.022;
 
 /// Biquad filter type for noise bursts (Web Audio names).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +225,8 @@ pub struct Fx {
     gain: f32,
     pub chunks: Particles,
     pub glow: Particles,
+    /// Shards and soft dust thrown about by whatever breaks (`debris.rs`).
+    pub debris: crate::debris::Debris,
     pub sounds: Vec<Sound>,
     /// Shared stream (sim code draws from it too: recoil, flicker, puff velocities).
     pub rng: Rng,
@@ -227,11 +247,14 @@ impl Particles {
 
 impl Fx {
     pub fn new(seed: u64) -> Self {
-        Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles::new(2400), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
+        Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles { streak: true, ..Particles::new(2400) }, debris: crate::debris::Debris::new(seed), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
     }
     pub fn update(&mut self, dt: f32, w: &World) {
         self.chunks.update(dt, w);
         self.glow.update(dt, w);
+        self.debris.eye = self.ear;
+        self.debris.detail = self.detail;
+        self.debris.update(dt, w);
     }
 
     /// `n` effects scaled by the governor's `fx_particles` level (a fraction becomes a chance).
@@ -256,15 +279,15 @@ impl Fx {
     pub fn dust(&mut self, p: V3, col: [f32; 3], n: usize, spread: f32, up: f32) {
         let c2 = lerp3(col, DUSTC, 0.55);
         let up = if up == 0.0 { 0.5 } else { up };
-        for _ in 0..self.scaled(n) {
+        // soft puffs: a few that grow and thin, wider and longer-lived for a bigger break
+        let r1 = (0.1 + spread * 1.1 + n as f32 * 0.012).min(6.0);
+        for _ in 0..self.scaled(n.div_ceil(3)).min(12) {
             let r = &mut self.erng;
-            let q = V3 { x: p.x + r.r(spread), y: p.y + r.r(spread * 0.5), z: p.z + r.r(spread) };
-            let v = V3 { x: r.r(0.9), y: r.f() * up, z: r.r(0.9) };
-            let c = scale3(c2, 0.9 + r.f() * 0.2);
-            let s = 0.05 + r.f() * 0.08;
-            let l = 0.7 + r.f() * 0.9;
-            let sr = r.r(2.0);
-            self.chunks.spawn(r, q, v, c, s, l, POpt { g: -0.2, dr: 2.4, gr: true, sr: Some(sr), bo: false });
+            let q = V3 { x: p.x + r.r(spread * 0.7), y: p.y + r.r(spread * 0.4), z: p.z + r.r(spread * 0.7) };
+            let v = V3 { x: r.r(0.7), y: r.f() * up, z: r.r(0.7) };
+            let c = scale3(c2, 0.85 + r.f() * 0.25);
+            let f = 0.7 + r.f() * 0.6;
+            self.debris.puff(q, v, r1 * 0.3 * f, r1 * f, (0.8 + r1.sqrt() * 1.1) * f, 0.42, c);
         }
     }
     /// White water thrown up by an impact on liquid at `p`: `n` drops up to `up` m/s from a disc of radius `r`. Never

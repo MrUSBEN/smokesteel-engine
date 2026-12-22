@@ -94,11 +94,19 @@ fn parent(k: TKey) -> TKey {
     (k.0 + 1, k.1.div_euclid(2), k.2.div_euclid(2))
 }
 
-/// Main-thread side: which tiles are wanted, built and drawn, and the worker's channels.
-pub struct Ground {
+struct Lane {
     tx: mpsc::Sender<Req>,
     rx: mpsc::Receiver<Vec<Built>>,
     busy: bool,
+}
+
+/// Tiles over edits sent at a time.
+const EDIT_BATCH: usize = 12;
+
+/// Main-thread side: which tiles are wanted, built and drawn, and the worker's channels.
+pub struct Ground {
+    /// Two workers: plain tiles, and those over edits (slow ones: they never keep missing ground waiting).
+    lanes: [Lane; 2],
     terrain: Arc<Terrain>,
     /// Tiles with an uploaded mesh (value: height range).
     pub built: HashMap<TKey, (f32, f32)>,
@@ -120,14 +128,15 @@ pub struct Ground {
 
 impl Ground {
     pub fn new(terrain: Arc<Terrain>) -> Ground {
-        let (tx, wrx) = mpsc::channel::<Req>();
-        let (wtx, rx) = mpsc::channel::<Vec<Built>>();
-        let t2 = terrain.clone();
-        std::thread::Builder::new().name("smokesteel-ground".into()).spawn(move || worker(t2, wrx, wtx)).expect("ground worker");
+        let lane = |name: &str| {
+            let (tx, wrx) = mpsc::channel::<Req>();
+            let (wtx, rx) = mpsc::channel::<Vec<Built>>();
+            let t2 = terrain.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || worker(t2, wrx, wtx)).expect("ground worker");
+            Lane { tx, rx, busy: false }
+        };
         Ground {
-            tx,
-            rx,
-            busy: false,
+            lanes: [lane("smokesteel-ground"), lane("smokesteel-ground-edits")],
             terrain,
             built: HashMap::new(),
             wanted: HashSet::new(),
@@ -241,11 +250,13 @@ impl Ground {
         let mut out = Vec::new();
         // a received tile stays in flight until the renderer has uploaded it (`uploaded`): an old tile is only
         // dropped once what replaces it is on the GPU, never in between (round 8: square holes while moving)
-        while let Ok(v) = self.rx.try_recv() {
-            self.busy = false;
-            out.extend(v);
+        for l in &mut self.lanes {
+            while let Ok(v) = l.rx.try_recv() {
+                l.busy = false;
+                out.extend(v);
+            }
         }
-        if !self.busy {
+        if !self.lanes[0].busy || !self.lanes[1].busy {
             let mut todo: Vec<(f32, TKey)> = self
                 .wanted
                 .iter()
@@ -269,14 +280,29 @@ impl Ground {
                 .collect();
             if !todo.is_empty() {
                 todo.sort_by(|a, b| a.0.total_cmp(&b.0));
-                todo.truncate(64);
-                let mut req = Req { jobs: Vec::new(), edited: HashMap::new() };
-                for &(_, k) in &todo {
+                // the edited columns once (each tile then asks only for its own)
+                let cols: HashSet<(i32, i32)> = edited.keys().map(|k| (k.0, k.2)).collect();
+                let near_edit = |k: TKey| {
+                    let f = foot(k);
+                    let (a, b) = ([(f[0] - 8).div_euclid(SC), (f[1] - 8).div_euclid(SC)], [(f[2] + 7).div_euclid(SC), (f[3] + 7).div_euclid(SC)]);
+                    if ((b[0] - a[0] + 1) * (b[1] - a[1] + 1)) as usize > cols.len() {
+                        cols.iter().any(|c| c.0 >= a[0] && c.0 <= b[0] && c.1 >= a[1] && c.1 <= b[1])
+                    } else {
+                        (a[1]..=b[1]).any(|z| (a[0]..=b[0]).any(|x| cols.contains(&(x, z))))
+                    }
+                };
+                let mut reqs = [0, 1].map(|_| Req { jobs: Vec::new(), edited: HashMap::new() });
+                for &(_, k) in todo.iter().take(256) {
+                    let e = near_edit(k);
+                    let req = &mut reqs[e as usize];
+                    if self.lanes[e as usize].busy || req.jobs.len() >= if e { EDIT_BATCH } else { 64 } {
+                        continue;
+                    }
                     self.stale.remove(&k);
                     self.urgent.remove(&k);
                     self.in_flight.insert(k);
                     let f = foot(k);
-                    for (key, ch) in edited {
+                    for (key, ch) in edited.iter().filter(|_| e) {
                         let (ex0, ez0) = (key.0 * SC, key.2 * SC);
                         if ex0 < f[2] + 8 && ex0 + SC > f[0] - 8 && ez0 < f[3] + 8 && ez0 + SC > f[1] - 8 {
                             req.edited.entry(*key).or_insert_with(|| ch.clone());
@@ -284,8 +310,10 @@ impl Ground {
                     }
                     req.jobs.push(Job { key: k, win: if k.0 == 0 { patch_for(w, o, k) } else { None } });
                 }
-                if self.tx.send(req).is_ok() {
-                    self.busy = true;
+                for (l, req) in self.lanes.iter_mut().zip(reqs) {
+                    if !req.jobs.is_empty() && l.tx.send(req).is_ok() {
+                        l.busy = true;
+                    }
                 }
             }
         }
@@ -435,12 +463,21 @@ pub fn build(t: &Terrain, edited: &HashMap<Key, Chunk>, win: Option<&WinPatch>, 
     }
 }
 
-/// Edited store chunks under footprint `f` (+ margin), and their height range in cells.
-fn edits_in(edited: &HashMap<Key, Chunk>, f: [i32; 4], margin: i32) -> (bool, i32, i32) {
+/// Edited store chunks under footprint `f` (+ margin) that say something about the ground, and their height range in
+/// cells. One wholly above the natural surface (`top`, cells) counts only if it holds ground (a heap): a shot-up
+/// tower's walls 400 m up stretched its tiles over the whole height, 19 s for a batch with every other tile behind it.
+fn edits_in(edited: &HashMap<Key, Chunk>, f: [i32; 4], margin: i32, top: i32) -> (bool, i32, i32) {
     let (mut any, mut lo, mut hi) = (false, i32::MAX, i32::MIN);
-    for key in edited.keys() {
+    for (key, ch) in edited {
         let (ex0, ez0) = (key.0 * SC, key.2 * SC);
         if ex0 < f[2] + margin && ex0 + SC > f[0] - margin && ez0 < f[3] + margin && ez0 + SC > f[1] - margin {
+            let ground = || match ch {
+                Chunk::Uniform(m) => is_ground(*m),
+                Chunk::Dense(v) => v.iter().any(|&m| is_ground(m)),
+            };
+            if key.1 * SC > top && !ground() {
+                continue;
+            }
             any = true;
             lo = lo.min(key.1 * SC);
             hi = hi.max((key.1 + 1) * SC);
@@ -467,7 +504,7 @@ fn build0(t: &Terrain, edited: &HashMap<Key, Chunk>, win: Option<&WinPatch>, k: 
     }
     let mut ylo = (hmin / VS).floor() as i32 - 4;
     let mut yhi = (hmax / VS).ceil() as i32 + 4;
-    let (any_ed, elo, ehi) = edits_in(edited, f, 4);
+    let (any_ed, elo, ehi) = edits_in(edited, f, 4, (hmax / VS).ceil() as i32 + 4);
     if any_ed {
         ylo = ylo.min(elo - 2);
         yhi = yhi.max(ehi + 2);
@@ -602,7 +639,7 @@ fn build_coarse(t: &Terrain, edited: &HashMap<Key, Chunk>, k: TKey) -> Built {
     }
     let mut ylo = (hmin / s).floor() as i32 - 3;
     let mut yhi = (hmax / s).ceil() as i32 + 3;
-    let (any_ed, elo, ehi) = edits_in(edited, f, 4 * step);
+    let (any_ed, elo, ehi) = edits_in(edited, f, 4 * step, (hmax / VS).ceil() as i32 + 4);
     if any_ed {
         ylo = ylo.min(elo.div_euclid(step) - 2);
         yhi = yhi.max(ehi.div_euclid(step) + 3);
@@ -621,36 +658,48 @@ fn build_coarse(t: &Terrain, edited: &HashMap<Key, Chunk>, k: TKey) -> Built {
     }
     if any_ed {
         // corners whose 4-cell box reaches an edited chunk: sample the cells there (4³ samples)
-        for y in 0..gy {
-            let cy = (ylo + y as i32) * step;
-            for z in 0..gn {
-                let cz = z0 + (z as i32 - 1) * step;
-                for x in 0..gn {
-                    let cx = x0 + (x as i32 - 1) * step;
-                    let r = 2 * step;
-                    let ka = (((cx - r).div_euclid(SC)), ((cy - r).div_euclid(SC)), ((cz - r).div_euclid(SC)));
-                    let kb = (((cx + r - 1).div_euclid(SC)), ((cy + r - 1).div_euclid(SC)), ((cz + r - 1).div_euclid(SC)));
-                    let mut hit = false;
-                    'f: for ky in ka.1..=kb.1 {
-                        for kz in ka.2..=kb.2 {
-                            for kx in ka.0..=kb.0 {
-                                if edited.contains_key(&(kx, ky, kz)) {
-                                    hit = true;
-                                    break 'f;
-                                }
-                            }
-                        }
+        let mut near = vec![false; gn * gn * gy];
+        for q in edited.keys() {
+            // corners c with c - 2 step < chunk end and c + 2 step > chunk start
+            let span = |at: i32, o: i32, n: usize| {
+                let (a, b) = ((at * SC - 2 * step - o).div_euclid(step) + 1, ((at + 1) * SC + 2 * step - 1 - o).div_euclid(step));
+                a.max(0) as usize..(b + 1).clamp(0, n as i32) as usize
+            };
+            for y in span(q.1, ylo * step, gy) {
+                for z in span(q.2, z0 - step, gn) {
+                    for x in span(q.0, x0 - step, gn) {
+                        near[x + gn * (z + gn * y)] = true;
                     }
+                }
+            }
+        }
+        for z in 0..gn {
+            let cz = z0 + (z as i32 - 1) * step;
+            for x in 0..gn {
+                let cx = x0 + (x as i32 - 1) * step;
+                // the corner's 16 sample columns, worked out once for its whole height
+                let mut under: Vec<Column> = Vec::new();
+                for y in 0..gy {
+                    let cy = (ylo + y as i32) * step;
+                    let hit = near[x + gn * (z + gn * y)];
                     if !hit {
                         continue;
                     }
                     let mut n = 0u32;
+                    let o = |q: i32| (q * 2 - 3) * step / 2;
+                    if under.is_empty() {
+                        under.extend((0..16).map(|i| t.column((cx + o(i % 4)) as f32 * VS + VS * 0.5, (cz + o(i / 4)) as f32 * VS + VS * 0.5)));
+                    }
                     for sy in 0..4 {
                         for sz in 0..4 {
                             for sx in 0..4 {
-                                let o = |q: i32| (q * 2 - 3) * step / 2;
                                 let (qx, qy, qz) = (cx + o(sx), cy + o(sy), cz + o(sz));
-                                n += (cell_ground(t, edited, None, qx, qy, qz, None) != 0) as u32;
+                                let c = &under[(sx + 4 * sz) as usize];
+                                // above the ground only an edited chunk can hold any
+                                if (qy as f32 + 0.5) * VS > c.h && !edited.contains_key(&(qx.div_euclid(SC), qy.div_euclid(SC), qz.div_euclid(SC))) {
+                                    continue;
+                                }
+                                n += (cell_ground(t, edited, None, qx, qy, qz, Some(c)) != 0) as u32;
                             }
                         }
                     }
@@ -720,4 +769,22 @@ fn finish(k: TKey, mut mesh: MeshData) -> Built {
     }
     mesh.seal();
     Built { key: k, mesh, y: (lo, hi) }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    /// Damage high up a tower does not reach the ground tiles under it, a heap over the ground does (one such tower
+    /// held every tile of the map back 19 s: missing ground and mountains that would not break).
+    #[test]
+    fn only_ground_edits_stretch_a_tile() {
+        let mut e: HashMap<Key, Chunk> = HashMap::new();
+        e.insert((0, 200, 0), Chunk::Uniform(smokesteel_core::material::id::CONCRETE));
+        assert!(!edits_in(&e, [0, 0, 64, 64], 4, 600).0);
+        e.insert((0, 40, 0), Chunk::Uniform(smokesteel_core::material::id::SOIL));
+        assert_eq!(edits_in(&e, [0, 0, 64, 64], 4, 600), (true, 40 * SC, 41 * SC));
+        e.insert((0, 3, 0), Chunk::Uniform(0));
+        assert_eq!(edits_in(&e, [0, 0, 64, 64], 4, 600).1, 3 * SC);
+    }
 }

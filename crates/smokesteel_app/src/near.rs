@@ -547,6 +547,9 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
     for s in view.terrain.structures.overlapping(lo, [lo[0] + np, lo[1] + np, lo[2] + np]) {
         s.stamp(lo, [np, np, np], &mut built);
     }
+    // (bricks a mega missile or a coarse break-off took out are air: without this a hole made from afar grew back as the
+    // camera came near)
+    view.terrain.void_filter(lo, [np, np, np], &mut built);
     let mut any = false;
     let t = &view.terrain;
     for z in 0..np {
@@ -632,4 +635,43 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
     out.opaque.verts.extend(bed.verts);
     out.opaque.idx.extend(bed.idx.iter().map(|i| i + b));
     out
+}
+
+#[cfg(test)]
+mod void_tests {
+    use super::*;
+
+    /// A hole blown in a building from far away (voided bricks, no stored cells) is a hole up close too
+    /// (play-test 2026-12-22: the cut part grew back as the player came near).
+    #[test]
+    fn voided_bricks_stay_gone_up_close() {
+        let t = std::sync::Arc::new(smokesteel_core::terrain::Terrain::new(smokesteel_core::terrain::TerrainDesc::outskirts()));
+        let view = Store { terrain: t.clone(), edited: HashMap::new(), saved: Vec::new(), marks: Default::default() };
+        // a chunk of a tall building with something in it
+        let s = t.structures.list.iter().max_by_key(|s| s.hi[1] - s.lo[1]).unwrap();
+        let cy = (s.lo[1] + s.hi[1]) / 2;
+        let mut found = None;
+        for x in (s.lo[0]..s.hi[0]).step_by(SC as usize) {
+            let k = (x.div_euclid(SC), cy.div_euclid(SC), s.lo[2].div_euclid(SC));
+            if !mesh_key(&view, k, &HashMap::new(), &crate::occ::Occ::default()).opaque.idx.is_empty() {
+                found = Some(k);
+                break;
+            }
+        }
+        let k = found.expect("a wall chunk");
+        // it and all round it
+        let b = smokesteel_core::world::CS;
+        let r = SC / b;
+        let mut v = Vec::new();
+        for y in -r..2 * r {
+            for z in -r..2 * r {
+                for x in -r..2 * r {
+                    v.push((0u8, [k.0 * r + x, k.1 * r + y, k.2 * r + z]));
+                }
+            }
+        }
+        t.add_voids(&v);
+        let m = mesh_key(&view, k, &HashMap::new(), &crate::occ::Occ::default());
+        assert!(m.opaque.idx.is_empty() && m.glass.idx.is_empty(), "the hole is empty");
+    }
 }

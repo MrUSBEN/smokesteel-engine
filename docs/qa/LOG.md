@@ -189,3 +189,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view mountains: mean diff 10.11, changed 5.4 % (diff-mountains.png; `--qa accept` if intended)
   - view weather-fog: mean diff 5.58, changed 2.6 % (diff-weather-fog.png; `--qa accept` if intended)
   - view weather-storm: mean diff 7.31, changed 4.8 % (diff-weather-storm.png; `--qa accept` if intended)
+- 2026-12-22 — qa quick: 45 passed, 2 failed, 0 notes (193 s)
+  - scenario outskirts-chain-nuke-river: FAIL expect cols_volume > 50 (got 0)
+  - scenario outskirts-titan-lake: error: unknown command `the`

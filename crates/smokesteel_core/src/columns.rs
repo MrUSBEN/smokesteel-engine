@@ -46,6 +46,8 @@ const EVERY: [u32; 4] = [1, 1, 4, 8];
 const G: f32 = 9.81;
 /// Thinner than this (m) a sheet does not flow and dries away at `DRY_RATE` m/s (soaks in, evaporates).
 pub const FILM: f32 = 0.004;
+/// Seconds between steps of the craters' water (`terrain::Pool`).
+const POOL_EVERY: f32 = 0.1;
 const DRY_RATE: f32 = 0.0015;
 /// Water thinner than this (m) soaks away at `SOAK_RATE` m/s even while it flows, and keeps its page awake until it
 /// has: what a flood leaves on open ground drains in about a minute instead of lying as speckled patches for good.
@@ -132,6 +134,8 @@ const SIDES: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 pub struct Virt {
     pub bed: f32,
     pub lake: bool,
+    /// Level of the open water there (`lake`).
+    pub wl: f32,
     pub sill: f32,
     /// Flow out of the page through this face (m³/s; negative = in).
     pub q: f32,
@@ -151,6 +155,8 @@ pub struct Page {
     pub kind: Vec<u8>,
     /// Under the generator's open water (refilled from the reservoir at its edge).
     pub lake: Vec<bool>,
+    /// Level of that open water (m; the lake's, or a crater's own).
+    pub wl: Vec<f32>,
     /// Sill and flow (m³/s, + toward +x / +z) of each column's +x and +z face inside the page (the last row's are
     /// unused: borders below).
     sx: Vec<f32>,
@@ -201,6 +207,7 @@ impl Page {
             e: vec![0.0; c],
             kind: vec![0; c],
             lake: vec![false; c],
+            wl: vec![0.0; c],
             sx: vec![WALL; c],
             sz: vec![WALL; c],
             qx: vec![0.0; c],
@@ -329,6 +336,8 @@ pub struct Columns {
     pub stats: ColStats,
     /// Effect throttles: seconds until the next hot-edge sample and fall spray per page (shared).
     hot_t: f32,
+    /// Seconds since the craters' water last stepped (`pool_step`).
+    pool_t: f32,
     pub ambient: f32,
     /// Liquid waiting to set, cells written so far of the first job.
     pub freeze_q: Vec<Freeze>,
@@ -484,14 +493,10 @@ impl Columns {
         self.ambient = a;
     }
 
-    fn water_y(&self) -> Option<f32> {
-        self.terrain.as_ref().map(|t| t.d.water_y)
-    }
-
     /// Generator open water at (x, z) (no page there): its level.
     pub fn lake_level(&self, x: f32, z: f32) -> Option<f32> {
         let t = self.terrain.as_ref()?;
-        t.lake(x, z).then_some(t.d.water_y)
+        t.open_level(x, z)
     }
 
     pub fn page_at(&self, x: f32, z: f32) -> Option<&Page> {
@@ -572,11 +577,66 @@ impl Columns {
     }
 
     /// A new page: lake columns start full to the water line.
+    /// Water rising in craters (`terrain::Pool`): their levels, and the pages over them.
+    fn pool_step(&mut self, dt: f32) {
+        self.pool_t += dt;
+        if self.pool_t < POOL_EVERY {
+            return;
+        }
+        let dt = std::mem::take(&mut self.pool_t);
+        let Some(t) = self.terrain.clone() else { return };
+        if !t.step_pools(dt) {
+            return;
+        }
+        let pools = t.pools();
+        for pg in &mut self.pages {
+            let (ox, oz) = pg.origin();
+            let near = |p: &&crate::terrain::Pool| p.x + p.r > ox - PAGE_M && p.x - p.r < ox + PAGE_M * 2.0 && p.z + p.r > oz - PAGE_M && p.z - p.r < oz + PAGE_M * 2.0;
+            let here: Vec<crate::terrain::Pool> = pools.iter().filter(near).copied().collect();
+            if here.is_empty() {
+                continue;
+            }
+            let at = |x: f32, z: f32| here.iter().filter(|p| (p.x - x).hypot(p.z - z) < p.r && p.wet()).map(|p| p.level).reduce(f32::max);
+            let mut up = false;
+            for j in 0..pg.n {
+                for i in 0..pg.n {
+                    let (x, z) = pg.centre(i, j);
+                    let c = i + pg.n * j;
+                    let Some(l) = at(x, z).filter(|l| pg.bed[c] < l - 0.02) else { continue };
+                    (pg.lake[c], pg.wl[c]) = (true, l);
+                    if pg.level(c) < l - 0.005 && (pg.d[c] <= FILM || pg.kind[c] == crate::fluids::fluid::WATER) {
+                        if pg.d[c] <= FILM {
+                            pg.kind[c] = crate::fluids::fluid::WATER;
+                            pg.e[c] = self.ambient;
+                        }
+                        pg.d[c] = l - pg.bed[c];
+                        up = true;
+                    }
+                }
+            }
+            for side in 0..4 {
+                let (dx, dz) = SIDES[side];
+                for k in 0..pg.virt[side].len() {
+                    let c = edge_col(pg.n, side, k);
+                    let a = pg.centre(c % pg.n, c / pg.n);
+                    let v = &mut pg.virt[side][k];
+                    if let Some(l) = at(a.0 + dx as f32 * pg.s, a.1 + dz as f32 * pg.s).filter(|l| v.bed < l - 0.02) {
+                        (v.lake, v.wl) = (true, l);
+                    }
+                }
+            }
+            if up {
+                pg.ver = pg.ver.wrapping_add(1);
+                pg.awake = true;
+                pg.still = 0;
+            }
+        }
+    }
+
     fn fill_lake(&self, pg: &mut Page) {
-        let Some(wy) = self.water_y() else { return };
         for c in 0..pg.d.len() {
-            if pg.lake[c] && pg.bed[c] < wy {
-                pg.d[c] = wy - pg.bed[c];
+            if pg.lake[c] && pg.bed[c] < pg.wl[c] {
+                pg.d[c] = pg.wl[c] - pg.bed[c];
                 pg.kind[c] = crate::fluids::fluid::WATER;
                 pg.e[c] = self.ambient;
             }
@@ -686,6 +746,10 @@ impl Columns {
         let Some(t) = self.terrain.clone() else { return };
         let wy = t.d.water_y;
         let (k0, k1) = (page_key(lo[0] as f32 * VS, lo[2] as f32 * VS), page_key(hi[0] as f32 * VS, hi[2] as f32 * VS));
+        let fine = |x: f32, z: f32| self.level_for(page_key(x, z)) <= 1;
+        // (a crater's own water fills it, `Pool`; its falls are only simulated where the player can see them)
+        let far_pool = |x: f32, z: f32| t.in_pool(x, z) && !fine(x, z);
+        let mut want = Vec::new();
         let mut made = 0;
         for kz in k0.1 - 1..=k1.1 + 1 {
             for kx in k0.0 - 1..=k1.0 + 1 {
@@ -700,16 +764,17 @@ impl Columns {
                     let (x, z) = (ox + a, oz + b);
                     if t.lake(x, z) {
                         lake = true;
-                    } else if t.height(x, z) < wy - 0.1 {
+                    } else if t.open_level(x, z).is_none() && !far_pool(x, z) && t.height(x, z) < wy - 0.1 {
                         low = true;
                     }
                 }
                 if lake && low {
-                    self.want.push(((kx, kz), wy + 1.0));
+                    want.push(((kx, kz), wy + 1.0));
                     made += 1;
                 }
             }
         }
+        self.want.append(&mut want);
         let _ = w;
     }
 
@@ -752,6 +817,7 @@ impl Columns {
             }
             self.want = rest;
         }
+        self.pool_step(dt);
         // level changes as the player moves: a few pages per step
         self.relevel(w);
         // geometry refresh (edits, scars, new neighbours, level changes), on the pool
@@ -795,12 +861,11 @@ impl Columns {
         // borders between pages and to the absent neighbours, serially (they write into two pages)
         self.border_step(dt, &mut evs);
         // sleep, drop
-        let wy = self.water_y().unwrap_or(f32::MIN);
         let mut drop: Vec<usize> = Vec::new();
         for (i, pg) in self.pages.iter_mut().enumerate() {
             if !pg.awake {
                 pg.idle_t += dt;
-                let lake_only = pg.d.iter().enumerate().all(|(c, &d)| d <= FILM || (pg.lake[c] && (pg.level(c) - wy).abs() < 0.05));
+                let lake_only = pg.d.iter().enumerate().all(|(c, &d)| d <= FILM || (pg.lake[c] && (pg.level(c) - pg.wl[c]).abs() < 0.05));
                 if pg.idle_t > DROP_AFTER && lake_only && pg.virt.iter().flatten().all(|v| v.q.abs() < 1e-4) {
                     drop.push(i);
                 }
@@ -924,7 +989,6 @@ impl Columns {
     /// Faces between pages (owned by the -x / -z page) and faces to absent neighbours, every step for awake pages.
     fn border_step(&mut self, dt: f32, evs: &mut [Events]) {
         let ambient = self.ambient;
-        let wy = self.water_y().unwrap_or(f32::MIN);
         let mut spill: Vec<((i32, i32), f32)> = Vec::new();
         let mut wake: Vec<usize> = Vec::new();
         let mut ev = Events::default();
@@ -962,6 +1026,7 @@ impl Columns {
             if !self.pages[i].awake {
                 continue;
             }
+            let coarse = self.pages[i].lvl > 1;
             let pg = &mut self.pages[i];
             let n = pg.n;
             let a = pg.s * pg.s;
@@ -974,17 +1039,25 @@ impl Columns {
                     let c = edge_col(n, side, k);
                     let v = pg.virt[side][k];
                     let hl = pg.level(c);
-                    let (hv, lake) = if v.lake && v.bed < wy { (wy, true) } else { (v.bed, false) };
+                    let (hv, lake) = if v.lake && v.bed < v.wl { (v.wl, true) } else { (v.bed, false) };
                     if !lake {
                         pg.virt[side][k].q = 0.0;
                         // liquid standing above a dry neighbour's ground spills over: make that page
                         if pg.d[c] > FILM * 2.0 && hl > v.bed + FILM && hl > v.sill {
+                            // over the edge of a far crater: into its own water, which already counts it (`Pool`)
+                            if coarse {
+                                let p = pg.centre(c % n, c / n);
+                                if self.terrain.as_ref().is_some_and(|t| t.in_pool(p.0 + dx as f32 * pg.s, p.1 + dz as f32 * pg.s)) {
+                                    pg.d[c] = (v.bed.max(v.sill) - pg.bed[c]).clamp(0.0, pg.d[c]);
+                                    continue;
+                                }
+                            }
                             spill.push(((pg.key.0 + dx, pg.key.1 + dz), hl + 1.0));
                         }
                         continue;
                     }
                     let sill = v.sill;
-                    let up = if hl >= hv { pg.d[c] } else { (wy - v.bed).max(0.0) };
+                    let up = if hl >= hv { pg.d[c] } else { (v.wl - v.bed).max(0.0) };
                     let hs_l = hl.max(sill);
                     let hs_v = hv.max(sill);
                     let head = hs_l - hs_v;
@@ -1064,7 +1137,7 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
         rect = None;
     }
     let [i0, j0, i1, j1] = rect.unwrap_or([0, 0, n - 1, n - 1]);
-    let wy = t.map(|t| t.d.water_y);
+    let open = |x: f32, z: f32, bed: f32| t.and_then(|t| t.open_level(x, z)).filter(|l| bed < l - 0.02);
     for j in j0..=j1 {
         for i in i0..=i1 {
             let (x, z) = pg.centre(i, j);
@@ -1081,10 +1154,9 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
                 }
             }
             pg.bed[c] = bed;
-            pg.lake[c] = match (t, wy) {
-                (Some(t), Some(wy)) => pg.bed[c] < wy - 0.02 && t.lake(x, z),
-                _ => false,
-            };
+            let l = open(x, z, bed);
+            pg.lake[c] = l.is_some();
+            pg.wl[c] = l.unwrap_or(0.0);
         }
     }
     let half = s * 0.25;
@@ -1110,13 +1182,10 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
             let a = pg.centre(i, j);
             let b = (a.0 + dx as f32 * s, a.1 + dz as f32 * s);
             let bed = column_bed(w, b.0, b.1, s, pg.ref_y);
-            let lake = match (t, wy) {
-                (Some(t), Some(wy)) => bed < wy - 0.02 && t.lake(b.0, b.1),
-                _ => false,
-            };
+            let l = open(b.0, b.1, bed);
             let sill = scan_sill(w, a, b, pg.bed[c].max(bed), half, st);
             let q = pg.virt[side].get(k).map_or(0.0, |o| o.q);
-            v.push(Virt { bed, lake, sill, q });
+            v.push(Virt { bed, lake: l.is_some(), wl: l.unwrap_or(0.0), sill, q });
         }
         pg.virt[side] = v;
     }

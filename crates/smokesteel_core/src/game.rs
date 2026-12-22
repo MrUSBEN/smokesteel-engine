@@ -1397,6 +1397,7 @@ impl Game {
             self.stab_work = self.launch_stability();
         }
         self.prof.stability = lap(&mut t);
+        self.fx.debris.wind = self.wind;
         self.fx.update(dt, &self.world);
         self.prof.fx = lap(&mut t);
         // beam hiss for the audio thread

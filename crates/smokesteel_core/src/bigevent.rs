@@ -99,6 +99,16 @@ impl Show {
 }
 
 impl Game {
+    /// What the ground is made of a little under the surface at global `p`.
+    fn ground_mat(&self, p: V3) -> u8 {
+        let Some(os) = self.outskirts.as_ref() else { return crate::material::id::SOIL };
+        let t = &os.store.terrain;
+        match t.mat_below(&t.column(p.x, p.z), p.x, p.z, 1.5) {
+            0 => crate::material::id::SOIL,
+            m => m,
+        }
+    }
+
     /// Set off big event `kind` (a `BIG` row) at global point `at` (on the ground under it).
     pub fn big_event(&mut self, kind: usize, at: V3) {
         let k = &BIG[kind.min(BIG.len() - 1)];
@@ -116,15 +126,22 @@ impl Game {
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
         if self.outskirts.is_some() && k.air_r > 0.0 {
-            self.void_sphere(g, k.air_r);
+            let built = self.void_sphere(g, k.air_r);
+            if built > 0 {
+                self.throw(g, k.air_r * 0.8, 8.0 * k.air_r.sqrt(), crate::material::id::CONCRETE, 200, 60);
+                self.throw(g, k.air_r * 0.8, 9.0 * k.air_r.sqrt(), crate::material::id::GLASS, 60, 8);
+            }
             // the part of the sphere under the ground: a crater the size of its cut
             let h = g.y - y;
             if h < k.air_r {
                 let cut = (k.air_r * k.air_r - h * h).sqrt();
                 split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: cut * 0.8, depth: (k.air_r - h) * 0.5, level_r: cut, stump: k.stump });
+                self.throw(v3(at.x, y, at.z), cut * 0.6, 7.0 * cut.sqrt(), self.ground_mat(at), 200, 70);
             }
         } else if self.outskirts.is_some() {
             split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump });
+            self.throw(g, k.level_r * 0.5, 7.0 * k.level_r.sqrt(), self.ground_mat(at), 120, 30);
+            self.throw(g, k.level_r * 0.7, 6.0 * k.level_r.sqrt(), crate::material::id::CONCRETE, 120, 20);
         }
         let t1 = std::time::Instant::now();
         // the blast wave: loose pieces in the levelled ring are gone with what they lay on, the rest are thrown

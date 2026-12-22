@@ -225,3 +225,37 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (Mes
     (m, lake)
 }
 
+
+/// The water standing in the craters (`terrain::Pool`): level quads over each bowl as wide as the water stands in it, but
+/// not where `skip` says a column page draws it.
+pub fn pool_water(t: &Terrain, skip: &dyn Fn(f32, f32) -> bool) -> MeshData {
+    let mut m = MeshData::default();
+    for p in t.pools().iter().filter(|p| p.wet()) {
+        // quads a power of two under a page's width, so whole ones are skipped
+        let mut s = smokesteel_core::columns::PAGE_M;
+        while s > p.r / 6.0 {
+            s *= 0.5;
+        }
+        // (a little into the bank: the bowl is not perfectly round)
+        let r = (p.r_at(p.level) + s * 0.3 + 1.0).min(p.r * 1.02);
+        let bed = |d: f32| p.floor + (p.top - p.floor) * (d / p.r).min(1.0).powi(2);
+        let (a, b) = (((p.x - r) / s).floor() as i32, ((p.x + r) / s).ceil() as i32);
+        let (c, d) = (((p.z - r) / s).floor() as i32, ((p.z + r) / s).ceil() as i32);
+        for j in c..d {
+            for i in a..b {
+                let mid = ((i as f32 + 0.5) * s, (j as f32 + 0.5) * s);
+                if (mid.0 - p.x).hypot(mid.1 - p.z) > r || skip(mid.0, mid.1) {
+                    continue;
+                }
+                let k = m.verts.len() as u32;
+                for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
+                    let (x, z) = (ii as f32 * s, jj as f32 * s);
+                    let deep = (p.level - bed((x - p.x).hypot(z - p.z))).max(0.0);
+                    m.verts.push(Vertex { pos: [x, p.level, z], nrm: [0.0, 0.0, deep], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
+                }
+                m.idx.extend_from_slice(&[k, k + 1, k + 2, k, k + 2, k + 3]);
+            }
+        }
+    }
+    m
+}

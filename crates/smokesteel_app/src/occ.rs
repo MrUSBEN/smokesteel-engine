@@ -104,6 +104,9 @@ fn build(store: &Store, k: Key) -> OccChunk {
     for st in &structs {
         st.stamp([x0, y0, z0], [SC, SC, SC], &mut buf);
     }
+    if !structs.is_empty() {
+        store.terrain.void_filter([x0, y0, z0], [SC, SC, SC], &mut buf);
+    }
     let mut b = [0u64; 8];
     for cz in 0..ON {
         for cx in 0..ON {

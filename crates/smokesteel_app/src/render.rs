@@ -155,8 +155,10 @@ enum Prim {
     Sph108,
     OCyl6,
     OCyl8,
+    /// A broken lump (`mesh::rock`).
+    Rock,
 }
-const PRIMS: [Prim; 7] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8];
+const PRIMS: [Prim; 8] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8, Prim::Rock];
 
 /// One big cloud for the smoke shader (`smoke.wgsl` `CloudU`).
 #[repr(C)]
@@ -1016,6 +1018,9 @@ pub struct Renderer {
     far_done: Option<((i32, i32, i32), (MeshData, MeshData))>,
     /// Open water the generator made (river, lake), drawn by the water passes (from the far build).
     lake: Option<GpuMesh>,
+    /// Water in the craters, and the levels and pages it was made for.
+    pools: Option<GpuMesh>,
+    pools_at: (f32, usize),
     /// Liquid column pages (`crate::cols`): their version and mesh.
     col_meshes: std::collections::HashMap<(i32, i32), (u32, Option<GpuMesh>)>,
     /// Drawn (eased) levels per column page, and when they were last eased.
@@ -1370,9 +1375,10 @@ impl Renderer {
                 cache: None,
             })
         };
-        use wgpu::CompareFunction::{Always, Less};
+        // the camera's depth is reversed (1 near, 0 far): nearer is greater
+        use wgpu::CompareFunction::{Always, Greater};
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let lit = make("vs_main", "fs_main", false, None, true, Less, None);
+        let lit = make("vs_main", "fs_main", false, None, true, Greater, None);
         // big-world sky: a full-screen triangle at the far plane, drawn after the opaque scene where nothing was
         let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"),
@@ -1385,17 +1391,17 @@ impl Renderer {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
             multiview: None,
             cache: None,
         });
-        let add = make("vs_main", "fs_add", false, Some(additive), false, Less, None);
-        let p_puff = make("vs_puff", "fs_puff", true, alpha, false, wgpu::CompareFunction::LessEqual, None);
-        let p_flame = make("vs_flame", "fs_flame", true, Some(additive), false, wgpu::CompareFunction::LessEqual, None);
+        let add = make("vs_main", "fs_add", false, Some(additive), false, Greater, None);
+        let p_puff = make("vs_puff", "fs_puff", true, alpha, false, wgpu::CompareFunction::GreaterEqual, None);
+        let p_flame = make("vs_flame", "fs_flame", true, Some(additive), false, wgpu::CompareFunction::GreaterEqual, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
-        let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
-        let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::LessEqual, None);
+        let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::GreaterEqual, None);
+        let decal = make("vs_decal", "fs_decal", false, alpha, false, wgpu::CompareFunction::GreaterEqual, None);
         // screen-space water
         let post_shared = PostShared::new(&device);
         let layout_post = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1425,7 +1431,7 @@ impl Renderer {
         let ds = |write: bool, cmp: wgpu::CompareFunction| Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: write, depth_compare: cmp, stencil: Default::default(), bias: Default::default() });
         use wgpu::TextureFormat as F;
         let p_zres = make_post("vs_full", "fs_zres", false, F::R32Float, None, None, 1);
-        let p_wdepth = make_post("vs_wsphere", "fs_wdepth", true, F::Rg32Float, None, ds(true, Less), 1);
+        let p_wdepth = make_post("vs_wsphere", "fs_wdepth", true, F::Rg32Float, None, ds(true, Greater), 1);
         let p_wthick = make_post("vs_wsphere", "fs_wthick", true, F::Rg16Float, Some(additive), None, 1);
         // liquid surfaces (columns, open water) into the same two buffers as the particles
         let make_surf = |fs: &str, fmt: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: Option<wgpu::DepthStencilState>| {
@@ -1446,7 +1452,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let p_csdepth = make_surf("fs_wsdepth", F::Rg32Float, None, ds(true, Less));
+        let p_csdepth = make_surf("fs_wsdepth", F::Rg32Float, None, ds(true, Greater));
         let p_csthick = make_surf("fs_wsthick", F::Rg16Float, Some(additive), None);
         let p_blur_h = make_post("vs_full", "fs_blur_h", false, F::Rgba32Float, None, None, 1);
         let p_blur_v = make_post("vs_full", "fs_blur_v", false, F::Rgba32Float, None, None, 1);
@@ -1557,7 +1563,7 @@ impl Renderer {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(premul), write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: ds(false, Less),
+            depth_stencil: ds(false, Greater),
             multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
             multiview: None,
             cache: None,
@@ -1574,7 +1580,7 @@ impl Renderer {
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: ds(true, Less),
+            depth_stencil: ds(true, Greater),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -1590,12 +1596,12 @@ impl Renderer {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(premul), write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: ds(false, Less),
+            depth_stencil: ds(false, Greater),
             multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
             multiview: None,
             cache: None,
         });
-        let p_wcomp = make_post("vs_full", "fs_wcomp", false, format, alpha, ds(true, wgpu::CompareFunction::LessEqual), MSAA);
+        let p_wcomp = make_post("vs_full", "fs_wcomp", false, format, alpha, ds(true, wgpu::CompareFunction::GreaterEqual), MSAA);
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&layout_shadow),
@@ -1605,7 +1611,7 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: true,
-                depth_compare: Less,
+                depth_compare: wgpu::CompareFunction::Less,
                 stencil: Default::default(),
                 bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
             }),
@@ -1706,6 +1712,7 @@ impl Renderer {
                     Prim::Sph108 => mesh::sphere(1.0, 10, 8),
                     Prim::OCyl6 => mesh::cylinder(1.0, 1.0, 1.0, 6, false),
                     Prim::OCyl8 => mesh::cylinder(1.0, 1.0, 1.0, 8, false),
+                    Prim::Rock => mesh::rock(),
                 })
             })
             .collect();
@@ -1743,6 +1750,8 @@ impl Renderer {
             far_anchor: None,
             far_job: None,
             lake: None,
+            pools: None,
+            pools_at: (0.0, 0),
             col_meshes: std::collections::HashMap::new(),
             col_shown: std::collections::HashMap::new(),
             col_shown_t: None,
@@ -2391,7 +2400,13 @@ impl Renderer {
         let t = std::time::Instant::now();
         let mut wait = Vec::new();
         for (id, m) in std::mem::take(&mut self.slice_todo) {
-            if t.elapsed().as_secs_f32() * 1e3 > 1.0 || (m.is_none() && !self.lod_todo.is_empty() && self.slice_mesh.contains_key(&id)) {
+            // (a slice without its damaged clusters waits for their own meshes)
+            let coming = |lo: &[i32; 3], hi: &[i32; 3]| {
+                let s = 4 * smokesteel_core::store::SC;
+                self.lod_todo.iter().any(|b| [b.key.0, b.key.1, b.key.2].iter().enumerate().all(|(k, c)| c * s < hi[k] && (c + 1) * s > lo[k]))
+            };
+            let hold = self.slice_mesh.contains_key(&id) && m.as_ref().map_or(!self.lod_todo.is_empty(), |(_, lo, hi, _)| coming(lo, hi));
+            if t.elapsed().as_secs_f32() * 1e3 > 1.0 || hold {
                 wait.push((id, m));
                 continue;
             }
@@ -3171,7 +3186,9 @@ impl Renderer {
     }
 
     pub fn view_proj(&self, game: &Game) -> Mat4 {
-        let proj = Mat4::perspective_rh(game.fov.to_radians(), self.aspect(), 0.02, Self::view_range(game).0);
+        // reversed, endless depth (1 at 2 cm, 0 at infinity): with a float buffer the error is a millionth of the distance
+        // everywhere. The usual way round left 3 m of error at 1 km (walls, windows and roofs flickered as you moved)
+        let proj = Mat4::perspective_infinite_reverse_rh(game.fov.to_radians(), self.aspect(), 0.02);
         let view = Mat4::from_rotation_translation(gq(game.cam_q), gv(game.cam_pos)).inverse();
         proj * view
     }
@@ -3491,8 +3508,9 @@ impl Renderer {
                 } else if old {
                     -age(self.lod_old.get(&k).map(|o| &o.1)).clamp(0.001, 0.999)
                 } else {
-                    let a = age(self.lod_born.get(&k));
-                    if a >= 1.0 { 0.0 } else { a.clamp(0.001, 0.999) }
+                    // solid from its first frame; what it replaced fades out over it (fading in over something already
+                    // gone, or built as another kind of mesh, let the sky through whole tower sides)
+                    0.0
                 };
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], FAR_FLAG));
@@ -3514,7 +3532,7 @@ impl Renderer {
                     continue;
                 }
                 let f = age(Some(&m.t));
-                let fade = if old { -f.clamp(0.001, 0.999) } else if f >= 1.0 { 0.0 } else { f.max(0.001) };
+                let fade = if old { -f.clamp(0.001, 0.999) } else { 0.0 };
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(Vec3::from(m.at.map(|v| v as f32)) * VS), [1.0; 3], 1.0, [fade, 0.0, 0.0], FAR_FLAG));
                 draws.push(Draw { pipe: Pipe::Lit, mesh: if old { MeshRef::SliceOld(k) } else { MeshRef::Slice(k) }, first, count: 1 });
@@ -3755,6 +3773,18 @@ impl Renderer {
                 insts.push(Inst { m: *m, col: [c[0], c[1], c[2], 1.0], emis: [0.0, 0.0, 0.0, NO_RECV] });
             }
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: self.tmp_mats.len() as u32 });
+        }
+        // shards of what broke, flying and lying about
+        self.tmp_mats.clear();
+        game.fx.debris.instances(&mut self.tmp_mats);
+        if !self.tmp_mats.is_empty() {
+            let first = insts.len() as u32;
+            for (m, c) in &self.tmp_mats {
+                insts.push(Inst { m: *m, col: [c[0], c[1], c[2], 1.0], emis: [0.0, 0.0, 0.0, NO_RECV] });
+            }
+            let n = self.tmp_mats.len() as u32;
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
         }
         // rockets in flight (global metres: drawn wherever they are)
         let om = game.world_origin();
@@ -4051,7 +4081,17 @@ impl Renderer {
         }
         let t_b3 = std::time::Instant::now();
         self.stats.build_parts[3] = (t_b3 - t_b2).as_secs_f32() * 1e3;
-        let surf_on = self.lake.is_some() || self.col_meshes.values().any(|e| e.1.is_some());
+        // the water in craters: again when its level moved 2 cm, or the pages over it changed
+        if let Some(os) = game.outskirts.as_ref().filter(|os| os.store.terrain.pool_version() != 0) {
+            let t = &os.store.terrain;
+            let now = (t.pools().iter().map(|p| p.level + p.r).sum::<f32>(), game.cols.stats.pages);
+            if (now.0 - self.pools_at.0).abs() > 0.02 || now.1 != self.pools_at.1 {
+                self.pools_at = now;
+                let m = crate::far::pool_water(t, &|x, z| game.cols.page_at(x, z).is_some());
+                self.pools = self.upload_full(&m);
+            }
+        }
+        let surf_on = self.lake.is_some() || self.pools.is_some() || self.col_meshes.values().any(|e| e.1.is_some());
         // every fluid's particles (screen-space fluid passes; each pixel is shaded by its fluid's look row)
         self.tmp_sprites.clear();
         game.water.sprites(&mut self.tmp_sprites);
@@ -4099,6 +4139,13 @@ impl Renderer {
                 far.truncate(keep);
             }
             ps.extend(far);
+            // dust off whatever broke; one the camera is inside thins out instead of whiting out the view (and filling
+            // the screen many times over)
+            ps.extend(game.fx.debris.dust.iter().filter_map(|d| {
+                let (d2, r) = (d.p.dist_sq(cam), d.radius());
+                let a = d.opacity() * ((d2.sqrt() - r * 0.35) / (r * 0.9)).clamp(0.0, 1.0);
+                (a > 0.01).then(|| (d2, SpriteInst { center: [d.p.x, d.p.y, d.p.z, r * 2.0], col: [d.col[0], d.col[1], d.col[2], a] }))
+            }));
             ps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let start = sprites.len() as u32;
             sprites.extend(ps.into_iter().map(|(_, s)| s));
@@ -4549,7 +4596,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &pp.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -4630,7 +4677,7 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: (k == 0).then(|| wgpu::RenderPassDepthStencilAttachment {
                         view: &pp.wdd,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,
@@ -4645,7 +4692,7 @@ impl Renderer {
                 pass.draw_indexed(0..self.quad.count, 0, water_range.0..water_range.0 + water_range.1);
                 // liquid surfaces: open water, then column pages
                 pass.set_pipeline(if k == 0 { &self.p_csdepth } else { &self.p_csthick });
-                for m in self.lake.iter().chain(self.col_meshes.values().filter_map(|e| e.1.as_ref())) {
+                for m in self.lake.iter().chain(self.pools.iter()).chain(self.col_meshes.values().filter_map(|e| e.1.as_ref())) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -4696,7 +4743,7 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &pp.gz,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,

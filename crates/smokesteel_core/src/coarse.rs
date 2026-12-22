@@ -742,7 +742,12 @@ impl Game {
                         for y in (a[1] - lo[1]) / s..=(z[1] - 1 - lo[1]) / s {
                             for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
                                 for x in (a[0] - lo[0]) / s..=(z[0] - 1 - lo[0]) / s {
-                                    g.gm[(x + gw * (zz + gd * y)) as usize] = p.mat;
+                                    // a pane thinner than the grid does not turn the slab it touches into glass (whole
+                                    // towers fell as pale blue blocks of it, which nothing could break)
+                                    let k = (x + gw * (zz + gd * y)) as usize;
+                                    if g.gm[k] == 0 || !crate::material::material(p.mat).glass {
+                                        g.gm[k] = p.mat;
+                                    }
                                 }
                             }
                         }
