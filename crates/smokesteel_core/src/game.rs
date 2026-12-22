@@ -308,6 +308,14 @@ pub struct Game {
     pub coarse_made: u64,
     /// How many columns the last support check covered: see `STAB_GAP`.
     pub(crate) stab_work: f32,
+    /// The last support check left some of its changes for the next one.
+    pub(crate) stab_more: bool,
+    /// The last changed boxes (big world): a check of one part of a cut has to see the other parts (`Coarse::find`).
+    pub(crate) stab_recent: std::collections::VecDeque<[i32; 6]>,
+    /// Blasts waiting for a tick with room (centre in global metres, tool, radius, metal strength, tier), and what
+    /// this tick's blasts cost so far (ms).
+    pub(crate) blast_q: std::collections::VecDeque<(V3, usize, f32, f32, u8)>,
+    pub(crate) blast_ms: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
     pub(crate) stab_job: Option<StabJob>,
     /// Sim ticks since the start (one per `step`); commands are stamped with it.
@@ -611,6 +619,10 @@ impl Game {
             fire_ear: V3::ZERO,
             contact_due: false,
             stab_work: 0.0,
+            stab_more: false,
+            stab_recent: Default::default(),
+            blast_q: Default::default(),
+            blast_ms: 0.0,
             stab_job: None,
             tick: 0,
             seed,
@@ -1096,6 +1108,7 @@ impl Game {
         self.tick += 1;
         self.now += raw;
         self.fx.ear = self.cam_pos;
+        self.blast_tick();
         if let Some((at, i)) = self.world.bad_cell.take() {
             let (x, y, z) = crate::world::xyz(i);
             self.events.log(self.now, "Bug", "bad cell", crate::math::V3::ZERO, || format!("clear_cell got index {i} (cell {x}, {y}, {z}) from {at}: skipped"));
@@ -1364,7 +1377,8 @@ impl Game {
         }
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
         // collapses, a few frames later, instead of a heavy check every sixth frame (`STAB_GAP` s per column it covered)
-        let gap = (0.09f32).max(self.stab_work * STAB_GAP).min(0.4);
+        // (the rest of a check cut into parts follows at once: with the pause, a barrage's collapse trailed on for seconds)
+        let gap = if self.stab_more { 0.0 } else { (0.09f32).max(self.stab_work * STAB_GAP).min(0.4) };
         if self.stab_job.as_ref().is_some_and(|j| self.tick >= j.due) {
             // in the big world a check still running at its tick lands when it is done (a few frames on) instead of
             // the frame waiting for it: a burning street's checks waited 50-220 ms; rooms keep the fixed tick so
@@ -1601,7 +1615,28 @@ impl Game {
     /// Copy the queued support boxes out of the world and solve them on a worker (`STAB_DELAY` ticks to land);
     /// returns how many columns they cover.
     fn launch_stability(&mut self) -> f32 {
-        let boxes = std::mem::take(&mut self.world.stab_boxes);
+        let mut boxes = std::mem::take(&mut self.world.stab_boxes);
+        // big world: changes whose reach overlaps are one check, and a check covers a few of them; the rest wait for
+        // the next one (300 blasts on a tower were 280 overlapping solves of the same cells)
+        if self.outskirts.is_some() {
+            join_boxes(&mut boxes);
+            for b in &boxes {
+                if !self.stab_recent.iter().any(|r| [0, 2, 4].iter().all(|&k| r[k] <= b[k] && r[k + 1] >= b[k + 1])) {
+                    self.stab_recent.push_back(*b);
+                }
+            }
+            while self.stab_recent.len() > STAB_RECENT {
+                self.stab_recent.pop_front();
+            }
+            split_boxes(&mut boxes);
+            let (mut cells, mut n) = (0, 0);
+            while n < boxes.len() && cells < STAB_CELLS {
+                cells += check_cells(&boxes[n]);
+                n += 1;
+            }
+            self.world.stab_boxes = boxes.split_off(n);
+            self.stab_more = !self.world.stab_boxes.is_empty();
+        }
         let _tl = crate::bodies::Tdbg::new("stab_launch");
         // big world: what the changes left with no path to the ground is found on bricks first (`coarse.rs`) and
         // broken off now; the 5 cm solve then only covers each change's reach (spans, small pieces), not everything
@@ -1609,7 +1644,7 @@ impl Game {
         let bounded = self.outskirts.is_some();
         if let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) {
             let _tc = crate::bodies::Tdbg::new("stab_coarse");
-            let comps = self.coarse.find(&self.world, &t, &boxes, crate::coarse::B);
+            let comps = self.coarse.find(&self.world, &t, &boxes, self.stab_recent.make_contiguous(), crate::coarse::B);
             if !comps.is_empty() {
                 self.break_off(comps);
             }
@@ -1715,9 +1750,67 @@ impl Game {
     /// Run the queued support checks now, on this thread (tests, tools); returns how many columns they covered.
     pub fn run_stability(&mut self) -> f32 {
         self.land_stability();
-        let work = self.launch_stability();
+        let mut work = self.launch_stability();
         self.land_stability();
+        // (a big world's check takes a few changes at a time)
+        for _ in 0..self.world.stab_boxes.len() {
+            work += self.launch_stability();
+            self.land_stability();
+        }
         work
+    }
+}
+
+/// A support check in a big world takes waiting changes until it covers this many cells (always at least one).
+const STAB_CELLS: i64 = 2_000_000;
+
+/// Recent changed boxes kept for the checks after them.
+const STAB_RECENT: usize = 48;
+
+/// Cells a check around a changed box covers.
+fn check_cells(b: &[i32; 6]) -> i64 {
+    let m = crate::material::MAX_SPAN as i64 + 2;
+    [0, 2, 4].iter().map(|&k| (b[k + 1] - b[k]) as i64 + 1 + 2 * m).product()
+}
+
+/// Halve boxes whose check would be far over `STAB_CELLS` (a whole shot-up front grown into one box: 130 ms to search):
+/// each half is checked on its own, one after the other.
+fn split_boxes(b: &mut Vec<[i32; 6]>) {
+    let mut i = 0;
+    while i < b.len() {
+        let k = [0, 2, 4].into_iter().max_by_key(|&k| b[i][k + 1] - b[i][k]).unwrap();
+        // (a side no longer than the reach around it gains nothing from a cut)
+        if check_cells(&b[i]) <= 2 * STAB_CELLS || b[i][k + 1] - b[i][k] <= 2 * crate::material::MAX_SPAN as i32 {
+            i += 1;
+            continue;
+        }
+        let mid = (b[i][k] + b[i][k + 1]) / 2;
+        let mut far = b[i];
+        far[k] = mid + 1;
+        b[i][k + 1] = mid;
+        b.push(far);
+    }
+}
+
+/// Join boxes (x0, x1, z0, z1, y0, y1) whose checks would mostly cover the same cells: where one check around both is
+/// no bigger than the two apart.
+fn join_boxes(b: &mut Vec<[i32; 6]>) {
+    let vol = check_cells;
+    let mut i = 0;
+    while i < b.len() {
+        let hit = (i + 1..b.len()).find_map(|j| {
+            let u: [i32; 6] = std::array::from_fn(|k| if k % 2 == 0 { b[i][k].min(b[j][k]) } else { b[i][k].max(b[j][k]) });
+            (vol(&u) <= (vol(&b[i]) + vol(&b[j])).min(STAB_CELLS)).then_some((j, u))
+        });
+        match hit {
+            // (grown: look at the ones before it again)
+            Some((j, u)) => {
+                b[i] = u;
+                b.swap_remove(j);
+                i = 0;
+            }
+            None => i += 1,
+        }
     }
 }
 

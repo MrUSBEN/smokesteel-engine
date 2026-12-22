@@ -354,6 +354,12 @@ sub-voxel texel) and veins (warped noise bands) — all from the `mats` row.
 Dynamic lights: storage buffer of up to 64 (`Game::lights()`: flash, torch, muzzle, flashlight spot (L), fires), nearest first;
 point or spot (cone cosine + direction), attenuation (1−d/range)². They cast no shadows, so glowing voxels light only through GI.
 Planned (M6): sparse brick ray marching for far detail, SSAO.
+Look sweep (2026-12-22, big worlds): stronger, warmer sun against a cooler sky (`SUN_COL1`, `SKY_AMB1`, `GROUND_AMB1`), deeper
+zenith, softened ground normals on meadows. Glass: `mats` `c.w` = -1. Far panes are drawn like near ones: the same Fresnel
+(`PANE_F0` 0.26) and sky reflection, with a room faked behind each (`room_view`), lit at night (36 %). Shader files are joined
+into one module, so names must be unique across them, and errors only show at run time.
+Tools (`toolmodels.rs`): 19 models from bevelled blocks, turned profiles, plates and tubes, with a gloved hand; finishes
+(`FINISHES`) are rows after the materials; the same meshes make the dropped items and, drawn in software, the hotbar icons.
 
 ## [lshadow] Lamp shadows (Built, headless shots)
 `lshadow.rs` + `lshadow.wgsl`. Each dynamic light (range ≥ 1 m) gets a 64³ R8 grid over its reach clipped to the world (a spot:
@@ -379,6 +385,8 @@ Metering compute (one 16×16 group, 64×36 centre-weighted samples, 3-slot readb
 adaptation and only ever darkens (a lit doorway seen from a dark room). Bloom: 5 mips, 13-tap Karis downsample with a soft
 threshold at 1.0, tent upsample added back. Tone: identity to 0.72, exponential shoulder by the brightest channel (hue kept),
 far-over-white washes toward white, vignette, brightness. Headless shots settle the metering before saving.
+Since 2026-12-22: a contrast curve (0.22) and saturation 0.93 after the shoulder; bloom input clamped (one bad pixel spread
+into black blocks).
 
 ## [reflect] Reflections (Built, headless shots)
 `reflect_trace` in voxel.wgsl: a 5 cm DDA over the fog occupancy texture (16 or 48 steps by quality), then a 20 cm march over the
@@ -1282,6 +1290,7 @@ far; the budget picks the block size, so load changes how finely far things brea
      The lookup fix must land together with small meshes (merged flat faces, outside only) and a mesh memory cap.
      (2) Jeep stutter: `present.rs` `Snap` blends the camera but not `vehicles`, so the jeep is drawn at tick
      positions under a blended camera (up to 0.5 m apart at 30 m/s); the chase camera also follows every suspension move.
+     Both fixed 2026-12-22: slices and caps (`[slices]`), vehicles blended between ticks with a softer chase camera.
    - NPC routines, first cut (built 2026-12-18, core `routines.rs`, `ROUTINES` rows office worker, shopkeeper,
      retiree): houses and apartment buildings get residents (2 a house, more by floors), each a workplace (a shop,
      bank, office or skyscraper within 300 m, else a spot 150–250 m out of town). Where someone is is a closed-form
@@ -1363,6 +1372,38 @@ far; the budget picks the block size, so load changes how finely far things brea
   grows back under 2/3 of that (downtown: 5.1 GB → 2.7 GB, worst frame 38 → 14 ms).
 - Test `segments_cover_a_supertall_and_follow_voids` (app). Not yet: stand-in looks (flat glass colour with dark
   flecks), the stand-in / LOD hand-off can show a segment-sized gap for a few seconds while LOD fills in.
+- Since 2026-12-22 (`[slices]`): stand-ins start at 450 m; nearer, buildings are slices. The bullets above on
+  `TALL_REACH` and 160 m describe the old hand-off.
+
+## [slices] Buildings as slices (Built 2026-12-22; `segments.rs`, `facemesh.rs`, `lod.rs`)
+- Every box-shaped or tall building is cut into slices 51 m tall. A slice is built in one job from the structure's
+  shapes, stamped once into a coarse grid, and only its outside surface is kept, merged into big rectangles
+  (`facemesh.rs`; `UNSEEN` cells make no face). Level 1 = 20 cm (< 60 m) gives one mesh per cluster so the 5 cm near
+  mesher can take clusters over; levels 2 and 3 (< 450 m, beyond) are one mesh per slice.
+- Damage: edited chunks replace the stamp (`reduce_edited`, at most 24 a frame and 1.5 ms); a damaged slice is built
+  again 0.7 s after the last edit. Rooms show up to 8 m behind a hole (`HOLE_M`).
+- `occ.rs` and `near.rs` stamp structures once a chunk too (they asked every shape for every cell: 2 floors a second).
+- Memory caps: far meshes 500 MB (`LOD_MB`, pulls the stand-in distance in); near meshes 900 MB (`NEAR_MB`, pulls the
+  5 cm reach in from 40 m to at least 10 m; judged by tracked chunks x their average weight, so it does not overshoot).
+- Near chunks live in the shared mesh pools (`arena.rs`) and draw in batches. The merged group buffers are gone: after
+  hundreds of edits they left a merge backlog and one draw a chunk (12 ms a frame). Near meshes fill pools from the
+  back; empty pools are given back every 240 frames (`trim`). Pools still fragment: 1.2 GB used of 2.3 GB held.
+- Measured (RTX 4070, 1280x720): downtown fully built 8.3 ms avg / 9.2 worst, 3.3 GB process.
+
+## [storm] Hundreds of edits (Built 2026-12-22)
+- Test rows `city-loaded`, `edit-spam`, `edit-spam-after` in `qa/stress.txt`; headless `spam N PER X Y Z R [TOOL]`
+  sets off PER blasts a frame during the next benches. Values: `far_todo`, `far_mb`, `near_pending`.
+- 300 rockets into one tower, two a frame: 81 ms avg / 441 worst before, 32 / 85 after; the frame time used to stay at
+  58 ms after it, now it is back near 11 ms within ~17 s of game time.
+- What did it: `bigalloc.rs` (global allocator keeping 32 KB-32 MB blocks: the Windows heap returned each to the OS, and
+  with workers doing that all the time every other thread waited; recording a frame 15 -> 6 ms); blasts past 5 ms a
+  tick go off in the next ticks (`BLAST_MS`); support checks join overlapping boxes, split huge ones and take ~2 M
+  cells at a time (`STAB_CELLS`); `write_back` compares rows of 16; ground columns are rescanned on a thread.
+- Lesson: a cut checked in parts must see its other parts in detail (`stab_recent`), else the search reads them as
+  whole blocks and a tower cut through its middle stands.
+- Open: over 33 ms while blasts land (carving is on the main thread, ~6 ms a rocket, up to 220 ms for a 5 m charge:
+  `tower-demolition` 32 / 348). `skyscraper-mega` sometimes catches the tower top asleep between two support audits
+  (`hovering` 1, gone 3 s later). One ~800 ms GPU frame while the outskirts load, cause unknown.
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one

@@ -16,6 +16,7 @@ use smokesteel_core::terrain::Terrain;
 use smokesteel_core::world::VS;
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 /// Store chunks per cluster edge, and cells per cluster edge.
 pub const CL: i32 = 4;
@@ -28,8 +29,14 @@ pub type CKey = (i32, i32, i32);
 
 /// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
-/// Far LOD clusters of tall structures are built this close (m); past it their stand-in is drawn.
-pub const TALL_REACH: f32 = crate::standin::STANDIN_M + 30.0;
+/// Memory the far clusters' meshes may hold (MB). Over it the distance at which tall structures turn into stand-ins
+/// comes in (`Lod::tall_m`, down to `TALL_MIN`), and out again under `TALL_BACK` of it: a denser city costs detail,
+/// never memory or frame time.
+pub const LOD_MB: f32 = 500.0;
+pub const TALL_MIN: f32 = 60.0;
+const TALL_BACK: f32 = 0.75;
+/// Clusters of tall structures are kept until this far past `tall_m` (m).
+const TALL_KEEP: f32 = 20.0;
 /// Clusters a worker batch rebuilds after a change, and for level changes.
 const STALE_BATCH: usize = 16;
 const LEVEL_BATCH: usize = 32;
@@ -47,6 +54,49 @@ pub fn level_for(d: f32, cur: Option<u8>) -> u8 {
         let slack = match cur {
             Some(c) if c as usize > k + 1 => -h,
             Some(_) => h,
+            None => 0.0,
+        };
+        if d > e + slack {
+            l = k as u8 + 2;
+        }
+    }
+    l
+}
+
+/// A slice of a box-shaped building (`segments.rs`).
+struct Seg {
+    /// Cluster box (inclusive) and cell box.
+    a: [i32; 3],
+    b: [i32; 3],
+    lo: [i32; 3],
+    hi: [i32; 3],
+    /// Its building has a stand-in: no clusters past `tall_m`.
+    tall: bool,
+    level: Option<u8>,
+    /// Being built at this level.
+    out: Option<u8>,
+    /// Damaged since it was built: built again at this time (many edits in a row make one build).
+    dirty: Option<Instant>,
+}
+
+/// Cells tall a slice is (a stand-in segment).
+const SEG_CELLS: i32 = crate::standin::SEG * crate::standin::CELL;
+/// A damaged slice is built again this long after the first edit, and how many edited chunks go to the slice workers
+/// a frame.
+const SEG_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+const SEG_EDITS: usize = 24;
+/// And at most this long on them (ms).
+const SEG_EDIT_MS: f32 = 1.5;
+/// Slices let go of a frame once out of reach (a jump across the map leaves a whole district behind).
+const SEG_LEAVE: usize = 6;
+
+/// Detail of a slice `d` m away (cells of 20, 40, 80 cm), with hysteresis.
+fn seg_level(d: f32, cur: Option<u8>) -> u8 {
+    let mut l = 1;
+    for (k, e) in [60.0f32, 450.0].into_iter().enumerate() {
+        let slack = match cur {
+            Some(c) if c as usize > k + 1 => -10.0,
+            Some(_) => 10.0,
             None => 0.0,
         };
         if d > e + slack {
@@ -86,8 +136,26 @@ pub struct Lod {
     /// Chunks to drop from the worker's cache with the next request.
     forget: Vec<Key>,
     forget_cl: HashSet<CKey>,
-    /// Tall structures (stand-ins far, `standin.rs`): their cluster boxes, inclusive.
-    tall: Vec<([i32; 3], [i32; 3])>,
+    /// Stand-in segments nearer than this (m) are drawn as clusters (`STANDIN_M`, less when over `LOD_MB`).
+    pub tall_m: f32,
+    /// Box-shaped buildings, a slice at a time (`segments.rs`).
+    work: crate::segments::Workers,
+    segs: HashMap<crate::segments::SegId, Seg>,
+    /// Clusters that belong to a slice, and by how many (a cluster can touch two buildings).
+    seg_cl: HashSet<CKey>,
+    /// Edited chunks the slice workers have not seen yet, oldest first.
+    seg_edits: std::collections::VecDeque<Key>,
+    seg_queued: HashSet<Key>,
+    /// Clusters whose slice left the reach: the renderer drops their meshes.
+    pub dropped: Vec<CKey>,
+    /// Slices for the renderer: one mesh for the slice (its corner and cell box), or None: it is drawn as clusters or
+    /// not at all now.
+    pub whole: Vec<(crate::segments::SegId, Option<([i32; 3], [i32; 3], [i32; 3], crate::mesh::MeshData)>)>,
+    /// Last slice's build time (ms), slices still wanted.
+    pub seg_ms: f32,
+    pub seg_todo: usize,
+    /// MB the clusters' meshes hold now (told by the renderer each frame).
+    pub used_mb: f32,
     /// Camera at the last full scan, and that scan's clusters still to build (nearest last); `todo_full` when the
     /// scan had more than it kept.
     tall_at: Option<[f32; 3]>,
@@ -101,38 +169,32 @@ impl Lod {
     pub fn new(terrain: Arc<Terrain>) -> Lod {
         let (tx, wrx) = mpsc::channel::<Req>();
         let (wtx, rx) = mpsc::channel::<Vec<Built>>();
+        let for_seg = terrain.clone();
         std::thread::Builder::new()
             .name("smokesteel-lod".into())
             .spawn(move || worker(terrain, wrx, wtx))
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall: Vec::new(), tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, used_mb: 0.0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
     /// built again, their chunks reduced again.
     pub fn region_changed(&mut self, lo: [i32; 3], hi: [i32; 3]) {
-        let mut tall_hit = Vec::new();
-        for &(a, b) in &self.tall {
-            for y in a[1].max(lo[1].div_euclid(CLC))..=b[1].min((hi[1] - 1).div_euclid(CLC)) {
-                for z in a[2].max(lo[2].div_euclid(CLC))..=b[2].min((hi[2] - 1).div_euclid(CLC)) {
-                    for x in a[0].max(lo[0].div_euclid(CLC))..=b[0].min((hi[0] - 1).div_euclid(CLC)) {
-                        if self.level.contains_key(&(x, y, z)) {
-                            tall_hit.push((x, y, z));
-                        }
-                    }
-                }
-            }
-        }
         let hit: Vec<CKey> = self
             .content
             .iter()
             .copied()
-            .chain(tall_hit)
             .filter(|c| {
                 let o = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
                 (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
             })
             .collect();
+        let now = Instant::now();
+        for s in self.segs.values_mut() {
+            if (0..3).all(|k| s.lo[k] < hi[k] && s.hi[k] > lo[k]) && s.level.or(s.out).is_some() {
+                s.dirty = Some(now);
+            }
+        }
         // whole clusters (with their ring) are forgotten on the worker: a 400 m hole through a 4 km tower hit 1500
         // clusters, and listing their 324k chunk keys here cost 36-50 ms on the main thread
         for c in hit {
@@ -143,64 +205,172 @@ impl Lod {
 
     /// Does cluster `c` get a far mesh (a structure or an edit reaches into it)?
     pub fn has_content(&self, c: CKey) -> bool {
-        self.content.contains(&c) || self.in_tall(c)
+        self.content.contains(&c) || self.seg_cl.contains(&c)
     }
 
-    fn in_tall(&self, c: CKey) -> bool {
-        let c = [c.0, c.1, c.2];
-        self.tall.iter().any(|(a, b)| (0..3).all(|k| c[k] >= a[k] && c[k] <= b[k]))
+    /// Is every cluster of the cell box `lo..hi` (a stand-in segment, clipped to its structure) built? `shown` says
+    /// whether the renderer has taken a cluster in.
+    pub fn box_ready(&self, lo: [i32; 3], hi: [i32; 3], shown: impl Fn(&CKey) -> bool) -> bool {
+        let (a, b) = (lo.map(|v| v.div_euclid(CLC)), hi.map(|v| (v - 1).div_euclid(CLC)));
+        (a[1]..=b[1]).all(|y| (a[2]..=b[2]).all(|z| (a[0]..=b[0]).all(|x| shown(&(x, y, z)))))
     }
 
-    /// Clusters of tall structures within `STANDIN_M` (+ a margin) of `cam`.
-    fn near_tall(&self, cam: [f32; 3]) -> Vec<CKey> {
-        let mut out = Vec::new();
-        for &(a, b) in &self.tall {
-            let (lo, hi) = (a.map(|v| v * CLC), b.map(|v| (v + 1) * CLC));
-            if crate::standin::dist_box(lo, hi, cam) > TALL_REACH {
-                continue;
-            }
+    /// List the slices of box-shaped building `s` (keeping what `old` had built of them).
+    fn plan_segs(&mut self, s: &Arc<smokesteel_core::structures::Structure>, old: &mut HashMap<crate::segments::SegId, Seg>) {
+        let key = crate::standin::key_of(s);
+        let y0 = s.lo[1].div_euclid(crate::standin::CELL) * crate::standin::CELL;
+        let n = (s.hi[1] - y0 + SEG_CELLS - 1) / SEG_CELLS;
+        for i in 0..n {
+            let id = crate::segments::SegId(key, i as u16);
+            let lo = [s.lo[0], (y0 + i * SEG_CELLS).max(s.lo[1]), s.lo[2]];
+            let hi = [s.hi[0], (y0 + (i + 1) * SEG_CELLS).min(s.hi[1]), s.hi[2]];
+            let (a, b) = (lo.map(|v| v.div_euclid(CLC)), hi.map(|v| (v - 1).div_euclid(CLC)));
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
                     for x in a[0]..=b[0] {
-                        if dist((x, y, z), cam) <= TALL_REACH {
-                            out.push((x, y, z));
-                        }
+                        self.seg_cl.insert((x, y, z));
+                    }
+                }
+            }
+            let seg = old.remove(&id).unwrap_or(Seg { a, b, lo, hi, tall: crate::standin::is_tall(s), level: None, out: None, dirty: None });
+            self.segs.insert(id, seg);
+        }
+    }
+
+    /// The renderer lets go of slice `s`'s clusters (damaged ones, built on their own, stay).
+    fn drop_clusters(&mut self, s: &Seg) {
+        for y in s.a[1]..=s.b[1] {
+            for z in s.a[2]..=s.b[2] {
+                for x in s.a[0]..=s.b[0] {
+                    if !self.content.contains(&(x, y, z)) && self.level.remove(&(x, y, z)).is_some() {
+                        self.dropped.push((x, y, z));
                     }
                 }
             }
         }
-        out
     }
 
-    /// Forget that cluster `c` was built (its mesh was dropped: it is built again when wanted).
-    pub fn drop_level(&mut self, c: CKey) {
-        self.level.remove(&c);
-    }
-
-    /// Is cluster `c` part of a tall structure and past the reach where its stand-in takes over (its mesh is dropped)?
-    pub fn tall_far(&self, c: CKey, cam: [f32; 3]) -> bool {
-        !self.content.contains(&c) && self.in_tall(c) && dist(c, cam) > TALL_REACH + 20.0
+    /// The slices: take in what the workers finished, tell them of new damage, and give each free one the slice wanted
+    /// most (nearest first, what is in view before what is behind).
+    fn seg_step(&mut self, store: &Store, cam: [f32; 3], dir: [f32; 3], out: &mut Vec<Built>) {
+        while let Some(d) = self.work.take() {
+            self.seg_ms = d.ms;
+            let Some(s) = self.segs.get_mut(&d.id) else { continue };
+            s.out = None;
+            s.level = Some(d.level);
+            // (a damaged cluster, or one holding a sloped roof too, is `lod.rs`'s own)
+            match d.built {
+                crate::segments::Slice::Clusters(v) => {
+                    out.extend(v.into_iter().filter(|b| !self.content.contains(&b.key)));
+                    self.whole.push((d.id, None));
+                }
+                crate::segments::Slice::Whole(m) => {
+                    let a = s.a.map(|v| v * CLC);
+                    self.whole.push((d.id, Some((a, s.lo, s.hi, m))));
+                    let s = self.segs.remove(&d.id).unwrap();
+                    self.drop_clusters(&s);
+                    self.segs.insert(d.id, s);
+                }
+            }
+        }
+        let now = Instant::now();
+        if !self.seg_edits.is_empty() {
+            let mut e = Vec::new();
+            for _ in 0..SEG_EDITS {
+                if now.elapsed().as_secs_f32() * 1e3 > SEG_EDIT_MS {
+                    break;
+                }
+                let Some(k) = self.seg_edits.pop_front() else { break };
+                self.seg_queued.remove(&k);
+                // (no copy any more: the chunk is as generated again)
+                e.push((k, store.edited.get(&k).map(|c| reduce_edited(&store.terrain, k, c))));
+                let c = cluster_of(k);
+                for s in self.segs.values_mut() {
+                    if c.0 >= s.a[0] && c.0 <= s.b[0] && c.1 >= s.a[1] && c.1 <= s.b[1] && c.2 >= s.a[2] && c.2 <= s.b[2] && s.level.or(s.out).is_some() {
+                        s.dirty.get_or_insert(now + if s.level == Some(1) { SEG_WAIT } else { SEG_WAIT / 3 });
+                    }
+                }
+            }
+            let mut m = self.work.edits.write().unwrap();
+            for (k, g) in e {
+                match g {
+                    Some(g) => m.insert(k, g),
+                    None => m.remove(&k),
+                };
+            }
+        }
+        // leaving the reach
+        let keep = self.tall_m + TALL_KEEP;
+        let far: Vec<crate::segments::SegId> = self.segs.iter().filter(|(_, s)| s.tall && s.level.is_some() && s.out.is_none() && crate::standin::dist_box(s.lo, s.hi, cam) > keep).map(|e| *e.0).take(SEG_LEAVE).collect();
+        for id in far {
+            let mut s = self.segs.remove(&id).unwrap();
+            let clusters = s.level == Some(1);
+            (s.level, s.dirty) = (None, None);
+            self.whole.push((id, None));
+            self.drop_clusters(&s);
+            // (clusters it shares with a slice that stays are built again with that one)
+            for o in self.segs.values_mut().filter(|_| clusters) {
+                if o.level.is_some() && (0..3).all(|k| o.a[k] <= s.b[k] && o.b[k] >= s.a[k]) {
+                    o.dirty.get_or_insert(now);
+                }
+            }
+            self.segs.insert(id, s);
+        }
+        let mut want: Vec<(f32, crate::segments::SegId, u8)> = Vec::new();
+        for (id, s) in &self.segs {
+            if s.out.is_some() {
+                continue;
+            }
+            let d = crate::standin::dist_box(s.lo, s.hi, cam);
+            if d > if s.tall { self.tall_m } else { crate::far::REACH } {
+                continue;
+            }
+            let l = seg_level(d, s.level);
+            let due = s.dirty.is_some_and(|t| t <= now);
+            if s.level == Some(l) && !due {
+                continue;
+            }
+            // seconds-to-notice order: nothing drawn there yet first, then damage, then a change of detail
+            let c = [0, 1, 2].map(|k| (s.lo[k] + s.hi[k]) as f32 * 0.5 * VS - cam[k]);
+            let ahead = c[0] * dir[0] + c[1] * dir[1] + c[2] * dir[2] > -40.0;
+            let w = (d + 5.0) * if ahead { 1.0 } else { 3.0 } * if s.level.is_none() { 1.0 } else if due { 1.5 } else { 2.5 };
+            want.push((w, *id, l));
+        }
+        self.seg_todo = want.len();
+        while self.work.out < self.work.cap && !want.is_empty() {
+            let i = (0..want.len()).min_by(|&a, &b| want[a].0.total_cmp(&want[b].0)).unwrap();
+            let (_, id, l) = want.swap_remove(i);
+            let s = self.segs.get_mut(&id).unwrap();
+            (s.out, s.dirty) = (Some(l), None);
+            let (a, b) = (s.a, s.b);
+            let mut skip = HashSet::new();
+            for y in a[1]..=b[1] {
+                for z in a[2]..=b[2] {
+                    skip.extend((a[0]..=b[0]).map(|x| (x, y, z)).filter(|c| self.content.contains(c)));
+                }
+            }
+            self.work.send(crate::segments::Job { id, a, b, level: l, skip });
+        }
     }
 
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
-    /// back what it finished. `cam` is the camera in global metres.
-    pub fn step(&mut self, store: &mut Store, cam: [f32; 3]) -> Vec<Built> {
+    /// back what it finished. `cam` is the camera in global metres, `dir` the way it looks.
+    pub fn step(&mut self, store: &mut Store, cam: [f32; 3], dir: [f32; 3]) -> Vec<Built> {
         // (placed buildings bump the version: plan again with them)
         let plan_key = store.terrain.structures.list.len() + (store.terrain.structures.version() << 32);
         if self.planned != Some(plan_key) {
             self.planned = Some(plan_key);
             self.content.clear();
-            self.tall.clear();
             self.tall_at = None;
+            self.seg_cl.clear();
+            let mut old = std::mem::take(&mut self.segs);
             for s in &store.terrain.structures.all() {
-                let a = [0, 1, 2].map(|k| s.lo[k].div_euclid(CLC));
-                let b = [0, 1, 2].map(|k| (s.hi[k] - 1).div_euclid(CLC));
-                // a tall structure's clusters are listed only near it (a downtown is ~170k clusters; far away its
-                // stand-in is drawn, `standin.rs`)
-                if crate::standin::is_tall(s) {
-                    self.tall.push((a, b));
+                if crate::segments::boxy(s) {
+                    self.plan_segs(s, &mut old);
                     continue;
                 }
+                let a = [0, 1, 2].map(|k| s.lo[k].div_euclid(CLC));
+                let b = [0, 1, 2].map(|k| (s.hi[k] - 1).div_euclid(CLC));
                 for y in a[1]..=b[1] {
                     for z in a[2]..=b[2] {
                         for x in a[0]..=b[0] {
@@ -212,23 +382,43 @@ impl Lod {
             for k in store.edited.keys() {
                 self.content.insert(cluster_of(*k));
             }
+            // slices of buildings that are gone
+            for (id, s) in old {
+                self.whole.push((id, None));
+                self.drop_clusters(&s);
+            }
         }
         for k in std::mem::take(&mut store.saved) {
             let c = cluster_of(k);
             self.content.insert(c);
             self.stale.insert(c);
             self.forget.push(k);
+            if self.seg_cl.contains(&c) && self.seg_queued.insert(k) {
+                self.seg_edits.push_back(k);
+            }
         }
         let mut out = Vec::new();
         while let Ok(v) = self.rx.try_recv() {
             self.busy = false;
             out.extend(v);
         }
+        {
+            let _t = smokesteel_core::bodies::Tdbg::new("lod_segs");
+            self.seg_step(store, cam, dir, &mut out);
+        }
         // note what arrived before choosing the next batch (else the same clusters were asked for twice)
         for b in &out {
             self.level.insert(b.key, b.level);
         }
         if !self.busy {
+            // the memory cap: tall structures turn into stand-ins nearer or farther
+            if self.used_mb > LOD_MB && self.tall_m > TALL_MIN {
+                self.tall_m = (self.tall_m - 8.0).max(TALL_MIN);
+                self.tall_at = None;
+            } else if self.used_mb < LOD_MB * TALL_BACK && self.tall_m < crate::standin::STANDIN_M && self.todo.is_empty() {
+                self.tall_m = (self.tall_m + 8.0).min(crate::standin::STANDIN_M);
+                self.tall_at = None;
+            }
             // nearest clusters whose level is wrong, or that changed. Levels follow the camera, so the full scan runs
             // when it moved 16 m (or the last scan's list ran out); between scans only changed clusters are looked at
             // (a downtown near the camera is ~100k clusters: 8-11 ms a scan)
@@ -236,9 +426,8 @@ impl Lod {
             if moved || self.todo.is_empty() && self.todo_full {
                 self.tall_at = Some(cam);
                 self.todo_full = false;
-                let near_tall = self.near_tall(cam);
                 let mut list = Vec::new();
-                for c in self.content.iter().copied().chain(near_tall) {
+                for c in self.content.iter().copied() {
                     let d = dist(c, cam);
                     if d > crate::far::REACH {
                         continue;
@@ -405,6 +594,12 @@ pub(crate) fn par_map<T: Sync, R: Send>(n: usize, items: &[T], f: impl Fn(&T) ->
     })
 }
 
+/// `reduce` of edited chunk `ch` (key `k`).
+fn reduce_edited(t: &Arc<Terrain>, k: Key, ch: &Chunk) -> Grid {
+    let v = Store { terrain: t.clone(), edited: HashMap::from([(k, ch.clone())]), saved: Vec::new(), marks: Default::default() };
+    reduce(&v, k)
+}
+
 /// Chunk `k` as an 8³ grid of 20 cm cells holding what stands above the natural ground (None when nothing does).
 fn reduce(view: &Store, k: Key) -> Grid {
     let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
@@ -536,6 +731,16 @@ fn gather(grids: &HashMap<Key, Grid>, c: CKey, per: i32, s: i32) -> (Vec<u8>, i3
     (g, n, own)
 }
 
+/// Is cluster `c` made of box shapes only, with nothing edited in it?
+fn boxy(store: &Store, c: CKey) -> bool {
+    if !store.edited.is_empty() && (0..CL).any(|y| (0..CL).any(|z| (0..CL).any(|x| store.edited.contains_key(&(c.0 * CL + x, c.1 * CL + y, c.2 * CL + z))))) {
+        return false;
+    }
+    let lo = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
+    let hi = lo.map(|v| v + CLC);
+    store.terrain.structures.overlapping(lo, hi).iter().all(|s| s.prims_in(lo, hi).all(|p| p.mat == 0 || p.shape == smokesteel_core::structures::Shape::Box))
+}
+
 /// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner: the same surface as
 /// near (sloped roofs read as slopes, not stairs), glass drawn opaque.
 fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8, src: &crate::occ::Src) -> MeshData {
@@ -552,6 +757,15 @@ fn mesh_cluster(cache: &HashMap<Key, Grid>, c: CKey, l: u8, src: &crate::occ::Sr
     };
     let col = |_: i32, _: i32, _: i32, m: u8| color_of(m, 128, 0, 0);
     let fill = |_: i32, _: i32, _: i32, _: u8| 1.0;
+    // plain box walls and floors: merged flat faces (a fortieth of the surface mesh); sloped or round shapes and
+    // damage keep the surface mesher
+    if boxy(src.store, c) {
+        let o = [c.0, c.1, c.2].map(|v| (v * CLC) as f32 * VS);
+        let block = crate::occ::Block::around(src, [c.0 * CLC, c.1 * CLC, c.2 * CLC], [(c.0 + 1) * CLC, (c.1 + 1) * CLC, (c.2 + 1) * CLC]);
+        let sky = |p: [f32; 3], nr: [f32; 3]| block.vis([p[0] + o[0], p[1] + o[1], p[2] + o[2]], nr);
+        crate::facemesh::faces(&get, n, (BASE * s) as f32 * VS, &sky, &mut out);
+        return out;
+    }
     if crate::pmesh::style() == 0 {
         let mut glass = MeshData::default();
         mesh_grid(&get, &col, 0, 0, 0, n, n, n, [0.0; 3], true, &mut out, &mut glass, None);

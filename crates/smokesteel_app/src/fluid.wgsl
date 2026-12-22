@@ -432,7 +432,7 @@ fn fs_wcomp(i: FOut) -> COut {
     }
     let v = normalize(g.cam_pos.xyz - wpos);
     let ndv = max(dot(n, v), 0.0);
-    let fres = lk.k.w + (1.0 - lk.k.w) * pow(1.0 - ndv, 5.0);
+    let fres = lk.k.w + (1.0 - lk.k.w) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
 
     // refraction: bend the background by the surface normal, more for thicker water; never pull in things in front
     let uv0 = (pf + 0.5) / dim;
@@ -573,10 +573,15 @@ fn glass_shade(i: VOut) -> vec4<f32> {
     }
     let v = normalize(g.cam_pos.xyz - i.wpos);
     let ndv = max(abs(dot(n, v)), 0.0);
-    let fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    // a building's own pane (world instance): coated, and it mirrors what the far windows mirror
+    let pane = big_world() && abs(i.emis.w - WORLD_FLAG) < 0.009;
+    let f0 = select(0.04, PANE_F0, pane);
+    let fres = f0 + (1.0 - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
     let r = reflect(-v, n);
     var env = gi_irr(i.wpos, normalize(mix(r, n, rough * rough)));
-    if (g.fog_far.y > 0.5 && rough < 0.3) {
+    if (pane) {
+        env = outdoor_env(r);
+    } else if (g.fog_far.y > 0.5 && rough < 0.3) {
         env = mix(reflect_trace(i.wpos + n0 * 0.03, r, select(16, 40, g.fog_far.y > 1.5)).rgb, env, rough / 0.3);
     }
     let h = normalize(g.sun_dir.xyz + v);

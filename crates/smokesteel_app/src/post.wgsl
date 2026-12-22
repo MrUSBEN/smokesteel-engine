@@ -38,7 +38,9 @@ fn lum(c: vec3<f32>) -> f32 {
 }
 
 /// Bright part only: a soft knee around 1 (display white), so ordinary surfaces never glow.
-fn threshold(c: vec3<f32>) -> vec3<f32> {
+fn threshold(c0: vec3<f32>) -> vec3<f32> {
+    // (a pixel that is not a number would spread into a black block here)
+    let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(200.0));
     let l = max(c.r, max(c.g, c.b));
     let knee = 0.35;
     let t = 1.0;
@@ -156,6 +158,9 @@ fn fs_tone(i: FOut) -> @location(0) vec4<f32> {
     var o = c * (tm / max(m, 1e-5));
     let over = clamp((m - 1.0) / 3.0, 0.0, 1.0);
     o = mix(o, vec3<f32>(tm), over * over * 0.6);
+    // film-like contrast (which deepens colours too: a little of that is taken back)
+    o = mix(o, o * o * (3.0 - 2.0 * o), 0.22);
+    o = max(mix(vec3<f32>(dot(o, vec3<f32>(0.3, 0.59, 0.11))), o, 0.93), vec3<f32>(0.0));
     if (pp.b.z > 0.0) {
         let d = i.uv - 0.5;
         o *= 1.0 - pp.b.z * dot(d, d) * 1.6;

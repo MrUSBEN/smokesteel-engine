@@ -5,6 +5,7 @@
 //! destruction, heat, water, smoke, effects, the player and the tools. The app crate only feeds input in and draws.
 //! Behaviour reference: `prototype/vault-toy.html`; numbers and rules: `docs/ENGINE-SPEC.md`.
 
+pub mod bigalloc;
 pub mod actions;
 pub mod attention;
 pub mod bigevent;

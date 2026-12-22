@@ -24,7 +24,12 @@ const LEAVE: f32 = 6.0;
 /// Chunks with something in them the clusters inside the reach may hold before the reach shrinks, and the least it
 /// shrinks to (m).
 const MAX_CHUNKS: usize = 1200;
-const MIN_REACH: f32 = 16.0;
+const MIN_REACH: f32 = 10.0;
+/// Mesh memory (MB) the near meshes may hold before the reach shrinks too (rooms full of walls weigh three times what
+/// a street does per chunk: 3 GB beside a tower).
+const NEAR_MB: f32 = 900.0;
+/// How often a shrunk reach is tried again while the camera stands still.
+const REACH_AGAIN: Duration = Duration::from_millis(500);
 /// Margin read past a chunk's edge.
 const PAD: i32 = 2;
 /// Chunks meshed per worker batch when nothing urgent waits.
@@ -84,6 +89,12 @@ pub struct Near {
     /// The reach in use (m): `FINE_REACH`, shrunk where the clusters inside hold more than `MAX_CHUNKS` chunks
     /// with something in them (a downtown: 5,600 chunks, 1.4 GB of 5 cm meshes at the full reach).
     pub reach: f32,
+    /// What a chunk's mesh weighs here on average (MB; measured by the renderer): times the chunks tracked, the
+    /// memory the reach costs, known before the meshes are made or freed.
+    pub chunk_mb: f32,
+    /// Where the reach last was too much, and that reach: not tried again until the camera has moved on.
+    limit: Option<([f32; 3], f32)>,
+    grow_at: Instant,
     /// Chunks of tracked clusters not meshed yet.
     undone: usize,
 }
@@ -108,6 +119,9 @@ impl Near {
             known: HashMap::new(),
             tracked_at: None,
             reach: FINE_REACH,
+            chunk_mb: 0.25,
+            limit: None,
+            grow_at: Instant::now(),
             undone: 0,
         }
     }
@@ -187,6 +201,11 @@ impl Near {
         self.clusters.iter().filter(|(_, c)| !c.keys.is_empty()).map(|(k, _)| *k)
     }
 
+    /// Mesh memory (MB) the tracked chunks come to.
+    fn weight(&self) -> f32 {
+        (self.done.len() + self.undone) as f32 * self.chunk_mb
+    }
+
     /// Is cluster `c` tracked?
     pub fn has(&self, c: CKey) -> bool {
         self.clusters.contains_key(&c)
@@ -214,7 +233,12 @@ impl Near {
                 out.push(m);
             }
         }
-        let moved = self.tracked_at.map_or(true, |t| (0..3).any(|a| (t[a] - cam[a]).abs() > 1.0));
+        // (the reach may have room to grow back, or too much in it, though the camera stands still)
+        let look = self.reach < FINE_REACH && self.grow_at.elapsed() > REACH_AGAIN || self.weight() > NEAR_MB && self.reach > MIN_REACH;
+        if look {
+            self.grow_at = Instant::now();
+        }
+        let moved = look || self.tracked_at.map_or(true, |t| (0..3).any(|a| (t[a] - cam[a]).abs() > 1.0));
         if moved || !out.is_empty() {
             self.track(store, cam, moved);
         }
@@ -238,7 +262,14 @@ impl Near {
 
     /// Mesh everything inside the near reach now, on all cores (start-up: the first frame shows the world whole).
     pub fn prime(&mut self, store: &Store, cam: [f32; 3], origin: (i32, i32, i32)) -> Vec<NearMesh> {
-        self.track(store, cam, true);
+        // (the reach settled on what stands here first: at the full reach a start beside a tower meshed 3 GB)
+        for _ in 0..(FINE_REACH - MIN_REACH) as usize {
+            let r = self.reach;
+            self.track(store, cam, true);
+            if self.tracked_at.is_some() && self.reach >= r {
+                break;
+            }
+        }
         let keys: Vec<Key> = self.clusters.values().filter(|c| c.inside).flat_map(|c| c.keys.iter().copied()).filter(|k| !self.done.contains(k)).collect();
         let (view, fill) = snapshot(store, &keys, origin);
         let occ = crate::occ::Occ::default();
@@ -331,9 +362,12 @@ impl Near {
         // follows the change)
         if scan {
             let old = self.reach;
-            if inside_n > MAX_CHUNKS {
+            let mb = self.weight();
+            let tried = self.limit.is_some_and(|(p, r)| old + 2.0 >= r && (0..3).map(|k| (p[k] - cam[k]).powi(2)).sum::<f32>() < 64.0);
+            if inside_n > MAX_CHUNKS || mb > NEAR_MB {
+                self.limit = Some((cam, old));
                 self.reach = (self.reach - 2.0).max(MIN_REACH);
-            } else if inside_n < MAX_CHUNKS * 2 / 3 {
+            } else if inside_n < MAX_CHUNKS * 2 / 3 && mb < NEAR_MB * 0.6 && !tried {
                 self.reach = (self.reach + 2.0).min(FINE_REACH);
             }
             if self.reach != old {
@@ -479,7 +513,7 @@ fn worker(terrain: Arc<Terrain>, rx: mpsc::Receiver<Req>, tx: mpsc::Sender<Vec<N
 /// Where a chunk's cells come from while reading the padded grid.
 enum Src<'a> {
     Edited(&'a Chunk),
-    Gen(Vec<std::sync::Arc<smokesteel_core::structures::Structure>>),
+    Gen,
 }
 
 /// Mesh store chunk `k` in metres from its corner.
@@ -501,16 +535,18 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
             let n = (k.0 + dx, k.1 + dy, k.2 + dz);
             match view.edited.get(&n) {
                 Some(c) => Src::Edited(c),
-                None => {
-                    let no = [n.0 * SC, n.1 * SC, n.2 * SC];
-                    Src::Gen(view.terrain.structures.overlapping(no, [no[0] + SC, no[1] + SC, no[2] + SC]))
-                }
+                None => Src::Gen,
             }
         })
         .collect();
     let np = SC + 2 * PAD;
     let lo = [o[0] - PAD, o[1] - PAD, o[2] - PAD];
     let mut g = vec![0u8; (np * np * np) as usize];
+    // the structures over the padded box, stamped shape by shape (255 = none there)
+    let mut built = vec![255u8; (np * np * np) as usize];
+    for s in view.terrain.structures.overlapping(lo, [lo[0] + np, lo[1] + np, lo[2] + np]) {
+        s.stamp(lo, [np, np, np], &mut built);
+    }
     let mut any = false;
     let t = &view.terrain;
     for z in 0..np {
@@ -525,13 +561,8 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
                 let sy = (gy - o[1]).div_euclid(SC) + 1;
                 let m = match &srcs[(sx + 3 * sz + 9 * sy) as usize] {
                     Src::Edited(c) => c.get(gx.rem_euclid(SC), gy.rem_euclid(SC), gz.rem_euclid(SC)),
-                    Src::Gen(ss) => {
-                        let mut m = None;
-                        for s in ss {
-                            if let Some(v) = s.cell(gx, gy, gz) {
-                                m = Some(v);
-                            }
-                        }
+                    Src::Gen => {
+                        let mut m = Some(built[(x + np * (z + np * y)) as usize]).filter(|&v| v != 255);
                         if m.is_some() {
                             let (fx, fz) = ((gx as f32 + 0.5) * VS, (gz as f32 + 0.5) * VS);
                             let c = *cut.get_or_insert_with(|| t.scar_cut(fx, fz, t.height(fx, fz)));

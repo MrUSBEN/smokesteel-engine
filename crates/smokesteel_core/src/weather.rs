@@ -244,7 +244,7 @@ impl Weather {
     /// Sky light multiplier: 1 by day, low at night, dimmer under heavy cloud.
     pub fn sky_light(&self) -> f32 {
         let y = self.sun_dir().y;
-        let day = ((y + 0.12) / 0.3).clamp(0.06, 1.0);
+        let day = ((y + 0.12) / 0.3).clamp(0.15, 1.0);
         day * (1.0 - 0.35 * ((self.now.cloud - 0.3) / 0.7).clamp(0.0, 1.0))
     }
 

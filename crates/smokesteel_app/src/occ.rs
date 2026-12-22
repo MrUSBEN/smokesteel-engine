@@ -99,6 +99,11 @@ fn build(store: &Store, k: Key) -> OccChunk {
     let structs = store.terrain.structures.overlapping([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]);
     // the ground: one height per coarse column; structures sampled at 2³ points per coarse cell (a wall is at
     // least 3 cells thick, so two samples across a 4-cell span always find it)
+    // (stamped shape by shape, 255 = no structure there)
+    let mut buf = vec![255u8; if structs.is_empty() { 0 } else { (SC * SC * SC) as usize }];
+    for st in &structs {
+        st.stamp([x0, y0, z0], [SC, SC, SC], &mut buf);
+    }
     let mut b = [0u64; 8];
     for cz in 0..ON {
         for cx in 0..ON {
@@ -111,12 +116,7 @@ fn build(store: &Store, k: Key) -> OccChunk {
                     let mut n = 0;
                     for (dx, dy, dz) in [(1, 1, 1), (3, 1, 1), (1, 3, 1), (3, 3, 1), (1, 1, 3), (3, 1, 3), (1, 3, 3), (3, 3, 3)] {
                         let (x, y, z) = (x0 + cx * OC + dx, y0 + cy * OC + dy, z0 + cz * OC + dz);
-                        let mut m = None;
-                        for st in &structs {
-                            if let Some(v) = st.cell(x, y, z) {
-                                m = Some(v);
-                            }
-                        }
+                        let mut m = Some(buf[(x - x0 + SC * (z - z0 + SC * (y - y0))) as usize]).filter(|&v| v != 255);
                         if m.is_some() {
                             let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                             if store.terrain.scar_cut(wx, wz, h).is_some_and(|c| (y as f32 + 0.5) * VS > c) {
@@ -218,34 +218,39 @@ impl<'a> Block<'a> {
         self.chunks[(k[0] + self.kn[0] * (k[2] + self.kn[2] * k[1])) as usize].get(rx & 7, ry & 7, rz & 7)
     }
 
-    /// How much sky point `p` (global metres) on a surface facing `n` sees, 0..1: the mean over a cosine-weighted
-    /// fan of rays; a blocked ray still brings some bounce light (more from below, where sunlit ground usually is).
+    /// `fan` through this block.
     pub fn vis(&self, p: [f32; 3], n: [f32; 3]) -> f32 {
-        // tangent frame around n
-        let t = if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-        let b1 = norm(cross(t, n));
-        let b2 = cross(n, b1);
-        let mut sum = 0.0;
-        for i in 0..RAYS {
-            let u = (i as f32 + 0.5) / RAYS as f32;
-            let r = u.sqrt();
-            let ph = i as f32 * 2.399_963;
-            let (lx, lz, ly) = (r * ph.cos(), r * ph.sin(), (1.0 - u).sqrt());
-            let d = [0, 1, 2].map(|k| b1[k] * lx + b2[k] * lz + n[k] * ly);
-            let mut s = START;
-            let mut hit = false;
-            while s <= REACH {
-                let q = [0, 1, 2].map(|k| ((p[k] + d[k] * s) / CELL).floor() as i32);
-                if self.get(q[0], q[1], q[2]) {
-                    hit = true;
-                    break;
-                }
-                s += CELL;
-            }
-            sum += if hit { 0.25 + 0.35 * (-d[1]).max(0.0) } else { 1.0 };
-        }
-        sum / RAYS as f32
+        fan(p, n, &|x, y, z| self.get(x, y, z))
     }
+}
+
+/// How much sky point `p` (global metres) on a surface facing `n` sees, 0..1: the mean over a cosine-weighted
+/// fan of rays through 20 cm cells (`solid`, global); a blocked ray still brings some bounce light (more from below, where sunlit ground usually is).
+pub fn fan(p: [f32; 3], n: [f32; 3], solid: &impl Fn(i32, i32, i32) -> bool) -> f32 {
+    // tangent frame around n
+    let t = if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let b1 = norm(cross(t, n));
+    let b2 = cross(n, b1);
+    let mut sum = 0.0;
+    for i in 0..RAYS {
+        let u = (i as f32 + 0.5) / RAYS as f32;
+        let r = u.sqrt();
+        let ph = i as f32 * 2.399_963;
+        let (lx, lz, ly) = (r * ph.cos(), r * ph.sin(), (1.0 - u).sqrt());
+        let d = [0, 1, 2].map(|k| b1[k] * lx + b2[k] * lz + n[k] * ly);
+        let mut s = START;
+        let mut hit = false;
+        while s <= REACH {
+            let q = [0, 1, 2].map(|k| ((p[k] + d[k] * s) / CELL).floor() as i32);
+            if solid(q[0], q[1], q[2]) {
+                hit = true;
+                break;
+            }
+            s += CELL;
+        }
+        sum += if hit { 0.25 + 0.35 * (-d[1]).max(0.0) } else { 1.0 };
+    }
+    sum / RAYS as f32
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

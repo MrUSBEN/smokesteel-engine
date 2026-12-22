@@ -100,6 +100,16 @@ pub fn offset_of(i: usize) -> usize {
 }
 
 impl PageRef<'_> {
+    /// The 16 cells along x that hold cell `i` (a whole row of the page).
+    #[inline]
+    pub fn row(&self, i: usize) -> [u8; 16] {
+        let o = page_off(i) & !15;
+        match self {
+            PageRef::Const(v) => [*v; 16],
+            PageRef::Slice(p) => p[o..o + 16].try_into().unwrap(),
+            PageRef::Gen(p) => p[o..o + 16].try_into().unwrap(),
+        }
+    }
     /// Cell `i` of this page.
     #[inline]
     pub fn cell(&self, i: usize) -> u8 {

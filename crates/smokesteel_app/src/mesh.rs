@@ -326,7 +326,8 @@ fn mesh_faces_ex(
                             pos: [p[0] as f32 * VS + offset[0], p[1] as f32 * VS + offset[1], p[2] as f32 * VS + offset[2]],
                             nrm,
                             col: [lin[0], lin[1], lin[2], AOF[ao[k] as usize]],
-                            surf: if plain { 0.0 } else { m as f32 },
+                            // (a far wall is plain, but its windows are shaded as windows)
+                            surf: if plain && !glass { 0.0 } else { m as f32 },
                         });
                     }
                     // flip the diagonal so AO interpolates without the usual anisotropy

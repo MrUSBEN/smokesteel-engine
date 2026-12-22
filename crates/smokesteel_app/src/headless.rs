@@ -62,7 +62,18 @@ pub fn parse_key(s: &str) -> Option<Key> {
     })
 }
 
+/// Blasts still to set off while a bench runs (`spam`).
+struct Spam {
+    left: usize,
+    per: usize,
+    at: [f32; 3],
+    r: f32,
+    tool: usize,
+    seed: u64,
+}
+
 struct Ctx {
+    spam: Option<Spam>,
     game: Game,
     r: Renderer,
     hud: Hud,
@@ -78,6 +89,26 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// This frame's share of the edit spam.
+    fn spam_step(&mut self) {
+        let Some(s) = self.spam.as_mut() else { return };
+        let om = self.game.outskirts.as_ref().map_or(v3(0.0, 0.0, 0.0), |o| o.origin_m());
+        for _ in 0..s.per.min(s.left) {
+            let mut rnd = || {
+                s.seed ^= s.seed << 13;
+                s.seed ^= s.seed >> 7;
+                s.seed ^= s.seed << 17;
+                (s.seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+            };
+            let p = v3(s.at[0] + rnd() * s.r, s.at[1] + rnd() * s.r, s.at[2] + rnd() * s.r) - om;
+            self.game.explode(p, s.tool, None);
+        }
+        s.left -= s.per.min(s.left);
+        if s.left == 0 {
+            self.spam = None;
+        }
+    }
+
     /// A named number about the running game, for `expect` and the QA runner. Also any debug counter as
     /// `system:counter` (lower case, spaces as `_`), e.g. `bodies:awake`.
     fn metric(&self, name: &str) -> Option<f64> {
@@ -186,6 +217,10 @@ impl Ctx {
                 g.outskirts.as_ref().map_or(0.0, |o| o.store.terrain.height(p.x, p.z)) as f64
             }
             "gas_total" => g.gas.total.iter().sum::<f32>() as f64,
+            // far building slices still to build, and what the far meshes hold (MB)
+            "far_todo" => self.r.far_load().0 as f64,
+            "far_mb" => self.r.far_load().1 as f64,
+            "near_pending" => self.r.near_pending() as f64,
             "mem_mb" => crate::devlog::process_mb() as f64,
             "gov_spend" => g.gov.spend() as f64,
             k if k.starts_with("gov_") => {
@@ -1360,9 +1395,19 @@ impl Ctx {
                 self.log.push(format!("tune: {n} applied {bad:?}"));
             }
             "clearsmoke" => self.game.smoke.clear(),
+            // `spam N PER X Y Z R [TOOL]`: during the next benches, PER blasts of TOOL (default: the RPG's) a frame at
+            // random points within R of a global point, N in all (hundreds of edits on top of each other)
+            "spam" => {
+                let tool = parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(smokesteel_core::tools::RPG);
+                self.spam = Some(Spam { left: f(1)? as usize, per: f(2)? as usize, at: [f(3)?, f(4)?, f(5)?], r: f(6)?, tool, seed: 0x9e37_79b9_7f4a_7c15 });
+            }
             "bench" => {
                 // simulate + render N frames (with HUD), report CPU+GPU frame time
                 let n = f(1)? as usize;
+                if std::env::var_os("SMOKESTEEL_TDBG").is_some() {
+                    println!("TDBGBENCH {n}");
+                    let _ = smokesteel_core::bodies::tdbg_sum_take();
+                }
                 // optional key held down the whole time (walk/fly while measuring)
                 let held = parts.get(2).and_then(|s| parse_key(s));
                 if let Some(k) = held {
@@ -1384,6 +1429,7 @@ impl Ctx {
                 let mut sys_worst: Vec<(&'static str, f32)> = Vec::new();
                 for _ in 0..n {
                     let ft = std::time::Instant::now();
+                    self.spam_step();
                     self.game.step(DT);
                     let t_step = ft.elapsed().as_secs_f64();
                     for (i, (name, v)) in self.game.prof.rows().into_iter().enumerate() {
@@ -1402,11 +1448,17 @@ impl Ctx {
                         time: Some(self.t),
                         ..Default::default()
                     };
+                    let th = smokesteel_core::bodies::Tdbg::new("f_hud");
                     let (out, _) = self.hud.run(raw, &mut self.game, vp, (w, h), self.ui, &mut |_, _| {});
+                    drop(th);
                     let ctx = self.hud.ctx.clone();
                     let egui = &mut self.egui;
+                    let th = smokesteel_core::bodies::Tdbg::new("f_render");
                     self.r.render(&self.game, &mut |device, queue, enc, view| egui.paint(&ctx, out.clone(), device, queue, enc, view, (w, h)));
+                    drop(th);
+                    let th = smokesteel_core::bodies::Tdbg::new("f_wait");
                     self.r.device.poll(wgpu::Maintain::Wait);
+                    drop(th);
                     let el = ft.elapsed().as_secs_f64();
                     // submit → GPU idle: the whole GPU frame, queue writes included (the GPU was idle before it)
                     let wall = self.r.submit_t.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
@@ -1467,6 +1519,9 @@ impl Ctx {
                 self.log.push(format!("METRIC bench_worst_ms {:.3}", worst * 1e3));
                 self.log.push(format!("METRIC bench_slow {slow}"));
                 let k = 1e3 / n.max(1) as f64;
+                if std::env::var_os("SMOKESTEEL_TDBG").is_some() {
+                    println!("TDBGSUM over {n} frames (ms/calls): {}", smokesteel_core::bodies::tdbg_sum_take());
+                }
                 self.log.push(format!("bench split avg: step {:.2} / sync {:.2} / render {:.2} ms", parts_sum.0 * k, parts_sum.1 * k, parts_sum.2 * k));
                 let (sp, st, wc, wb) = worst_sync;
                 self.log.push(format!("worst frame sync: stream {:.1} (window {:.1}, ground {:.1}, lod {:.1}) / chunk mesh {:.1} ({wc} chunks) / gi+fog+shadow {:.1} / body boxes {:.1} / body mesh {:.1} ({wb} bodies) ms", sp[0], st[0], st[1], st[2], sp[1], sp[2], sp[3], sp[4]));
@@ -1562,7 +1617,7 @@ pub fn main(args: &[String]) {
     let mut r = Renderer::new_headless(w, h);
     r.load_world(&mut game);
     let egui = EguiPainter::new(&r.device, r.format);
-    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), ed: crate::editor::Editor::default(), fails: 0 };
+    let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), ed: crate::editor::Editor::default(), fails: 0, spam: None };
     // no fade-in animations in still shots
     c.hud.ctx.style_mut(|s| s.animation_time = 0.0);
     c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));

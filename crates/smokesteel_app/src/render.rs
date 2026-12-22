@@ -196,12 +196,17 @@ enum MeshRef {
     Lod(crate::lod::CKey),
     /// A segment of a tall structure's far stand-in (`standin.rs`): structure key, segment.
     Standin((usize, u16)),
+    /// A tool in the player's hands, a dropped one, the empty hand.
+    Tool(usize),
+    ToolItem(usize),
+    Hand,
+    /// A building slice as one mesh (the second: fading out).
+    Slice(crate::segments::SegId),
+    SliceOld(crate::segments::SegId),
     /// A far LOD cluster's previous mesh, fading out under its new one.
     LodOld(crate::lod::CKey),
-    /// Near store chunks (`near.rs`): opaque merged per cluster (a run of its index buffer: chunks changing right
-    /// now are left out and drawn on their own, `NearHot`), glass per chunk.
-    Near(crate::lod::CKey, u32, u32),
-    NearHot(smokesteel_core::store::Key),
+    /// A near store chunk (`near.rs`), its opaque and its glass part, both in the shared pools.
+    Near(smokesteel_core::store::Key),
     NearGlass(smokesteel_core::store::Key),
     /// A natural ground tile (`ground.rs`).
     Ground(crate::ground::TKey),
@@ -230,14 +235,6 @@ enum Pipe {
     Tint,
 }
 
-/// Seconds a near cluster's chunks stay still before it is merged again, and merge time a frame (ms).
-const NEAR_SETTLE: f32 = 0.75;
-/// Near chunks merged into one draw per group of this many a side (2³ chunks, 3.2 m: inside one LOD cluster).
-const NEAR_GROUP: i32 = 2;
-fn near_group(k: smokesteel_core::store::Key) -> crate::lod::CKey {
-    (k.0.div_euclid(NEAR_GROUP), k.1.div_euclid(NEAR_GROUP), k.2.div_euclid(NEAR_GROUP))
-}
-const NEAR_MERGE_MS: f32 = 2.0;
 
 impl MeshRef {
     fn kind(&self) -> &'static str {
@@ -250,19 +247,13 @@ impl MeshRef {
             MeshRef::Far => "far",
             MeshRef::Lod(_) | MeshRef::LodOld(_) => "lod",
             MeshRef::Standin(_) => "standin",
-            MeshRef::Near(..) => "near",
-            MeshRef::NearHot(_) => "near-hot",
+            MeshRef::Tool(_) | MeshRef::ToolItem(_) | MeshRef::Hand => "tool",
+            MeshRef::Slice(_) | MeshRef::SliceOld(_) => "slice",
+            MeshRef::Near(_) => "near",
             MeshRef::NearGlass(_) => "near-glass",
             MeshRef::Ground(_) => "ground",
             MeshRef::Quad => "quad",
             MeshRef::Prim(_) => "prim",
-        }
-    }
-    /// The run of the index buffer this draw uses (`count`: the mesh's whole buffer).
-    fn irange(&self, count: u32) -> std::ops::Range<u32> {
-        match *self {
-            MeshRef::Near(_, s, n) => s..s + n,
-            _ => 0..count,
         }
     }
 }
@@ -282,16 +273,8 @@ struct Part {
     emis: u32,
     pos: [f32; 3],
     rot: [f32; 3],
-    /// Only visible while the beam is on (torch flame, lance tip glow).
-    beam_only: bool,
 }
 
-const fn bx(sx: f32, sy: f32, sz: f32, col: u32, emis: u32, pos: [f32; 3], rx: f32) -> Part {
-    Part { prim: Prim::Cube, size: [sx, sy, sz], col, emis, pos, rot: [rx, 0.0, 0.0], beam_only: false }
-}
-const fn cy(r: f32, h: f32, col: u32, pos: [f32; 3], rx: f32) -> Part {
-    Part { prim: Prim::Cyl, size: [r, h, r], col, emis: 0, pos, rot: [rx, 0.0, 0.0], beam_only: false }
-}
 const HP: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Where the resident vegetation block starts in the instance buffer (after the two fixed instances).
@@ -353,132 +336,12 @@ fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>, Vec<Inst>) {
     (cyl, sph, bush, cone)
 }
 
-fn view_models() -> Vec<Vec<Part>> {
-    vec![
-        vec![
-            bx(0.035, 0.035, 0.62, 0x8c1c1c, 0, [0.0, 0.0, -0.25], 0.0),
-            bx(0.035, 0.12, 0.035, 0x8c1c1c, 0, [0.0, 0.05, -0.56], 0.4),
-            bx(0.045, 0.045, 0.12, 0x222222, 0, [0.0, 0.0, 0.04], 0.0),
-        ],
-        vec![
-            bx(0.04, 0.04, 0.66, 0x9a6a3a, 0, [0.0, 0.0, -0.2], 0.0),
-            bx(0.24, 0.11, 0.11, 0x3a3f45, 0, [0.0, 0.0, -0.54], 0.0),
-            bx(0.05, 0.05, 0.12, 0x222222, 0, [0.0, 0.0, 0.1], 0.0),
-        ],
-        vec![
-            cy(0.05, 0.24, 0xc0392b, [0.0, -0.02, -0.05], HP),
-            bx(0.025, 0.025, 0.26, 0x777777, 0, [0.0, 0.03, -0.3], 0.0),
-            Part { prim: Prim::Cone, size: [0.028, 0.14, 0.028], col: 0x66ccff, emis: 0x66aaff, pos: [0.0, 0.03, -0.5], rot: [-HP, 0.0, 0.0], beam_only: true },
-        ],
-        vec![
-            cy(0.035, 0.2, 0x6f7378, [0.0, 0.0, -0.25], HP),
-            cy(0.042, 0.03, 0x444444, [0.0, 0.0, -0.15], HP),
-            cy(0.042, 0.03, 0x444444, [0.0, 0.0, -0.35], HP),
-            bx(0.005, 0.06, 0.005, 0xdddddd, 0, [0.0, 0.06, -0.15], 0.0),
-        ],
-        vec![bx(0.2, 0.12, 0.06, 0x5b6a3a, 0, [0.0, 0.0, -0.3], 0.0), bx(0.05, 0.03, 0.02, 0x111111, 0xff2200, [0.0, 0.0, -0.26], 0.0)],
-        vec![
-            bx(0.03, 0.03, 0.95, 0x555a60, 0, [0.0, 0.0, -0.38], 0.0),
-            bx(0.09, 0.1, 0.22, 0x2c2c2c, 0, [0.0, -0.03, 0.06], 0.0),
-            Part { prim: Prim::Sph86, size: [0.04; 3], col: 0xffcc66, emis: 0xffaa33, pos: [0.0, 0.0, -0.86], rot: [0.0; 3], beam_only: true },
-            cy(0.05, 0.3, 0x8a2a1a, [0.07, -0.08, 0.05], HP),
-            bx(0.02, 0.02, 0.2, 0x222222, 0, [0.0, -0.05, -0.2], 0.0),
-        ],
-        vec![
-            bx(0.06, 0.08, 0.42, 0x2b2f33, 0, [0.0, 0.0, -0.2], 0.0),
-            bx(0.025, 0.025, 0.3, 0x1c1e20, 0, [0.0, 0.015, -0.55], 0.0),
-            bx(0.04, 0.12, 0.06, 0x2b2f33, 0, [0.0, -0.09, -0.12], 0.25),
-            bx(0.05, 0.07, 0.2, 0x4a3a2a, 0, [0.0, -0.03, 0.1], 0.0),
-            bx(0.02, 0.03, 0.1, 0x111111, 0, [0.0, 0.06, -0.15], 0.0),
-        ],
-        vec![
-            // water gun: pressure tank on top, pump grip, long nozzle
-            cy(0.055, 0.22, 0x2f7fc4, [0.0, 0.07, -0.12], HP),
-            cy(0.057, 0.02, 0xd8dde2, [0.0, 0.07, -0.23], HP),
-            bx(0.05, 0.06, 0.34, 0xe0a12a, 0, [0.0, -0.02, -0.25], 0.0),
-            cy(0.016, 0.22, 0x3a3f45, [0.0, 0.02, -0.5], HP),
-            cy(0.022, 0.03, 0x1c1e20, [0.0, 0.02, -0.61], HP),
-            bx(0.04, 0.11, 0.05, 0x3a3f45, 0, [0.0, -0.09, -0.15], 0.25),
-            bx(0.045, 0.04, 0.12, 0x26292c, 0, [0.0, -0.05, -0.36], 0.0),
-        ],
-        // object gun, remover, light tool: a body, a nozzle in the tool's colour and a grip
-        vec![
-            bx(0.07, 0.08, 0.3, 0x3d6f8c, 0, [0.0, 0.0, -0.2], 0.0),
-            cy(0.03, 0.08, 0x9fd8ff, [0.0, 0.0, -0.38], HP),
-            bx(0.04, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.09, -0.12], 0.25),
-        ],
-        vec![
-            bx(0.06, 0.06, 0.3, 0x55595f, 0, [0.0, 0.0, -0.2], 0.0),
-            bx(0.07, 0.07, 0.04, 0xff3a3a, 0xff2020, [0.0, 0.0, -0.37], 0.0),
-            bx(0.04, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.09, -0.12], 0.25),
-        ],
-        vec![
-            bx(0.06, 0.06, 0.26, 0xe0c050, 0, [0.0, 0.0, -0.2], 0.0),
-            bx(0.08, 0.08, 0.04, 0xfff4d0, 0xfff0c0, [0.0, 0.0, -0.35], 0.0),
-            bx(0.04, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.09, -0.12], 0.25),
-        ],
-        // gas gun: blue-grey body, short nozzle, grip
-        vec![
-            cy(0.03, 0.22, 0x6f8fa8, [0.0, 0.0, -0.18], HP),
-            cy(0.016, 0.2, 0x3a3f45, [0.0, 0.0, -0.39], HP),
-            cy(0.02, 0.02, 0xbfe6ff, [0.0, 0.0, -0.5], HP),
-            bx(0.04, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.09, -0.12], 0.25),
-        ],
-        // pickaxe: wooden haft, steel head across the top
-        vec![
-            bx(0.035, 0.035, 0.7, 0x8a5a32, 0, [0.0, 0.0, -0.25], 0.0),
-            bx(0.04, 0.42, 0.045, 0x5d6168, 0, [0.0, 0.0, -0.58], 0.0),
-            bx(0.025, 0.06, 0.03, 0x9aa0a8, 0, [0.0, 0.23, -0.58], 0.0),
-            bx(0.025, 0.06, 0.03, 0x9aa0a8, 0, [0.0, -0.23, -0.58], 0.0),
-        ],
-        // RPG: olive tube over the shoulder, the warhead cone at the front, two grips below
-        vec![
-            cy(0.05, 1.0, 0x4b5a32, [0.0, 0.04, -0.2], HP),
-            cy(0.056, 0.05, 0x2a2e33, [0.0, 0.04, 0.28], HP),
-            Part { prim: Prim::Cone, size: [0.075, 0.22, 0.075], col: 0x5f6b3a, emis: 0, pos: [0.0, 0.04, -0.82], rot: [-HP, 0.0, 0.0], beam_only: false },
-            bx(0.035, 0.11, 0.045, 0x2a2e33, 0, [0.0, -0.04, -0.12], 0.25),
-            bx(0.035, 0.1, 0.045, 0x2a2e33, 0, [0.0, -0.04, -0.4], 0.25),
-            bx(0.02, 0.05, 0.08, 0x111111, 0, [0.03, 0.1, -0.3], 0.0),
-        ],
-        // Field radio: an olive handset with a dark screen, a lit call button and a whip antenna
-        vec![
-            bx(0.11, 0.2, 0.07, 0x4a5236, 0, [0.0, -0.02, -0.32], 0.0),
-            bx(0.08, 0.06, 0.012, 0x1c2024, 0x1f3a24, [0.0, 0.03, -0.284], 0.0),
-            bx(0.03, 0.02, 0.012, 0x501010, 0xff3b2f, [0.0, -0.05, -0.284], 0.0),
-            bx(0.012, 0.3, 0.012, 0x2a2e33, 0, [0.035, 0.2, -0.33], 0.0),
-            bx(0.05, 0.06, 0.08, 0x30363c, 0, [0.0, -0.13, -0.31], 0.0),
-        ],
-        // Cutter: blue body and grip, a guarded disc at the front that glows while it cuts
-        vec![
-            cy(0.04, 0.26, 0x2f6fb0, [0.0, -0.01, -0.22], HP),
-            bx(0.035, 0.1, 0.045, 0x222222, 0, [0.0, -0.07, -0.12], 0.3),
-            Part { prim: Prim::Cyl, size: [0.085, 0.012, 0.085], col: 0xb8bcc0, emis: 0, pos: [0.0, 0.0, -0.42], rot: [0.0, 0.0, HP], beam_only: false },
-            bx(0.012, 0.1, 0.06, 0x30363c, 0, [0.02, 0.05, -0.4], 0.0),
-            Part { prim: Prim::Cube, size: [0.02, 0.02, 0.02], col: 0xffb050, emis: 0xffa040, pos: [0.0, -0.08, -0.45], rot: [0.0, 0.0, 0.0], beam_only: true },
-        ],
-        // Blade launcher: a dark gauntlet launcher with a glowing blue emitter at the front and a grip below
-        vec![
-            bx(0.1, 0.09, 0.36, 0x3a3f46, 0, [0.0, 0.0, -0.3], 0.0),
-            bx(0.12, 0.02, 0.05, 0x60d0ff, 0x60d0ff, [0.0, 0.0, -0.49], 0.0),
-            bx(0.035, 0.1, 0.045, 0x222222, 0, [0.0, -0.09, -0.2], 0.3),
-            bx(0.02, 0.03, 0.2, 0x1c2024, 0x1a4a60, [0.0, 0.055, -0.3], 0.0),
-        ],
-        // Flamethrower: an olive body, a long steel wand with a pilot flame at its tip, a red fuel tank below
-        vec![
-            bx(0.06, 0.06, 0.24, 0x4a5a2a, 0, [0.0, 0.0, -0.26], 0.0),
-            bx(0.02, 0.02, 0.3, 0x555555, 0, [0.0, 0.015, -0.5], 0.0),
-            bx(0.025, 0.025, 0.025, 0xff8a20, 0xff8a20, [0.0, 0.015, -0.66], 0.0),
-            bx(0.06, 0.06, 0.12, 0x8a2a1a, 0, [0.0, -0.06, -0.2], 0.0),
-            bx(0.03, 0.08, 0.04, 0x222222, 0, [0.0, -0.07, -0.32], 0.3),
-        ],
-        // Remote charges: a detonator box with a red button and an antenna
-        vec![
-            bx(0.08, 0.12, 0.05, 0x2a2e33, 0, [0.0, -0.02, -0.34], 0.0),
-            bx(0.03, 0.02, 0.03, 0xff2200, 0xff2200, [0.0, 0.05, -0.34], 0.0),
-            bx(0.01, 0.12, 0.01, 0x111111, 0, [0.03, 0.1, -0.34], 0.0),
-        ],
-    ]
-}
+/// Parts of the first-person tools that only show while the beam is on (the tools themselves: `toolmodels.rs`).
+const BEAMS: [(usize, Part); 3] = [
+    (TORCH, Part { prim: Prim::Cone, size: [0.012, 0.16, 0.012], col: 0x66ccff, emis: 0x66aaff, pos: [0.0, 0.03, -0.52], rot: [-HP, 0.0, 0.0] }),
+    (LANCE, Part { prim: Prim::Sph86, size: [0.03; 3], col: 0xffcc66, emis: 0xffaa33, pos: [0.0, 0.0, -0.86], rot: [0.0; 3] }),
+    (smokesteel_core::tools::CUTTER, Part { prim: Prim::Cube, size: [0.02; 3], col: 0xffb050, emis: 0xffa040, pos: [0.0, -0.08, -0.45], rot: [0.0; 3] }),
+];
 
 pub fn hex(c: u32) -> [f32; 3] {
     [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
@@ -678,23 +541,41 @@ const MAX_LIGHTS: usize = 64;
 const READY_WORDS: usize = ((CX * CY * CZ) as usize).div_ceil(32);
 /// Instance flag of the far terrain (the shader hides it where voxels are drawn).
 const FAR_FLAG: f32 = 0.05;
+/// A stand-in segment this near (m) is never drawn, loaded clusters or not (it is a closed shell, 1.6 m fat).
+const STANDIN_NEVER_M: f32 = 12.0;
+
+/// A building slice drawn as one mesh.
+struct SliceMesh {
+    mesh: PoolMesh,
+    at: [i32; 3],
+    lo: [i32; 3],
+    hi: [i32; 3],
+    /// When it came in (`slice_mesh`) or was replaced (`slice_old`).
+    t: std::time::Instant,
+}
 /// Seconds a far LOD cluster takes to cross-fade to a new mesh.
 const LOD_FADE: f32 = 0.35;
 /// Instance flag of the far heightfield: like `FAR_FLAG`, and its land is left out once the ground tiles cover it.
 const FAR_LAND: f32 = 0.09;
 
 /// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
-/// c = vein frequency, grain texels per voxel.
+/// c = vein frequency, grain texels per voxel, brush, kind (1 natural ground, -1 glass).
 fn surf_rows() -> Vec<[f32; 16]> {
+    let tools = crate::toolmodels::FINISHES.iter().map(|&(rough, metal, emit)| {
+        let mut r = [0.0f32; 16];
+        (r[0], r[1], r[2]) = (rough, metal, emit);
+        r
+    });
     smokesteel_core::material::MATERIALS
         .iter()
         .map(|m| {
             let f = m.surf;
             let v = hex(f.vein);
             // c.w = natural ground: shaded by the one world-space ground texture (same near and far)
-            let ground = if m.smooth { 1.0 } else { 0.0 };
+            let ground = if m.smooth { 1.0 } else if m.glass { -1.0 } else { 0.0 };
             [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, ground, f.haze, f.wave, f.wave_f, f.scuff]
         })
+        .chain(tools)
         .collect()
 }
 fn fluid_looks() -> Vec<[f32; 4]> {
@@ -1163,33 +1044,26 @@ pub struct Renderer {
     lod_todo: Vec<crate::lod::Built>,
     /// Level each uploaded far cluster mesh was built at (a rebuild at the same level replaces it without a fade).
     lod_lv: std::collections::HashMap<crate::lod::CKey, u8>,
-    /// Frames counted for the sweep of tall structures' far clusters.
-    tall_tick: u32,
+    /// Stand-in segments replaced by their clusters.
+    standin_off: std::collections::HashSet<(usize, u16)>,
+    /// Building slices drawn as one mesh (`segments.rs`): mesh, corner and box (global cells), when it came; and the
+    /// ones fading out.
+    slice_mesh: std::collections::HashMap<crate::segments::SegId, SliceMesh>,
+    slice_old: std::collections::HashMap<crate::segments::SegId, SliceMesh>,
+    slice_todo: Vec<(crate::segments::SegId, Option<([i32; 3], [i32; 3], [i32; 3], MeshData)>)>,
     standin_todo: Vec<crate::standin::Built>,
     /// Big world: the near mesher (`near.rs`), its uploaded chunk meshes (opaque, glass), finished meshes still to
     /// upload, store chunks the window changed this frame, and per cluster since when it is drawn near (fading in
     /// over the far mesh) or since when it stopped (fading out).
     near: Option<crate::near::Near>,
-    /// Near store chunks meshed (opaque drawn through their cluster, `near_cl`; glass per chunk).
-    near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<GpuMesh>, Option<GpuMesh>)>,
+    /// Near store chunks meshed (opaque, glass). In the shared pools, so thousands of them are a few batched draws and an
+    /// edited chunk only rewrites its own part (merged group buffers, before: hundreds of edits left a backlog of
+    /// merges and a draw per chunk, 12 ms a frame).
+    near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<PoolMesh>, Option<PoolMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
     /// Big new pieces still being meshed (centre, reach in metres): near chunk meshes over them wait, so the world
     /// keeps drawing what broke off until the piece draws itself.
     piece_hold: Vec<(Vec3, f32)>,
-    /// Opaque near meshes merged per group of 2³ chunks (`NEAR_GROUP`, 3.2 m) into one draw (WORLD-REWORK round 4
-    /// step 2: a street of houses was ~300 draws plus their shadows, one per 1.6 m chunk). Only each chunk's vertex
-    /// count and indices stay on the CPU: a merge copies vertices on the GPU, from the old merged buffer or a changed
-    /// chunk's own upload (round 12: whole CPU copies were 471 MB at the outskirts load).
-    near_idx: std::collections::HashMap<smokesteel_core::store::Key, (u32, Vec<u32>)>,
-    /// Merged group mesh and each chunk's run of it (key, first index, index count, first vertex, vertex count), in
-    /// buffer order.
-    near_cl: std::collections::HashMap<crate::lod::CKey, (GpuMesh, Vec<(smokesteel_core::store::Key, u32, u32, u32, u32)>)>,
-    /// Chunks in `near_hot` from a load (`near_take` with `prime`): merged at once, never drawn on their own.
-    near_prime: std::collections::HashSet<smokesteel_core::store::Key>,
-    /// Clusters with chunks that changed since their merge, and when the last one did: merged again once still for
-    /// `NEAR_SETTLE` s. Until then a changed chunk draws on its own (`near_hot`; None = nothing opaque now).
-    near_cl_dirty: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
-    near_hot: std::collections::HashMap<smokesteel_core::store::Key, Option<GpuMesh>>,
     near_on: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     near_off: std::collections::HashMap<crate::lod::CKey, std::time::Instant>,
     /// Natural ground tiles (`ground.rs`): the quadtree and its worker, uploaded tile meshes (with their height
@@ -1208,6 +1082,8 @@ pub struct Renderer {
     /// mesh should be rebuilt with new tops.
     far_tops: crate::far::Tops,
     tops_todo: Vec<(i32, i32)>,
+    /// The batch of columns being rescanned on its thread.
+    tops_job: Option<std::sync::mpsc::Receiver<Vec<((i32, i32), std::sync::Arc<[(f32, u8)]>)>>>,
     /// Every column left in `tops_todo` waits only for the camera to leave (`TOPS_NEAR_M`): the far terrain may rebuild.
     tops_near_only: bool,
     far_force: bool,
@@ -1223,7 +1099,10 @@ pub struct Renderer {
     inst_cap: usize,
     sprite_buf: wgpu::Buffer,
     sprite_cap: usize,
-    vms: Vec<Vec<Part>>,
+    /// Tool meshes: in the player's hands, on their own (dropped), and the empty hand.
+    vms: Vec<GpuMesh>,
+    vms_item: Vec<GpuMesh>,
+    vm_hand: GpuMesh,
     /// Build mode: draw no first-person tool.
     pub hide_tool: bool,
     /// Vegetation instances (trunks, balls, cones) for `Vegetation::version`.
@@ -1830,6 +1709,9 @@ impl Renderer {
                 })
             })
             .collect();
+        let vms: Vec<GpuMesh> = crate::toolmodels::build(true).iter().map(&upload).collect();
+        let vms_item: Vec<GpuMesh> = crate::toolmodels::build(false).iter().map(&upload).collect();
+        let vm_hand = upload(&crate::toolmodels::hand());
         let quad = upload(&mesh::quad());
         let inst_cap = 4096;
         let sprite_cap = 4096;
@@ -1879,17 +1761,15 @@ impl Renderer {
             lod_old: std::collections::HashMap::new(),
             lod_todo: Vec::new(),
             lod_lv: std::collections::HashMap::new(),
-            tall_tick: 0,
+                    standin_off: std::collections::HashSet::new(),
+            slice_mesh: Default::default(),
+            slice_old: Default::default(),
+            slice_todo: Vec::new(),
             standin_todo: Vec::new(),
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
             piece_hold: Vec::new(),
-            near_idx: std::collections::HashMap::new(),
-            near_prime: std::collections::HashSet::new(),
-            near_cl: std::collections::HashMap::new(),
-            near_cl_dirty: std::collections::HashMap::new(),
-            near_hot: std::collections::HashMap::new(),
             near_on: std::collections::HashMap::new(),
             near_off: std::collections::HashMap::new(),
             ground: None,
@@ -1901,6 +1781,7 @@ impl Renderer {
             ground_todo: Vec::new(),
             far_tops: Default::default(),
             tops_todo: Vec::new(),
+            tops_job: None,
             tops_near_only: false,
             far_force: false,
             bodies: HashMap::new(),
@@ -1968,7 +1849,9 @@ impl Renderer {
             precip: (0.0, [0.0; 3], 0.0),
             sprite_buf,
             sprite_cap,
-            vms: view_models(),
+            vms,
+            vms_item,
+            vm_hand,
             hide_tool: false,
             veg_cache: (u64::MAX, Vec::new(), [0; 4]),
             veg_dirty: true,
@@ -2248,11 +2131,9 @@ impl Renderer {
         let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.packed.len() * std::mem::size_of::<mesh::GpuVertex>() + m.idx.len() * 4) as u64;
         let gpu = |m: &GpuMesh| m.vbuf.size() + m.ibuf.size();
         let gpu2 = |m: &(Option<GpuMesh>, Option<GpuMesh>)| m.0.as_ref().map_or(0, gpu) + m.1.as_ref().map_or(0, gpu);
-        let near_cpu: u64 = self.near_idx.values().map(|v| v.1.len() as u64 * 4).sum();
-        let near_merged: u64 = self.near_cl.values().map(|v| gpu(&v.0)).sum();
         let groups: u64 = self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum();
-        let near: u64 = self.near_mesh.values().map(gpu2).sum();
         let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
+        let near: u64 = self.near_mesh.values().flat_map(|m| [&m.0, &m.1]).flatten().map(|m| m.slot.bytes(vs)).sum();
         let lod: u64 = self.lod_mesh.values().map(|m| m.slot.bytes(vs)).sum::<u64>() + self.lod_old.values().map(|m| m.0.slot.bytes(vs)).sum::<u64>();
         let ground: u64 = self.ground_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
         let standin: u64 = self.standin_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
@@ -2260,12 +2141,15 @@ impl Renderer {
         let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
         let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
         format!(
-            "renderer cpu: near {:.0} ({} chunks), piece groups {:.0} MB · gpu meshes: near merged {:.0}, near glass {:.0}, lod {:.0} ({}), stand-ins {:.0} ({}, {} to build), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
-            mb(near_cpu), self.near_idx.len(), mb(groups), mb(near_merged), mb(near), mb(lod), self.lod_mesh.len(), mb(standin), self.standin_mesh.len(), self.standins.as_ref().map_or(0, |s| s.pending()), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
+            "renderer cpu: piece groups {:.0} MB · gpu meshes: near {:.0} ({} chunks, {:.0} m), lod {:.0} ({}), stand-ins {:.0} ({}, {} to build), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
+            mb(groups), mb(near), self.near_mesh.len(), self.near.as_ref().map_or(0.0, |n| n.reach), mb(lod), self.lod_mesh.len(), mb(standin), self.standin_mesh.len(), self.standins.as_ref().map_or(0, |s| s.pending()), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
         )
     }
 
     /// Far LOD clusters drawn, and finished meshes waiting to upload.
+    pub fn far_load(&self) -> (usize, f32) {
+        self.lod.as_ref().map_or((0, 0.0), |l| (l.seg_todo + self.lod_todo.len() + self.slice_todo.len(), l.used_mb))
+    }
     pub fn lod_counts(&self) -> (usize, usize) {
         (self.lod_mesh.len(), self.lod_todo.len())
     }
@@ -2356,37 +2240,51 @@ impl Renderer {
                 self.tops_todo.push((k.0, k.2));
             }
         }
+        let _tp = smokesteel_core::bodies::Tdbg::new("lod_tops");
+        if let Some(Ok(v)) = self.tops_job.as_ref().map(|j| j.try_recv()) {
+            self.tops_job = None;
+            for (c, v) in v {
+                if v.iter().any(|e| !e.0.is_nan()) || self.far_tops.contains_key(&c) {
+                    self.far_tops.insert(c, v);
+                    self.far_force = true;
+                }
+            }
+        }
         if !self.tops_todo.is_empty() {
             // columns near the camera wait: there the near meshes and ground tiles hide the far terrain, and a
             // rescan through a burning house cost 2-9 ms a frame (each column walks its cells down to the ground)
-            // far ones a batch a frame, rescanned in parallel on the pool: one rescan walks a whole column chunk
+            // far ones a batch at a time, rescanned on a thread: one rescan walks a whole column chunk
             // down through the store cell by cell (20-40 ms after a crater: the meteor-shower spikes)
             let g = os.to_global(game.cam_pos);
             let span = smokesteel_core::store::SC as f32 * VS;
             let mut keep = Vec::new();
             let mut batch = Vec::new();
             let mut near_n = 0;
+            // (one batch at a time, on its own thread: rescanning the foot of a shot-up tower took 15 ms a frame)
+            let busy = self.tops_job.is_some();
             while let Some(c) = self.tops_todo.pop() {
                 let (dx, dz) = ((c.0 as f32 + 0.5) * span - g.x, (c.1 as f32 + 0.5) * span - g.z);
                 let near = dx * dx + dz * dz < TOPS_NEAR_M * TOPS_NEAR_M;
-                if near || batch.len() >= TOPS_PER_FRAME {
+                if near || busy || batch.len() >= TOPS_PER_FRAME {
                     near_n += near as usize;
                     keep.push(c);
                     continue;
                 }
                 batch.push(c);
             }
-            let mut res: Vec<Option<std::sync::Arc<[(f32, u8)]>>> = (0..batch.len()).map(|_| None).collect();
-            let store = &os.store;
-            smokesteel_core::pool::par_each(&mut res, |i, out| *out = Some(crate::far::column_tops(store, batch[i].0, batch[i].1)));
-            for (c, v) in batch.into_iter().zip(res) {
-                let Some(v) = v else { continue };
-                if v.iter().any(|e| !e.0.is_nan()) || self.far_tops.contains_key(&c) {
-                    self.far_tops.insert(c, v);
-                    self.far_force = true;
-                }
-            }
             self.tops_near_only = near_n == keep.len();
+            if !batch.is_empty() {
+                let edited = os.store.edited.iter().filter(|(k, _)| batch.contains(&(k.0, k.2))).map(|(k, c)| (*k, c.clone())).collect();
+                let store = smokesteel_core::store::Store { terrain: os.store.terrain.clone(), edited, saved: Vec::new(), marks: Default::default() };
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("smokesteel-tops".into())
+                    .spawn(move || {
+                        let _ = tx.send(batch.into_iter().map(|c| (c, crate::far::column_tops(&store, c.0, c.1))).collect::<Vec<_>>());
+                    })
+                    .expect("tops worker");
+                self.tops_job = Some(rx);
+            }
             self.tops_todo = keep;
         }
         // the near mesher: what the store changed (edits far from the window too), then its own step
@@ -2417,10 +2315,6 @@ impl Renderer {
             near.dropped.retain(|k| {
                 if levelled(k.0 as f32 * ks, k.2 as f32 * ks, (k.0 + 1) as f32 * ks, (k.2 + 1) as f32 * ks) {
                     self.near_mesh.remove(k);
-                    if self.near_idx.remove(k).is_some() {
-                        self.near_hot.insert(*k, None);
-                        self.near_cl_dirty.insert(near_group(*k), std::time::Instant::now());
-                    }
                     false
                 } else {
                     true
@@ -2431,7 +2325,18 @@ impl Renderer {
             }
             self.far_force = true;
         }
+        drop(_tp);
+        let _tn = smokesteel_core::bodies::Tdbg::new("lod_near");
         near.changed(&os.store.saved, true);
+        if self.frame_no % 240 == 0 {
+            self.pool.trim(&self.device);
+        }
+        if self.frame_no % 15 == 0 {
+            let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
+            if self.near_mesh.len() > 100 {
+                near.chunk_mb = self.near_mesh.values().flat_map(|m| [&m.0, &m.1]).flatten().map(|m| m.slot.bytes(vs)).sum::<u64>() as f32 / (1 << 20) as f32 / self.near_mesh.len() as f32;
+            }
+        }
         let done = near.step(&os.store, cam, (0, 0, 0));
         self.near_todo.extend(done);
         // a chunk the near mesher let go keeps its mesh until its cluster's far mesh is there (round 6: flying fast,
@@ -2444,7 +2349,7 @@ impl Renderer {
         let lod_ref = &*lod;
         self.near_hold.retain(|&(k, t)| {
             let c = crate::lod::cluster_of(k);
-            let ready = !lod_ref.has_content(c) || self.lod_mesh.contains_key(&c) || self.lod_old.contains_key(&c) || (now_h - t).as_secs_f32() > NEAR_HOLD_S;
+            let ready = !lod_ref.has_content(c) || self.lod_lv.contains_key(&c) || self.lod_old.contains_key(&c) || (now_h - t).as_secs_f32() > NEAR_HOLD_S;
             // back in the near reach: the near mesher tracks it again and owns its meshes
             let back = near.has(c);
             if ready && !back {
@@ -2454,31 +2359,79 @@ impl Renderer {
         });
         for k in drop_now {
             self.near_mesh.remove(&k);
-            if self.near_idx.remove(&k).is_some() {
-                self.near_hot.insert(k, None);
-                self.near_cl_dirty.insert(near_group(k), std::time::Instant::now());
-            }
         }
         drop(_ta);
-        let done = lod.step(&mut os.store, cam);
-        // stand-ins: built on their worker, uploaded as they come; a tall structure's LOD clusters past the reach go
+        let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
+        if self.frame_no % 15 == 0 {
+            lod.used_mb = (self.lod_mesh.values().map(|m| m.slot.bytes(vs)).chain(self.slice_mesh.values().map(|m| m.mesh.slot.bytes(vs))).sum::<u64>() / (1 << 20)) as f32;
+        }
+        drop(_tn);
+        let _tl = smokesteel_core::bodies::Tdbg::new("lod_step");
+        let done = lod.step(&mut os.store, cam, [game.cam_dir.x, game.cam_dir.y, game.cam_dir.z]);
+        for c in std::mem::take(&mut lod.dropped) {
+            self.lod_mesh.remove(&c);
+            self.lod_old.remove(&c);
+            self.lod_born.remove(&c);
+            self.lod_lv.remove(&c);
+        }
+        drop(_tl);
+        let _ts = smokesteel_core::bodies::Tdbg::new("lod_standins");
+        // stand-ins: built on their worker, uploaded as they come
         let sti = self.standins.get_or_insert_with(|| crate::standin::Standins::new(os.store.terrain.clone()));
         let (sb, sgone) = sti.step(&os.store.terrain, cam);
         if !sgone.is_empty() {
             self.standin_mesh.retain(|k, _| !sgone.contains(&k.0));
         }
         self.standin_todo.extend(sb);
-        self.tall_tick = self.tall_tick.wrapping_add(1);
-        if self.tall_tick % 30 == 0 {
-            let far: Vec<crate::lod::CKey> = self.lod_mesh.keys().copied().filter(|&c| lod.tall_far(c, cam)).collect();
-            for c in far {
-                self.lod_mesh.remove(&c);
-                self.lod_old.remove(&c);
-                self.lod_born.remove(&c);
-                self.lod_lv.remove(&c);
-                lod.drop_level(c);
+        drop(_ts);
+        let _tw = smokesteel_core::bodies::Tdbg::new("lod_slices");
+        // slices as one mesh: a new one fades in over what it replaces; one that turned into clusters goes once those
+        // are uploaded
+        self.slice_todo.extend(std::mem::take(&mut lod.whole));
+        let t = std::time::Instant::now();
+        let mut wait = Vec::new();
+        for (id, m) in std::mem::take(&mut self.slice_todo) {
+            if t.elapsed().as_secs_f32() * 1e3 > 1.0 || (m.is_none() && !self.lod_todo.is_empty() && self.slice_mesh.contains_key(&id)) {
+                wait.push((id, m));
+                continue;
+            }
+            let new = match m {
+                Some((at, lo, hi, m)) if !m.idx.is_empty() => {
+                    let slot = self.pool.put(&self.device, &self.queue, bytemuck::cast_slice(&m.gpu_verts()), &m.idx);
+                    slot.map(|slot| SliceMesh { mesh: PoolMesh { slot, count: m.idx.len() as u32 }, at, lo, hi, t })
+                }
+                _ => None,
+            };
+            let old = match new {
+                Some(n) => self.slice_mesh.insert(id, n),
+                None => self.slice_mesh.remove(&id),
+            };
+            if let Some(o) = old {
+                self.slice_old.insert(id, SliceMesh { t, ..o });
             }
         }
+        self.slice_todo = wait;
+        drop(_tw);
+        let _to = smokesteel_core::bodies::Tdbg::new("lod_ready");
+        // stand-in segments near enough to be drawn as clusters: the stand-in stays until all of them are in (a tower
+        // used to vanish and come back two floors at a time)
+        if self.frame_no % 6 == 0 {
+            for (&k, (_, seg)) in &self.standin_mesh {
+                let d = crate::standin::dist_box(seg.lo, seg.hi, cam);
+                if d > lod.tall_m {
+                    self.standin_off.remove(&k);
+                } else if !self.standin_off.contains(&k) {
+                    let Some(&(lo, hi)) = sti.tall.get(&k.0) else { continue };
+                    let (a, b) = ([0, 1, 2].map(|i| seg.lo[i].max(lo[i])), [0, 1, 2].map(|i| seg.hi[i].min(hi[i])));
+                    let shown = |c: &crate::lod::CKey| self.lod_lv.contains_key(c) || self.near_on.contains_key(c);
+                    if d < STANDIN_NEVER_M || self.slice_mesh.contains_key(&crate::segments::SegId(k.0, k.1)) || lod.box_ready(a, b, shown) {
+                        self.standin_off.insert(k);
+                    }
+                }
+            }
+        }
+        drop(_to);
+        let _tu = smokesteel_core::bodies::Tdbg::new("lod_upload");
         // (popped from the back: the newest batch's nearest first)
         self.lod_todo.extend(done.into_iter().rev());
         let t = std::time::Instant::now();
@@ -2505,6 +2458,8 @@ impl Renderer {
                 break;
             }
         }
+        drop(_tu);
+        let _tk = smokesteel_core::bodies::Tdbg::new("lod_take");
         // near chunk meshes: all of an edit's at once (no half-updated wall), the rest within a budget
         let t = std::time::Instant::now();
         let mut held = Vec::new();
@@ -2519,135 +2474,29 @@ impl Renderer {
                 held.push(m);
                 continue;
             }
-            self.near_take(m, false);
+            self.near_take(m);
             if t.elapsed().as_secs_f32() * 1e3 > 3.0 {
                 break;
             }
         }
         self.near_todo.extend(held);
-        self.near_merge(false);
+        drop(_tk);
+        let _th = smokesteel_core::bodies::Tdbg::new("lod_handover");
         self.near_handover();
     }
 
-    /// A near chunk mesh in: glass uploaded for the chunk, opaque kept for its cluster's merged mesh and, until that is
-    /// merged again (`prime`: at once), drawn on its own.
-    fn near_take(&mut self, m: crate::near::NearMesh, prime: bool) {
-        let glass = self.upload(&m.glass);
-        let c = near_group(m.key);
-        let had = self.near_idx.contains_key(&m.key);
-        let mut op = m.opaque;
-        if had || !op.idx.is_empty() {
-            let now = std::time::Instant::now();
-            // positions from the group's corner (the merge copies vertices as they are)
-            let sc = smokesteel_core::store::SC;
-            let off = [0, 1, 2].map(|a| ([m.key.0, m.key.1, m.key.2][a] - [c.0, c.1, c.2][a] * NEAR_GROUP) as f32 * sc as f32 * VS);
-            op.seal();
-            for v in op.packed.iter_mut() {
-                v.pos = [v.pos[0] + off[0], v.pos[1] + off[1], v.pos[2] + off[2]];
-            }
-            self.near_hot.insert(m.key, self.upload_near(&op));
-            if prime {
-                self.near_prime.insert(m.key);
-            } else {
-                self.near_prime.remove(&m.key);
-            }
-            if op.idx.is_empty() {
-                self.near_idx.remove(&m.key);
-            } else {
-                self.near_idx.insert(m.key, (op.packed.len() as u32, std::mem::take(&mut op.idx)));
-            }
-            self.near_cl_dirty.insert(c, if prime { now - std::time::Duration::from_secs(5) } else { now });
-        }
-        if glass.is_none() && !self.near_idx.contains_key(&m.key) {
+    /// A near chunk mesh in, over the one it replaces.
+    fn near_take(&mut self, m: crate::near::NearMesh) {
+        let mut up = |m: &MeshData| {
+            let slot = self.pool.put_back(&self.device, &self.queue, bytemuck::cast_slice(&m.gpu_verts()), &m.idx)?;
+            Some(PoolMesh { slot, count: m.idx.len() as u32 })
+        };
+        let (opaque, glass) = (up(&m.opaque), up(&m.glass));
+        if opaque.is_none() && glass.is_none() {
             self.near_mesh.remove(&m.key);
         } else {
-            self.near_mesh.insert(m.key, (None, glass));
+            self.near_mesh.insert(m.key, (opaque, glass));
         }
-    }
-
-    /// `upload` for a near chunk's opaque mesh: its vertices can be copied into a merged group buffer.
-    fn upload_near(&self, m: &MeshData) -> Option<GpuMesh> {
-        if m.idx.is_empty() {
-            return None;
-        }
-        Some(GpuMesh {
-            vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.gpu_verts()), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC }),
-            ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.idx), usage: wgpu::BufferUsages::INDEX }),
-            count: m.idx.len() as u32,
-        })
-    }
-
-    /// Merge again the clusters whose chunks have been still for `NEAR_SETTLE` s (all of them with `all`), within
-    /// `NEAR_MERGE_MS` a frame; their chunks stop drawing on their own.
-    fn near_merge(&mut self, all: bool) {
-        if self.near_cl_dirty.is_empty() {
-            return;
-        }
-        let cl = NEAR_GROUP;
-        let now = std::time::Instant::now();
-        let t0 = now;
-        let mut ready: Vec<(crate::lod::CKey, std::time::Instant)> =
-            self.near_cl_dirty.iter().filter(|(_, t)| all || (now - **t).as_secs_f32() > NEAR_SETTLE).map(|(c, t)| (*c, *t)).collect();
-        ready.sort_by_key(|r| r.1);
-        let mut enc: Option<wgpu::CommandEncoder> = None;
-        let mut done: Vec<Option<GpuMesh>> = Vec::new();
-        for (c, _) in ready {
-            if !all && t0.elapsed().as_secs_f32() * 1e3 > NEAR_MERGE_MS {
-                break;
-            }
-            self.near_cl_dirty.remove(&c);
-            // each chunk's vertices from its new upload or its run of the old merged buffer, copied on the GPU;
-            // the indices, rebased, from the CPU
-            let old = self.near_cl.remove(&c);
-            let vsz = std::mem::size_of::<mesh::GpuVertex>() as u64;
-            let mut copies: Vec<(usize, u64, u64, u64)> = Vec::new(); // (source: 0 old / 1+ hot slot, from vertex, to vertex, vertices)
-            let mut hot_src: Vec<GpuMesh> = Vec::new();
-            let mut idx: Vec<u32> = Vec::new();
-            let mut runs = Vec::new();
-            let mut nv: u32 = 0;
-            for y in 0..cl {
-                for z in 0..cl {
-                    for x in 0..cl {
-                        let k = (c.0 * cl + x, c.1 * cl + y, c.2 * cl + z);
-                        self.near_prime.remove(&k);
-                        let src = match self.near_hot.remove(&k) {
-                            Some(Some(h)) => {
-                                hot_src.push(h);
-                                Some((hot_src.len(), 0u32))
-                            }
-                            Some(None) => None,
-                            None => old.as_ref().and_then(|o| o.1.iter().find(|r| r.0 == k)).map(|r| (0, r.3)),
-                        };
-                        let Some((from, v0)) = src else { continue };
-                        let Some((vn, ix)) = self.near_idx.get(&k) else { continue };
-                        copies.push((from, v0 as u64, nv as u64, *vn as u64));
-                        runs.push((k, idx.len() as u32, ix.len() as u32, nv, *vn));
-                        idx.extend(ix.iter().map(|i| i + nv));
-                        nv += vn;
-                    }
-                }
-            }
-            if idx.is_empty() {
-                done.push(old.map(|o| o.0));
-                done.extend(hot_src.into_iter().map(Some));
-                continue;
-            }
-            let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: nv as u64 * vsz, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-            let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
-            let enc = enc.get_or_insert_with(|| self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("near merge") }));
-            for (from, v0, to, n) in copies {
-                let src = if from == 0 { &old.as_ref().unwrap().0.vbuf } else { &hot_src[from - 1].vbuf };
-                enc.copy_buffer_to_buffer(src, v0 * vsz, &vbuf, to * vsz, n * vsz);
-            }
-            self.near_cl.insert(c, (GpuMesh { vbuf, ibuf, count: idx.len() as u32 }, runs));
-            done.push(old.map(|o| o.0));
-            done.extend(hot_src.into_iter().map(Some));
-        }
-        if let Some(enc) = enc {
-            self.queue.submit(Some(enc.finish()));
-        }
-        // (sources dropped after the copies are submitted)
-        drop(done);
     }
 
     /// Per cluster: drawn near once every chunk of it is meshed and it is inside the near reach; the far mesh fades
@@ -2665,7 +2514,7 @@ impl Renderer {
                 self.near_off.remove(&c);
             } else if !on && self.near_on.contains_key(&c) {
                 // no far mesh for it yet: keep drawing it near until there is one (never an empty cluster)
-                if !self.lod_mesh.contains_key(&c) && !self.lod_old.contains_key(&c) {
+                if !self.lod_lv.contains_key(&c) && !self.lod_old.contains_key(&c) {
                     continue;
                 }
                 self.near_on.remove(&c);
@@ -2712,6 +2561,7 @@ impl Renderer {
         self.lshadow.chunks_changed(&all);
         let t_gi = t.elapsed();
         self.far_tops.clear();
+        self.tops_job = None;
         self.tops_todo = game.outskirts.as_ref().map(|os| {
             let mut v: Vec<(i32, i32)> = os.store.edited.keys().map(|k| (k.0, k.2)).collect();
             v.sort();
@@ -2737,15 +2587,14 @@ impl Renderer {
         self.lod_old.clear();
         self.lod_todo.clear();
         self.lod_lv.clear();
+        self.standin_off.clear();
+        self.slice_mesh.clear();
+        self.slice_old.clear();
+        self.slice_todo.clear();
         crate::lshadow::UNCLIPPED.store(game.outskirts.is_some(), std::sync::atomic::Ordering::Relaxed);
         self.near = None;
         self.near_mesh.clear();
         self.near_todo.clear();
-        self.near_idx.clear();
-        self.near_prime.clear();
-        self.near_cl.clear();
-        self.near_cl_dirty.clear();
-        self.near_hot.clear();
         self.near_on.clear();
         self.near_off.clear();
         if let Some(os) = game.outskirts.as_ref() {
@@ -2754,9 +2603,8 @@ impl Renderer {
             let mut near = crate::near::Near::new(os.store.terrain.clone());
             let ms = near.prime(&os.store, cam, (0, 0, 0));
             for m in ms {
-                self.near_take(m, true);
+                self.near_take(m);
             }
-            self.near_merge(true);
             self.near = Some(near);
             self.near_handover();
         }
@@ -3198,12 +3046,11 @@ impl Renderer {
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
-            MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) | MeshRef::Standin(_) => None,
-            MeshRef::Near(c, _, _) => self.near_cl.get(&c).map(|m| &m.0),
-            MeshRef::NearHot(k) => self.near_hot.get(&k).and_then(|m| m.as_ref()),
-            MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
-
+            MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) | MeshRef::Standin(_) | MeshRef::Slice(_) | MeshRef::SliceOld(_) | MeshRef::Near(_) | MeshRef::NearGlass(_) => None,
             MeshRef::Quad => Some(&self.quad),
+            MeshRef::Tool(t) => self.vms.get(t),
+            MeshRef::ToolItem(t) => self.vms_item.get(t),
+            MeshRef::Hand => Some(&self.vm_hand),
             MeshRef::Prim(p) => Some(&self.prims[PRIMS.iter().position(|&q| q == p).unwrap()]),
         }
     }
@@ -3215,21 +3062,50 @@ impl Renderer {
             MeshRef::LodOld(k) => self.lod_old.get(&k).map(|o| &o.0),
             MeshRef::Ground(k) => self.ground_mesh.get(&k).map(|m| &m.0),
             MeshRef::Standin(k) => self.standin_mesh.get(&k).map(|m| &m.0),
+            MeshRef::Slice(k) => self.slice_mesh.get(&k).map(|m| &m.mesh),
+            MeshRef::SliceOld(k) => self.slice_old.get(&k).map(|m| &m.mesh),
+            MeshRef::Near(k) => self.near_mesh.get(&k).and_then(|m| m.0.as_ref()),
+            MeshRef::NearGlass(k) => self.near_mesh.get(&k).and_then(|m| m.1.as_ref()),
             _ => None,
         }?;
         Some((m.slot.pool, m.slot.base as i32, m.slot.first, m.count))
     }
 
+    /// Draw one mesh, pooled or with its own buffers (`bound`: the pool bound now).
+    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, d: &Draw, bound: &mut Option<u16>) {
+        if let Some((pool, base, first, count)) = self.pooled(d.mesh) {
+            let Some(p) = self.pool.pools.get(pool as usize) else { return };
+            if *bound != Some(pool) {
+                pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                *bound = Some(pool);
+            }
+            pass.draw_indexed(first..first + count, base, d.first..d.first + d.count);
+        } else if let Some(m) = self.mesh(d.mesh) {
+            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+            pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            *bound = None;
+            pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
+        }
+    }
+
     /// Turn a draw list into steps: runs of pooled meshes become one indirect multi-draw (or, without that feature,
     /// plain draws with no buffer switches); everything else draws on its own.
-    fn plan(&self, list: &[Draw], args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>) -> Vec<Step> {
+    fn plan(&self, list: &[Draw], args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>, near: Option<(&[Inst], Vec3)>) -> Vec<Step> {
         let mut out: Vec<Step> = Vec::with_capacity(list.len());
         // a stretch of pooled draws (opaque or depth only: their order does not matter) is sorted by pool so each
-        // pool draws once per stretch
-        let mut seg: Vec<(u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)> = Vec::new();
-        let flush = |seg: &mut Vec<(u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)>, out: &mut Vec<Step>, args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>| {
-            seg.sort_by_key(|e| (e.0, e.1 as u8));
-            for (pool, pipe, a) in seg.drain(..) {
+        // pool draws once per stretch; with `near` (instances, camera) in rough distance bands first, nearest first, so
+        // what hides the rest is drawn before it
+        let band = |first: u32| {
+            let Some((insts, cam)) = near else { return 0u8 };
+            let m = insts[first as usize].m[3];
+            let d = (Vec3::new(m[0], m[1], m[2]) - cam).length();
+            [8.0, 16.0, 30.0, 60.0, 150.0, 400.0].iter().filter(|&&e| d > e).count() as u8
+        };
+        let mut seg: Vec<(u8, u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)> = Vec::new();
+        let flush = |seg: &mut Vec<(u8, u16, Pipe, wgpu::util::DrawIndexedIndirectArgs)>, out: &mut Vec<Step>, args: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>| {
+            seg.sort_by_key(|e| (e.0, e.1, e.2 as u8));
+            for (_, pool, pipe, a) in seg.drain(..) {
                 match out.last_mut() {
                     Some(Step::Pool { pool: p, pipe: q, n, .. }) if *p == pool && *q == pipe => *n += 1,
                     _ => out.push(Step::Pool { pool, pipe, at: args.len() as u32, n: 1 }),
@@ -3243,7 +3119,7 @@ impl Renderer {
                 out.push(Step::One(i));
                 continue;
             };
-            seg.push((pool, d.pipe, wgpu::util::DrawIndexedIndirectArgs { index_count: count, instance_count: d.count, first_index: first, base_vertex: base, first_instance: d.first }));
+            seg.push((band(d.first), pool, d.pipe, wgpu::util::DrawIndexedIndirectArgs { index_count: count, instance_count: d.count, first_index: first, base_vertex: base, first_instance: d.first }));
         }
         flush(&mut seg, &mut out, args);
         out
@@ -3271,7 +3147,7 @@ impl Renderer {
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         bound = None;
-                        pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
+                        pass.draw_indexed(0..m.count, 0, d.first..d.first + d.count);
                     }
                 }
                 Step::Pool { pool, pipe, at, n } => {
@@ -3551,80 +3427,30 @@ impl Renderer {
                     None
                 }
             };
-            // opaque: one merged mesh per cluster, drawn in runs that leave out chunks changing right now
-            let cs = NEAR_GROUP * sc;
-            for (&c, (_, runs)) in &self.near_cl {
-                let Some(fade) = fade_of(&crate::lod::cluster_of((c.0 * NEAR_GROUP, c.1 * NEAR_GROUP, c.2 * NEAR_GROUP))) else { continue };
-                let lo = Vec3::new((c.0 * cs) as f32, (c.1 * cs) as f32, (c.2 * cs) as f32) * VS;
-                let hi = lo + Vec3::splat(cs as f32 * VS);
-                let (cam_sees, sun_sees, sun2_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi), fr_sun2.sees(lo, hi));
+            for (&k, m) in &self.near_mesh {
+                let Some(fade) = fade_of(&crate::lod::cluster_of(k)) else { continue };
+                let lo = Vec3::new((k.0 * sc) as f32, (k.1 * sc) as f32, (k.2 * sc) as f32) * VS;
+                let hi = lo + Vec3::splat(sc as f32 * VS);
+                let cam_sees = fr_cam.sees(lo, hi);
+                // (glass casts no shadow; a cluster fading out casts none)
+                let casts = m.0.is_some() && fade >= 0.0;
+                let (sun_sees, sun2_sees) = (casts && fr_sun.sees(lo, hi), casts && fr_sun2.sees(lo, hi));
                 if !cam_sees && !sun_sees && !sun2_sees {
                     continue;
                 }
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
-                let mut spans: Vec<(u32, u32)> = Vec::new();
-                for &(k, s, n, _, _) in runs {
-                    if self.near_hot.contains_key(&k) && !self.near_prime.contains(&k) {
-                        continue;
-                    }
-                    match spans.last_mut() {
-                        Some(l) if l.0 + l.1 == s => l.1 += n,
-                        _ => spans.push((s, n)),
-                    }
+                let d = Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 };
+                if cam_sees && m.0.is_some() {
+                    draws.push(Draw { ..d });
                 }
-                for (s, n) in spans {
-                    let mesh = MeshRef::Near(c, s, n);
-                    if cam_sees {
-                        draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                    }
-                    if sun_sees && fade >= 0.0 {
-                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                    }
-                    if fade >= 0.0 && sun2_sees {
-                        shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                    }
+                if sun_sees {
+                    shadow_draws.push(Draw { ..d });
                 }
-            }
-            // chunks changing right now: on their own until their cluster is merged again
-            for (&k, m) in &self.near_hot {
-                if m.is_none() || self.near_prime.contains(&k) {
-                    continue;
+                if sun2_sees {
+                    shadow2_draws.push(d);
                 }
-                let Some(fade) = fade_of(&crate::lod::cluster_of(k)) else { continue };
-                let lo = Vec3::new((k.0 * sc) as f32, (k.1 * sc) as f32, (k.2 * sc) as f32) * VS;
-                let hi = lo + Vec3::splat(sc as f32 * VS);
-                // (its vertices are from its group's corner)
-                let g = near_group(k);
-                let lo = Vec3::new((g.0 * NEAR_GROUP * sc) as f32, (g.1 * NEAR_GROUP * sc) as f32, (g.2 * NEAR_GROUP * sc) as f32) * VS;
-                let (cam_sees, sun_sees) = (fr_cam.sees(lo, hi), fr_sun.sees(lo, hi));
-                let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
-                let mesh = MeshRef::NearHot(k);
-                if cam_sees {
-                    draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                }
-                if sun_sees && fade >= 0.0 {
-                    shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                }
-                if fade >= 0.0 {
-                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
-                }
-            }
-            // glass: per chunk (sorted with the rest of the glass)
-            for (&k, m) in &self.near_mesh {
-                if m.1.is_none() {
-                    continue;
-                }
-                let c = crate::lod::cluster_of(k);
-                let Some(fade) = fade_of(&c) else { continue };
-                let o = [k.0 * sc, k.1 * sc, k.2 * sc];
-                let lo = Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32) * VS;
-                let hi = lo + Vec3::splat(sc as f32 * VS);
-                let cam_sees = fr_cam.sees(lo, hi);
-                let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
-                if cam_sees && fade == 0.0 {
+                if cam_sees && m.1.is_some() && fade == 0.0 {
                     near_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::NearGlass(k), first, count: 1 });
                 }
             }
@@ -3679,15 +3505,31 @@ impl Renderer {
                     }
                 }
             }
+            // building slices drawn whole
+            self.slice_old.retain(|_, o| (now - o.t).as_secs_f32() < LOD_FADE);
+            let slices = self.slice_mesh.iter().map(|(k, m)| (*k, m, false)).chain(self.slice_old.iter().map(|(k, m)| (*k, m, true)));
+            for (k, m, old) in slices {
+                let (a, b) = (Vec3::from(m.lo.map(|v| v as f32)) * VS, Vec3::from(m.hi.map(|v| v as f32)) * VS);
+                if !fr_cam.sees(a, b) {
+                    continue;
+                }
+                let f = age(Some(&m.t));
+                let fade = if old { -f.clamp(0.001, 0.999) } else if f >= 1.0 { 0.0 } else { f.max(0.001) };
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_translation(Vec3::from(m.at.map(|v| v as f32)) * VS), [1.0; 3], 1.0, [fade, 0.0, 0.0], FAR_FLAG));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: if old { MeshRef::SliceOld(k) } else { MeshRef::Slice(k) }, first, count: 1 });
+                if !old && fr_sun2.sees(a, b) {
+                    shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Slice(k), first, count: 1 });
+                }
+            }
             // stand-ins of tall structures past the reach of their LOD clusters
             if let Some(sti) = self.standins.as_ref() {
-                let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
                 for (&k, (_, seg)) in &self.standin_mesh {
                     if !sti.tall.contains_key(&k.0) {
                         continue;
                     }
                     let (blo, bhi, origin) = (seg.lo, seg.hi, seg.origin);
-                    if crate::standin::dist_box(blo, bhi, cam) <= crate::standin::STANDIN_M {
+                    if self.standin_off.contains(&k) {
                         continue;
                     }
                     let (a, b) = (Vec3::new(blo[0] as f32, blo[1] as f32, blo[2] as f32) * VS, Vec3::new(bhi[0] as f32, bhi[1] as f32, bhi[2] as f32) * VS);
@@ -3696,7 +3538,7 @@ impl Renderer {
                     }
                     let lo = Vec3::new(origin[0] as f32, origin[1] as f32, origin[2] as f32) * VS;
                     let first = insts.len() as u32;
-                    insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0, 0.0, 0.0], FAR_FLAG));
+                    insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [0.0, 1.0, 0.0], FAR_FLAG));
                     draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Standin(k), first, count: 1 });
                     if fr_sun2.sees(a, b) {
                         shadow2_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Standin(k), first, count: 1 });
@@ -3751,10 +3593,16 @@ impl Renderer {
                 body_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::HingeGlass(k), first, count: 1 });
             }
         }
-        // items lying in the world: their model boxes
+        // items lying in the world: a tool's own mesh (its -z runs along the item's long x axis), else model boxes
         for it in &game.items {
             let base = Mat4::from_rotation_translation(GQuat::from_rotation_y(it.yaw), gv(it.p));
             let first = insts.len() as u32;
+            if let smokesteel_core::interact::Use::Tool(t) = smokesteel_core::interact::ITEMS[it.item as usize].use_ {
+                insts.push(inst(base * Mat4::from_rotation_y(-HP) * Mat4::from_translation(Vec3::Z * 0.22), [1.0; 3], 1.0, [0.0; 3], RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::ToolItem(t as usize), first, count: 1 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::ToolItem(t as usize), first, count: 1 });
+                continue;
+            }
             let n = push_model(&mut insts, base, it.item, RECV);
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
@@ -4093,9 +3941,8 @@ impl Renderer {
             let jab = (k * std::f32::consts::PI).sin();
             let hand = cam_m * Mat4::from_rotation_translation(GQuat::from_rotation_x(-0.15), Vec3::new(0.22 - 0.12 * jab, -0.2 + 0.06 * jab, -0.5 - 0.3 * jab));
             let first = insts.len() as u32;
-            insts.push(inst(hand * Mat4::from_scale_rotation_translation(Vec3::new(0.085, 0.075, 0.1), GQuat::IDENTITY, Vec3::ZERO), hex(0xc89a78), 1.0, [0.0; 3], VIEW_MODEL));
-            insts.push(inst(hand * Mat4::from_scale_rotation_translation(Vec3::new(0.07, 0.07, 0.2), GQuat::IDENTITY, Vec3::new(0.02, -0.05, 0.16)), hex(0x3a4048), 1.0, [0.0; 3], VIEW_MODEL));
-            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: 2 });
+            insts.push(inst(hand, [1.0; 3], 1.0, [0.0; 3], VIEW_MODEL));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Hand, first, count: 1 });
         } else if !game.armed {
             // holding an item that is not a tool (a key): its model, pointing forward, low right
             if let Some(st) = game.inv.selected() {
@@ -4105,12 +3952,12 @@ impl Renderer {
                 draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             }
         } else {
-            let beam_vis = game.beam_on && (game.cur == TORCH || game.cur == LANCE);
-            let parts = &self.vms[game.cur.min(self.vms.len() - 1)];
-            for p in parts {
-                if p.beam_only && !beam_vis {
-                    continue;
-                }
+            let beam_vis = game.beam_on && BEAMS.iter().any(|b| b.0 == game.cur);
+            let t = game.cur.min(self.vms.len() - 1);
+            let first = insts.len() as u32;
+            insts.push(inst(vm_m, [1.0; 3], 1.0, [0.0; 3], VIEW_MODEL));
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Tool(t), first, count: 1 });
+            for (_, p) in BEAMS.iter().filter(|b| b.0 == t && beam_vis) {
                 let first = insts.len() as u32;
                 let local = Mat4::from_scale_rotation_translation(
                     Vec3::from(p.size),
@@ -4580,9 +4427,9 @@ impl Renderer {
         // pooled runs (ground tiles, far LOD clusters) → indirect arguments, one upload for all three lists
         let n_lit = draws.iter().take_while(|d| matches!(d.pipe, Pipe::Lit | Pipe::Decal)).count();
         let mut args = Vec::new();
-        let steps_sh = self.plan(&shadow_draws, &mut args);
-        let steps_sh2 = self.plan(&shadow2_draws, &mut args);
-        let steps_lit = self.plan(&draws[..n_lit], &mut args);
+        let steps_sh = self.plan(&shadow_draws, &mut args, None);
+        let steps_sh2 = self.plan(&shadow2_draws, &mut args, None);
+        let steps_lit = self.plan(&draws[..n_lit], &mut args, Some((&insts, gv(game.cam_pos))));
         if self.multi_draw && !args.is_empty() {
             if args.len() > self.indirect_cap {
                 self.indirect_cap = args.len().next_power_of_two();
@@ -4670,6 +4517,7 @@ impl Renderer {
         // glass is drawn after the scene is resolved (it bends and blurs what is behind it)
         let draw_list = |pass: &mut wgpu::RenderPass, list: &[Draw]| {
             let mut cur: Option<Pipe> = None;
+            let mut bound: Option<u16> = None;
             for d in list {
                 if cur != Some(d.pipe) {
                     pass.set_pipeline(match d.pipe {
@@ -4683,11 +4531,7 @@ impl Renderer {
                     cur = Some(d.pipe);
                     pass.set_vertex_buffer(1, self.inst_buf.slice(..));
                 }
-                if let Some(m) = self.mesh(d.mesh) {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
-                }
+                self.draw_one(pass, d, &mut bound);
             }
         };
         let pp = &self.post;
@@ -4836,13 +4680,10 @@ impl Renderer {
         if has_glass {
             let glass: Vec<&Draw> = draws[n_lit..].iter().filter(|d| d.pipe == Pipe::Glass).collect();
             let list = |pass: &mut wgpu::RenderPass| {
+                let mut bound: Option<u16> = None;
                 pass.set_vertex_buffer(1, self.inst_buf.slice(..));
                 for d in &glass {
-                    if let Some(m) = self.mesh(d.mesh) {
-                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(d.mesh.irange(m.count), 0, d.first..d.first + d.count);
-                    }
+                    self.draw_one(pass, d, &mut bound);
                 }
             };
             {
@@ -4976,7 +4817,12 @@ impl Renderer {
         let t_pr = std::time::Instant::now();
         self.submit_t = Some(t_pr);
         self.stats.upload_kb = take_uploads() as f32 / 1024.0;
-        self.queue.submit(Some(enc.finish()));
+        let tf = smokesteel_core::bodies::Tdbg::new("f_finish");
+        let cb = enc.finish();
+        drop(tf);
+        let tf = smokesteel_core::bodies::Tdbg::new("f_submit");
+        self.queue.submit(Some(cb));
+        drop(tf);
         self.gi.eye_after_submit();
         self.postfx.after_submit();
         if let (Some(slot), Some(g)) = (mapped_slot, &self.gpu_timer) {

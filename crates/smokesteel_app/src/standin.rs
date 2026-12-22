@@ -14,7 +14,7 @@ use std::sync::{mpsc, Arc};
 /// Structures at least this tall (m) get a stand-in.
 pub const TALL_M: f32 = 40.0;
 /// Beyond this distance (m, camera to a segment's box) the stand-in segment is drawn instead of LOD clusters.
-pub const STANDIN_M: f32 = 160.0;
+pub const STANDIN_M: f32 = 450.0;
 /// Grid cell of a stand-in (world cells a side: 1.6 m).
 pub const CELL: i32 = 32;
 /// A stand-in is cut into segments this many grid cells tall (51 m), each drawn by its own distance: the floors of

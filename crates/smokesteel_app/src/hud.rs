@@ -399,6 +399,20 @@ fn hud(ctx: &egui::Context, game: &Game) {
 /// Draw an item's model boxes into `r` as a small 3/4 view: faces turned to the viewer, far ones first.
 pub fn icon(p: &egui::Painter, r: Rect, item: u16, a: f32) {
     use glam::{Quat, Vec3};
+    if let smokesteel_core::interact::Use::Tool(t) = ITEMS[item as usize].use_ {
+        // tools: a picture of the real model, made once
+        type Pics = std::sync::Arc<Vec<egui::TextureHandle>>;
+        let id = egui::Id::new("tool icons");
+        let pics = p.ctx().data(|d| d.get_temp::<Pics>(id)).unwrap_or_else(|| {
+            let v: Pics = std::sync::Arc::new(crate::toolmodels::build(false).iter().map(|m| p.ctx().load_texture("tool", crate::toolmodels::icon(m), egui::TextureOptions::LINEAR)).collect());
+            p.ctx().data_mut(|d| d.insert_temp(id, v.clone()));
+            v
+        });
+        let r = r.shrink(r.width() * 0.1);
+        let r = Rect::from_center_size(r.center(), egui::Vec2::splat(r.width().min(r.height())));
+        p.image(pics[t as usize].id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), alpha(Color32::WHITE, a));
+        return;
+    }
     let model = ITEMS[item as usize].model;
     // the long (x) axis runs up to the right
     let rot = Quat::from_rotation_z(0.62) * Quat::from_rotation_x(0.55) * Quat::from_rotation_y(-0.5);

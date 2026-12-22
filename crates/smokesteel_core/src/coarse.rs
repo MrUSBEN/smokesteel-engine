@@ -165,17 +165,21 @@ impl Coarse {
     /// Unsupported components around the changed boxes (inclusive global cell boxes x0, x1, z0, z1, y0, y1, as
     /// `World::stab_boxes`), each grown by `reach` cells: bricks touching a grown box are split into parts, the rest
     /// are read as blocks of the level their distance gives. Every part of a changed brick that cannot reach the
-    /// ground is returned with everything it holds up.
-    pub fn find(&mut self, w: &World, t: &Terrain, boxes: &[[i32; 6]], reach: i32) -> Vec<Comp> {
+    /// ground is returned with everything it holds up. `around`: other recent changes (same form), read in detail but
+    /// not searched from: seen as big blocks, the rest of a cut would look whole and hold everything up.
+    pub fn find(&mut self, w: &World, t: &Terrain, boxes: &[[i32; 6]], around: &[[i32; 6]], reach: i32) -> Vec<Comp> {
         self.refresh(w, t);
         // the changed bricks, and the boxes in bricks for the level rule
         let tsplit = crate::bodies::Tdbg::new("coarse_split");
         let mut keys: FxSet<[i32; 3]> = FxSet::default();
         let mut near: Vec<[i32; 6]> = Vec::new();
-        for b in boxes {
+        for (i, b) in boxes.iter().chain(around).enumerate() {
             let lo = [(b[0] - reach).div_euclid(B), (b[4] - reach).max(0).div_euclid(B), (b[2] - reach).div_euclid(B)];
             let hi = [(b[1] + reach).div_euclid(B), (b[5] + reach).div_euclid(B), (b[3] + reach).div_euclid(B)];
             near.push([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
+            if i >= boxes.len() {
+                continue;
+            }
             for by in lo[1]..=hi[1] {
                 for bz in lo[2]..=hi[2] {
                     for bx in lo[0]..=hi[0] {

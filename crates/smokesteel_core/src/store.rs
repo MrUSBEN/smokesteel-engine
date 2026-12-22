@@ -297,19 +297,23 @@ impl Store {
             let (pm, pc, pb) = (w.mat.page_ref(i0), w.crack.page_ref(i0), w.burn.page_ref(i0));
             let (mut diff_m, mut diff_k) = (false, false);
             let marks_clear = mk.is_none() && matches!(pc, world::PageRef::Const(0)) && matches!(pb, world::PageRef::Const(0));
-            for y in lo[1]..hi[1] {
+            // (a row of 16 at a time: cell by cell this was 5-10 ms a frame while something kept blowing up)
+            const ROW: usize = world::CS as usize;
+            'cmp: for y in lo[1]..hi[1] {
                 for z in lo[2]..hi[2] {
-                    for x in lo[0]..hi[0] {
-                        let wi = idx(x, y, z);
-                        diff_m |= own && cur.get(x - ko[0], y - ko[1], z - ko[2]) != pm.cell(wi);
-                        if !marks_clear {
-                            let l = li(x, y, z);
-                            let (c0, b0) = mk.map_or((0, 0), |m| (m.crack[l], m.burn[l]));
-                            diff_k |= c0 != pc.cell(wi) || b0 != pb.cell(wi);
-                        }
-                    }
-                    if diff_m && (diff_k || marks_clear) {
-                        break;
+                    let (wi, l) = (idx(lo[0], y, z), li(lo[0], y, z));
+                    diff_m = diff_m
+                        || own && match &cur {
+                            Chunk::Uniform(m) => pm.row(wi) != [*m; ROW],
+                            Chunk::Dense(v) => v[l..l + ROW] != pm.row(wi),
+                        };
+                    diff_k = diff_k
+                        || !marks_clear && match mk {
+                            Some(m) => m.crack[l..l + ROW] != pc.row(wi) || m.burn[l..l + ROW] != pb.row(wi),
+                            None => pc.row(wi) != [0; ROW] || pb.row(wi) != [0; ROW],
+                        };
+                    if (diff_m || !own) && (diff_k || marks_clear) {
+                        break 'cmp;
                     }
                 }
             }
@@ -317,9 +321,8 @@ impl Store {
                 let v = v.get_or_insert_with(|| cur.to_vec());
                 for y in lo[1]..hi[1] {
                     for z in lo[2]..hi[2] {
-                        for x in lo[0]..hi[0] {
-                            v[li(x, y, z)] = pm.cell(idx(x, y, z));
-                        }
+                        let l = li(lo[0], y, z);
+                        v[l..l + ROW].copy_from_slice(&pm.row(idx(lo[0], y, z)));
                     }
                 }
             }
@@ -330,11 +333,9 @@ impl Store {
                 });
                 for y in lo[1]..hi[1] {
                     for z in lo[2]..hi[2] {
-                        for x in lo[0]..hi[0] {
-                            let wi = idx(x, y, z);
-                            cr[li(x, y, z)] = pc.cell(wi);
-                            bu[li(x, y, z)] = pb.cell(wi);
-                        }
+                        let (wi, l) = (idx(lo[0], y, z), li(lo[0], y, z));
+                        cr[l..l + ROW].copy_from_slice(&pc.row(wi));
+                        bu[l..l + ROW].copy_from_slice(&pb.row(wi));
                     }
                 }
             }

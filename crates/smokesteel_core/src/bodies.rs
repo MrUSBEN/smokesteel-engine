@@ -2135,6 +2135,8 @@ pub const CRUMB: usize = 20;
 /// Awake-cap (`cap_awake_pieces`): rubble under this many cells crumbles, slower than this (m/s) rests; most a tick.
 pub const CAP_CRUMBLE: f32 = 150.0;
 pub const CAP_REST_V: f32 = 1.5;
+/// Rubble this small (radius, m) comes to rest far off once it is slower than `CAP_REST_V`, in view too.
+const FAR_CHIP_M: f32 = 1.0;
 /// A resting piece is checked for something under it every this many ticks.
 pub const AUDIT_TICKS: u64 = 16;
 /// Samples this close (m) above a piece's lowest one count as its underside.
@@ -2246,8 +2248,9 @@ impl Game {
                 // a far piece in view keeps falling under the full rules (what you can see, you can bring down:
                 // a chimney cut 240 m off was dropped 0 cm and written back standing); the awake-piece cap
                 // (`cap_awake_pieces`) bounds what that costs. Behind the camera, at rest or burning it is
-                // finished as before.
-                Att::Far if !b.sleep && b.fire.is_empty() && eye.in_front(b.pos) => None,
+                // finished as before. Small rubble down there that has slowed is finished too: a chip rocking on its
+                // edge 270 m off kept the sim awake for 8 s
+                Att::Far if !b.sleep && b.fire.is_empty() && eye.in_front(b.pos) && !(b.debris && b.rad < FAR_CHIP_M && b.v.len() < CAP_REST_V) => None,
                 Att::Far if !b.sleep || !b.fire.is_empty() || b.debris && b.still > 2.0 => Some((eye.d2(b.pos), b.id)),
                 Att::Hidden if b.debris && b.sleep && b.fire.is_empty() && b.still > 0.5 => Some((eye.d2(b.pos), b.id)),
                 _ => None,

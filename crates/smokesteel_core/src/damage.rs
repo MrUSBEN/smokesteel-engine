@@ -74,6 +74,8 @@ fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
 }
 
+/// Blast work a tick in a big world (ms); the blasts past it wait for the next tick.
+const BLAST_MS: f32 = 5.0;
 /// Blasts this big (m) clear their inside as block voids before the cell pass; the cell pass keeps a rim this thick.
 pub const BIG_BLAST_R: f32 = 2.5;
 pub const BIG_BLAST_RIM: f32 = 1.0;
@@ -968,7 +970,30 @@ impl Game {
 
     /// A blast of tool `t`'s kind with radius `r` m, metal strength `cap` (dent depth in cells) and breaking tier `p`
     /// (heavier warheads: `rocket::ROCKETS`).
+    /// In a big world blasts past `BLAST_MS` of work in one tick go off in the next ticks, in order (a barrage landing
+    /// all at once); one that hit something directly always goes off now.
     pub fn explode_with(&mut self, p: V3, t: usize, r: f32, cap: f32, tier: u8, primary: Option<Hit>) {
+        let Some(om) = self.outskirts.as_ref().map(|o| o.origin_m()) else { return self.blast_now(p, t, r, cap, tier, primary) };
+        if primary.is_none() && self.blast_ms > BLAST_MS {
+            self.blast_q.push_back((p + om, t, r, cap, tier));
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        self.blast_now(p, t, r, cap, tier, primary);
+        self.blast_ms += t0.elapsed().as_secs_f32() * 1e3;
+    }
+
+    /// A new tick: set off waiting blasts within its budget.
+    pub(crate) fn blast_tick(&mut self) {
+        self.blast_ms = 0.0;
+        while self.blast_ms <= BLAST_MS {
+            let Some((p, t, r, cap, tier)) = self.blast_q.pop_front() else { return };
+            let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
+            self.explode_with(p - om, t, r, cap, tier, None);
+        }
+    }
+
+    fn blast_now(&mut self, p: V3, t: usize, r: f32, cap: f32, tier: u8, primary: Option<Hit>) {
         let mut tl = TOOLS[t];
         tl.r = r;
         tl.cap = cap;

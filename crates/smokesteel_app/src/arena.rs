@@ -79,6 +79,13 @@ pub struct Pool {
     pub ibuf: wgpu::Buffer,
     vfree: Free,
     ifree: Free,
+    /// Has its full buffers (false: given back by `trim`).
+    live: bool,
+}
+
+fn buffers(device: &wgpu::Device, label: &'static str, vsize: u64, isize: u64) -> (wgpu::Buffer, wgpu::Buffer) {
+    let mk = |usage, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    (mk(wgpu::BufferUsages::VERTEX, vsize), mk(wgpu::BufferUsages::INDEX, isize))
 }
 
 pub struct Arena {
@@ -103,15 +110,48 @@ impl Arena {
         }
     }
 
+    /// Hand the memory of empty pools back, all but one (leaving a dense district frees gigabytes). A pool keeps its
+    /// place in the list (slots name it by index) and gets new buffers when it is needed again.
+    pub fn trim(&mut self, device: &wgpu::Device) {
+        self.drain();
+        let mut spare = 1;
+        for p in self.pools.iter_mut().filter(|p| p.live) {
+            if p.vfree.used(POOL_V) > 0 || p.ifree.used(POOL_I) > 0 {
+                continue;
+            }
+            if spare > 0 {
+                spare -= 1;
+                continue;
+            }
+            (p.vbuf, p.ibuf) = buffers(device, self.label, 24, 4);
+            p.live = false;
+        }
+    }
+
     /// Copy a mesh in; None if it is empty or bigger than a pool.
     pub fn put(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[u8], idx: &[u32]) -> Option<Slot> {
+        self.place(device, queue, verts, idx, false)
+    }
+
+    /// `put` for meshes that come and go with the camera: into the last pools, so they do not end up scattered among
+    /// long-lived ones and their pools empty out (`trim`).
+    pub fn put_back(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[u8], idx: &[u32]) -> Option<Slot> {
+        self.place(device, queue, verts, idx, true)
+    }
+
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[u8], idx: &[u32], back: bool) -> Option<Slot> {
         let (vn, inn) = ((verts.len() as u64 / self.vsize) as u32, idx.len() as u32);
         if inn == 0 || vn > POOL_V || inn > POOL_I {
             return None;
         }
         self.drain();
         let mut at = None;
-        for (k, p) in self.pools.iter_mut().enumerate() {
+        let n = self.pools.len();
+        for k in (0..n).map(|k| if back { n - 1 - k } else { k }) {
+            let p = &mut self.pools[k];
+            if !p.live {
+                continue;
+            }
             if let Some(v) = p.vfree.take(vn) {
                 match p.ifree.take(inn) {
                     Some(i) => {
@@ -125,16 +165,19 @@ impl Arena {
         let (k, v, i) = match at {
             Some(a) => a,
             None => {
-                let mk = |usage, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(self.label), size, usage, mapped_at_creation: false });
-                let mut p = Pool {
-                    vbuf: mk(wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, POOL_V as u64 * self.vsize),
-                    ibuf: mk(wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, POOL_I as u64 * 4),
-                    vfree: Free(vec![(0, POOL_V)]),
-                    ifree: Free(vec![(0, POOL_I)]),
-                };
+                let (vbuf, ibuf) = buffers(device, self.label, POOL_V as u64 * self.vsize, POOL_I as u64 * 4);
+                let mut p = Pool { vbuf, ibuf, vfree: Free(vec![(0, POOL_V)]), ifree: Free(vec![(0, POOL_I)]), live: true };
                 let (v, i) = (p.vfree.take(vn).unwrap(), p.ifree.take(inn).unwrap());
-                self.pools.push(p);
-                (self.pools.len() - 1, v, i)
+                match self.pools.iter().position(|p| !p.live) {
+                    Some(k) => {
+                        self.pools[k] = p;
+                        (k, v, i)
+                    }
+                    None => {
+                        self.pools.push(p);
+                        (self.pools.len() - 1, v, i)
+                    }
+                }
             }
         };
         let p = &self.pools[k];
@@ -147,7 +190,8 @@ impl Arena {
     pub fn report(&self) -> (usize, f64, f64) {
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let used: u64 = self.pools.iter().map(|p| p.vfree.used(POOL_V) as u64 * self.vsize + p.ifree.used(POOL_I) as u64 * 4).sum();
-        (self.pools.len(), mb(used), mb(self.pools.len() as u64 * (POOL_V as u64 * self.vsize + POOL_I as u64 * 4)))
+        let live = self.pools.iter().filter(|p| p.live).count();
+        (live, mb(used), mb(live as u64 * (POOL_V as u64 * self.vsize + POOL_I as u64 * 4)))
     }
 }
 

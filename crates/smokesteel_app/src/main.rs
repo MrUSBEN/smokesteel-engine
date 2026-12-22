@@ -3,6 +3,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[global_allocator]
+static ALLOC: smokesteel_core::bigalloc::BigAlloc = smokesteel_core::bigalloc::BigAlloc::new();
+
 mod arena;
 mod audio;
 mod cols;
@@ -10,6 +13,7 @@ mod dbgview;
 mod debug;
 mod devlog;
 mod editor;
+mod facemesh;
 mod far;
 mod fog;
 mod lod;
@@ -27,9 +31,11 @@ mod post;
 mod project;
 mod qa;
 mod render;
+mod segments;
 mod settings;
 mod smoke_vol;
 mod standin;
+mod toolmodels;
 
 use std::sync::Arc;
 use std::time::Instant;

@@ -78,6 +78,11 @@ pub fn column_tops(store: &smokesteel_core::store::Store, kx: i32, kz: i32) -> s
     let mut out = vec![(f32::NAN, 0u8); (SC * SC) as usize];
     let (Some(&lo), Some(&hi)) = (kys.iter().min(), kys.iter().max()) else { return out.into() };
     let t = &store.terrain;
+    // edits up a building, well clear of the ground, say nothing about it (each cell up there asks the whole tower)
+    let top = [(0, 0), (SC, 0), (0, SC), (SC, SC)].map(|(x, z)| t.height((kx * SC + x) as f32 * VS, (kz * SC + z) as f32 * VS)).into_iter().fold(f32::MIN, f32::max);
+    if ((lo * SC - 64) as f32) * VS > top + 1.0 {
+        return out.into();
+    }
     for z in 0..SC {
         for x in 0..SC {
             let (cx, cz) = (kx * SC + x, kz * SC + z);
