@@ -2,13 +2,13 @@
 # block burns as one (block fires, 2026-12-17, cheap enough not to need fast-forward), and it is still burning once
 # looked at.
 outskirts
-gpos 826 1045
-gaim 826 32 1080
-ignite 826.5 33.0 1013.8 3
+gpos 826 1052
+gaim 826 32 1087
+ignite 828 33.8 1024 3
 wait 1
 expect fires > 50
 expect blocks > 0
-gaim 826.5 33.0 1013.8
+gaim 828 33.8 1024
 wait 1
 expect fires > 50
 expect nonfinite == 0

@@ -158,10 +158,10 @@ fn build(t: &Terrain, key: usize, s: &Structure) -> Built {
     let (nx, ny, nz) = (n[0], n[1], n[2]);
     let mut g = vec![0u8; (nx * ny * nz) as usize];
     let at = |x: i32, y: i32, z: i32| (x + nx * (z + nz * y)) as usize;
-    for p in &s.prims {
+    for (i, p) in s.prims.iter().enumerate() {
         // massing only: every solid shape fills the cells it touches (a later one, a window's glass, paints over an
         // earlier wall); openings are left out, so the stand-in is a closed shell (interiors made 3.8 MB a tower)
-        if p.mat == 0 {
+        if p.mat == 0 || s.inside.contains(&i) {
             continue;
         }
         let a = [0, 1, 2].map(|k| (p.lo[k] - o[k]).div_euclid(CELL));

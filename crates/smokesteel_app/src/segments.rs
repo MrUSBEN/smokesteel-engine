@@ -104,7 +104,7 @@ impl Workers {
 /// Is `s` built in slices here: made of box shapes only, or so tall that its rare round parts may show steps from afar
 /// (sloped roofs keep the surface mesher)?
 pub fn boxy(s: &Structure) -> bool {
-    crate::standin::is_tall(s) || s.prims.iter().all(|p| p.shape == Shape::Box || p.mat == 0)
+    crate::standin::is_tall(s) || s.prims.iter().all(|p| p.shape.boxy() || p.mat == 0)
 }
 
 struct Grid {
@@ -140,7 +140,13 @@ pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
     };
     let structs = t.structures.overlapping(flo, fhi);
     for s in &structs {
+        // (a generated front's mullions, sills and rails, thinner than a third of a cell here, are left out: drawn a
+        // whole cell thick they made far towers heavier than near ones)
+        let fine = !s.inside.is_empty();
         for p in s.prims_in(flo, fhi) {
+            if fine && p.mat != 0 && (0..3).any(|k| (p.hi[k] - p.lo[k]) * 3 < c) {
+                continue;
+            }
             let e = [0, 1, 2].map(|k| edge(p.lo[k], p.hi[k]));
             let lo = [0, 1, 2].map(|k| (e[k].0 - o[k]).max(0));
             let hi = [0, 1, 2].map(|k| (e[k].1 - o[k]).min(n[k]));

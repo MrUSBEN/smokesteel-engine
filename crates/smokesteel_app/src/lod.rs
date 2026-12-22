@@ -761,7 +761,7 @@ fn boxy(store: &Store, c: CKey) -> bool {
     }
     let lo = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
     let hi = lo.map(|v| v + CLC);
-    store.terrain.structures.overlapping(lo, hi).iter().all(|s| s.prims_in(lo, hi).all(|p| p.mat == 0 || p.shape == smokesteel_core::structures::Shape::Box))
+    store.terrain.structures.overlapping(lo, hi).iter().all(|s| s.prims_in(lo, hi).all(|p| p.mat == 0 || p.shape.boxy()))
 }
 
 /// Mesh cluster `c` at level `l` (cell 20 cm · 2^(l-1)) in metres from the cluster's corner: the same surface as

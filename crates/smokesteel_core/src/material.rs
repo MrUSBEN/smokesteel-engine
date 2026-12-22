@@ -67,6 +67,14 @@ pub mod id {
     pub const CLAY: u8 = 58;
     pub const GRAVEL: u8 = 59;
     pub const ASPHALT: u8 = 60;
+    // cladding and streets
+    pub const SANDSTONE: u8 = 61;
+    pub const DARK_BRICK: u8 = 62;
+    pub const CERAMIC: u8 = 63;
+    pub const TINTED_GLASS: u8 = 64;
+    pub const ZINC: u8 = 65;
+    pub const PAVING: u8 = 66;
+    pub const ROAD_PAINT: u8 = 67;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -523,7 +531,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 68> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
@@ -723,6 +731,14 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     smooth(th(pat(sf(m("Clay", 2, SOFT, 6, 0x9a6e4f, 1250.0, "Dense wet clay · slow to dig, fires hard in great heat"), 0.9, 0.0, 0.25), Pattern::Noise { base: 90, var: 90 }), 1.6, 1.0, 0.0, 0.92)),
     smooth(th(pat(sf(m("Gravel", 1, SOFT | GRAIN, 2, 0x8a857c, 1300.0, "Loose stones · shovel it with any tool"), 0.95, 0.0, 0.5), Pattern::Noise { base: 50, var: 190 }), 1.5, 0.7, 0.0, 0.92)),
     smooth(th(pat(sf(bears(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 2.0), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95)),
+    // ---- cladding and streets (`[buildings]`) ----
+    chem(th(frag(pat(sf(bears(m("Sandstone", 2, MASONRY, 20, 0xc2a57c, 1400.0, "Sledgehammer · pipe bomb"), 25.0), 0.88, 0.0, 0.16), Pattern::Blocks { size: 12, grout: 0xa38a66 }), 7), 2.0, 1.8, 900.0, 0.9), chem::SILICA),
+    chem(th(frag(pat(sf(bears(m("Dark brick", 2, MASONRY, 8, 0x5a4038, 1600.0, "Sledgehammer"), 10.0), 0.85, 0.0, 0.14), Pattern::Courses { h: 3, len: 6, mortar: 0x8d857c }), 6), 1.9, 0.8, 800.0, 0.92), chem::SILICA),
+    chem(th(frag(pat(sf(bears(m("Ceramic panel", 3, MASONRY, 20, 0xd9d8d2, 1500.0, "Sledgehammer · pipe bomb"), 25.0), 0.35, 0.0, 0.04), Pattern::Blocks { size: 20, grout: 0xa9a8a2 }), 7), 1.9, 1.2, 900.0, 0.9), chem::SILICA),
+    chem(th(phase(glazed(sf(m("Tinted glass", 1, SOFT, 4, 0x4d6b74, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.0, 0.0), MOLTEN_GLASS), 0.84, 1.0, 0.0, 0.9), chem::SILICA),
+    chem(worn(th(pat(sf(sheet(m("Zinc cladding", 3, METAL, 44, 0x3d434a, 1420.0, "Dents · bullets punch holes · torch cuts it"), 0.3, 1.2, 2, 6.0), 0.5, 0.7, 0.06), METAL_MOTTLE), 0.5, 45.0, 250.0, 0.6), 0.15, 0.2), chem::IRON),
+    smooth(chem(th(frag(pat(sf(bears(m("Paving", 2, MASONRY, 10, 0x8f8d88, 1500.0, "Sledgehammer · picks"), 10.0), 0.88, 0.0, 0.16), Pattern::Blocks { size: 12, grout: 0x6d6b67 }), 6), 2.0, 1.4, 900.0, 0.9), chem::CARBONATE)),
+    smooth(th(pat(sf(bears(m("Road paint", 2, MASONRY, 10, 0xc9c7bd, 900.0, "Road surface · breaks under blasts and picks"), 2.0), 0.75, 0.0, 0.2), Pattern::Noise { base: 100, var: 60 }), 1.8, 0.8, 0.0, 0.92)),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach (intact generated metal: a 3 m ring

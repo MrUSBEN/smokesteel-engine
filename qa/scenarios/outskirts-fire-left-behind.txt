@@ -1,8 +1,8 @@
 # A house fire left behind (beyond the 80 m bubble, attention Far) is finished, not simulated: its burning cells are
 # charred black and put out through the resolve queue, and a stand-in plume smokes over it.
 outskirts
-gpos 826 1004
-ignite 826.5 33.0 1013.8 3
+gpos 826 1012
+ignite 828 33.8 1024 3
 wait 5
 expect fires > 50
 winmove 3000 0 0

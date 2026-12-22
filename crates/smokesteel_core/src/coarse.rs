@@ -804,7 +804,7 @@ impl Game {
                             let c = lo[k] + g * s;
                             (p.hi[k].min(c + s) - p.lo[k].max(c)) * 2 >= s
                         };
-                        let thin = if p.hi[0] - p.lo[0] < p.hi[2] - p.lo[2] { 2 } else { 0 };
+                        let boxy = matches!(p.shape, crate::structures::Shape::Box);
                         // every grid cell the shape reaches
                         for y in (a[1] - lo[1]) / s..=(z[1] - 1 - lo[1]) / s {
                             for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
@@ -812,7 +812,10 @@ impl Game {
                                     // a pane thinner than the grid does not turn the slab it touches into glass (whole
                                     // towers fell as pale blue blocks of it, which nothing could break)
                                     let k = (x + gw * (zz + gd * y)) as usize;
-                                    if g.gm[k] == 0 || !glass || (half(1, y) && half(thin, if thin == 0 { x } else { zz })) {
+                                    if !boxy && !p.contains(lo[0] + x * s + s / 2, lo[1] + y * s + s / 2, lo[2] + zz * s + s / 2) {
+                                        continue;
+                                    }
+                                    if g.gm[k] == 0 || !glass || (half(1, y) && (half(0, x) || half(2, zz))) {
                                         g.gm[k] = p.mat;
                                     }
                                 }

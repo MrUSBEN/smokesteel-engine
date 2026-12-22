@@ -665,6 +665,13 @@ impl Terrain {
                 }
             }
         }
+        for q in &self.d.districts {
+            if let Some((up, m)) = q.ground(x, z) {
+                h += up;
+                top = m;
+                top_d = 0.25;
+            }
+        }
         if scars && self.scar_n.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             for sc in self.scars.read().unwrap().iter() {
                 let d = sc.dist(x, z);

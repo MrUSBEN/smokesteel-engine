@@ -27,6 +27,38 @@ pub enum Shape {
     GableX,
     /// Gable with its ridge along z.
     GableZ,
+    /// Stairs: solid under steps `STEP` cells high climbing towards +x, −x, +z, −z.
+    StairX,
+    StairXn,
+    StairZ,
+    StairZn,
+}
+
+/// Height of a stair's step (cells).
+pub const STEP: i32 = 4;
+
+impl Shape {
+    /// The shape after `rot` quarter turns (0 -z, 1 +x, 2 +z, 3 -x as the way the front faces).
+    pub fn turn(self, rot: u8) -> Shape {
+        use Shape::*;
+        let (x, xn, z, zn) = match rot % 4 {
+            0 => (StairX, StairXn, StairZ, StairZn),
+            1 => (StairZ, StairZn, StairXn, StairX),
+            2 => (StairXn, StairX, StairZn, StairZ),
+            _ => (StairZn, StairZ, StairX, StairXn),
+        };
+        match self {
+            StairX => x,
+            StairXn => xn,
+            StairZ => z,
+            StairZn => zn,
+            s => s,
+        }
+    }
+    /// Made of level steps and upright faces only (the far view's box mesher draws it right).
+    pub fn boxy(self) -> bool {
+        matches!(self, Shape::Box | Shape::StairX | Shape::StairXn | Shape::StairZ | Shape::StairZn)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +95,16 @@ impl Prim {
             }
             Shape::GableX => up < hi[2] - lo[2] - dz + 1,
             Shape::GableZ => up < hi[0] - lo[0] - dx + 1,
+            Shape::StairX | Shape::StairXn | Shape::StairZ | Shape::StairZn => {
+                let (at, len) = match self.shape {
+                    Shape::StairX => (x - lo[0], hi[0] - lo[0]),
+                    Shape::StairXn => (hi[0] - 1 - x, hi[0] - lo[0]),
+                    Shape::StairZ => (z - lo[2], hi[2] - lo[2]),
+                    _ => (hi[2] - 1 - z, hi[2] - lo[2]),
+                };
+                let n = ((hi[1] - lo[1]) / STEP).max(1);
+                y - lo[1] < (at * n / len + 1) * STEP
+            }
         }
     }
 }
@@ -74,6 +116,8 @@ pub struct Structure {
     pub lo: [i32; 3],
     pub hi: [i32; 3],
     pub prims: Vec<Prim>,
+    /// Which of them are only ever inside (columns, floors, rooms): a far stand-in leaves them out.
+    pub inside: std::ops::Range<usize>,
     /// Prims by height band of `BAND` cells from `lo[1]` (in order), so a tall building's cell lookups only visit
     /// the prims at that height.
     bands: Vec<Vec<u32>>,
@@ -101,7 +145,7 @@ impl Structure {
                 bands[k as usize].push(i as u32);
             }
         }
-        Structure { kind, lo, hi, prims, bands }
+        Structure { kind, lo, hi, prims, inside: 0..0, bands }
     }
     /// What the structure puts in global cell (x, y, z), if anything (`Some(AIR)` carves the ground).
     #[inline]
@@ -310,6 +354,85 @@ pub struct District {
     pub top: i32,
 }
 
+/// Pavement along each side of a street (m), its kerb (m), and the width of a crossing's bars and of a lane line.
+const PAVEMENT: f32 = 3.2;
+const KERB: f32 = 0.1;
+
+impl District {
+    /// What covers the ground at (x, z) of the district and how much higher than the street it lies: asphalt with
+    /// lane lines and crossings, pavements with a kerb, paved blocks in the middle, lawns further out.
+    pub fn ground(&self, x: f32, z: f32) -> Option<(f32, u8)> {
+        if x < self.x0 || z < self.z0 || x >= self.x1 || z >= self.z1 {
+            return None;
+        }
+        let pitch = self.block + self.street;
+        let (nx, nz) = (((self.x1 - self.x0) / pitch).floor() as i32, ((self.z1 - self.z0) / pitch).floor() as i32);
+        // distance past the middle of the nearest street, each way
+        let at = |v: f32| (v + pitch * 0.5).rem_euclid(pitch) - pitch * 0.5;
+        let (dx, dz) = (at(x - self.x0), at(z - self.z0));
+        let road = self.street * 0.5 - PAVEMENT;
+        let (ax, az) = (dx.abs(), dz.abs());
+        if ax < road || az < road {
+            let cross = ax < road && az < road;
+            // crossings: bars across the road just before the junction; a dashed line down its middle
+            let bars = |along: f32, over: f32| along > road + 0.6 && along < road + 3.2 && over < road - 0.4 && (over * 0.9).fract() < 0.5;
+            let dash = |along: f32, over: f32, v: f32| over < 0.075 && along > road + 5.0 && v.rem_euclid(6.0) < 3.0;
+            let paint = !cross && if ax < road { bars(az, ax) || dash(az, ax, z) } else { bars(ax, az) || dash(ax, az, x) };
+            return Some((0.0, if paint { id::ROAD_PAINT } else { id::ASPHALT }));
+        }
+        if ax < self.street * 0.5 + 1.0 || az < self.street * 0.5 + 1.0 {
+            return Some((KERB, id::PAVING));
+        }
+        let (bx, bz) = (((x - self.x0) / pitch).floor() as i32, ((z - self.z0) / pitch).floor() as i32);
+        if bx >= nx || bz >= nz {
+            return None;
+        }
+        // the busy blocks are paved, blocks of flats stand on grass
+        Some((KERB, if matches!(self.layout(bx, bz), Layout::Flats) { id::GRASS } else { id::PAVING }))
+    }
+
+    fn seed_of(&self, bx: i32, bz: i32) -> i32 {
+        let nx = ((self.x1 - self.x0) / (self.block + self.street)).floor() as i32;
+        self.seed.wrapping_mul(7919).wrapping_add((bz * nx + bx) as u32) as i32
+    }
+    /// What stands on block (bx, bz).
+    pub fn layout(&self, bx: i32, bz: i32) -> Layout {
+        let pitch = self.block + self.street;
+        let (nx, nz) = (((self.x1 - self.x0) / pitch).floor() as i32, ((self.z1 - self.z0) / pitch).floor() as i32);
+        let c = self.centre(bx, bz);
+        let pick = hash(self.seed_of(bx, bz), 1, 3331);
+        if self.top > 0 && bx == nx / 2 && bz == nz / 2 {
+            Layout::Supertall
+        } else if pick < 0.3 * (0.5 + c) {
+            Layout::Towers
+        } else if pick < 0.55 {
+            Layout::Offices
+        } else if pick < 0.8 {
+            Layout::Flats
+        } else {
+            Layout::Dense
+        }
+    }
+    /// 1 at the district's centre, 0 at its edge.
+    fn centre(&self, bx: i32, bz: i32) -> f32 {
+        let pitch = self.block + self.street;
+        let (cx, cz) = ((self.x0 + self.x1) * 0.5, (self.z0 + self.z1) * 0.5);
+        let half = ((self.x1 - self.x0).max(self.z1 - self.z0)) * 0.5;
+        let (mx, mz) = (self.x0 + self.street * 0.5 + bx as f32 * pitch + self.block * 0.5, self.z0 + self.street * 0.5 + bz as f32 * pitch + self.block * 0.5);
+        (1.0 - ((mx - cx).abs().max((mz - cz).abs()) / half)).clamp(0.0, 1.0)
+    }
+}
+
+/// How a city block is built up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    Supertall,
+    Towers,
+    Offices,
+    Flats,
+    Dense,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
     /// Steel lattice radio mast, `size` m tall.
@@ -498,7 +621,7 @@ pub fn place(t: &Terrain, start: (f32, f32)) -> Structures {
             let rad = 10.0 + 8.5 * (k as f32).sqrt() + r(2) * 4.0;
             k += 1;
             let (x, z) = (v.x + ang.cos() * rad, v.z + ang.sin() * rad);
-            let (w, d) = (7.0 + r(3) * 4.0, 5.5 + r(4) * 2.5);
+            let (w, d) = (8.0 + r(3) * 4.5, 7.2 + r(4) * 2.6);
             let (w, d) = if r(5) < 0.5 { (w, d) } else { (d, w) };
             let fp = (x - w * 0.5, z - d * 0.5, x + w * 0.5, z + d * 0.5);
             if ((x - start.0).powi(2) + (z - start.1).powi(2)).sqrt() < 30.0 {
@@ -532,17 +655,16 @@ pub fn district_plans(d: &District, di: u32) -> Vec<crate::buildings::Plan> {
     let mut plans = Vec::new();
     let pitch = d.block + d.street;
     let (nx, nz) = (((d.x1 - d.x0) / pitch).floor() as i32, ((d.z1 - d.z0) / pitch).floor() as i32);
-    let (cx, cz) = ((d.x0 + d.x1) * 0.5, (d.z0 + d.z1) * 0.5);
-    let half = ((d.x1 - d.x0).max(d.z1 - d.z0)) * 0.5;
     let inner = d.block;
     for bz in 0..nz {
         for bx in 0..nx {
             let seed = d.seed.wrapping_mul(7919).wrapping_add(di * 100_003 + (bz * nx + bx) as u32);
+            let how = d.layout(bx, bz);
             let r = |q: i32| hash(seed as i32, q, 3331);
             let (x0, z0) = (d.x0 + d.street * 0.5 + bx as f32 * pitch, d.z0 + d.street * 0.5 + bz as f32 * pitch);
             let (mx, mz) = (x0 + inner * 0.5, z0 + inner * 0.5);
             // 1 at the centre, 0 at the edge: floors scale with it
-            let centre = (1.0 - ((mx - cx).abs().max((mz - cz).abs()) / half)).clamp(0.0, 1.0);
+            let centre = d.centre(bx, bz);
             let mut lot = |kind: usize, x: f32, z: f32, w: f32, dd: f32, k: i32, rot: u8, tall: f32| {
                 let mut p = Plan::new(kind, seed.wrapping_add(k as u32 * 31), c(x), c(z));
                 p = p.resolved();
@@ -553,28 +675,27 @@ pub fn district_plans(d: &District, di: u32) -> Vec<crate::buildings::Plan> {
                 p.rot = rot;
                 plans.push(p);
             };
-            let pick = r(1);
             let tall = 0.45 + 0.9 * centre * centre + 0.25 * r(2);
-            if d.top > 0 && bx == nx / 2 && bz == nz / 2 {
+            if how == Layout::Supertall {
                 // the supertall: one lot, the whole block
                 let mut p = Plan::new(SKYSCRAPER, seed, c(mx), c(mz)).resolved();
                 p.w = c(inner * 0.6);
                 p.d = c(inner * 0.6);
                 p.floors = d.top;
                 plans.push(p);
-            } else if pick < 0.3 * (0.5 + centre) {
+            } else if how == Layout::Towers {
                 // four skyscrapers
                 for k in 0..4 {
                     let (qx, qz) = ((k % 2) as f32, (k / 2) as f32);
                     lot(SKYSCRAPER, x0 + inner * (0.25 + 0.5 * qx), z0 + inner * (0.25 + 0.5 * qz), inner * 0.42, inner * 0.42, k, (k % 4) as u8, tall);
                 }
-            } else if pick < 0.55 {
+            } else if how == Layout::Offices {
                 // six offices, two rows of three
                 for k in 0..6 {
                     let (qx, qz) = ((k % 2) as f32, (k / 2) as f32);
                     lot(OFFICE, x0 + inner * (0.25 + 0.5 * qx), z0 + inner * (1.0 / 6.0 + qz / 3.0), inner * 0.46, inner * 0.3, k, if k % 2 == 0 { 0 } else { 2 }, tall);
                 }
-            } else if pick < 0.8 {
+            } else if how == Layout::Flats {
                 // three long apartment blocks
                 for k in 0..3 {
                     lot(BLOCK, mx, z0 + inner * (1.0 / 6.0 + k as f32 / 3.0), inner * 0.95, inner * 0.28, k, if k == 0 { 0 } else { 2 }, 0.7 + 0.5 * centre);

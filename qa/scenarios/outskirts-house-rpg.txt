@@ -1,14 +1,14 @@
 # RPG rockets into a house: it breaks and burns, and heat, gas and pieces stay sane (no NaN, pieces made).
 # (hot > 200: the generator-built house of 2026-12-18 gives ~300 here, the old one ~1,170.)
 outskirts
-gpos 826 995
-gaim 826.5 33.0 1013.8
+gpos 827 1002
+gaim 828 34 1020
 wield 14
 fire 0.1
 wait 1.2
 fire 0.1
 wait 1.2
-gaim 824 32 1012
+gaim 826 33.5 1020
 fire 0.1
 wait 1.2
 fire 0.1

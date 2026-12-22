@@ -1355,8 +1355,7 @@ far; the budget picks the block size, so load changes how finely far things brea
   road from the town. Test `the_downtown_has_a_supertall_skyscrapers_and_fifty_lot_blocks`.
 - Frames: offices and skyscrapers use a 2.4 m column grid (at 4.8 m the slab between columns is beyond concrete's
   span: loose in the support check); cores keep their floors with a stairwell opening and a wall between the flights.
-  Known (time-boxed): a skyscraper's stair flights above ~25 floors read loose in a whole-tower check (they fall inside
-  the core when an edit checks them); `structures_are_placed_and_stand` notes it.
+  The stair flights that read loose above ~25 floors are fixed since 2026-12-22 (`[buildings]`).
 - Measured (stress rows): `downtown` avg 8.5 / worst 14 ms, 2.7 GB; `downtown-fly` 8.4 / 13; `skyscraper-mega` 11 /
   18–31; `meteor-storm` 17–19 / 160–190 (over target: the hole and shell search of each meteor run on the main
   thread, 45–160 ms; next: on a worker).
@@ -1558,15 +1557,24 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
 - Not yet: Workbench panels, saving levels (edits live in the world store like any damage; level files come with the
   generator layer), terrain paint of strata, gizmos.
 
-## [buildings] Procedural buildings (Built 2026-12-18, batch 13 step 4)
+## [buildings] Procedural buildings (Built 2026-12-18; generator rewritten 2026-12-22)
 Core `buildings.rs`. A building is a `Plan` (kind row, seed, centre, footprint, floors, facing; zeros = pick from the
-row by seed) turned by one pipeline into a `Structure` of prims: foundation → shell → stair core → rooms (one BSP plan
-for every floor, so each partition is one prim top to bottom) → open ground floor (shop, bank) → column grid → slabs →
-doors and windows per floor → stairs (a flight per storey, alternating halves) → vault → front door / shop window →
-props → roof (gable, or flat with a parapet). All numbers are `BUILDINGS` table rows (project file
-`tables/buildings.txt`): house (1–2 floors, the villages use it too), apartment tower (20–30 floors, reinforced 2.4 m
-column grid, 4.8 m core), shop (glass front, counter, shelves), bank (stone/marble, lobby counter, vault-steel vault
-with gold, cash, jewels behind bars). A new kind of building is a new row.
+row by seed) turned by one pipeline into a `Structure` of prims, layer by layer over the whole plan instead of a prim per
+window: massing (wings: a box, a cross, an L for houses; tiers that step back by one grid bay) → facade per tier → ground
+floor of its own material → inside cleared → columns, rooms, core, slabs, stairs → balconies, door, awning, portico →
+roof, crown and what stands on it. Shapes run the whole height wherever they can (tests: < 4,000 prims a building).
+All numbers are `BUILDINGS` rows (project file `tables/buildings.txt`); a new kind of building is a new row.
+- Facades (`face_a..d`, one by seed): punched windows with sill courses, ribbon, curtain wall, piers, balconies. Four
+  wall materials, `trim_mat`, `base_mat`, `glass_b`, `wings` (chance), `tiers` (most), `front` (room for porch, awning,
+  portico). Roofs: parapet, lift house on the core's walls, air handlers, water tank, mast; gables with a chimney.
+- Standing: columns on the grid under every tier, roof frames every 36 cells, the wall between a core's stair flights
+  whole from bottom to top (cut on alternating sides its support ran out ~24 floors up). Tests `*_stand_as_built`: every
+  kind × 7 seeds, 5 cm support rule, ≤ 40 loose cells.
+- `Shape::StairX/Xn/Z/Zn`: a flight is one prim. `Structure::inside` marks prims only ever inside: stand-ins skip them;
+  slices leave out parts thinner than a third of their cell.
+- City ground (`District::ground`): asphalt with lane lines and crossings, 3.2 m pavements with a kerb, paved or lawn
+  blocks. `District::layout` says how a block is built up. Materials 61–67: sandstone, dark brick, ceramic panel, tinted
+  glass, zinc, paving, road paint.
 - Structures index prims by 64-cell height band, so a 1,500-prim tower's cell lookups stay cheap.
 - Placed buildings are part of the generator (`Structures::set_placed`), drawn by the far LOD like the villages.
   `Op::Building { id, plan }` places, changes or removes one (undoable); `Game::set_building` rebases what is in memory
