@@ -126,20 +126,21 @@ impl Game {
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
         if self.outskirts.is_some() && k.air_r > 0.0 {
+            // the part of the sphere under the ground: a crater the size of its cut (first, so the support check after
+            // the hole sees the ground that is left)
+            let h = g.y - y;
+            if h < k.air_r {
+                let cut = (k.air_r * k.air_r - h * h).sqrt();
+                split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: cut * 0.8, depth: (k.air_r - h) * 0.5, level_r: cut, stump: k.stump, ball: Some((g.y, k.air_r)) });
+                self.throw(v3(at.x, y, at.z), cut * 0.6, 7.0 * cut.sqrt(), self.ground_mat(at), 200, 70);
+            }
             let built = self.void_sphere(g, k.air_r);
             if built > 0 {
                 self.throw(g, k.air_r * 0.8, 8.0 * k.air_r.sqrt(), crate::material::id::CONCRETE, 200, 60);
                 self.throw(g, k.air_r * 0.8, 9.0 * k.air_r.sqrt(), crate::material::id::GLASS, 60, 8);
             }
-            // the part of the sphere under the ground: a crater the size of its cut
-            let h = g.y - y;
-            if h < k.air_r {
-                let cut = (k.air_r * k.air_r - h * h).sqrt();
-                split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: cut * 0.8, depth: (k.air_r - h) * 0.5, level_r: cut, stump: k.stump });
-                self.throw(v3(at.x, y, at.z), cut * 0.6, 7.0 * cut.sqrt(), self.ground_mat(at), 200, 70);
-            }
         } else if self.outskirts.is_some() {
-            split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump });
+            split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump, ball: None });
             self.throw(g, k.level_r * 0.5, 7.0 * k.level_r.sqrt(), self.ground_mat(at), 120, 30);
             self.throw(g, k.level_r * 0.7, 6.0 * k.level_r.sqrt(), crate::material::id::CONCRETE, 120, 20);
         }
@@ -250,13 +251,13 @@ impl Game {
         let mut cols_k: Vec<(i32, i32)> = ids.iter().map(|&c| { let (x, _, z) = crate::world::xyz(c); (x, z) }).collect();
         cols_k.sort_unstable();
         cols_k.dedup();
-        let mut cuts: Vec<Vec<Option<f32>>> = vec![Vec::new(); cols_k.len()];
+        let mut cuts: Vec<Vec<Option<crate::terrain::Cut>>> = vec![Vec::new(); cols_k.len()];
         crate::pool::par_each(&mut cuts, |q, out| {
             let (x0, z0) = cols_k[q];
             *out = (0..cs * cs)
                 .map(|k| {
                     let (wx, wz) = (((x0 + k % cs) as f32 + 0.5) * VS, ((z0 + k / cs) as f32 + 0.5) * VS);
-                    t.scar_cut(wx, wz, 0.0).map(|o| o + t.height(wx, wz))
+                    t.scar_cut(wx, wz, 0.0).map(|o| crate::terrain::Cut { from: o.from + t.height(wx, wz), ..o })
                 })
                 .collect();
         });
@@ -270,8 +271,8 @@ impl Game {
             for z in z0..z0 + cs {
                 for x in x0..x0 + cs {
                     let Some(cut) = col[((x - x0) + cs * (z - z0)) as usize] else { continue };
-                    let ya = ((cut / VS).ceil() as i32).max(y0);
-                    for y in ya..y0 + cs {
+                    let ya = ((cut.from / VS).ceil() as i32).max(y0);
+                    for y in ya..((cut.to / VS).floor() as i32).min(y0 + cs) {
                         let i = crate::world::idx(x, y, z);
                         if self.world.mat[i] == 0 {
                             continue;

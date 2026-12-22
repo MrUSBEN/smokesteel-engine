@@ -1025,14 +1025,14 @@ impl Game {
         // and the part of it under the ground is a crater (the terrain scar, as for big events): carving it cell by
         // cell was most of the cost (a charge at a wall's foot digs a half sphere of ground)
         if tl.r >= BIG_BLAST_R && self.outskirts.is_some() {
-            self.void_sphere(p, tl.r - BIG_BLAST_RIM);
             let y = self.outskirts.as_ref().map_or(p.y, |os| os.store.terrain.height(p.x, p.z));
             let h = p.y - y;
             if h < tl.r {
                 let cut = (tl.r * tl.r - h * h).sqrt();
-                self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0 });
+                self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0, ball: Some((p.y, tl.r)) });
                 o.ground_below = Some(y + 0.1);
             }
+            self.void_sphere(p, tl.r - BIG_BLAST_RIM);
         }
         {
             let _t = crate::bodies::Tdbg::new("blast_carve");

@@ -433,7 +433,7 @@ fn cell_ground(t: &Terrain, edited: &HashMap<Key, Chunk>, win: Option<&WinPatch>
     }
     if let Some(m) = t.structures.cell(x, y, z) {
         let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
-        if !t.scar_cut(wx, wz, t.height(wx, wz)).is_some_and(|c| (y as f32 + 0.5) * VS > c) {
+        if !t.scar_cut(wx, wz, t.height(wx, wz)).is_some_and(|c| c.has((y as f32 + 0.5) * VS)) {
             return if is_ground(m) { m } else { 0 };
         }
     }

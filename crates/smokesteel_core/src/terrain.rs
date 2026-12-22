@@ -274,6 +274,23 @@ pub struct Scar {
     pub depth: f32,
     pub level_r: f32,
     pub stump: f32,
+    /// The blast's sphere (centre height, radius; m) for one that went off in or on something tall: only what is in it
+    /// goes, the building above stands or falls by its support. `None` levels everything up to the sky (a nuke).
+    pub ball: Option<(f32, f32)>,
+}
+
+/// The heights (m) between which a scar cleared what was built at one column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    pub from: f32,
+    pub to: f32,
+}
+
+impl Cut {
+    #[inline]
+    pub fn has(&self, y: f32) -> bool {
+        y > self.from && y <= self.to
+    }
 }
 
 /// Craters from this radius (m) up make the hills round them slump: the slope (rise per metre) that holds, and how far
@@ -340,7 +357,8 @@ impl Scar {
     pub fn cell_box(&self) -> ([i32; 3], [i32; 3]) {
         let r = self.reach();
         let c = |v: f32| (v / VS).floor() as i32;
-        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + 60.0 + if self.r >= SLUMP_FROM { self.r * SLUMP_R } else { 0.0 }), c(self.z + r) + 1])
+        let up = self.ball.map_or(60.0, |(y, b)| (y + b - self.y + 1.0).max(60.0));
+        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + up + if self.r >= SLUMP_FROM { self.r * SLUMP_R } else { 0.0 }), c(self.z + r) + 1])
     }
 }
 
@@ -679,18 +697,24 @@ impl Terrain {
         self.scars.read().unwrap().clone()
     }
 
-    /// Height (m) above which nothing stands at (x, z) (a scar levelled it), given the ground height `h` there.
+    /// Heights between which nothing stands at (x, z) (scars levelled it), given the ground height `h` there: from the
+    /// ground (or a stump) to the sky, or to the top of the blast's sphere. All start at the ground, so they join up.
     #[inline]
-    pub fn scar_cut(&self, x: f32, z: f32, h: f32) -> Option<f32> {
+    pub fn scar_cut(&self, x: f32, z: f32, h: f32) -> Option<Cut> {
         if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return None;
         }
-        let mut cut: Option<f32> = None;
+        let mut cut: Option<Cut> = None;
         for sc in self.scars.read().unwrap().iter() {
             let d = sc.dist(x, z);
             if d < sc.level_r {
                 let c = if d < sc.r { h } else { h + sc.stump };
-                cut = Some(cut.map_or(c, |v: f32| v.min(c)));
+                let to = match sc.ball {
+                    Some((y, r)) if d < r => y + (r * r - d * d).sqrt(),
+                    Some(_) => continue,
+                    None => f32::MAX,
+                };
+                cut = Some(cut.map_or(Cut { from: c, to }, |v| Cut { from: v.from.min(c), to: v.to.max(to) }));
             }
         }
         cut
@@ -714,9 +738,10 @@ impl Terrain {
             for x in 0..n[0] {
                 let (wx, wz) = ((o[0] + x) as f32 * VS + VS * 0.5, (o[2] + z) as f32 * VS + VS * 0.5);
                 // the ground's height only where a scar reaches (a scar's cut is the ground plus an offset)
-                let Some(cut) = self.scar_cut(wx, wz, 0.0).map(|c| c + self.height(wx, wz)) else { continue };
-                let y0 = ((cut / VS).ceil() as i32 - o[1]).max(0);
-                for y in y0..n[1] {
+                let Some(cut) = self.scar_cut(wx, wz, 0.0).map(|c| Cut { from: c.from + self.height(wx, wz), ..c }) else { continue };
+                let y0 = ((cut.from / VS).ceil() as i32 - o[1]).max(0);
+                let y1 = ((cut.to / VS).floor() as i32).saturating_sub(o[1]).min(n[1]);
+                for y in y0..y1 {
                     out[(x + n[0] * (z + n[2] * y)) as usize] = 0;
                 }
             }
@@ -754,7 +779,7 @@ impl Terrain {
         }
         let (x, z) = ((cx as f32 + 0.5) * VS, (cz as f32 + 0.5) * VS);
         if let Some(m) = self.structures.cell(cx, cy, cz) {
-            let levelled = self.scar_cut(x, z, self.height(x, z)).is_some_and(|cut| (cy as f32 + 0.5) * VS > cut);
+            let levelled = self.scar_cut(x, z, self.height(x, z)).is_some_and(|cut| cut.has((cy as f32 + 0.5) * VS));
             if !levelled {
                 return m;
             }
@@ -784,7 +809,7 @@ mod tests {
             let wy = t.d.water_y;
             // the lake south of downtown the play-test hit
             let l = (602.0, 1500.0);
-            t.add_scar(Scar { x: l.0, z: l.1, y: t.height(l.0, l.1), r: 180.0, depth: 70.0, level_r: 230.0, stump: 0.0 });
+            t.add_scar(Scar { x: l.0, z: l.1, y: t.height(l.0, l.1), r: 180.0, depth: 70.0, level_r: 230.0, stump: 0.0, ball: None });
             assert!(!t.lake(l.0, l.1) && t.open_level(l.0, l.1).is_none(), "the blast throws the water out");
             let mut last = f32::MIN;
             for _ in 0..(1500.0 / dt) as usize {
@@ -804,7 +829,7 @@ mod tests {
         let t = Terrain::new(TerrainDesc::outskirts());
         let (x, z, r) = (490.0, -98.0, 150.0);
         let before = t.height(x, z);
-        let sc = Scar { x, z, y: before - 60.0, r, depth: 70.0, level_r: 180.0, stump: 0.6 };
+        let sc = Scar { x, z, y: before - 60.0, r, depth: 70.0, level_r: 180.0, stump: 0.6, ball: None };
         t.add_scar(sc);
         assert!(t.height(x, z) < before - 100.0);
         for k in 0..64 {

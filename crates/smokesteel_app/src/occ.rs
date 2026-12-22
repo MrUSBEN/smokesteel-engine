@@ -122,7 +122,7 @@ fn build(store: &Store, k: Key) -> OccChunk {
                         let mut m = Some(buf[(x - x0 + SC * (z - z0 + SC * (y - y0))) as usize]).filter(|&v| v != 255);
                         if m.is_some() {
                             let (wx, wz) = ((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
-                            if store.terrain.scar_cut(wx, wz, h).is_some_and(|c| (y as f32 + 0.5) * VS > c) {
+                            if store.terrain.scar_cut(wx, wz, h).is_some_and(|c| c.has((y as f32 + 0.5) * VS)) {
                                 m = None;
                             }
                         }

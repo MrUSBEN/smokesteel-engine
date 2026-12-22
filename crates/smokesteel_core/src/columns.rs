@@ -389,7 +389,7 @@ impl<'a> Probe<'a> {
         if self.structs {
             if let Some(m) = t.structures.cell(x, y, z) {
                 let cut = t.scar_cut((x as f32 + 0.5) * VS, (z as f32 + 0.5) * VS, h);
-                return m != 0 && cut.is_none_or(|c| (y as f32 * VS) < c);
+                return m != 0 && !cut.is_some_and(|c| c.has((y as f32 + 0.5) * VS));
             }
         }
         (y as f32 + 0.5) * VS <= h

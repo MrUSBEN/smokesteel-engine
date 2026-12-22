@@ -232,3 +232,32 @@ fn the_downtown_has_a_supertall_skyscrapers_and_fifty_lot_blocks() {
     // the same seed gives the same city
     assert_eq!(district_plans(&d, 0).len(), plans.len());
 }
+
+/// A 5 m building charge at a tower's foot blows a round hole, and the wall above the hole is still there: the crater
+/// under it used to clear everything over it up to the sky (play-test 2026-12-22: the whole side of a tower gone).
+#[test]
+fn a_charge_at_the_foot_leaves_the_wall_above() {
+    let mut g = plaza();
+    let s = placed(&g, 0);
+    let x = (s.lo[0] + s.hi[0]) as f32 * 0.5 * VS;
+    let z = s.lo[2] as f32 * VS;
+    let y = g.outskirts.as_ref().unwrap().store.terrain.height(x, z) + 1.0;
+    // built cells of the front wall in a band of heights over the charge
+    let count = |g: &Game, a: f32, b: f32| {
+        let mut n = 0;
+        for cy in ((y + a) / VS) as i32..((y + b) / VS) as i32 {
+            for cx in ((x - 3.0) / VS) as i32..((x + 3.0) / VS) as i32 {
+                for cz in s.lo[2]..s.lo[2] + 8 {
+                    n += g.world.solid(cx, cy, cz) as i32;
+                }
+            }
+        }
+        n
+    };
+    let (low, high) = (count(&g, 1.0, 3.0), count(&g, 10.0, 30.0));
+    assert!(low > 0 && high > 0);
+    g.explode_r(smokesteel_core::math::v3(x, y, z - 0.2), smokesteel_core::tools::RPG, 5.0, None);
+    assert!(count(&g, 1.0, 3.0) < low / 4, "a hole at the charge");
+    let left = count(&g, 10.0, 30.0);
+    assert!(left > high * 9 / 10, "the wall above stands: {left} of {high} cells");
+}

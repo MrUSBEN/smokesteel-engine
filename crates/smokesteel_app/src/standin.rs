@@ -181,7 +181,7 @@ fn build(t: &Terrain, key: usize, s: &Structure) -> Built {
             let (wx, wz) = ((o[0] + x * CELL + CELL / 2) as f32 * vs, (o[2] + z * CELL + CELL / 2) as f32 * vs);
             if let Some(cut) = t.scar_cut(wx, wz, t.height(wx, wz)) {
                 for y in 0..ny {
-                    if (o[1] + y * CELL + CELL / 2) as f32 * vs > cut {
+                    if cut.has((o[1] + y * CELL + CELL / 2) as f32 * vs) {
                         g[at(x, y, z)] = 0;
                     }
                 }

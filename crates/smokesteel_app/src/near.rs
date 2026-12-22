@@ -558,7 +558,7 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
             let (sx, sz) = ((gx - o[0]).div_euclid(SC) + 1, (gz - o[2]).div_euclid(SC) + 1);
             let mut col: Option<smokesteel_core::terrain::Column> = None;
             // a big-event scar levelled what stood above this height (worked out once a column, when needed)
-            let mut cut: Option<Option<f32>> = None;
+            let mut cut: Option<Option<smokesteel_core::terrain::Cut>> = None;
             for y in 0..np {
                 let gy = lo[1] + y;
                 let sy = (gy - o[1]).div_euclid(SC) + 1;
@@ -569,7 +569,7 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
                         if m.is_some() {
                             let (fx, fz) = ((gx as f32 + 0.5) * VS, (gz as f32 + 0.5) * VS);
                             let c = *cut.get_or_insert_with(|| t.scar_cut(fx, fz, t.height(fx, fz)));
-                            if c.is_some_and(|c| (gy as f32 + 0.5) * VS > c) {
+                            if c.is_some_and(|c| c.has((gy as f32 + 0.5) * VS)) {
                                 m = None;
                             }
                         }

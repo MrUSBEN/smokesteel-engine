@@ -172,7 +172,7 @@ pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
                 let Some(cut) = t.scar_cut(wx, wz, t.height(wx, wz)) else { continue };
                 for y in 0..n[1] {
                     let i = gr.i(x, y, z);
-                    if gr.g[i] != 0 && ((o[1] + y) * c + c / 2) as f32 * VS > cut {
+                    if gr.g[i] != 0 && cut.has(((o[1] + y) * c + c / 2) as f32 * VS) {
                         gr.g[i] = HOLE;
                         seeds.push([x, y, z]);
                     }

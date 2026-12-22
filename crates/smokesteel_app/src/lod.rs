@@ -659,7 +659,7 @@ fn reduce(view: &Store, k: Key) -> Grid {
         }
         // what a big-event scar levelled is gone (per sampled column: the height nothing stands above)
         let t = &view.terrain;
-        let cuts: Vec<Option<f32>> = (0..SC / 2)
+        let cuts: Vec<Option<smokesteel_core::terrain::Cut>> = (0..SC / 2)
             .flat_map(|z| (0..SC / 2).map(move |x| (x * 2, z * 2)))
             .map(|(x, z)| {
                 let (wx, wz) = ((x0 + x) as f32 * VS + VS * 0.5, (z0 + z) as f32 * VS + VS * 0.5);
@@ -681,7 +681,7 @@ fn reduce(view: &Store, k: Key) -> Grid {
         for y in (0..SC).step_by(2) {
             for z in (0..SC).step_by(2) {
                 for x in (0..SC).step_by(2) {
-                    if cuts[(x / 2 + SC / 2 * (z / 2)) as usize].is_some_and(|c| (y0 + y) as f32 * VS > c) {
+                    if cuts[(x / 2 + SC / 2 * (z / 2)) as usize].is_some_and(|c| c.has((y0 + y) as f32 * VS)) {
                         continue;
                     }
                     if void[(x / bs + nb * (z / bs + nb * (y / bs))) as usize] {
