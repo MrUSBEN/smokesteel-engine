@@ -350,16 +350,13 @@ impl Game {
 
     /// Run the spectacles: puffs owed by now along each one's recipe, the boom when its sound arrives.
     pub(crate) fn update_shows(&mut self, dt: f32) {
-        /// Time a step may spend lighting queued blast fires (ms).
-        const FIRE_MS: f32 = 2.0;
-        if !self.blast_fires.is_empty() {
-            let t0 = std::time::Instant::now();
-            while let Some(p) = self.blast_fires.pop() {
+        /// Queued blast fires lit a step (about 2 ms).
+        const FIRES: usize = 6;
+        {
+            for _ in 0..FIRES {
+                let Some(p) = self.blast_fires.pop() else { break };
                 let top = self.top_of_column(p);
                 self.ignite_area(top - v3(0.0, 0.1, 0.0), 1.0);
-                if t0.elapsed().as_secs_f32() * 1000.0 > FIRE_MS {
-                    break;
-                }
             }
         }
         if self.shows.is_empty() {

@@ -400,11 +400,15 @@ impl Layer {
     }
     /// Copy the box of `n` cells at global cell `lo` into `out` (index `x + n.x (z + n.z y)`), page by page.
     pub fn read_box(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8]) {
-        self.read_box_with(lo, n, out, None);
+        self.read_box_with(lo, n, out, None, &|_, _| true);
+    }
+    /// `read_box`, leaving out the pages `want(first cell, one past the last)` says no to (0 there: `out` starts so).
+    pub fn read_box_where(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8], want: &(dyn Fn([i32; 3], [i32; 3]) -> bool + Sync)) {
+        self.read_box_with(lo, n, out, None, want);
     }
     /// `read_box`, and what the box held before anything wrote it (the default or the generator) into `def` in the
     /// same layout. Big boxes are read on the pool, a page per task.
-    pub fn read_box_with(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8], def: Option<&mut [u8]>) {
+    pub fn read_box_with(&self, lo: [i32; 3], n: [i32; 3], out: &mut [u8], def: Option<&mut [u8]>, want: &(dyn Fn([i32; 3], [i32; 3]) -> bool + Sync)) {
         let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
         let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
         let pn = [0, 1, 2].map(|a| (p1[a] - p0[a] + 1) as usize);
@@ -425,6 +429,9 @@ impl Layer {
         let task = |t: usize| {
             let (px, pz, py) = (p0[0] + (t % pn[0]) as i32, p0[2] + ((t / pn[0]) % pn[2]) as i32, p0[1] + (t / (pn[0] * pn[2])) as i32);
             let po = [px * CS, py * CS, pz * CS];
+            if !want(po, [po[0] + CS, po[1] + CS, po[2] + CS]) {
+                return;
+            }
             let mut gen = [0u8; PS3];
             let have = if py < 0 { None } else { self.page(idx(po[0], po[1], po[2])) };
             if cfill && have.is_none() {

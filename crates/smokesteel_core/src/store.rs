@@ -274,7 +274,7 @@ impl Store {
         // a chunk: 40-60 ms of work when a chimney broke off)
         let generated = || {
             let (mut now, mut def) = (vec![0u8; SC3], vec![0u8; SC3].into_boxed_slice());
-            w.mat.read_box_with(ko, [SC, SC, SC], &mut now, Some(&mut def));
+            w.mat.read_box_with(ko, [SC, SC, SC], &mut now, Some(&mut def), &|_, _| true);
             Chunk::compact(def)
         };
         let cur = if !mat_edit {

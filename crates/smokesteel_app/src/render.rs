@@ -648,7 +648,7 @@ impl PostShared {
         });
         // the fluid looks, then the impact rings (`RIPPLE_ROWS` rows, written each frame)
         let mut rows = fluid_looks();
-        rows.extend(std::iter::repeat_n([0.0f32; 4], RIPPLE_ROWS));
+        rows.extend(std::iter::repeat_n([0.0f32; 4], RIPPLE_ROWS + crate::cascade::ROWS_N));
         let looks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid looks"),
             contents: bytemuck::cast_slice(&rows),
@@ -978,6 +978,9 @@ pub struct Renderer {
     /// Falling sheets of water (`cols::falls_mesh`), and the mesh, made again every few frames.
     p_fall: wgpu::RenderPipeline,
     falls: Option<GpuMesh>,
+    /// Water pouring into craters (`cascade.rs`), its mesh and the levels it was made for.
+    cascades: crate::cascade::Cascades,
+    cascade: Option<GpuMesh>,
     /// Ground heights under the water sheets by page: the beds' version, the grid's points a side, the heights.
     col_ground: std::collections::HashMap<(i32, i32), (u32, u32, Vec<f32>)>,
     /// Near flame cards on burning surfaces (additive, depth-tested).
@@ -1474,7 +1477,9 @@ impl Renderer {
             })
         };
         let p_csdepth = make_surf("fs_wsdepth", F::Rg32Float, None, ds(true, Greater));
-        let p_csthick = make_surf("fs_wsthick", F::Rg16Float, Some(additive), None);
+        // (the thickest of the sheets over a pixel: a lake and a flood over it are one water)
+        let most = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
+        let p_csthick = make_surf("fs_wsthick", F::Rg16Float, Some(wgpu::BlendState { color: most, alpha: most }), None);
         let p_blur_h = make_post("vs_full", "fs_blur_h", false, F::Rgba32Float, None, None, 1);
         let p_blur_v = make_post("vs_full", "fs_blur_v", false, F::Rgba32Float, None, None, 1);
         // volumetric smoke
@@ -1859,6 +1864,8 @@ impl Renderer {
             p_puff,
             p_fall,
             falls: None,
+            cascades: Default::default(),
+            cascade: None,
             col_ground: Default::default(),
             p_flame,
             tmp_flames: Vec::new(),
@@ -4135,13 +4142,17 @@ impl Renderer {
         let t_b3 = std::time::Instant::now();
         self.stats.build_parts[3] = (t_b3 - t_b2).as_secs_f32() * 1e3;
         // the water in craters: again when its level moved 2 cm, or the pages over it changed
-        if let Some(os) = game.outskirts.as_ref().filter(|os| os.store.terrain.pool_version() != 0) {
+        // (or a new world without any replaced one with some)
+        if let Some(os) = game.outskirts.as_ref().filter(|os| os.store.terrain.pool_version() != 0 || self.pools_at.1 != 0) {
             let t = &os.store.terrain;
-            let now = (t.pools().iter().map(|p| p.level + p.r).sum::<f32>(), game.cols.stats.pages);
+            let pools = t.pools();
+            let now = (pools.iter().map(|p| p.level + p.r).sum::<f32>(), t.pool_version());
             if (now.0 - self.pools_at.0).abs() > 0.02 || now.1 != self.pools_at.1 {
                 self.pools_at = now;
-                let m = crate::far::pool_water(t, &|x, z| game.cols.page_at(x, z).is_some());
-                self.pools = self.upload_full(&m);
+                self.pools = self.upload_full(&crate::far::pool_water(&pools));
+                let m = self.cascades.build(t, &pools);
+                self.cascade = self.upload_full(&m);
+                self.queue.write_buffer(&self.post_shared.looks, ((MAX_LOOKS * 5 + RIPPLE_ROWS) * 16) as u64, bytemuck::cast_slice(&crate::cascade::rows(&pools)));
             }
         }
         let surf_on = self.lake.is_some() || self.pools.is_some() || self.col_meshes.values().any(|e| e.1.is_some());
@@ -4874,7 +4885,7 @@ impl Renderer {
                 pass.set_bind_group(2, &self.fog.bind_fs, &[]);
                 pass.draw(0..3, 0..1);
             }
-            if let Some(m) = &self.falls {
+            for m in self.cascade.iter().chain(self.falls.iter()) {
                 pass.set_pipeline(&self.p_fall);
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);

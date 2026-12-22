@@ -151,6 +151,8 @@ pub struct Page {
     pub n: usize,
     pub s: f32,
     pub bed: Vec<f32>,
+    /// Its bed is the land itself, not something built on it or dug into it.
+    pub land: Vec<bool>,
     /// Depth (m) and heat content (°C of its heat capacity, latent heat folded in) per column.
     pub d: Vec<f32>,
     pub e: Vec<f32>,
@@ -207,6 +209,7 @@ impl Page {
             n,
             s: PAGE_M / n as f32,
             bed: vec![WALL; c],
+            land: vec![false; c],
             d: vec![0.0; c],
             e: vec![0.0; c],
             kind: vec![0; c],
@@ -416,12 +419,35 @@ pub struct Probe<'a> {
     h: HashMap<(i32, i32), f32>,
     /// Whether structures stand anywhere in the probed box.
     structs: bool,
+    /// Blocks of one storage page asked about so far: nothing stored and nothing built there.
+    bare: HashMap<(i32, i32, i32), bool>,
 }
 
 impl<'a> Probe<'a> {
     pub fn new(w: &'a World, t: Option<&'a Terrain>, lo: [i32; 3], hi: [i32; 3]) -> Self {
         let structs = t.is_some_and(|t| !t.structures.overlapping(lo, hi).is_empty());
-        Probe { w, t, h: HashMap::new(), structs }
+        Probe { w, t, h: HashMap::new(), structs, bare: HashMap::new() }
+    }
+    /// The lowest cell of (x, z) that is surely air going straight down from the air cell `y` (`y` itself if nothing is
+    /// known): whole blocks nobody built in or changed are passed at once (cell by cell down the side of a tower, a
+    /// flood's pages took 60 ms).
+    fn air_to(&mut self, x: i32, y: i32, z: i32) -> i32 {
+        let Some(t) = self.t else { return y };
+        let cs = crate::world::CS;
+        let k = (x.div_euclid(cs), y.div_euclid(cs), z.div_euclid(cs));
+        let (w, structs) = (self.w, self.structs);
+        let bare = *self.bare.entry(k).or_insert_with(|| {
+            let lo = [k.0 * cs, k.1 * cs, k.2 * cs];
+            !w.mat.has_page(crate::world::idx(lo[0], lo[1], lo[2])) && (!structs || t.structures.overlapping(lo, [lo[0] + cs, lo[1] + cs, lo[2] + cs]).is_empty())
+        });
+        if !bare {
+            return y;
+        }
+        let g = (x.div_euclid(5), z.div_euclid(5));
+        let h = *self.h.entry(g).or_insert_with(|| t.height((g.0 * 5) as f32 * VS + 0.125, (g.1 * 5) as f32 * VS + 0.125));
+        // (the ground's top cell is the first with its middle at or under the height)
+        let top = (h / VS - 0.5).floor() as i32;
+        (k.1 * cs).max(top + 1).min(y)
     }
     #[inline]
     pub fn solid(&mut self, x: i32, y: i32, z: i32) -> bool {
@@ -459,12 +485,11 @@ pub fn scan_bed(w: &mut Probe, x: f32, z: f32, ref_y: f32) -> f32 {
         }
         return (y + up) as f32 * VS;
     }
-    let mut k = 0;
-    while k < SCAN_DOWN && y >= 0 && !w.solid(cx, y, cz) {
-        y -= 1;
-        k += 1;
+    let end = y - SCAN_DOWN;
+    while y > end && y >= 0 && !w.solid(cx, y, cz) {
+        y = w.air_to(cx, y, cz) - 1;
     }
-    (y + 1) as f32 * VS
+    (y.max(end) + 1) as f32 * VS
 }
 
 /// Lowest height (m) at or above `base` where the straight line from `a` to `b` (global m) is open, looking along two
@@ -716,11 +741,11 @@ impl Columns {
         for pg in &mut self.pages {
             let (ox, oz) = pg.origin();
             let near = |p: &&crate::terrain::Pool| p.x + p.r > ox - PAGE_M && p.x - p.r < ox + PAGE_M * 2.0 && p.z + p.r > oz - PAGE_M && p.z - p.r < oz + PAGE_M * 2.0;
-            let here: Vec<crate::terrain::Pool> = pools.iter().filter(near).copied().collect();
+            let here: Vec<crate::terrain::Pool> = pools.iter().filter(near).cloned().collect();
             if here.is_empty() {
                 continue;
             }
-            let at = |x: f32, z: f32| here.iter().filter(|p| (p.x - x).hypot(p.z - z) < p.r && p.wet()).map(|p| p.level).reduce(f32::max);
+            let at = |x: f32, z: f32| crate::terrain::Pool::over(&here, x, z).filter(|p| p.wet()).map(|p| p.level);
             let mut up = false;
             for j in 0..pg.n {
                 for i in 0..pg.n {
@@ -791,6 +816,10 @@ impl Columns {
             return;
         }
         let key = page_key(p.x, p.z);
+        // water into open water is part of it
+        if kind == crate::fluids::fluid::WATER && !self.map.contains_key(&key) && self.lake_level(p.x, p.z).is_some_and(|l| p.y < l + 0.3) {
+            return;
+        }
         let i = self.make_now(w, key, p.y + 0.5);
         let fd = &FLUIDS[kind as usize];
         let e = e.unwrap_or_else(|| liquid_e(fd, if fd.t0.is_nan() { self.ambient } else { fd.t0 }));
@@ -866,13 +895,22 @@ impl Columns {
     /// A big-event scar: pages over it are refreshed, and where it reaches the generator's open water, pages are
     /// made at the water's edge so the lake runs into the hole (the hole stays dry if it does not reach it).
     pub fn scar(&mut self, w: &World, lo: [i32; 3], hi: [i32; 3]) {
+        // open water needs no columns: where a crater opens in it, the lake and the crater keep their own levels (`Pool`)
+        let gone: Vec<usize> = (0..self.pages.len())
+            .filter(|&i| {
+                let pg = &self.pages[i];
+                let (ox, oz) = pg.origin();
+                let over = ox + PAGE_M > lo[0] as f32 * VS && ox < hi[0] as f32 * VS && oz + PAGE_M > lo[2] as f32 * VS && oz < hi[2] as f32 * VS;
+                over && (0..pg.d.len()).all(|c| pg.d[c] <= FILM || (pg.lake[c] && pg.kind[c] == crate::fluids::fluid::WATER))
+            })
+            .collect();
+        if !gone.is_empty() {
+            self.drop_pages(&gone);
+        }
         self.region_changed(lo, hi);
         let Some(t) = self.terrain.clone() else { return };
         let wy = t.d.water_y;
         let (k0, k1) = (page_key(lo[0] as f32 * VS, lo[2] as f32 * VS), page_key(hi[0] as f32 * VS, hi[2] as f32 * VS));
-        let fine = |x: f32, z: f32| self.level_for(page_key(x, z)) <= 1;
-        // (a crater's own water fills it, `Pool`; its falls are only simulated where the player can see them)
-        let far_pool = |x: f32, z: f32| t.in_pool(x, z) && !fine(x, z);
         let mut want = Vec::new();
         let mut made = 0;
         for kz in k0.1 - 1..=k1.1 + 1 {
@@ -888,7 +926,7 @@ impl Columns {
                     let (x, z) = (ox + a, oz + b);
                     if t.lake(x, z) {
                         lake = true;
-                    } else if t.open_level(x, z).is_none() && !far_pool(x, z) && t.height(x, z) < wy - 0.1 {
+                    } else if t.open_level(x, z).is_none() && !t.in_pool(x, z) && t.height(x, z) < wy - 0.1 {
                         low = true;
                     }
                 }
@@ -928,7 +966,8 @@ impl Columns {
             let mut made: Vec<Page> = want.iter().map(|&(k, r)| Page::new(k, self.level_for(k), r)).collect();
             let tg = std::time::Instant::now();
             let terrain = self.terrain.clone();
-            crate::pool::par_each(&mut made, |_, pg| geometry_of(w, terrain.as_deref(), pg));
+            // (one page after the other: each spreads its rows over every core)
+            made.iter_mut().for_each(|pg| geometry_of(w, terrain.as_deref(), pg));
             self.stats.geom_ms += tg.elapsed().as_secs_f32() * 1e3;
             for mut pg in made {
                 self.fill_lake(&mut pg);
@@ -954,12 +993,9 @@ impl Columns {
         if !need.is_empty() {
             let tg = std::time::Instant::now();
             let terrain = self.terrain.clone();
-            let base = self.pages.as_mut_ptr() as usize;
-            crate::pool::Pool::get().run(need.len(), &|k| {
-                // SAFETY: each task gets its own page (indices in `need` are distinct)
-                let pg = unsafe { &mut *(base as *mut Page).add(need[k]) };
-                refresh_geometry(w, terrain.as_deref(), pg);
-            });
+            for &i in &need {
+                refresh_geometry(w, terrain.as_deref(), &mut self.pages[i]);
+            }
             self.borders(w, &need);
             self.stats.geom_ms = tg.elapsed().as_secs_f32() * 1e3;
         }
@@ -1256,7 +1292,6 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
     let c = |v: f32| (v / VS).floor() as i32;
     let lo = [c(ox - PAGE_M), 0, c(oz - PAGE_M)];
     let hi = [c(ox + 2.0 * PAGE_M), c(pg.ref_y + 8.0), c(oz + 2.0 * PAGE_M)];
-    let w = &mut Probe::new(world, t, lo, hi);
     // the surface may have come near the scan start: start higher
     let top = (0..n * n).filter(|&c| pg.d[c] > 0.0 && pg.bed[c] < WALL).map(|c| pg.level(c)).fold(f32::MIN, f32::max);
     let mut rect = pg.geom_rect.take();
@@ -1266,55 +1301,98 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
     }
     let [i0, j0, i1, j1] = rect.unwrap_or([0, 0, n - 1, n - 1]);
     let open = |x: f32, z: f32, bed: f32| t.and_then(|t| t.open_level(x, z)).filter(|l| bed < l - 0.02);
-    for j in j0..=j1 {
-        for i in i0..=i1 {
-            let (x, z) = pg.centre(i, j);
-            let c = i + n * j;
-            let (old, lvl) = (pg.bed[c], pg.level(c));
-            let mut bed = column_bed(w, x, z, s, pg.ref_y);
-            // something set over liquid (a crust, a slab fallen across it): the liquid stays under its lid while
-            // its bed is still where it was
-            if pg.d[c] > FILM && old < WALL && bed > lvl - VS {
-                // looked for from just above the old bed (the level may be up in the lid: a lake refills to its line)
-                let under = column_bed(w, x, z, s, old + VS * 0.5);
-                if under < WALL && (under - old).abs() < 0.3 {
-                    bed = under;
+    // a few rows a task, every core; what they find goes into the page after, in order
+    const ROWS: usize = 2;
+    let bands = |a: usize, b: usize| (a..=b).step_by(ROWS).map(|j| (j, (j + ROWS - 1).min(b))).collect::<Vec<_>>();
+    let mut beds: Vec<((usize, usize), Vec<(f32, bool, Option<f32>)>)> = bands(j0, j1).into_iter().map(|r| (r, Vec::new())).collect();
+    {
+        let pg = &*pg;
+        crate::pool::par_each(&mut beds, |_, (r, out)| {
+            let w = &mut Probe::new(world, t, lo, hi);
+            for j in r.0..=r.1 {
+                for i in i0..=i1 {
+                    let (x, z) = pg.centre(i, j);
+                    let c = i + n * j;
+                    let (old, lvl) = (pg.bed[c], pg.level(c));
+                    let mut bed = column_bed(w, x, z, s, pg.ref_y);
+                    // something set over liquid (a crust, a slab fallen across it): the liquid stays under its lid
+                    // while its bed is still where it was
+                    if pg.d[c] > FILM && old < WALL && bed > lvl - VS {
+                        // looked for from just above the old bed (the level may be up in the lid: a lake refills to
+                        // its line)
+                        let under = column_bed(w, x, z, s, old + VS * 0.5);
+                        if under < WALL && (under - old).abs() < 0.3 {
+                            bed = under;
+                        }
+                    }
+                    let land = bed < WALL && t.is_some_and(|t| (t.height(x, z) - bed).abs() < 0.15 + s * 0.35);
+                    out.push((bed, land, open(x, z, bed)));
                 }
             }
-            pg.bed[c] = bed;
-            let l = open(x, z, bed);
-            pg.lake[c] = l.is_some();
-            pg.wl[c] = l.unwrap_or(0.0);
+        });
+    }
+    for ((ja, jb), out) in beds {
+        let mut it = out.into_iter();
+        for j in ja..=jb {
+            for i in i0..=i1 {
+                let (bed, land, l) = it.next().unwrap();
+                let c = i + n * j;
+                pg.bed[c] = bed;
+                pg.land[c] = land;
+                pg.lake[c] = l.is_some();
+                pg.wl[c] = l.unwrap_or(0.0);
+            }
         }
     }
     let half = s * 0.25;
     let st = sill_step(s);
-    for j in j0.saturating_sub(1)..=j1 {
-        for i in i0.saturating_sub(1)..=i1 {
-            let c = i + n * j;
-            let a = pg.centre(i, j);
-            pg.sx[c] = if i + 1 < n { scan_sill(w, a, pg.centre(i + 1, j), pg.bed[c].max(pg.bed[c + 1]), half, st) } else { WALL };
-            pg.sz[c] = if j + 1 < n { scan_sill(w, a, pg.centre(i, j + 1), pg.bed[c].max(pg.bed[c + n]), half, st) } else { WALL };
+    let (ia, ja) = (i0.saturating_sub(1), j0.saturating_sub(1));
+    let mut sills: Vec<((usize, usize), Vec<(f32, f32)>)> = bands(ja, j1).into_iter().map(|r| (r, Vec::new())).collect();
+    let mut virt: Vec<Vec<Virt>> = vec![Vec::new(); 4];
+    {
+        let pg = &*pg;
+        crate::pool::par_each(&mut sills, |_, (r, out)| {
+            let w = &mut Probe::new(world, t, lo, hi);
+            for j in r.0..=r.1 {
+                for i in ia..=i1 {
+                    let c = i + n * j;
+                    let a = pg.centre(i, j);
+                    out.push((
+                        if i + 1 < n { scan_sill(w, a, pg.centre(i + 1, j), pg.bed[c].max(pg.bed[c + 1]), half, st) } else { WALL },
+                        if j + 1 < n { scan_sill(w, a, pg.centre(i, j + 1), pg.bed[c].max(pg.bed[c + n]), half, st) } else { WALL },
+                    ));
+                }
+            }
+        });
+        crate::pool::par_each(&mut virt, |side, v| {
+            let w = &mut Probe::new(world, t, lo, hi);
+            let (dx, dz) = SIDES[side];
+            for k in 0..n {
+                let c = edge_col(n, side, k);
+                let (i, j) = (c % n, c / n);
+                if rect.is_some() && pg.virt[side].len() == n && !((i0..=i1).contains(&i) && (j0..=j1).contains(&j)) {
+                    v.push(pg.virt[side][k]);
+                    continue;
+                }
+                let a = pg.centre(i, j);
+                let b = (a.0 + dx as f32 * s, a.1 + dz as f32 * s);
+                let bed = column_bed(w, b.0, b.1, s, pg.ref_y);
+                let l = open(b.0, b.1, bed);
+                let sill = scan_sill(w, a, b, pg.bed[c].max(bed), half, st);
+                let q = pg.virt[side].get(k).map_or(0.0, |o| o.q);
+                v.push(Virt { bed, lake: l.is_some(), wl: l.unwrap_or(0.0), sill, q });
+            }
+        });
+    }
+    for ((ja, jb), out) in sills {
+        let mut it = out.into_iter();
+        for j in ja..=jb {
+            for i in ia..=i1 {
+                (pg.sx[i + n * j], pg.sz[i + n * j]) = it.next().unwrap();
+            }
         }
     }
-    for side in 0..4 {
-        let (dx, dz) = SIDES[side];
-        let mut v = Vec::with_capacity(n);
-        for k in 0..n {
-            let c = edge_col(n, side, k);
-            let (i, j) = (c % n, c / n);
-            if rect.is_some() && pg.virt[side].len() == n && !((i0..=i1).contains(&i) && (j0..=j1).contains(&j)) {
-                v.push(pg.virt[side][k]);
-                continue;
-            }
-            let a = pg.centre(i, j);
-            let b = (a.0 + dx as f32 * s, a.1 + dz as f32 * s);
-            let bed = column_bed(w, b.0, b.1, s, pg.ref_y);
-            let l = open(b.0, b.1, bed);
-            let sill = scan_sill(w, a, b, pg.bed[c].max(bed), half, st);
-            let q = pg.virt[side].get(k).map_or(0.0, |o| o.q);
-            v.push(Virt { bed, lake: l.is_some(), wl: l.unwrap_or(0.0), sill, q });
-        }
+    for (side, v) in virt.into_iter().enumerate() {
         pg.virt[side] = v;
     }
     pg.geom = false;
@@ -1804,6 +1882,9 @@ impl crate::game::Game {
         self.absorb_particles();
         self.entries(dt);
         if self.cols.idle() {
+            // (the craters fill whether or not anything runs on the land)
+            self.cols.pool_step(dt);
+            self.fall_spray(dt);
             self.cols.stats.ms = 0.0;
             return;
         }
@@ -1828,12 +1909,13 @@ impl crate::game::Game {
     /// by how much comes down and how far it fell. Drawn only.
     fn fall_spray(&mut self, dt: f32) {
         /// Puffs a second per m³/s landing, and most made a tick (all falls together).
-        const MIST: f32 = 9.0;
+        const MIST: f32 = 3.5;
         const PER_TICK: usize = 5;
+        let me = self.pl.p;
+        self.crater_mist(dt);
         if self.cols.falls.is_empty() {
             return;
         }
-        let me = self.pl.p;
         let mut left = PER_TICK;
         let falls: Vec<Fall> = self.cols.falls.values().filter(|f| v3(f.a[0], f.foot, f.a[1]).dist_sq(me) < 120.0 * 120.0).copied().collect();
         let skip = (self.fx.erng.f() * falls.len() as f32) as usize;
@@ -1859,9 +1941,51 @@ impl crate::game::Game {
             let up = (2.0 * G * h).sqrt().min(14.0) * 0.16;
             let (sx, sz) = (r.r(0.8), r.r(0.8));
             let big = (0.5 + f.q.sqrt() * 0.8 + h * 0.03).min(1.8);
-            let mist = r.f() < 0.55;
-            self.add_puff_r(if mist { crate::rocket::puff::MIST } else { crate::rocket::puff::SPRAY }, at, v3(sx + f.dir[0] * 0.8, up * 0.8, sz + f.dir[1] * 0.8), big);
+            self.add_puff_r(crate::rocket::puff::MIST, at, v3(sx + f.dir[0] * 0.8, up * 0.8, sz + f.dir[1] * 0.8), big);
             self.fx.spray(at, 3, up + 0.8, 0.3);
+        }
+    }
+
+    /// Mist and drops where the lake pours into the craters near the player: along the foot of the fall, more with more
+    /// water coming over the lip there. Drawn only.
+    fn crater_mist(&mut self, dt: f32) {
+        use crate::terrain::Pool;
+        /// Puffs a second round one crater at most, and how far off it is still made (m, to the lip).
+        const RATE: f32 = 90.0;
+        const FAR: f32 = 260.0;
+        let Some(t) = self.cols.terrain.clone().filter(|t| t.pool_version() != 0) else { return };
+        let (me, wy) = (self.pl.p, t.d.water_y);
+        for p in t.pools() {
+            let d = ((p.x - me.x).hypot(p.z - me.z) - p.r).max(0.0);
+            if p.feed <= 0.0 || p.level > wy - 0.3 || d > FAR {
+                continue;
+            }
+            let n = RATE * (p.r / 40.0).clamp(0.3, 1.0) * dt * (1.0 - d / FAR);
+            let n = n as usize + (self.fx.erng.f() < n.fract()) as usize;
+            for _ in 0..n {
+                let a = self.fx.erng.f() * std::f32::consts::TAU;
+                let (s, c) = a.sin_cos();
+                let (lip, h) = p.lip_at(c, s);
+                let q = (p.x + c * lip * 1.06, p.z + s * lip * 1.06);
+                let head = wy - h.max(p.level);
+                if head < 0.1 || Pool::over(std::slice::from_ref(&p), q.0, q.1).is_some() || !t.natural_lake(q.0, q.1) {
+                    continue;
+                }
+                let fall = (wy - p.level).max(0.0);
+                let u = self.fx.erng.f();
+                // most at the foot, some torn off on the way down
+                let foot = p.r_at(p.level).min(lip * 0.97);
+                let r = if u < 0.7 { foot - self.fx.erng.f() * 2.5 } else { foot + (lip - foot) * self.fx.erng.f() };
+                let at = (p.x + c * r, p.z + s * r);
+                let y = t.height(at.0, at.1).max(p.level) + 0.3;
+                let e = &mut self.fx.erng;
+                let size = (0.9 + head.sqrt() * 0.9 + fall * 0.03).min(4.5) * (0.7 + 0.6 * e.f());
+                let v = v3(-c * (1.0 + e.f() * 2.0) + e.r(0.6), 0.8 + e.f() * (1.0 + fall * 0.06), -s * (1.0 + e.f() * 2.0) + e.r(0.6));
+                self.add_puff_r(crate::rocket::puff::MIST, v3(at.0, y, at.1), v, size);
+                if u < 0.25 {
+                    self.fx.spray(v3(at.0, y, at.1), 4, 2.0 + fall.sqrt() * 0.4, 0.6);
+                }
+            }
         }
     }
 

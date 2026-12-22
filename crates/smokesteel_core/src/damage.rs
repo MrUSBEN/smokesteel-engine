@@ -74,8 +74,9 @@ fn is_metal(m: u8) -> bool {
     m != 0 && material(m).class & class::METAL != 0
 }
 
-/// Blast work a tick in a big world (ms); the blasts past it wait for the next tick.
-const BLAST_MS: f32 = 5.0;
+/// Blast work a tick in a big world (radius³ in m³, about a millisecond each; never the clock, which would make the
+/// same barrage come out differently on a busy machine); the blasts past it wait for the next tick.
+const BLAST_WORK: f32 = 5.0;
 /// Blasts this big (m) clear their inside as block voids before the cell pass; the cell pass keeps a rim this thick.
 pub const BIG_BLAST_R: f32 = 2.5;
 
@@ -495,7 +496,12 @@ impl Game {
         let n = [x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1];
         let mut mb = vec![0u8; (n[0] * n[1] * n[2]) as usize];
         let tread = crate::bodies::Tdbg::new("cw_read");
-        self.world.mat.read_box([x0, y0, z0], n, &mut mb);
+        // (not the box's corners: half its pages lie outside the sphere)
+        let reach = (rr + 2.0 * VS).powi(2);
+        self.world.mat.read_box_where([x0, y0, z0], n, &mut mb, &|a, b| {
+            let d = [(c.x, 0), (c.y, 1), (c.z, 2)].map(|(v, k)| v - v.clamp(a[k] as f32 * VS, b[k] as f32 * VS));
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= reach
+        });
         drop(tread);
         // what the box held (chunks are cut from it); `mb` loses the removed cells as the pass goes
         let mut orig = mb.clone();
@@ -631,12 +637,22 @@ impl Game {
         drop(tapply);
         let tshell = crate::bodies::Tdbg::new("cw_shell");
         // cracks and char only where they can be seen (a face on air or the hole): buried cells stay as generated
-        for &(x, y, z, d2, inside) in &shell {
-            let open = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, b, d)| {
-                let (nx, ny, nz) = (x + a, y + b, z + d);
-                nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1 && nz >= z0 && nz <= z1 && mb[bi(nx, ny, nz)] == 0
-            });
-            if !open {
+        // (which ones is worked out on every core, what happens to them follows in order)
+        let mut parts: Vec<(&[(i32, i32, i32, f32, bool)], Vec<u32>)> = shell.chunks(16_384).map(|c| (c, Vec::new())).collect();
+        crate::pool::par_each(&mut parts, |_, (cells, open)| {
+            for (k, &(x, y, z, _, _)) in cells.iter().enumerate() {
+                let seen = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, b, d)| {
+                    let (nx, ny, nz) = (x + a, y + b, z + d);
+                    nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1 && nz >= z0 && nz <= z1 && mb[bi(nx, ny, nz)] == 0
+                });
+                if seen {
+                    open.push(k as u32);
+                }
+            }
+        });
+        let open: Vec<(i32, i32, i32, f32, bool)> = parts.iter().flat_map(|(c, o)| o.iter().map(|&k| c[k as usize])).collect();
+        for (x, y, z, d2, inside) in open {
+            if !in_bounds(x, y, z) {
                 continue;
             }
             let i = idx(x, y, z);
@@ -1130,30 +1146,27 @@ impl Game {
 
     /// A blast of tool `t`'s kind with radius `r` m, metal strength `cap` (dent depth in cells) and breaking tier `p`
     /// (heavier warheads: `rocket::ROCKETS`).
-    /// In a big world blasts past `BLAST_MS` of work in one tick go off in the next ticks, in order (a barrage landing
+    /// In a big world blasts past `BLAST_WORK` in one tick go off in the next ticks, in order (a barrage landing
     /// all at once); one that hit something directly always goes off now.
     pub fn explode_with(&mut self, p: V3, t: usize, r: f32, cap: f32, tier: u8, primary: Option<Hit>) {
         let Some(om) = self.outskirts.as_ref().map(|o| o.origin_m()) else { return self.blast_now(p, t, r, cap, tier, primary) };
-        if primary.is_none() && self.blast_ms > BLAST_MS {
+        if primary.is_none() && self.blast_work > BLAST_WORK {
             self.blast_q.push_back((p + om, t, r, cap, tier));
             return;
         }
-        let t0 = std::time::Instant::now();
         self.blast_now(p, t, r, cap, tier, primary);
-        self.blast_ms += t0.elapsed().as_secs_f32() * 1e3;
+        self.blast_work += 0.3 + r * r * r;
     }
 
     /// A new tick: the next stage of a big blast under way, else waiting blasts within the budget.
     pub(crate) fn blast_tick(&mut self) {
-        self.blast_ms = 0.0;
+        self.blast_work = 0.0;
         if let Some(s) = self.blast_stages.pop_front() {
-            let t0 = std::time::Instant::now();
             self.blast_stage(s);
-            self.blast_ms = t0.elapsed().as_secs_f32() * 1e3;
             // (blasts landing meanwhile wait for the tick after: `explode_with`)
-            self.blast_ms += BLAST_MS;
+            self.blast_work = BLAST_WORK * 2.0;
         }
-        while self.blast_ms <= BLAST_MS {
+        while self.blast_work <= BLAST_WORK {
             let Some((p, t, r, cap, tier)) = self.blast_q.pop_front() else { return };
             let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
             self.explode_with(p - om, t, r, cap, tier, None);

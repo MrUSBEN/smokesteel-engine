@@ -29,6 +29,10 @@ struct Look {
 struct FluidU {
     looks: array<Look, 16>,
     ripples: array<vec4<f32>, 16>,
+    /// Craters with their own water (`cascade.rs` `rows`): middle, radius, floor; rise of the bowl, level; lip distances.
+    pool_a: array<vec4<f32>, 24>,
+    pool_b: array<vec4<f32>, 24>,
+    lips: array<vec4<f32>, 768>,
 };
 @group(1) @binding(5) var<uniform> fu: FluidU;
 // Look code = kind + 0.99 * texture mix.
@@ -235,7 +239,53 @@ struct CsOut {
     @location(3) depth: f32,
     // flow velocity (m/s, x and z), shared per mesh corner (see `cols.rs`)
     @location(4) flow: vec2<f32>,
+    /// Whose water: 0 a column sheet, -1 the lake, k + 1 crater k.
+    @location(5) @interpolate(flat) own: f32,
 };
+
+/// The crater whose water stands at `p` (inside its lip; the lowest bowl where they cut into each other), or -1.
+fn pool_over(p: vec2<f32>) -> i32 {
+    var best = -1;
+    var low = 1e9;
+    for (var k = 0; k < 24; k++) {
+        let a = fu.pool_a[k];
+        if (a.z <= 0.0) {
+            break;
+        }
+        let q = p - a.xy;
+        let d = length(q);
+        if (d > a.z * 1.12) {
+            continue;
+        }
+        if (d > a.z * 0.5) {
+            let u = fract(atan2(q.y, q.x) / 6.2831853) * 128.0;
+            let i = u32(u) % 128u;
+            let j = (i + 1u) % 128u;
+            let base = u32(k) * 32u;
+            let l = mix(fu.lips[base + i / 4u][i % 4u], fu.lips[base + j / 4u][j % 4u], fract(u));
+            if (d > l) {
+                continue;
+            }
+        }
+        let bowl = a.w + fu.pool_b[k].x * d * d / (a.z * a.z);
+        if (bowl < low) {
+            low = bowl;
+            best = k;
+        }
+    }
+    return best;
+}
+
+/// Is this piece of a sheet not there? The lake ends at the craters' lips, a crater's water where another's begins, and a
+/// column sheet where nothing holds it up: it is drawn a little past its edges and cut by what is really under it.
+fn sheet_cut(i: CsOut, lin: f32, scene: f32) -> bool {
+    if (i.own != 0.0) {
+        return pool_over(i.wp.xz) != i32(round(i.own)) - 1 - select(0, -1, i.own < 0.0);
+    }
+    let rd = i.wp - g.cam_pos.xyz;
+    let under = i.wp.y - (g.cam_pos.y + rd.y * scene / max(lin, 0.01));
+    return under > i.depth * 1.5 + 0.45 + lin * 0.004;
+}
 
 // ---------------- falling water (`cols::falls_mesh`) ----------------
 struct FallOut {
@@ -252,6 +302,8 @@ struct FallOut {
 fn vs_fall(v: CIn) -> FallOut {
     var o: FallOut;
     o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    // (a hair nearer than the water it runs over, which has waves; depth is reversed)
+    o.clip.z *= 1.004;
     o.wp = v.pos;
     o.lip = v.dat;
     o.cover = v.surf;
@@ -259,36 +311,63 @@ fn vs_fall(v: CIn) -> FallOut {
     return o;
 }
 
-// The streaks live in (place on the lip, moment it left it): they fall with the water and draw out as it speeds up. A
-// clear tongue at the lip that tears into strands, then into white drops.
+// One layer of the pattern in (place on the lip, moment it left it): it falls with the water and draws out as that speeds
+// up. `fa`, `ft` = lumps a metre along the lip and a second; it fades to its mean where they are under a pixel.
+fn fall_n(p: vec2<f32>, left: f32, fa: f32, ft: f32, fw: vec2<f32>) -> f32 {
+    let n = vnoise3(vec3<f32>(p.x * fa, left * ft, p.y * fa));
+    return mix(n, 0.5, smoothstep(0.35, 1.1, max(fw.x * fa, fw.y * ft)));
+}
+
+// Green water at the lip, tearing into white: lumps of foam first, strands and drops where little comes down.
 @fragment
 fn fs_fall(i: FallOut) -> @location(0) vec4<f32> {
     let left = i.lip.y - g.wx.w;
-    let p = vec3<f32>(i.lip.x, 0.0, i.lip.z);
-    let y = vec3<f32>(0.0, left, 0.0);
-    // (finer strands fade to their mean where they are under a pixel)
+    let p = i.lip.xz;
+    let fw = vec2<f32>(length(fwidth(p)), fwidth(i.lip.y));
     let px = length(fwidth(i.wp));
-    let n1 = vnoise3(p * 1.7 + y * 2.3);
-    let n2 = mix(vnoise3(p * 6.5 + y * 5.0 + 7.1), 0.5, smoothstep(0.06, 0.2, px));
-    let n3 = mix(vnoise3(p * 19.0 + y * 9.0 + 3.3), 0.5, smoothstep(0.02, 0.07, px));
-    let n = n1 * 0.42 + n2 * 0.34 + n3 * 0.24;
-    let th = mix(0.72, 0.2, clamp(i.cover, 0.0, 1.0));
-    let soft = mix(0.1, 0.2, i.dat.w) + min(px, 0.2);
-    let a = smoothstep(th - soft * 0.4, th + soft, n) * smoothstep(0.0, 0.08, i.cover);
+    // big billows wander across the fall, so no strand runs straight from top to bottom
+    let sway = (vnoise3(vec3<f32>(p.x * 0.35, left * 0.9, p.y * 0.35)) - 0.5) * 1.6 * clamp(i.lip.y, 0.0, 1.5);
+    let q = p + vec2<f32>(-i.dat.y, i.dat.x) * sway;
+    let n0 = fall_n(q, left, 0.45, 1.1, fw);
+    let n1 = fall_n(q + 3.7, left, 1.5, 2.6, fw);
+    let n2 = fall_n(q + 7.1, left, 4.6, 5.5, fw);
+    let n3 = fall_n(q + 1.3, left, 13.0, 10.0, fw);
+    let n = n0 * 0.3 + n1 * 0.32 + n2 * 0.23 + n3 * 0.15;
+    let cover = max(i.cover, 0.0);
+    let body = smoothstep(0.55, 0.95, cover);
+    let th = mix(0.7, 0.24, clamp(cover, 0.0, 1.0));
+    let soft = mix(0.08, 0.17, i.dat.w) + min(px, 0.15);
+    let torn = smoothstep(th - soft * 0.4, th + soft, n);
+    var a = mix(torn, 1.0, body * (1.0 - 0.35 * i.dat.w * (1.0 - torn))) * smoothstep(0.0, 0.25, cover);
+    // (drawing down toward the lip it only comes in over the lake)
+    a = mix(a, smoothstep(0.1, 0.8, cover), smoothstep(0.05, -0.05, i.lip.y));
     if (a < 0.01) {
         discard;
     }
-    let out = normalize(vec3<f32>(i.dat.x, 0.25, i.dat.y) + vec3<f32>(n2 - 0.5, n3 - 0.5, n1 - 0.5) * 1.2);
+    // the sheet's own face, roughened by the pattern
+    var face = normalize(cross(dpdx(i.wp), dpdy(i.wp)));
     let v = normalize(g.cam_pos.xyz - i.wp);
+    face = select(face, -face, dot(face, v) < 0.0);
+    let rough = vec3<f32>(n1 - 0.5, (n2 - 0.5) * 0.6, n3 - 0.5);
+    let out = normalize(face + rough * 0.9);
     // light comes through a thin sheet from behind too
-    let sun = 0.45 + 0.4 * abs(dot(out, g.sun_dir.xyz)) + 0.15 * n1;
-    let sky = mix(ground_amb(), sky_amb(), 0.65);
-    let light = sky * 0.95 + sun_c() * 0.7 * sun;
-    let white = clamp(i.dat.w * 0.75 + (n - th) * 0.9, 0.0, 1.0);
-    let clear = vec3<f32>(0.16, 0.3, 0.34) * light + sky_amb() * pow(1.0 - abs(dot(out, v)), 3.0) * 0.6;
-    var c = mix(clear, vec3<f32>(0.86, 0.91, 0.95) * light, white);
+    let ndl = dot(out, g.sun_dir.xyz);
+    var sh = 1.0;
+    if (g.sun_dir.w > 0.5) {
+        sh = mix(shadow(i.wp, face), 1.0, 0.25);
+    }
+    let sun = (0.35 + 0.65 * max(ndl, 0.0) + 0.2 * max(-ndl, 0.0)) * sh;
+    let sky = mix(ground_amb(), sky_amb(), 0.5 + 0.4 * out.y);
+    let light = sky * 0.95 + sun_c() * 0.75 * sun;
+    // foam gathers in the lumps and thins between them
+    let lump = smoothstep(0.62 - 0.5 * i.dat.w, 0.95 - 0.55 * i.dat.w, n * 0.75 + n1 * 0.25);
+    let white = clamp(lump * (0.25 + 0.9 * i.dat.w), 0.0, 1.0);
+    let fr = pow(1.0 - clamp(dot(out, v), 0.0, 1.0), 4.0);
+    let clear = vec3<f32>(0.02, 0.29, 0.34) * light + sky_amb() * (0.06 + 0.6 * fr);
+    let foam = vec3<f32>(0.8, 0.86, 0.89) * light * (0.72 + 0.4 * n);
+    var c = mix(clear, foam, white);
     c = mix(c, vec3<f32>(5.0, 1.1, 0.12) * (0.5 + n), clamp(i.dat.z, 0.0, 1.0));
-    return vec4<f32>(fog_mix(c, i.wp), a * mix(0.5, 0.93, max(white, i.dat.z)));
+    return vec4<f32>(fog_mix(c, i.wp), a * mix(0.88, 0.96, max(white, i.dat.z)));
 }
 
 @vertex
@@ -300,6 +379,7 @@ fn vs_wsurf(v: CIn) -> CsOut {
     o.code = v.dat.y;
     o.depth = v.dat.z;
     o.flow = v.col.xy;
+    o.own = v.surf;
     return o;
 }
 
@@ -515,7 +595,7 @@ fn fs_wsdepth(i: CsOut) -> DOut {
     let level = abs(gn.y) > 0.985 && is_runny(i.code);
     let lin = surf_lin(i);
     let scene = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r;
-    if (lin > scene || lin < NEAR) {
+    if (lin > scene || lin < NEAR || sheet_cut(i, lin, scene)) {
         discard;
     }
     var o: DOut;
@@ -528,7 +608,7 @@ fn fs_wsdepth(i: CsOut) -> DOut {
 fn fs_wsthick(i: CsOut) -> @location(0) vec4<f32> {
     let lin = surf_lin(i);
     let scene = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r;
-    if (lin > scene || lin < NEAR) {
+    if (lin > scene || lin < NEAR || sheet_cut(i, lin, scene)) {
         discard;
     }
     let rd = normalize(i.wp - g.cam_pos.xyz);

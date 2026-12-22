@@ -30,8 +30,8 @@ pub const REACH: f32 = 2200.0;
 pub const REANCHOR: f32 = 10.0;
 /// Fine step near the window (m): one render chunk.
 const STEP0: f32 = CS as f32 * VS;
-/// River water colour (sRGB) and how far below the water line a quad must dip to get a water surface.
-const WATER: [f32; 3] = [0.24, 0.34, 0.38];
+/// How open water drifts (m/s, x and z: its small waves run that way) and how far below the water line a quad must dip to get a water surface.
+const DRIFT: [f32; 2] = [0.24, 0.34];
 
 /// Global grid lines along one axis around `c`: 0.8 m steps out to 16 m, then each doubling of distance doubles the
 /// step. Every ring's points are global multiples of its step and its edges multiples of the next coarser step, so a
@@ -202,9 +202,8 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (Mes
         for i in 0..nx - 1 {
             let q = [i + nx * j, i + nx * (j + 1), i + 1 + nx * (j + 1), i + 1 + nx * j];
             let hmin = q.iter().map(|&k| h[k]).fold(f32::MAX, f32::min);
-            // open water only where the generator made it (a crater dug below the water line stays dry: the
-            // columns fill it if the lake reaches it)
-            if hmin < water_y - 0.05 && [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().any(|&(a, b)| t.lake(xs[a], zs[b])) {
+            // open water only where the generator made it (the shader ends it at the craters' lips)
+            if hmin < water_y - 0.05 && [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().any(|&(a, b)| t.natural_lake(xs[a], zs[b])) {
                 water.push((i, j));
             }
             let q = q.map(|k| k as u32);
@@ -219,7 +218,7 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (Mes
         for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
             // (never nothing: water whose sheet has no depth is not drawn, and the ground cuts this one)
             let d = (water_y - h[ii + nx * jj]).max(0.05);
-            lake.verts.push(Vertex { pos: [xs[ii], water_y, zs[jj]], nrm: [0.0, 0.0, d], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
+            lake.verts.push(Vertex { pos: [xs[ii], water_y, zs[jj]], nrm: [0.0, 0.0, d], col: [DRIFT[0], DRIFT[1], 0.0, 1.0], surf: -1.0 });
         }
         lake.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
@@ -227,34 +226,28 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (Mes
 }
 
 
-/// The water standing in the craters (`terrain::Pool`): level quads over each bowl as wide as the water stands in it, but
-/// not where `skip` says a column page draws it.
-pub fn pool_water(t: &Terrain, skip: &dyn Fn(f32, f32) -> bool) -> MeshData {
+/// The water standing in the craters (`terrain::Pool`): a level sheet over each, cut by the ground, its lip and the
+/// neighbour craters in the shader (`surf` = its place in the list + 1).
+pub fn pool_water(pools: &[smokesteel_core::terrain::Pool]) -> MeshData {
     let mut m = MeshData::default();
-    for p in t.pools().iter().filter(|p| p.wet()) {
-        // quads a power of two under a page's width, so whole ones are skipped
-        let mut s = smokesteel_core::columns::PAGE_M;
-        while s > p.r / 6.0 {
-            s *= 0.5;
-        }
-        // (a little into the bank: the bowl is not perfectly round)
-        let r = (p.r_at(p.level) + s * 0.3 + 1.0).min(p.r * 1.02);
+    for (at, p) in pools.iter().enumerate().filter(|(_, p)| p.wet()) {
+        // (past where the bowl should meet it: the ground is lumpy, and it may stand over the bowl's edge)
+        let r = (p.r_at(p.level) * 1.05 + 2.0).min(p.r * 1.13);
+        const N: i32 = 16;
         let bed = |d: f32| p.floor + (p.top - p.floor) * (d / p.r).min(1.0).powi(2);
-        let (a, b) = (((p.x - r) / s).floor() as i32, ((p.x + r) / s).ceil() as i32);
-        let (c, d) = (((p.z - r) / s).floor() as i32, ((p.z + r) / s).ceil() as i32);
-        for j in c..d {
-            for i in a..b {
-                let mid = ((i as f32 + 0.5) * s, (j as f32 + 0.5) * s);
-                if (mid.0 - p.x).hypot(mid.1 - p.z) > r || skip(mid.0, mid.1) {
-                    continue;
-                }
-                let k = m.verts.len() as u32;
-                for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
-                    let (x, z) = (ii as f32 * s, jj as f32 * s);
-                    let deep = (p.level - bed((x - p.x).hypot(z - p.z))).max(0.0);
-                    m.verts.push(Vertex { pos: [x, p.level, z], nrm: [0.0, 0.0, deep.max(0.05)], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
-                }
-                m.idx.extend_from_slice(&[k, k + 1, k + 2, k, k + 2, k + 3]);
+        let b = m.verts.len() as u32;
+        for j in 0..=N {
+            for i in 0..=N {
+                let (x, z) = ((i as f32 / N as f32 * 2.0 - 1.0) * r, (j as f32 / N as f32 * 2.0 - 1.0) * r);
+                let deep = (p.level - bed(x.hypot(z))).max(0.06);
+                m.verts.push(Vertex { pos: [p.x + x, p.level, p.z + z], nrm: [0.0, 0.0, deep], col: [DRIFT[0], DRIFT[1], 0.0, 1.0], surf: at as f32 + 1.0 });
+            }
+        }
+        for j in 0..N as u32 {
+            for i in 0..N as u32 {
+                let a = b + i + j * (N as u32 + 1);
+                let c = a + N as u32 + 1;
+                m.idx.extend_from_slice(&[a, c, c + 1, a, c + 1, a + 1]);
             }
         }
     }

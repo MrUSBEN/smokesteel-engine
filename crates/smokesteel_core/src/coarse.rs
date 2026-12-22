@@ -71,8 +71,8 @@ pub const MAX_L: u8 = 5;
 pub const NEAR: i32 = 2;
 /// At most this many nodes per flood; a bigger structure counts as standing.
 pub const MAX_NODES: usize = 400_000;
-/// Time a tick may spend breaking off huge components (ms) before the rest wait for the next.
-pub const COARSE_MS: f32 = 6.0;
+/// Work a tick may spend breaking off huge components (blocks, and 64 loose cells as one) before the rest wait.
+pub const COARSE_WORK: usize = 1_500;
 
 /// Occupancy bits: solid, anchored (holds solid ground: part of the terrain body).
 const SOLID: u8 = 1;
@@ -689,23 +689,24 @@ impl Game {
         if !self.detach_q.is_empty() {
             self.drain_detach();
         }
-        self.drain_coarse(COARSE_MS);
+        self.drain_coarse(COARSE_WORK);
     }
 
-    /// Huge components waiting to break off: one at least, then more while under `ms` this tick (a titan missile in a
+    /// Huge components waiting to break off: one at least, then more while under `most` blocks this tick (a titan missile in a
     /// downtown cuts a dozen towers loose: 160 ms at once; they come away over the next ticks instead).
-    pub(crate) fn drain_coarse(&mut self, ms: f32) {
-        let t0 = std::time::Instant::now();
+    pub(crate) fn drain_coarse(&mut self, most: usize) {
+        let mut done = 0usize;
         while let Some(mut c) = self.coarse_q.pop_front() {
             // (another hole may have taken some of it meanwhile)
             if let Some(o) = self.outskirts.as_ref() {
                 let t = &o.store.terrain;
                 c.blocks.retain(|b| !t.is_void_blk(*b));
             }
+            done += 50 + c.blocks.len() + c.cells.len() / 64;
             if c.bound() > 0 {
                 self.detach_coarse(c);
             }
-            if t0.elapsed().as_secs_f32() * 1000.0 > ms {
+            if done > most {
                 break;
             }
         }

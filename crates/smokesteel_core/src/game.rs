@@ -157,8 +157,9 @@ pub struct Pop {
 const STAB_GAP: f32 = 4e-6;
 /// Most unsupported cells broken off per tick in a big world (`Game::drain_detach`).
 pub const DETACH_CELLS: usize = 150_000;
-/// Most time a tick spends breaking off queued components in a big world (ms; at least one component).
-pub const DETACH_MS: f32 = 4.0;
+/// What breaking off one component costs beside its cells, in cells: 2,600 crumbs of a rocket hit (10 cells each) were
+/// 41 ms in one frame by cells alone; they fall a frame or a few later instead. (Work, never the clock: replays.)
+pub const DETACH_EACH: usize = 600;
 /// Sim ticks between taking a support check's copy of the world and applying what it found (the solve runs on a
 /// worker meanwhile; applied on exactly this tick whatever the worker's speed, so replays match).
 pub const STAB_DELAY: u64 = 6;
@@ -315,13 +316,13 @@ pub struct Game {
     /// The last changed boxes (big world): a check of one part of a cut has to see the other parts (`Coarse::find`).
     pub(crate) stab_recent: std::collections::VecDeque<[i32; 6]>,
     /// Blasts waiting for a tick with room (centre in global metres, tool, radius, metal strength, tier), and what
-    /// this tick's blasts cost so far (ms).
+    /// this tick's blasts cost so far (`damage::BLAST_WORK`).
     pub(crate) blast_q: std::collections::VecDeque<(V3, usize, f32, f32, u8)>,
     /// Later stages of big blasts that went off (`damage::Stage`), one a tick.
     pub(crate) blast_stages: std::collections::VecDeque<crate::damage::Stage>,
     /// Tick a falling piece last smashed into a building (`smash_built`).
     pub(crate) smash_at: u64,
-    pub(crate) blast_ms: f32,
+    pub(crate) blast_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
     pub(crate) stab_job: Option<StabJob>,
     /// Sim ticks since the start (one per `step`); commands are stamped with it.
@@ -630,7 +631,7 @@ impl Game {
             blast_q: Default::default(),
             blast_stages: Default::default(),
             smash_at: 0,
-            blast_ms: 0.0,
+            blast_work: 0.0,
             stab_job: None,
             tick: 0,
             seed,
@@ -1382,7 +1383,7 @@ impl Game {
         }
         self.stab_t += dt;
         if !self.coarse_q.is_empty() {
-            self.drain_coarse(crate::coarse::COARSE_MS);
+            self.drain_coarse(crate::coarse::COARSE_WORK);
         }
         if !self.detach_q.is_empty() {
             self.drain_detach();
@@ -1719,7 +1720,6 @@ impl Game {
     pub(crate) fn drain_detach(&mut self) {
         let budget = if self.outskirts.is_some() { DETACH_CELLS } else { usize::MAX };
         let mut done = 0usize;
-        let t0 = std::time::Instant::now();
         let _td = crate::bodies::Tdbg::new("drain_detach");
         let mut ncomp = 0usize;
         while let Some(mut c) = self.detach_q.pop_front() {
@@ -1745,12 +1745,10 @@ impl Game {
             if c.is_empty() || c.iter().any(|&i| self.cast.contains_key(&(i as usize))) {
                 continue;
             }
-            done += c.len();
+            done += c.len() + DETACH_EACH;
             ncomp += 1;
             self.detach_component(c);
-            // and at most `DETACH_MS` of work a tick: 2,600 crumbs of a rocket hit (10 cells each) were 41 ms in one
-            // frame by count; they fall a frame or a few later instead
-            if done >= budget || budget != usize::MAX && t0.elapsed().as_secs_f32() * 1000.0 > DETACH_MS {
+            if done >= budget {
                 break;
             }
         }
@@ -1769,7 +1767,7 @@ impl Game {
             work += self.launch_stability();
             self.land_stability();
         }
-        self.drain_coarse(f32::INFINITY);
+        self.drain_coarse(usize::MAX);
         work
     }
 }

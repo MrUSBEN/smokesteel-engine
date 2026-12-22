@@ -701,7 +701,7 @@ fn residents_follow_the_clock_and_flee_blasts() {
     g.step(1.0 / 60.0);
     let n = g.people.residents.len();
     assert!(n > 200, "residents: {n}");
-    let mut outdoors = |g: &mut Game, h: f32| {
+    let outdoors = |g: &mut Game, h: f32| {
         let mut c = 0;
         for r in &g.people.residents {
             if smokesteel_core::routines::outdoors(r, h).is_some() {

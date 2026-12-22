@@ -8,6 +8,7 @@ static ALLOC: smokesteel_core::bigalloc::BigAlloc = smokesteel_core::bigalloc::B
 
 mod arena;
 mod audio;
+mod cascade;
 mod cols;
 mod dbgview;
 mod debug;

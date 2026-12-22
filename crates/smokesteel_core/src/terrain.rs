@@ -331,6 +331,8 @@ const SLUMP_R: f32 = 2.2;
 
 /// Craters from this radius (m) hold their own water (`Pool`); in smaller ones a lake just closes over again.
 const POOL_R: f32 = 4.0;
+/// Farthest out a lip is looked for (× radius): past the thrown-out rim's crest.
+const LIP_MAX: f32 = 1.12;
 /// How fast water gets through the loose rim (m/s per metre of head, over the wet part of the rim's length), and how much
 /// faster where the rim is under the water line.
 const SEEP: f32 = 1.5;
@@ -339,7 +341,7 @@ const BREACH: f32 = 4.0;
 /// The water in one crater: a single level, so it can neither blow up nor run away. The blast throws the lake out;
 /// then it comes back through and over the rim until it stands as high as the water around it, or stays dry when there
 /// is none. `columns` waves and spills run on top of it near the player.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Pool {
     pub x: f32,
     pub z: f32,
@@ -350,9 +352,38 @@ pub struct Pool {
     pub level: f32,
     /// Share of the rim with open water behind it (breached parts count `BREACH` times).
     pub feed: f32,
+    /// Where the ground falls away into it, by direction (`LIPS` steps round, from +x toward +z): distance from the
+    /// middle and height there (m). The lake ends at this line and pours over it wherever it is under the water.
+    pub lip: std::sync::Arc<Vec<(f32, f32)>>,
 }
 
+/// Directions a crater's lip is kept in, and most craters with water of their own (the smallest go back to the lake).
+pub const LIPS: usize = 128;
+pub const MAX_POOLS: usize = 24;
+
 impl Pool {
+    /// Lip (distance, height) in direction (dx, dz) from the middle.
+    pub fn lip_at(&self, dx: f32, dz: f32) -> (f32, f32) {
+        let a = (dz.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0) * LIPS as f32;
+        let (i, f) = (a as usize % LIPS, a.fract());
+        let (p, q) = (self.lip[i], self.lip[(i + 1) % LIPS]);
+        (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f)
+    }
+    /// Is (x, z) inside its lip?
+    pub fn holds(&self, x: f32, z: f32) -> bool {
+        let (dx, dz) = (x - self.x, z - self.z);
+        let d = dx.hypot(dz);
+        d < self.r * 0.5 || (d < self.r * LIP_MAX && d < self.lip_at(dx, dz).0)
+    }
+    /// Height of its bowl under (x, z): where craters cut into each other, the lowest one's water stands there.
+    fn bowl(&self, x: f32, z: f32) -> f32 {
+        self.floor + (self.top - self.floor) * ((x - self.x).powi(2) + (z - self.z).powi(2)) / (self.r * self.r)
+    }
+    /// The crater of `v` whose water (x, z) is under.
+    pub fn over(v: &[Pool], x: f32, z: f32) -> Option<&Pool> {
+        v.iter().filter(|p| p.holds(x, z)).min_by(|a, b| a.bowl(x, z).total_cmp(&b.bowl(x, z)))
+    }
+
     /// Water in it (m³): a bowl up to the level.
     pub fn volume(&self) -> f32 {
         let h = (self.level - self.floor).max(0.0);
@@ -476,15 +507,14 @@ impl Terrain {
 
     /// Is (x, z) inside a crater with its own water level (dry or not)?
     pub fn in_pool(&self, x: f32, z: f32) -> bool {
-        self.pool_version() != 0 && self.pools.read().unwrap().iter().any(|p| (p.x - x).hypot(p.z - z) < p.r)
+        self.pool_version() != 0 && self.pools.read().unwrap().iter().any(|p| p.holds(x, z))
     }
 
     /// Level of the open water over (x, z): the lake's, or that of the water in a crater.
     pub fn open_level(&self, x: f32, z: f32) -> Option<f32> {
         if self.pool_version() != 0 {
-            let l = self.pools.read().unwrap().iter().filter(|p| (p.x - x).hypot(p.z - z) < p.r).map(|p| if p.wet() { p.level } else { f32::MIN }).reduce(f32::max);
-            if let Some(l) = l {
-                return (l > f32::MIN).then_some(l);
+            if let Some(p) = Pool::over(&self.pools.read().unwrap(), x, z) {
+                return p.wet().then_some(p.level);
             }
         }
         self.natural_lake(x, z).then_some(self.d.water_y)
@@ -503,24 +533,64 @@ impl Terrain {
         if sc.r < POOL_R || floor > self.d.water_y - 0.5 {
             return;
         }
-        let n = 48;
-        let mut feed = 0.0;
-        for k in 0..n {
-            let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
-            let at = |f: f32| (sc.x + c * sc.r * f, sc.z + s * sc.r * f);
-            let q = at(1.35);
-            if self.open_level(q.0, q.1).is_none() {
-                continue;
-            }
-            let over = [1.03, 1.1, 1.2, 1.3].iter().all(|&f| self.height(at(f).0, at(f).1) < self.d.water_y - 0.1);
-            feed += if over { BREACH } else { 1.0 } / n as f32;
-        }
-        let mut v = self.pools.write().unwrap();
+        let mut v = self.pools();
         // (craters this one swallowed)
         v.retain(|p| (p.x - sc.x).hypot(p.z - sc.z) + p.r > sc.r);
-        v.push(Pool { x: sc.x, z: sc.z, r: sc.r, floor, top: sc.y, level: floor, feed });
-        drop(v);
+        v.push(Pool { x: sc.x, z: sc.z, r: sc.r, floor, top: sc.y, level: floor, feed: 0.0, lip: Default::default() });
+        if v.len() > MAX_POOLS {
+            let small = (0..v.len()).min_by(|&a, &b| v[a].r.total_cmp(&v[b].r)).unwrap();
+            v.remove(small);
+        }
+        // the new hole cut into its neighbours' lips too
+        for p in v.iter_mut().filter(|p| (p.x - sc.x).hypot(p.z - sc.z) < (p.r + sc.r) * 1.3) {
+            p.lip = std::sync::Arc::new(self.lips(p));
+        }
+        for i in 0..v.len() {
+            let p = &v[i];
+            let mut feed = 0.0;
+            for (k, &(d, h)) in p.lip.iter().enumerate() {
+                let (s, c) = (k as f32 / LIPS as f32 * std::f32::consts::TAU).sin_cos();
+                let far = |f: f32| (p.x + c * d * f, p.z + s * d * f);
+                let q = far(1.25);
+                if Pool::over(&v, q.0, q.1).is_none() && self.natural_lake(q.0, q.1) {
+                    feed += if h < self.d.water_y - 0.1 { BREACH } else { 1.0 } / LIPS as f32;
+                }
+            }
+            v[i].feed = feed;
+        }
+        *self.pools.write().unwrap() = v;
         self.pool_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where the ground falls away into crater `p`, by direction: inward from outside its rim to where it first drops
+    /// well under the highest point passed.
+    fn lips(&self, p: &Pool) -> Vec<(f32, f32)> {
+        const DROP: f32 = 0.3;
+        let mut v = vec![(0.0f32, 0.0f32); LIPS];
+        crate::pool::par_each(&mut v, |k, o| {
+            let (s, c) = (k as f32 / LIPS as f32 * std::f32::consts::TAU).sin_cos();
+            let step = (p.r / 160.0).max(0.2);
+            let (mut d, mut hi, mut at) = (p.r * LIP_MAX, f32::MIN, p.r * LIP_MAX);
+            while d > p.r * 0.5 {
+                let h = self.height(p.x + c * d, p.z + s * d);
+                if h >= hi - 0.05 {
+                    (hi, at) = (hi.max(h), d);
+                } else if h < hi - DROP {
+                    break;
+                }
+                d -= step;
+            }
+            *o = (at, hi);
+        });
+        // (a line, not a saw: stones and clods beside each other do not move it)
+        for _ in 0..2 {
+            let w = v.clone();
+            for k in 0..LIPS {
+                let (a, b) = (w[(k + LIPS - 1) % LIPS], w[(k + 1) % LIPS]);
+                v[k] = (w[k].0 * 0.5 + (a.0 + b.0) * 0.25, w[k].1 * 0.5 + (a.1 + b.1) * 0.25);
+            }
+        }
+        v
     }
 
     /// Crater water, one step of `dt` s: in from the lake, and between craters that cut into each other. Returns whether
@@ -540,7 +610,7 @@ impl Terrain {
         }
         for i in 0..v.len() {
             for j in i + 1..v.len() {
-                let (a, b) = (v[i], v[j]);
+                let (a, b) = (&v[i], &v[j]);
                 let d = (a.x - b.x).hypot(a.z - b.z);
                 if d >= a.r + b.r || (a.level - b.level).abs() < 0.02 {
                     continue;
@@ -567,7 +637,8 @@ impl Terrain {
         moved
     }
 
-    fn natural_lake(&self, x: f32, z: f32) -> bool {
+    /// Is (x, z) under the lake or river as generated, craters or not?
+    pub fn natural_lake(&self, x: f32, z: f32) -> bool {
         self.column_with(x, z, false).h < self.d.water_y - 0.05
     }
 
@@ -621,16 +692,18 @@ impl Terrain {
                         };
                         top_d = 0.4;
                     }
-                } else if h > sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0 {
-                    // a mountainside over the hole slides down to a slope that holds, its inside laid bare
-                    let to = sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0;
+                } else if let Some(to) = Some(sc.slump(d) + ((patch - 0.5) * 14.0 + (streak - 0.5) * 10.0) * ((d / sc.r - 1.0) * 3.0).min(1.0)).filter(|&to| h > to) {
+                    // a mountainside over the hole slides down to a slope that holds, its inside laid bare (its lumps
+                    // start past the hole's edge: at it they cut pits into flat ground, a ring of fins round every crater)
                     strip += h - to;
                     h = to;
                     top = 0;
                 } else if d < sc.r * 1.3 {
                     // the thrown-out rim
                     let k = (d - sc.r) / (sc.r * 0.3);
-                    let up = sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0);
+                    // (under water it washes away again: the lake runs in over its own bed)
+                    let dry = smooth(self.d.water_y - 0.4, self.d.water_y + 1.2, h);
+                    let up = sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0) * dry;
                     h += up;
                     strip -= up;
                 }
@@ -944,12 +1017,41 @@ mod tests {
             let mut last = f32::MIN;
             for _ in 0..(1500.0 / dt) as usize {
                 t.step_pools(dt);
-                let p = t.pools()[0];
+                let p = t.pools()[0].clone();
                 assert!(p.level >= last && p.level <= wy + 1e-3, "level {} after {last}", p.level);
                 last = p.level;
             }
             assert!(wy - last < 2.0, "filled to {last}");
         }
+    }
+
+    /// The lake ends where the ground falls away into a crater, all the way round: no water stands between that line and
+    /// the hole, and it pours in where the line is under the water (play-test 2026-12-22: a ring of lake stood in the
+    /// air round every crater).
+    #[test]
+    fn the_lake_ends_at_a_craters_lip() {
+        let t = Terrain::new(TerrainDesc::outskirts());
+        let (x, z, r) = (412.0f32, 649.0f32, 150.0f32);
+        t.add_scar(Scar { x, z, y: t.height(x, z), r, depth: 60.0, level_r: 180.0, stump: 0.0, ball: None });
+        let p = t.pools()[0].clone();
+        assert_eq!(p.lip.len(), LIPS);
+        let mut over = 0;
+        for k in 0..LIPS {
+            let (s, c) = (k as f32 / LIPS as f32 * std::f32::consts::TAU).sin_cos();
+            let (d, h) = p.lip[k];
+            assert!(d > r * 0.5 && d <= r * LIP_MAX, "lip at {d}");
+            // just inside: the crater's own (dry) water; the ground there is no pit in the lake
+            let q = (x + c * d * 0.98, z + s * d * 0.98);
+            assert!(t.in_pool(q.0, q.1) && t.open_level(q.0, q.1).is_none());
+            over += (h < t.d.water_y - 0.1 && t.natural_lake(x + c * d * 1.06, z + s * d * 1.06)) as usize;
+        }
+        assert!(over > 5 && p.feed > 0.0, "the lake pours in over {over} of {LIPS} directions");
+        // many small ones: the smallest give their water back to the lake
+        for k in 0..40 {
+            let (x, z) = (800.0 + k as f32 * 12.0, 1260.0);
+            t.add_scar(Scar { x, z, y: t.height(x, z), r: 5.0 + k as f32 * 0.01, depth: 3.0, level_r: 6.0, stump: 0.0, ball: None });
+        }
+        assert!(t.pools().len() <= MAX_POOLS && t.pools().iter().any(|p| p.r == r));
     }
 
     /// A big enough crater takes the mountainside over it down: past its rim nothing stands steeper than the slope

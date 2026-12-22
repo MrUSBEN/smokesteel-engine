@@ -56,7 +56,7 @@ pub static PUFFS: [PuffKind; 8] = [
     PuffKind { name: "far smoke", hold: 1.0, life: 7.0, r0: 0.9, grow_hold: 0.4, grow_after: 0.35, lift: 0.0, drag: 1.5, alpha: 0.42, col: [0.3, 0.29, 0.28] },
     // water thrown up: white and heavy, it falls back; and what is left of it hanging in the air
     PuffKind { name: "water spray", hold: 0.9, life: 4.5, r0: 0.55, grow_hold: 0.55, grow_after: 0.7, lift: -9.0, drag: 0.35, alpha: 0.8, col: [0.86, 0.91, 0.95] },
-    PuffKind { name: "water mist", hold: 0.8, life: 5.0, r0: 0.8, grow_hold: 1.1, grow_after: 0.8, lift: -0.5, drag: 1.4, alpha: 0.24, col: [0.84, 0.88, 0.92] },
+    PuffKind { name: "water mist", hold: 0.8, life: 5.0, r0: 0.8, grow_hold: 1.1, grow_after: 0.8, lift: -0.5, drag: 1.4, alpha: 0.26, col: [0.84, 0.88, 0.92] },
 ];
 
 /// Gentle air drift every puff rides on (m/s) in a room; a big world's puffs ride its wind (`Game::wind`).

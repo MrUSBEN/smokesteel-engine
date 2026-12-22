@@ -1483,6 +1483,21 @@ jobs that return at once.
   `puffs`. Script: `gboom x y z R` sets off a building charge, `events on` turns the event log on.
 - Open: a first flood still costs one ~35 ms tick; no single water body yet (sweep step 6).
 
+## [water2] Crater water and water edges, rewritten (2026-12-22)
+Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets are drawn a little too big and cut per pixel.
+- **Lip:** each `terrain::Pool` keeps `lip` (128 directions: distance, ground height). The lake ends there, the crater's water begins
+  there. Where craters overlap the lowest bowl owns the point (`Pool::over`; the same rule in `fluid.wgsl` `pool_over`). 24 pools at
+  most; the smallest goes back to being lake.
+- **Cutting:** `sheet_cut` in `fs_wsdepth` / `fs_wsthick`. `surf` says whose sheet it is (0 columns, -1 lake, k+1 crater k). A column
+  sheet is dropped where nothing is close under it. Overlapping sheets take the thickest (blend Max), not the sum.
+- **Inflow:** `cascade.rs`, one polar sheet a crater from the lip line and the ground alone: weir speed from the head, free fall and
+  ground contact, spreading over the crater's water. No simulation cost, same from any distance. `fs_fall` draws it and roof falls.
+- **Columns** hold only water poured on land: none inside pools or open lake, `add` gives water there back to the lake.
+- **Beds:** `Probe::air_to` skips empty 16-cell blocks and rows run on every core: worst flood step 62 -> 10 ms.
+- **Budgets count work, never the clock** (`BLAST_WORK`, `DETACH_EACH`, `COARSE_WORK`, blast fires): a busy machine used to put a
+  second blast in a later tick, so the same barrage came out differently.
+- Tests: `the_lake_ends_at_a_craters_lip`, `a_blast_leaves_the_same_world_with_warm_or_cold_caches`.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.

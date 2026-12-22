@@ -28,8 +28,6 @@ const SHOW: f32 = 0.008;
 const STEP: f32 = 0.35;
 /// How fast drawn levels follow the simulated ones (1/s).
 const EASE: f32 = 7.0;
-/// Tallest level step (m) one sheet cell is drawn across (a surge's front); past it the sheet ends.
-const MAX_DROP: f32 = 1.5;
 /// Drawn levels within this (m) of the simulated ones have caught up.
 const CAUGHT: f32 = 0.002;
 
@@ -81,7 +79,7 @@ struct Col {
     cd: f32,
     /// Floor under the water (m): level − depth. Levels over one floor are one body of water, however rough.
     fl: f32,
-    /// How far apart the beds round it are (m), and how much the sheet follows the ground here (0..1, `drape`).
+    /// How far apart the beds round it are where they are the land itself (m; 0 on anything built), and how much the sheet follows the ground here (0..1, `drape`).
     rg: f32,
     hug: f32,
 }
@@ -89,7 +87,8 @@ struct Col {
 /// One body of water: levels close, or the same floor under them (a surging flood is steep but continuous; only
 /// water on a roof beside water on the ground splits).
 fn same_body(a: &Col, b: &Col) -> bool {
-    (a.lv - b.lv).abs() < SPLIT || (a.fl - b.fl).abs() < SPLIT
+    // (water lying on the land runs down it unbroken, however steep)
+    (a.hug > 0.4 && b.hug > 0.4) || (a.lv - b.lv).abs() < SPLIT || (a.fl - b.fl).abs() < SPLIT
 }
 
 /// Flow velocity (m/s) through column `c` of `pg`: the mean of its two faces' flows on each axis over the face area.
@@ -143,10 +142,12 @@ fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, 
         c[q] = (w, col);
     }
     let mut beds = (f32::MAX, f32::MIN);
+    let mut land = true;
     for (a, b) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
         if let Some((op, oc)) = cols.column_at(ox + (i0 + a + 0.5) * s, oz + (j0 + b + 0.5) * s) {
             if op.bed[oc] < smokesteel_core::columns::WALL {
                 beds = (beds.0.min(op.bed[oc]), beds.1.max(op.bed[oc]));
+                land &= op.land[oc];
             }
         }
     }
@@ -169,7 +170,7 @@ fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, 
     let wsum = wsum.max(1e-4);
     // depth by the wet share of all four (the edge thins out); the rest averaged over the wet ones
     let share = wsum.min(1.0);
-    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd, fl: sum.fl / wsum, rg: (beds.1 - beds.0).max(0.0), hug: 0.0 })
+    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd, fl: sum.fl / wsum, rg: if land { (beds.1 - beds.0).max(0.0) } else { 0.0 }, hug: 0.0 })
 }
 
 /// Water running thinly down sloping ground lies on that ground, whose height here is `gh`: between columns a metre
@@ -258,34 +259,43 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
     if grid.iter().all(|g| g.is_none()) {
         return m;
     }
-    // dry vertices beside wet ones: the nearest wet neighbour's level, no depth
+    // dry vertices beside wet ones, a column's width out: over a floor that goes on the sheet runs out to nothing on it;
+    // where the floor ends (a roof's edge, a hole) or a wall stands it goes on level, and what is really under it cuts it
+    // in the shader (`sheet_cut`), to the pixel. It used to end where the grid did: saw teeth.
     let mut fill = grid.clone();
-    for j in 0..nv {
-        for i in 0..nv {
-            if grid[i + nv * j].is_some() {
-                continue;
-            }
-            let mut best: Option<Col> = None;
-            for (di, dj) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
-                let (a, b) = (i as i32 + di, j as i32 + dj);
-                if a >= 0 && b >= 0 && (a as usize) < nv && (b as usize) < nv {
-                    if let Some(c) = grid[a as usize + nv * b as usize] {
-                        if best.is_none_or(|bb| c.d > bb.d) {
-                            best = Some(c);
+    for _ in 0..((pg.s * 0.75 / h).ceil() as usize).clamp(1, 3) {
+        let prev = fill.clone();
+        for j in 0..nv {
+            for i in 0..nv {
+                if prev[i + nv * j].is_some() {
+                    continue;
+                }
+                let mut best: Option<Col> = None;
+                for (di, dj) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+                    let (a, b) = (i as i32 + di, j as i32 + dj);
+                    if a >= 0 && b >= 0 && (a as usize) < nv && (b as usize) < nv {
+                        if let Some(c) = prev[a as usize + nv * b as usize] {
+                            if best.is_none_or(|bb| c.d > bb.d) {
+                                best = Some(c);
+                            }
                         }
                     }
                 }
+                let bed = cols.column_at(ox + i as f32 * h, oz + j as f32 * h).map(|(p, k)| p.bed[k]);
+                fill[i + nv * j] = best.map(|c| {
+                    let bed = match (ground, bed) {
+                        // (on open ground the ground itself: a column is a metre wide and more)
+                        (Some(g), Some(b)) if (g[i + nv * j] - b).abs() < 0.5 + c.rg => g[i + nv * j],
+                        (_, b) => b.unwrap_or(c.fl),
+                    };
+                    let on = bed <= c.lv && c.fl - bed < 0.35 + c.rg * 0.5;
+                    if on {
+                        Col { lv: bed - 0.01, d: 0.0, fl: bed - 0.01, foam: 0.0, vx: 0.0, vz: 0.0, ..c }
+                    } else {
+                        Col { foam: c.foam * 0.5, ..c }
+                    }
+                });
             }
-            // (against a wall the water keeps its depth: the sheet thins out only where it runs over open ground)
-            let wall = best.is_some_and(|c| cols.column_at(ox + i as f32 * h, oz + j as f32 * h).is_some_and(|(p, k)| p.bed[k] > c.lv));
-            fill[i + nv * j] = best.map(|c| {
-                // (over ground that falls away the edge goes down to it instead of standing out in the air)
-                let lv = match ground {
-                    Some(g) if !wall && c.d < 0.4 && g[i + nv * j] < c.lv && (c.fl - g[i + nv * j]).abs() < 0.5 + c.rg + h => g[i + nv * j] - 0.02,
-                    _ => c.lv,
-                };
-                Col { lv, d: if wall { c.d } else { 0.0 }, foam: 0.0, vx: 0.0, vz: 0.0, ..c }
-            });
         }
     }
     // two smoothing passes over inner vertices (borders stay exact, so neighbouring pages still meet): a surging
@@ -331,22 +341,23 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
     for j in 0..n {
         for i in 0..n {
             let q = [i + nv * j, i + nv * (j + 1), i + 1 + nv * (j + 1), i + 1 + nv * j];
-            // drawn if a corner is truly wet (not only filled)
-            if !q.iter().any(|&v| grid[v].is_some_and(|c| c.d > 0.0)) || q.iter().any(|&v| vid[v] == u32::MAX) {
+            if !q.iter().any(|&v| fill[v].is_some_and(|c| c.d > 0.0)) || q.iter().any(|&v| vid[v] == u32::MAX) {
                 continue;
             }
-            // a cell across a level jump (water on a roof beside water on the ground) is not drawn: a slanted
-            // curtain between the two showed as spikes
-            // (one body of water — the same floor under rough levels — is never split: a flood surge stays one sheet,
-            // steep and foamy, instead of falling apart into squares)
-            let cs = q.map(|v| fill[v]);
-            // (water running over the drop is a falling curtain, drawn steep and white: skipped, a crater's inflow
-            // showed as a white band full of square holes, play-test 7)
-            let split = cs.iter().flatten().all(|c| c.foam < 0.25) && cs.iter().flatten().any(|a| cs.iter().flatten().any(|b| !same_body(a, b)));
-            // nor across a drop taller than a surge: one quad spanning a crater's edge drew as a flat white wall tens of
-            // metres wide (play-test 8); the fall is the spray `falls` throws
-            let (lo, hi) = cs.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(c.lv), hi.max(c.lv)));
-            if split || hi - lo > MAX_DROP {
+            // two waters over one cell (on a roof and on the ground beside it): each goes on level over all of it, and
+            // what is under them cuts them. The fall between is `falls_mesh`.
+            let cs = q.map(|v| fill[v].unwrap());
+            let lead = cs.iter().fold(cs[0], |a, b| if b.lv > a.lv { *b } else { a });
+            if let Some(low) = cs.iter().filter(|c| !same_body(c, &lead)).copied().reduce(|a, b| if b.lv < a.lv { b } else { a }) {
+                for body in [lead, low] {
+                    let at = m.verts.len() as u32;
+                    for (k, &v) in q.iter().enumerate() {
+                        let c = if same_body(&cs[k], &body) { cs[k] } else { Col { foam: 0.0, ..body } };
+                        let (x, z) = (ox + (v % nv) as f32 * h, oz + (v / nv) as f32 * h);
+                        m.verts.push(Vertex { pos: [x, c.lv, z], nrm: [c.foam, c.cd, c.d], col: [c.vx, c.vz, 0.0, 1.0], surf: 0.0 });
+                    }
+                    m.idx.extend_from_slice(&[at, at + 1, at + 2, at, at + 2, at + 3]);
+                }
                 continue;
             }
             let [a, b, c, d] = q.map(|v| vid[v]);

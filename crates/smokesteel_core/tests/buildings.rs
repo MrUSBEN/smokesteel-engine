@@ -288,6 +288,10 @@ fn a_blast_leaves_the_same_world_with_warm_or_cold_caches() {
         for (dx, dy) in [(0.0, 1.0), (2.5, 0.2)] {
             g.explode_r(smokesteel_core::math::v3(x + dx, y + dy, z - 0.2), smokesteel_core::tools::RPG, 5.0, None);
         }
+        // (the second blast and the later stages of both take ticks of their own)
+        for _ in 0..12 {
+            g.step(1.0 / 60.0);
+        }
         let after = read(&g);
         assert!(before.map_or(true, |b| b != after), "the blasts changed something");
         after

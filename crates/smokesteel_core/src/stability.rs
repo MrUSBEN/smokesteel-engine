@@ -123,7 +123,7 @@ fn snap_from(wmat: &Layer, wcrack: &Layer, wburn: &Layer, r: Region) -> Snap {
         // show), so it spans `MAX_SPAN`; damaged, burnt through (char 15) or player-made cells span what their
         // material does (surface char is a look: a block fire chars a house black without bringing it down,
         // 2026-12-17)
-        wmat.read_box_with(l, nn, m, Some(&mut **d));
+        wmat.read_box_with(l, nn, m, Some(&mut **d), &|_, _| true);
         let mut ck = vec![0u8; m.len()];
         wcrack.read_box(l, nn, &mut ck);
         let mut bu = vec![0u8; m.len()];
