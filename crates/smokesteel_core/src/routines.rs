@@ -65,13 +65,20 @@ pub struct Resident {
     pub flee: Option<(V3, f32, V3, f32)>,
 }
 
-/// One person drawn this tick: where (on the ground), facing (rad), walking phase (rad), routine row.
-#[derive(Clone, Copy, Debug)]
+/// Walking phase (rad) per metre walked and run: two steps a turn, as long as the drawn legs reach (`people.rs`).
+pub const STRIDE_WALK: f32 = 4.3;
+pub const STRIDE_RUN: f32 = 2.5;
+
+/// One person drawn this tick: where (on the ground), facing (rad), walking phase (rad), routine row, which resident
+/// (their looks), running.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Walker {
     pub pos: V3,
     pub yaw: f32,
     pub phase: f32,
     pub routine: u8,
+    pub who: u32,
+    pub run: bool,
 }
 
 #[derive(Default)]
@@ -210,7 +217,8 @@ impl Game {
         let t = &os.store.terrain;
         let mut crowd = std::mem::take(&mut self.people.crowd);
         crowd.clear();
-        for r in self.people.residents.iter_mut() {
+        for (who, r) in self.people.residents.iter_mut().enumerate() {
+            let who = who as u32;
             if r.dead {
                 continue;
             }
@@ -220,7 +228,7 @@ impl Game {
                     let d = (start - from).norm_xz();
                     let p = start + d * (PANIC_V * (now - t0));
                     if v3(p.x - me.x, 0.0, p.z - me.z).len() < CROWD_R {
-                        crowd.push(Walker { pos: v3(p.x, t.height(p.x, p.z), p.z), yaw: (-d.x).atan2(-d.z), phase: (now - t0) * PANIC_V * 2.2, routine: r.routine });
+                        crowd.push(Walker { pos: v3(p.x, t.height(p.x, p.z), p.z), yaw: (-d.x).atan2(-d.z), phase: (now - t0) * PANIC_V * STRIDE_RUN, routine: r.routine, who, run: true });
                     }
                     continue;
                 }
@@ -236,7 +244,7 @@ impl Game {
             if v3(p.x - me.x, 0.0, p.z - me.z).len() > CROWD_R {
                 continue;
             }
-            crowd.push(Walker { pos: v3(p.x, t.height(p.x, p.z), p.z), yaw, phase: d * 2.2, routine: r.routine });
+            crowd.push(Walker { pos: v3(p.x, t.height(p.x, p.z), p.z), yaw, phase: d * STRIDE_WALK, routine: r.routine, who, run: false });
         }
         self.people.crowd = crowd;
     }

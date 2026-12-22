@@ -40,8 +40,8 @@ pub struct PlantKind {
 }
 
 pub static PLANTS: [PlantKind; 4] = [
-    PlantKind { name: "Oak", form: Form::Broadleaf, density: 2.2, spacing: 9.0, h_min: 6.0, h_max: 11.0, crown: 0.34, slope: 0.5, trunk: 0x5a4030, leaf: 0x4a6e2a },
-    PlantKind { name: "Pine", form: Form::Conifer, density: 1.6, spacing: 8.0, h_min: 8.0, h_max: 15.0, crown: 0.22, slope: 0.8, trunk: 0x4a3426, leaf: 0x2f4f2a },
+    PlantKind { name: "Oak", form: Form::Broadleaf, density: 2.2, spacing: 9.0, h_min: 6.0, h_max: 11.0, crown: 0.34, slope: 0.5, trunk: 0x57493a, leaf: 0x4a6a2c },
+    PlantKind { name: "Pine", form: Form::Conifer, density: 1.6, spacing: 8.0, h_min: 8.0, h_max: 15.0, crown: 0.22, slope: 0.8, trunk: 0x4c3e32, leaf: 0x34532e },
     PlantKind { name: "Bush", form: Form::Bush, density: 9.0, spacing: 4.0, h_min: 0.7, h_max: 1.6, crown: 0.7, slope: 0.7, trunk: 0x4a3a28, leaf: 0x56782f },
     PlantKind { name: "Shrub", form: Form::Bush, density: 6.0, spacing: 3.5, h_min: 0.4, h_max: 0.9, crown: 0.8, slope: 0.9, trunk: 0x4a3a28, leaf: 0x6b7f3a },
 ];

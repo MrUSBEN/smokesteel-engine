@@ -37,12 +37,13 @@ struct Globals {
 
 // Material surfaces, one row per `MATERIALS` entry: a = rough, metal, emit, grain; b = vein rgb, vein strength;
 // c = vein frequency (1/m), grain texels per voxel, brush (streaks), unused; d = haze, wave, wave ripples per metre,
-// scuff (wear).
+// scuff (wear); e = the material's mean colour, share of its voxel-to-voxel tone taken out close up.
 struct Surf {
     a: vec4<f32>,
     b: vec4<f32>,
     c: vec4<f32>,
     d: vec4<f32>,
+    e: vec4<f32>,
 };
 @group(0) @binding(3) var<storage, read> mats: array<Surf>;
 // Dynamic lights: p = xyz + range, c = rgb * intensity + spot cone cosine (0 = point), d = spot direction + area
@@ -67,6 +68,8 @@ struct LShInfo {
 // instance flag (emis.w) of the far terrain mesh
 const FAR_FLAG: f32 = 0.05;
 const FAR_LAND: f32 = 0.09;
+// plants
+const SWAY_FLAG: f32 = 0.12;
 
 // Is this point of the far terrain inside the voxel window, in a chunk that is already drawn by voxels? Within a few
 // mm of a drawn chunk's edge it still shows, so the far mesh and the voxels overlap there (no hairline gap).
@@ -224,7 +227,16 @@ struct VOut {
 @vertex
 fn vs_main(v: VIn) -> VOut {
     var o: VOut;
-    let wp = v.m0 * v.pos.x + v.m1 * v.pos.y + v.m2 * v.pos.z + v.m3;
+    var wp = v.m0 * v.pos.x + v.m1 * v.pos.y + v.m2 * v.pos.z + v.m3;
+    if (abs(v.emis.w - SWAY_FLAG) < 0.01) {
+        // a plant in the wind: the whole of it bends, its leaves flutter (by height: the foot stays put)
+        let t = g.wx.w;
+        let k = v.pos.y * v.pos.y * length(v.m1.xyz);
+        let ph = v.m3.x * 0.31 + v.m3.z * 0.23;
+        let leaf = sin(t * 3.7 + dot(wp.xyz, vec3<f32>(2.1, 1.7, 1.9)));
+        wp.x += k * (0.010 * sin(t * 1.1 + ph) + 0.004 * leaf);
+        wp.z += k * (0.007 * sin(t * 0.9 + ph * 1.7) + 0.004 * leaf);
+    }
     // normals under rotation + per-axis scale (inverse transpose of an orthogonal-times-diagonal matrix)
     let s0 = max(dot(v.m0.xyz, v.m0.xyz), 1e-12);
     let s1 = max(dot(v.m1.xyz, v.m1.xyz), 1e-12);
@@ -822,6 +834,27 @@ fn far_window(n: vec3<f32>, base: vec3<f32>, ao: f32, p: vec3<f32>) -> vec3<f32>
     return c;
 }
 
+/// Size of a pixel (m) on what is seen at `p`.
+fn view_px(p: vec3<f32>) -> f32 {
+    return distance(g.cam_pos.xyz, p) * 2.0 / max(g.proj.y * g.proj.w, 1.0);
+}
+
+/// Paving: slabs in running bond, each its own tone, dark joints between; filtered by the pixel's size.
+fn slabs(p: vec3<f32>, n: vec3<f32>, px: f32) -> f32 {
+    let k = (1.0 - smoothstep(0.08, 0.5, px)) * smoothstep(0.5, 0.8, n.y);
+    if (k <= 0.0) {
+        return 1.0;
+    }
+    let row = floor(p.z / 0.6);
+    let u = p.x / 0.9 + fract(row * 0.5);
+    let e = min(abs(fract(p.z / 0.6 + 0.5) - 0.5) * 0.6, abs(fract(u + 0.5) - 0.5) * 0.9);
+    let w = max(px, 0.006);
+    // (the joint is 12 mm: a wider pixel sees that much less of it)
+    let joint = (1.0 - smoothstep(0.006, 0.006 + w, e)) * min(0.012 / w, 1.0);
+    let tone = (hash3i(vec3<i32>(i32(floor(u)), i32(row), 5)) - 0.5) * 0.16;
+    return 1.0 + k * (tone - 0.45 * joint);
+}
+
 /// Full surface shading from material row `id`: grain and veins on the albedo, metal/dielectric split, GI ambient
 /// and reflections, sun and dynamic lights with Blinn-Phong highlights, glow. `ao` scales the ambient terms.
 fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, shadows: bool) -> vec3<f32> {
@@ -877,9 +910,38 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
         alb = ground_albedo(alb, wpos, n0, s.a.w, s.c.y);
         // gentle ground is a stair of 5 cm steps: light it by its lie, not by each step (dark furrows on every meadow)
         n = normalize(n + vec3<f32>(0.0, 3.0, 0.0) * smoothstep(0.55, 0.9, n0.y));
-    } else if (s.a.w > 0.0) {
-        let gp = floor(wpos / VS_M * s.c.y + n * 0.01);
-        alb *= 1.0 + s.a.w * (vh3(gp) - 0.5) * 2.0;
+        if (s.c.w > 1.5) {
+            alb *= slabs(wpos, n0, view_px(wpos));
+        }
+    } else {
+        let px = view_px(wpos);
+        // voxel tones, joints and speckle melt into the material's mean colour as a pixel grows past them: kept, they
+        // shimmer in every street. (Soot and deep cracks are far off the mean: they stay.)
+        if (s.e.r + s.e.g + s.e.b > 0.0) {
+            let lum = vec3<f32>(0.3, 0.6, 0.1);
+            let q = dot(alb, lum) / max(dot(s.e.rgb, lum), 0.02);
+            let own = smoothstep(0.42, 0.6, q) * (1.0 - smoothstep(1.7, 2.1, q));
+            alb = mix(alb, s.e.rgb, max(s.e.w, smoothstep(VS_M * 0.5, VS_M * 2.5, px)) * own);
+        }
+        if (s.a.w > 0.0) {
+            let k = 1.0 - smoothstep(0.35, 1.2, px / VS_M * s.c.y);
+            if (k > 0.0) {
+                let gp = vec3<i32>(floor(wpos / VS_M * s.c.y + n0 * 0.01));
+                alb *= 1.0 + s.a.w * k * (hash3i(gp) - 0.5) * 1.4;
+            }
+        }
+        if (metal < 0.5 && rough > 0.6 && s.e.r + s.e.g + s.e.b > 0.0) {
+            // hand-sized stains, and a surface that is not quite flat: light catches it close up
+            let stain = vnoise3(wpos * 1.9) * 0.6 + vnoise3(wpos * 5.3 + 3.7) * 0.4 - 0.5;
+            alb *= 1.0 + stain * 0.2 * (1.0 - smoothstep(0.1, 0.4, px));
+            let kr = (1.0 - smoothstep(0.004, 0.02, px)) * (rough - 0.6) * 0.45;
+            if (kr > 0.0) {
+                let q = wpos * 23.7;
+                let q2 = wpos * 9.0;
+                let dn = vec3<f32>(vnoise3(q), vnoise3(q + 17.0), vnoise3(q + 31.0)) + vec3<f32>(vnoise3(q2), vnoise3(q2 + 11.0), vnoise3(q2 + 23.0)) - 1.0;
+                n = normalize(n + (dn - n * dot(dn, n)) * kr);
+            }
+        }
     }
     if (s.b.w > 0.0) {
         let q = wpos * s.c.x;
@@ -1008,7 +1070,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         }
     }
     let n = normalize(i.nrm);
-    let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.1) + em;
+    let c = surface(n, i.col.rgb, i.col.a, i.wpos, i.surf, i.emis.w < 0.14) + em;
     return vec4<f32>(fog_mix(c, i.wpos), 1.0);
 }
 

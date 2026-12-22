@@ -16,9 +16,9 @@ pub const MESHES: usize = ROWS * SHAPES * LODS;
 /// Rows of `PLANTS` (a const cannot read the table).
 const ROWS: usize = 4;
 /// Farthest a level is drawn (m).
-const LOD_M: [f32; LODS - 1] = [55.0, 140.0];
+const LOD_M: [f32; LODS - 1] = [36.0, 120.0];
 /// Leaves by level (share of the nearest), each larger in turn so the crown stays as full.
-const LEAVES: [f32; LODS] = [1.0, 0.27, 0.075];
+const LEAVES: [f32; LODS] = [1.0, 0.24, 0.06];
 
 /// Mesh of a plant of row `kind` with seed `id`, `d` m away.
 pub fn index(kind: usize, id: u64, d: f32) -> usize {
@@ -53,6 +53,8 @@ fn limb(m: &mut MeshData, a: Vec3, b: Vec3, ra: f32, rb: f32, seg: u32, c: [f32;
     for i in 0..=seg {
         let (s, k) = (i as f32 / seg as f32 * std::f32::consts::TAU).sin_cos();
         let n = q * Vec3::new(s, 0.0, k);
+        // (furrowed bark: ridges and grooves run up it)
+        let c = if seg > 6 && i % 2 == 1 { c.map(|v| v * 0.55) } else { c };
         for (p, r) in [(a, ra), (b, rb)] {
             m.verts.push(Vertex { pos: (p + n * r).into(), nrm: n.into(), col: [c[0], c[1], c[2], 0.85], surf: 0.0 });
         }
@@ -97,15 +99,15 @@ pub fn build(i: usize) -> MeshData {
     let mut m = MeshData::default();
     let mut g = Rng((kind * 31 + shape * 7) as i32 + 1, 0);
     let (share, big) = (LEAVES[lod], (1.0 / LEAVES[lod]).sqrt());
-    let seg = [7u32, 5, 3][lod];
+    let seg = [11u32, 5, 3][lod];
     let bark = |g: &mut Rng| col(k.trunk, 0.85 + 0.3 * g.f());
     match k.form {
         Form::Broadleaf => {
             let lean = Vec3::new(g.s(), 0.0, g.s()) * 0.05;
             let fork = Vec3::Y * (0.3 + 0.08 * g.f()) + lean;
             let bc = bark(&mut g);
-            limb(&mut m, Vec3::NEG_Y * 0.03, Vec3::Y * 0.05, 0.05, 0.032, seg, bc);
-            limb(&mut m, Vec3::Y * 0.05, fork, 0.032, 0.024, seg, bc);
+            limb(&mut m, Vec3::NEG_Y * 0.03, Vec3::Y * 0.05, 0.042, 0.027, seg, bc);
+            limb(&mut m, Vec3::Y * 0.05, fork, 0.027, 0.02, seg, bc);
             let crown = Vec3::new(lean.x, 1.0 - k.crown * 0.95, lean.z);
             let n = 7;
             let mut cs = vec![(crown + Vec3::Y * k.crown * 0.42, k.crown * 0.55)];
@@ -117,16 +119,16 @@ pub fn build(i: usize) -> MeshData {
             for &(c, r) in &cs {
                 if lod < 2 {
                     let mid = fork.lerp(c, 0.5) + Vec3::Y * 0.02;
-                    limb(&mut m, fork - Vec3::Y * 0.01, mid, 0.016, 0.01, seg - 2, bc);
-                    limb(&mut m, mid, c, 0.01, 0.004, seg - 2, bc);
+                    limb(&mut m, fork - Vec3::Y * 0.01, mid, 0.013, 0.008, 5, bc);
+                    limb(&mut m, mid, c, 0.008, 0.003, 4, bc);
                 }
-                clump(&mut m, &mut g, c, r, (90.0 * share).ceil() as usize, 0.05 * big, k.leaf, crown);
+                clump(&mut m, &mut g, c, r, (200.0 * share).ceil() as usize, 0.036 * big, k.leaf, crown);
             }
         }
         Form::Conifer => {
             let bc = bark(&mut g);
             limb(&mut m, Vec3::NEG_Y * 0.03, Vec3::Y * 0.96, 0.024, 0.003, seg, bc);
-            let rows = [15, 9, 6][lod];
+            let rows = [17, 13, 8][lod];
             for j in 0..rows {
                 let t = j as f32 / (rows - 1) as f32;
                 let y = 0.16 + 0.8 * t;
@@ -154,8 +156,9 @@ pub fn build(i: usize) -> MeshData {
             let r0 = k.crown * 0.5;
             for j in 0..n {
                 let a = (j as f32 + g.f()) / n as f32 * std::f32::consts::TAU;
-                let c = Vec3::new(a.cos() * r0 * 0.75, 0.36 + 0.16 * g.f(), a.sin() * r0 * 0.75);
-                clump(&mut m, &mut g, c, r0 * (0.75 + 0.25 * g.f()), (46.0 * share).ceil() as usize, 0.17 * big, k.leaf, Vec3::Y * 0.2);
+                let c = Vec3::new(a.cos() * r0 * 0.75, 0.22 + 0.24 * j as f32 / (n - 1) as f32 + 0.05 * g.f(), a.sin() * r0 * 0.75);
+                let r = r0 * (0.75 + 0.25 * g.f());
+                clump(&mut m, &mut g, c, r, (110.0 * share).ceil() as usize, 0.12 * big, k.leaf, Vec3::Y * 0.2);
             }
         }
     }
@@ -175,7 +178,7 @@ mod tests {
             let hi = m.verts.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
             let lo = m.verts.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
             assert!((0.7..1.25).contains(&hi) && (-0.35..0.1).contains(&lo), "mesh {i}: {lo}..{hi}");
-            assert!(m.idx.len() / 3 < 4000, "mesh {i}: {} triangles", m.idx.len() / 3);
+            assert!(m.idx.len() / 3 < 7500, "mesh {i}: {} triangles", m.idx.len() / 3);
             if i % LODS > 0 {
                 assert!(m.idx.len() < build(i - 1).idx.len(), "mesh {i} is no cheaper than the nearer one");
             }

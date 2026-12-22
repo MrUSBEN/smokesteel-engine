@@ -85,6 +85,8 @@ struct SpriteInst {
 /// Instance flags in emis.w.
 const RECV: f32 = 0.0;
 const NO_RECV: f32 = 0.25;
+/// Plants: sway in the wind (receives shadows like `RECV`).
+const SWAY: f32 = 0.12;
 /// Instance flag of the window's chunks in a big world (receives shadows; ambient from the baked sky light).
 const WORLD: f32 = 0.02;
 const VIEW_MODEL: f32 = 1.0;
@@ -157,8 +159,19 @@ enum Prim {
     OCyl8,
     /// A broken lump (`mesh::rock`).
     Rock,
+    /// A plant (`plants::build`).
+    Plant(u8),
 }
-const PRIMS: [Prim; 8] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8, Prim::Rock];
+const BASE_PRIMS: [Prim; 8] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8, Prim::Rock];
+const PRIMS: [Prim; 8 + crate::plants::MESHES] = {
+    let mut a = [Prim::Plant(0); 8 + crate::plants::MESHES];
+    let mut i = 0;
+    while i < a.len() {
+        a[i] = if i < 8 { BASE_PRIMS[i] } else { Prim::Plant((i - 8) as u8) };
+        i += 1;
+    }
+    a
+};
 
 /// One big cloud for the smoke shader (`smoke.wgsl` `CloudU`).
 #[repr(C)]
@@ -282,60 +295,32 @@ const HP: f32 = std::f32::consts::FRAC_PI_2;
 /// Where the resident vegetation block starts in the instance buffer (after the two fixed instances).
 const VEG_AT: usize = 2;
 
-/// Instances for every plant: trunks (cylinders), crowns and bushes (balls), conifer tiers (cones).
-/// Detail by distance from the player when built (rebuilt as tiles change, every 64 m or so): bushes are one ball
-/// past `BUSH_ONE_M` and gone past `BUSH_FAR_M` (small ones, under 1 m, past `SHRUB_FAR_M`); bushes cast no shadow.
-const BUSH_ONE_M: f32 = 60.0;
+/// Instances for every plant and how many each mesh of `plants.rs` has, in order. Detail by distance from the player.
+/// Bushes are gone past `BUSH_FAR_M` (small ones, under 1 m, past `SHRUB_FAR_M`) and cast no shadow.
 const BUSH_FAR_M: f32 = 220.0;
 const SHRUB_FAR_M: f32 = 120.0;
-fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<Inst>, Vec<Inst>, Vec<Inst>) {
+fn veg_instances(game: &Game) -> (Vec<Inst>, Vec<(usize, u32)>) {
     use smokesteel_core::vegetation::{Form, PLANTS};
-    let (mut cyl, mut sph, mut bush, mut cone) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let me = game.pl.p;
+    let mut by: Vec<Vec<Inst>> = vec![Vec::new(); crate::plants::MESHES];
     for ps in game.veg.tiles.values() {
         for p in ps {
             let k = &PLANTS[p.kind as usize];
             let d = (p.pos.x - me.x).hypot(p.pos.z - me.z);
-            let base = gv(p.pos);
-            let (trunk, leaf) = (hex(k.trunk), hex(k.leaf));
-            let shade = 0.85 + 0.3 * ((p.yaw * 3.7).sin() * 0.5 + 0.5);
-            let leaf = [leaf[0] * shade, leaf[1] * shade, leaf[2] * shade];
-            let q = GQuat::from_rotation_y(p.yaw);
-            let h = p.h;
-            match k.form {
-                Form::Broadleaf => {
-                    let tr = (h * 0.035).max(0.12);
-                    cyl.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(tr, h * 0.62, tr), q, base + Vec3::Y * h * 0.31), trunk, 1.0, [0.0; 3], 0.0));
-                    let cr = h * k.crown;
-                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.45, -0.15, 0.2), 0.72), (Vec3::new(-0.4, -0.1, -0.3), 0.75), (Vec3::new(0.1, 0.35, -0.1), 0.65)] {
-                        let c = base + Vec3::Y * (h - cr * 0.9) + q * (o * cr);
-                        sph.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.85, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
-                    }
-                }
-                Form::Conifer => {
-                    let tr = (h * 0.03).max(0.1);
-                    cyl.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(tr, h * 0.5, tr), q, base + Vec3::Y * h * 0.25), trunk, 1.0, [0.0; 3], 0.0));
-                    let cr = h * k.crown;
-                    for (y, s) in [(0.35f32, 1.0f32), (0.58, 0.75), (0.8, 0.48)] {
-                        let th = h * 0.36;
-                        cone.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, th, cr * s), q, base + Vec3::Y * (h * y + th * 0.2)), leaf, 1.0, [0.0; 3], 0.0));
-                    }
-                }
-                Form::Bush => {
-                    if d > BUSH_FAR_M || (k.h_max < 1.0 && d > SHRUB_FAR_M) {
-                        continue;
-                    }
-                    let cr = (h * k.crown).max(0.3);
-                    let balls = if d > BUSH_ONE_M { 1 } else { 3 };
-                    for (o, s) in [(Vec3::new(0.0, 0.0, 0.0), 1.0), (Vec3::new(0.6, -0.2, 0.3), 0.7), (Vec3::new(-0.5, -0.25, -0.35), 0.65)].into_iter().take(balls) {
-                        let c = base + Vec3::Y * (cr * 0.6) + q * (o * cr);
-                        bush.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(cr * s, cr * s * 0.75, cr * s), q, c), leaf, 1.0, [0.0; 3], 0.0));
-                    }
-                }
+            if k.form == Form::Bush && (d > BUSH_FAR_M || (k.h_max < 1.0 && d > SHRUB_FAR_M)) {
+                continue;
             }
+            // each its own green: a shade lighter or darker, a little towards yellow or blue
+            let (u, v) = ((p.yaw * 3.7).sin(), (p.yaw * 7.3).cos());
+            let l = 1.0 + 0.16 * u;
+            let tint = [l * (1.0 + 0.1 * v), l, l * (1.0 - 0.1 * v)];
+            let w = p.h * (1.0 + 0.12 * v);
+            let m = Mat4::from_scale_rotation_translation(Vec3::new(w, p.h, w), GQuat::from_rotation_y(p.yaw), gv(p.pos));
+            by[crate::plants::index(p.kind as usize, p.id, d)].push(inst(m, tint, 1.0, [0.0; 3], SWAY));
         }
     }
-    (cyl, sph, bush, cone)
+    let n = by.iter().enumerate().filter(|(_, l)| !l.is_empty()).map(|(i, l)| (i, l.len() as u32)).collect();
+    (by.concat(), n)
 }
 
 /// Parts of the first-person tools that only show while the beam is on (the tools themselves: `toolmodels.rs`).
@@ -562,20 +547,36 @@ const FAR_LAND: f32 = 0.09;
 
 /// One `Surf` row per material (see voxel.wgsl): a = rough, metal, emit, grain; b = vein rgb, vein strength;
 /// c = vein frequency, grain texels per voxel, brush, kind (1 natural ground, -1 glass).
-fn surf_rows() -> Vec<[f32; 16]> {
+/// e = mean colour over its voxels, share of the voxel-to-voxel tone taken out close up (plain stuff reads as one
+/// surface, not as cubes; bricks, boards and blocks keep theirs).
+fn surf_rows() -> Vec<[f32; 20]> {
     let tools = crate::toolmodels::FINISHES.iter().map(|&(rough, metal, emit)| {
-        let mut r = [0.0f32; 16];
+        let mut r = [0.0f32; 20];
         (r[0], r[1], r[2]) = (rough, metal, emit);
         r
     });
     smokesteel_core::material::MATERIALS
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(k, m)| {
             let f = m.surf;
             let v = hex(f.vein);
+            let mut mean = [0.0f32; 3];
+            const N: i32 = 24;
+            for i in 0..N * N * N {
+                let (x, y, z) = (i % N, i / N % N, i / (N * N));
+                let c = smokesteel_core::material::color_of(k as u8, smokesteel_core::world::shade_for(k as u8, x, y, z), 0, 0);
+                (0..3).for_each(|a| mean[a] += c[a] / (N * N * N) as f32);
+            }
+            use smokesteel_core::material::{id, Pattern};
+            if k == 0 {
+                // (row 0 is every plain-coloured part: tools, people, effects)
+                mean = [0.0; 3];
+            }
+            let plain = if matches!(m.pattern, Pattern::Noise { .. } | Pattern::Mottle { .. }) { 0.55 } else { 0.0 };
             // c.w = natural ground: shaded by the one world-space ground texture (same near and far)
-            let ground = if m.smooth { 1.0 } else if m.glass { -1.0 } else { 0.0 };
-            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, ground, f.haze, f.wave, f.wave_f, f.scuff]
+            let ground = if m.smooth && k == id::PAVING as usize { 2.0 } else if m.smooth { 1.0 } else if m.glass { -1.0 } else { 0.0 };
+            [f.rough, f.metal, f.emit, f.grain, v[0], v[1], v[2], f.vein_k, f.vein_f, f.grain_res, f.brush, ground, f.haze, f.wave, f.wave_f, f.scuff, mean[0], mean[1], mean[2], plain]
         })
         .chain(tools)
         .collect()
@@ -1121,7 +1122,7 @@ pub struct Renderer {
     /// Vegetation instances (trunks, balls, cones) for `Vegetation::version`.
     /// Vegetation instances for `Vegetation::version` (trunks, balls, cones back to back, and their counts). They
     /// sit resident at `VEG_AT` in the instance buffer and are uploaded only when they change (`veg_dirty`).
-    veg_cache: (u64, Vec<Inst>, [u32; 4]),
+    veg_cache: ((u64, i32, i32), Vec<Inst>, Vec<(usize, u32)>),
     veg_dirty: bool,
     flicker: Flicker,
     pub shadows: bool,
@@ -1739,6 +1740,7 @@ impl Renderer {
                     Prim::OCyl6 => mesh::cylinder(1.0, 1.0, 1.0, 6, false),
                     Prim::OCyl8 => mesh::cylinder(1.0, 1.0, 1.0, 8, false),
                     Prim::Rock => mesh::rock(),
+                    Prim::Plant(i) => crate::plants::build(*i as usize),
                 })
             })
             .collect();
@@ -1893,7 +1895,7 @@ impl Renderer {
             vms_item,
             vm_hand,
             hide_tool: false,
-            veg_cache: (u64::MAX, Vec::new(), [0; 4]),
+            veg_cache: ((u64::MAX, 0, 0), Vec::new(), Vec::new()),
             veg_dirty: true,
             flicker: Flicker(0x9e3779b9),
             shadows: true,
@@ -3354,10 +3356,11 @@ impl Renderer {
         let mut insts: Vec<Inst> = vec![inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], RECV), inst(Mat4::IDENTITY, [1.0; 3], 1.0, [0.0; 3], world_flag)];
         // trees and bushes: rebuilt only when the plants change, resident in the buffer (their slots here are
         // placeholders: the upload skips them unless they changed)
-        if self.veg_cache.0 != game.veg.version {
-            let (c, b, u, k) = veg_instances(game);
-            let n = [c.len() as u32, b.len() as u32, u.len() as u32, k.len() as u32];
-            self.veg_cache = (game.veg.version, [c, b, u, k].concat(), n);
+        // (or the player has gone far enough for other levels of detail)
+        let key = (game.veg.version, (game.pl.p.x / 12.0).floor() as i32, (game.pl.p.z / 12.0).floor() as i32);
+        if self.veg_cache.0 != key && (game.veg.count > 0 || !self.veg_cache.1.is_empty()) {
+            let (list, n) = veg_instances(game);
+            self.veg_cache = (key, list, n);
             self.veg_dirty = true;
         }
         let veg_n = self.veg_cache.1.len();
@@ -3906,43 +3909,33 @@ impl Renderer {
         }
         // trees and bushes (resident at `VEG_AT`, see above)
         {
-            let n = self.veg_cache.2;
+            use smokesteel_core::vegetation::{Form, PLANTS};
             let mut first = VEG_AT as u32;
-            for (prim, n, shadow) in [(Prim::Cyl, n[0], true), (Prim::Sph86, n[1], true), (Prim::Sph86, n[2], false), (Prim::Cone, n[3], true)] {
-                if n > 0 {
-                    draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
-                    if shadow {
-                        shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count: n });
-                    }
+            for &(i, count) in &self.veg_cache.2 {
+                let d = || Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Plant(i as u8)), first, count };
+                if PLANTS[i / crate::plants::LODS / crate::plants::SHAPES].form != Form::Bush {
+                    shadow_draws.push(d());
                 }
-                first += n;
+                draws.push(d());
+                first += count;
             }
         }
-        // residents walking their routines: legs, body, arms, head as boxes and a ball (one draw each shape)
+        // residents walking their routines (`people.rs`): one draw a shape
         if !game.people.crowd.is_empty() {
-            use smokesteel_core::routines::ROUTINES;
-            let first = insts.len() as u32;
-            let mut heads = Vec::with_capacity(game.people.crowd.len());
+            let mut parts = crate::people::Parts::default();
+            let eye = game.cam_pos;
             for w in &game.people.crowd {
-                let rt = &ROUTINES[w.routine as usize];
-                let m0 = Mat4::from_rotation_translation(GQuat::from_rotation_y(w.yaw), gv(w.pos));
-                let sw = w.phase.sin() * 0.45;
-                let part = |c: [f32; 3], s: [f32; 3], swing: f32| m0 * Mat4::from_translation(Vec3::new(c[0], c[1] + s[1] * 0.5, c[2])) * Mat4::from_rotation_x(swing) * Mat4::from_scale_rotation_translation(Vec3::from(s), GQuat::IDENTITY, Vec3::new(0.0, -s[1] * 0.5, 0.0));
-                let (shirt, legs) = (hex(rt.shirt), hex(rt.legs));
-                insts.push(inst(part([-0.1, 0.0, 0.0], [0.13, 0.85, 0.14], sw), legs, 1.0, [0.0; 3], 0.0));
-                insts.push(inst(part([0.1, 0.0, 0.0], [0.13, 0.85, 0.14], -sw), legs, 1.0, [0.0; 3], 0.0));
-                insts.push(inst(part([0.0, 0.85, 0.0], [0.38, 0.62, 0.22], 0.0), shirt, 1.0, [0.0; 3], 0.0));
-                insts.push(inst(part([-0.25, 0.85, 0.0], [0.1, 0.6, 0.1], -sw * 0.8), shirt, 1.0, [0.0; 3], 0.0));
-                insts.push(inst(part([0.25, 0.85, 0.0], [0.1, 0.6, 0.1], sw * 0.8), shirt, 1.0, [0.0; 3], 0.0));
-                heads.push(inst(m0 * Mat4::from_scale_rotation_translation(Vec3::splat(0.12), GQuat::IDENTITY, Vec3::new(0.0, 1.62, 0.0)), hex(0xc89a78), 1.0, [0.0; 3], 0.0));
+                crate::people::figure(&mut parts, w, w.pos.dist(eye));
             }
-            let n = insts.len() as u32 - first;
-            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
-            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
-            let first = insts.len() as u32;
-            let n = heads.len() as u32;
-            insts.extend(heads);
-            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Sph86), first, count: n });
+            for (list, prim) in [(&parts.cyl, Prim::Cyl), (&parts.ball, Prim::Sph86), (&parts.cube, Prim::Cube)] {
+                if list.is_empty() {
+                    continue;
+                }
+                let (first, count) = (insts.len() as u32, list.len() as u32);
+                insts.extend(list.iter().map(|&(m, c)| inst(m, hex(c), 1.0, [0.0; 3], 0.0)));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(prim), first, count });
+            }
         }
         // vehicles: the chassis as a few boxes (body, bonnet, roll bar, seats, bumpers, lights) and four wheels
         for vh in &game.vehicles {

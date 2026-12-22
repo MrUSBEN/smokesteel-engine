@@ -1533,6 +1533,13 @@ grass, ice 1, sandstone 8, asphalt 14, marble 16, basalt 45), every power tier a
 - Loose bodies follow the same rule. Hand tools still break by tier (`can_break`), metal by `metalblast.rs`. Blasts from
   2.5 m up still clear their inside whole (`void_sphere`); the rule shapes their rim.
 
+## [surfaces] Surfaces that hold up near and far (Built 2026-12-22; `voxel.wgsl surface`, `render.rs surf_rows`)
+- Every material row carries its mean colour (`e.rgb`). Voxel tones, joints and speckle melt into it as a pixel grows past
+  half a voxel: kept, they shimmered in every street. Soot and deep cracks lie far off the mean and stay.
+- Plain materials (noise, mottle) lose 55 % of their voxel-to-voxel tone close up too, so concrete reads as one surface.
+- Rough non-metals get hand-sized stains and a faint relief near the camera. Paving is slabs in running bond with joints
+  filtered by pixel size (row kind 2). Material row 0 is every plain-coloured part: it takes none of this.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.
@@ -1619,6 +1626,17 @@ Rule: a cheap stand-in at every distance; only what is touched becomes voxels (s
   time-sliced, instanced animation; near = full `character.rs` people, capped (~32–64), promoted from a pool. Routines are
   `ROLES` schedule rows; hidden areas fast-forward exactly; alarms and blasts override schedules. First target: 50 people
   in one city block. Traffic uses the same tiers on lane splines.
+
+**Plants, second cut (Built 2026-12-22, `plants.rs`):** one mesh per `PLANTS` row × 3 shapes × 3 distances (36 m, 120 m),
+grown from numbers: bent trunk with furrowed bark, branches, leaves as small two-sided sprays lit as their clump's round;
+conifers in hanging boughs. Instances scale, turn and tint them; `voxel.wgsl` sways them (instance flag `SWAY`). Levels are
+picked again every 12 m walked. Still off by default (`veg on`) until its frame cost is measured. Not yet: grass blades,
+far impostors, trees that break into pieces or burn.
+**Residents, second cut (Built 2026-12-22, `people.rs`):** a jointed figure of rounded parts (knees, elbows, hands, shoes,
+hair, face close up, coats, skirts, caps, bags), build, skin and clothes picked from tables by who it is
+(`Walker::who`). Posed from metres walked (`STRIDE_WALK`, `STRIDE_RUN`), the body riding on the lower foot, so feet neither
+slide nor float (test `feet_stay_on_the_ground`); those fleeing a blast run. Fewer parts past 45 m. Not yet: paths round
+houses, pavements, reactions other than fleeing, full `character.rs` people near the player.
 
 ## [weather] Weather and fog control (Built 2026-12-12, Phase A step 3)
 - Core `weather.rs`: `WeatherSet` (hour, cloud, rain, snow, wind, wind_dir, gust, ground_fog, ground_top, height_fog,

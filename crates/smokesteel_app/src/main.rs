@@ -26,6 +26,8 @@ mod mesh;
 mod nets;
 mod near;
 mod occ;
+mod people;
+mod plants;
 mod pmesh;
 mod ground;
 mod post;
