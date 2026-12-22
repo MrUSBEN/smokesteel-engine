@@ -651,8 +651,10 @@ fn plants_grow_on_grass_and_blasts_clear_them() {
     use smokesteel_core::Game;
     let mut g = Game::new_outskirts(1);
     g.start(true);
+    assert!(g.veg.on, "the layer is on by default");
+    g.veg.on = false;
     g.step(1.0 / 60.0);
-    assert_eq!(g.veg.tiles.len(), 0, "the layer is off by default");
+    assert_eq!(g.veg.tiles.len(), 0, "off, nothing grows");
     g.veg.on = true;
     for _ in 0..240 {
         g.step(1.0 / 60.0);

@@ -1275,7 +1275,7 @@ far; the budget picks the block size, so load changes how finely far things brea
      (chips of leaves); the instances stay resident in the instance buffer (uploaded only when tiles change),
      bushes are one ball past 60 m, gone past 220 m (shrubs 120 m), and cast no shadow: +0.6 ms on the Outskirts
      walk (9.0 → 9.6 ms, measured against the pre-step-8 build). Test `plants_grow_on_grass_and_blasts_clear_them`. Not yet: grass blades (GPU), impostors
-     past 320 m, trees as voxels when touched, burning trees. **Off by default since 2026-12-22** (user: looks bad):
+     past 320 m, trees as voxels when touched, burning trees. Off after the 2026-12-22 play-test (looked bad), redrawn and on again the same day (`[density]`):
      `Vegetation::on`, console and headless `veg [on|off]`.
    - Play-test 2026-12-22, investigated, not fixed yet: (1) skyscrapers near the player load about two floors at a time.
      Play log: far LOD built 32 clusters/s downtown (up to 320/s elsewhere) = one `LEVEL_BATCH` a second, frames fine.
@@ -1523,6 +1523,16 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
 - Test `a_tower_stands_on_enough_and_falls_towards_what_it_lost`; stress rows `tower-stands`, `tower-foot`; metrics `load`, `collapses`;
   `SMOKESTEEL_TDBG=1` prints each verdict. Cost: 2-4 ms a check, 8-20 ms the tick a storey is lost.
 
+- **Searches over ticks (Built 2026-12-22, evening).** What a crushed storey or a blown hole left hanging is searched for by
+  `coarse.rs Search`: `SEARCH_WORK` neighbours a tick, the rest on the next ones (one search was up to 450 ms); a hole and its
+  rim are separate ticks, a tower is weighed the tick before it is judged, falling pieces punch a hole at most every
+  `SMASH_GAP` ticks. A hole forgets the occupancy known around it only (`Coarse::forget`), not the whole city's.
+  `meteor-storm`: 24-35 ms average (66 before), worst 57-105 (281). **Still over the 33 ms target**, as is `titan-downtown`
+  (one 80-100 ms frame).
+- `has_support` asks a coarse piece about bricks, which is what it rests on; before, resting pieces were woken for ever.
+- The far mesh cache (`LOD_MB`) trims by its overshoot and waits for the result (`TALL_SETTLE`): it used to drop and rebuild
+  ~100 MB of downtown in a loop.
+
 ## [blast] Energy against hold (Built 2026-12-22; `blast.rs`)
 One rule for what any blast breaks: every material has a `hold` (by tier: 0.5, 2, 10, 30, 90, 300; rows override: soil,
 grass, ice 1, sandstone 8, asphalt 14, marble 16, basalt 45), every power tier a `PUSH` (0.2, 0.7, 3, 10, 30, 100).
@@ -1539,6 +1549,13 @@ grass, ice 1, sandstone 8, asphalt 14, marble 16, basalt 45), every power tier a
 - Plain materials (noise, mottle) lose 55 % of their voxel-to-voxel tone close up too, so concrete reads as one surface.
 - Rough non-metals get hand-sized stains and a faint relief near the camera. Paving is slabs in running bond with joints
   filtered by pixel size (row kind 2). Material row 0 is every plain-coloured part: it takes none of this.
+- **Shading cost (2026-12-22, RTX 4070, 1080p, district loaded).** Every detail layer is skipped once a pixel outgrows it.
+  Mirrors are traced only inside the reflection grids round the player; beyond them metal mirrors sky and town
+  (`outdoor_env`): far metal used to march 48 empty cells and return grey (5 ms of an aerial view). Lamps are told out of
+  reach before their row is copied (2 ms). Street 16.5 → 11.6 ms, aerial 21.6 → 13.6, village 10.3 → 7.9.
+- **Buildings load coarse first.** Slices without a stand-in are built at 80 cm at once (`SEG_FIRST`), then sharpened;
+  tall ones keep their stand-in until the sharp mesh is in. Workers have `QUEUE` jobs each. A jump to downtown: blocks
+  stood empty ~10 s, now all stand in ~1.5 s, sharp in ~5 s. Headless `ready` waits for these too.
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
@@ -1630,7 +1647,7 @@ Rule: a cheap stand-in at every distance; only what is touched becomes voxels (s
 **Plants, second cut (Built 2026-12-22, `plants.rs`):** one mesh per `PLANTS` row × 3 shapes × 3 distances (36 m, 120 m),
 grown from numbers: bent trunk with furrowed bark, branches, leaves as small two-sided sprays lit as their clump's round;
 conifers in hanging boughs. Instances scale, turn and tint them; `voxel.wgsl` sways them (instance flag `SWAY`). Levels are
-picked again every 12 m walked. Still off by default (`veg on`) until its frame cost is measured. Not yet: grass blades,
+picked again every 12 m walked. On by default again: +0.5 ms in the village (RTX 4070, 1080p). Not yet: grass blades,
 far impostors, trees that break into pieces or burn.
 **Residents, second cut (Built 2026-12-22, `people.rs`):** a jointed figure of rounded parts (knees, elbows, hands, shoes,
 hair, face close up, coats, skirts, caps, bags), build, skin and clothes picked from tables by who it is

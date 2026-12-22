@@ -35,6 +35,8 @@ pub const FINE_REACH: f32 = 40.0;
 pub const LOD_MB: f32 = 500.0;
 pub const TALL_MIN: f32 = 60.0;
 const TALL_BACK: f32 = 0.75;
+/// Steps between two changes of that reach.
+const TALL_SETTLE: u32 = 30;
 /// Clusters of tall structures are kept until this far past `tall_m` (m).
 const TALL_KEEP: f32 = 20.0;
 /// Clusters a worker batch rebuilds after a change, and for level changes.
@@ -85,6 +87,8 @@ const SEG_CELLS: i32 = crate::standin::SEG * crate::standin::CELL;
 /// a frame.
 const SEG_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
 const SEG_EDITS: usize = 24;
+/// Detail a slice is built at first, whatever its distance (`seg_level`'s coarsest).
+const SEG_FIRST: u8 = 3;
 /// Slices let go of a frame once out of reach (a jump across the map leaves a whole district behind).
 const SEG_LEAVE: usize = 6;
 
@@ -156,6 +160,7 @@ pub struct Lod {
     pub near: HashSet<CKey>,
     /// MB the clusters' meshes hold now (told by the renderer each frame).
     pub used_mb: f32,
+    tall_wait: u32,
     /// Camera at the last full scan, and that scan's clusters still to build (nearest last); `todo_full` when the
     /// scan had more than it kept.
     tall_at: Option<[f32; 3]>,
@@ -174,7 +179,7 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || worker(terrain, wrx, wtx))
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
@@ -235,6 +240,11 @@ impl Lod {
             let seg = old.remove(&id).unwrap_or(Seg { a, b, lo, hi, tall: crate::standin::is_tall(s), level: None, out: None, dirty: None });
             self.segs.insert(id, seg);
         }
+    }
+
+    /// Slices waiting for a worker or out with one.
+    pub fn seg_pending(&self) -> usize {
+        self.seg_todo + self.work.out
     }
 
     /// Is cluster `c` drawn on its own (damaged, and its own mesh is in)? Until that mesh arrives its slice draws it: a
@@ -339,7 +349,10 @@ impl Lod {
             if d > if s.tall { self.tall_m } else { crate::far::REACH } {
                 continue;
             }
-            let l = seg_level(d, s.level);
+            // (where nothing stands yet, first a coarse shape: built sharp at once, the near ones kept whole districts
+            // empty for ten seconds. A tall one has its stand-in, which looks better than the coarse shape)
+            let bare = s.level.is_none() && !s.tall;
+            let l = if bare { SEG_FIRST } else { seg_level(d, s.level) };
             let due = s.dirty.is_some_and(|t| t <= now);
             if s.level == Some(l) && !due {
                 continue;
@@ -347,10 +360,9 @@ impl Lod {
             // seconds-to-notice order: nothing drawn there yet first, then damage, then a change of detail
             let c = [0, 1, 2].map(|k| (s.lo[k] + s.hi[k]) as f32 * 0.5 * VS - cam[k]);
             let ahead = c[0] * dir[0] + c[1] * dir[1] + c[2] * dir[2] > -40.0;
-            let w = (d + 5.0) * if ahead { 1.0 } else { 3.0 } * if s.level.is_none() { 1.0 } else if due { 1.5 } else { 2.5 };
+            let w = (d + 5.0) * if ahead { 1.0 } else { 3.0 } * if bare { 0.5 } else if s.level.is_none() { 1.0 } else if due { 1.5 } else { 2.5 };
             want.push((w, *id, l));
         }
-        self.seg_todo = want.len();
         while self.work.out < self.work.cap && !want.is_empty() {
             let i = (0..want.len()).min_by(|&a, &b| want[a].0.total_cmp(&want[b].0)).unwrap();
             let (_, id, l) = want.swap_remove(i);
@@ -365,6 +377,7 @@ impl Lod {
             }
             self.work.send(crate::segments::Job { id, a, b, level: l, skip });
         }
+        self.seg_todo = want.len();
     }
 
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
@@ -434,10 +447,15 @@ impl Lod {
         }
         if !self.busy {
             // the memory cap: tall structures turn into stand-ins nearer or farther
-            if self.used_mb > LOD_MB && self.tall_m > TALL_MIN {
-                self.tall_m = (self.tall_m - 8.0).max(TALL_MIN);
+            // (one step, then wait until what it lets go is gone and measured: stepping on meanwhile threw away and
+            // built again a hundred megabytes of downtown, round and round)
+            self.tall_wait = self.tall_wait.saturating_sub(1);
+            if self.used_mb > LOD_MB && self.tall_m > TALL_MIN && self.tall_wait == 0 {
+                // (what is held goes by the area in reach)
+                self.tall_m = (self.tall_m * (LOD_MB / self.used_mb).sqrt()).min(self.tall_m - 8.0).max(TALL_MIN);
+                self.tall_wait = TALL_SETTLE;
                 self.tall_at = None;
-            } else if self.used_mb < LOD_MB * TALL_BACK && self.tall_m < crate::standin::STANDIN_M && self.todo.is_empty() {
+            } else if self.used_mb < LOD_MB * TALL_BACK && self.tall_m < crate::standin::STANDIN_M && self.todo.is_empty() && self.seg_pending() == 0 && self.tall_wait == 0 {
                 self.tall_m = (self.tall_m + 8.0).min(crate::standin::STANDIN_M);
                 self.tall_at = None;
             }

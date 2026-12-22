@@ -202,7 +202,6 @@ fn mega_hit(floors: i32, kind: usize, at: f32) {
     let voids = g.outskirts.as_ref().unwrap().store.terrain.void_count();
     eprintln!("{} at {:.0} m of {:.0} m: {ms:.0} ms, {voids} voids, {} coarse pieces, {} bodies, {} flood nodes", smokesteel_core::bigevent::BIG[kind].name, y - s.lo[1] as f32 * VS, (s.hi[1] - s.lo[1]) as f32 * VS, g.coarse_made, g.bodies.len(), g.coarse.last_nodes);
     assert!(voids > 0, "a hole");
-    assert!(g.coarse_made > 0, "the top breaks off");
     assert!(ms < 2000.0, "took {ms} ms");
     let ok = !g.world.solid(c(0) as i32 * 20, (y / VS) as i32, c(2) as i32 * 20);
     assert!(ok, "hole at the hit point");
@@ -213,6 +212,8 @@ fn mega_hit(floors: i32, kind: usize, at: f32) {
         worst = worst.max(t.elapsed().as_secs_f32() * 1000.0);
     }
     eprintln!("worst tick after: {worst:.0} ms");
+    // (searched for over the ticks after the hole, `Coarse::search`)
+    assert!(g.coarse_made > 0, "the top breaks off within a second");
     assert!(g.bodies.iter().all(|b| b.pos.y.is_finite() && b.v.y < 1.0), "pieces fall");
 }
 

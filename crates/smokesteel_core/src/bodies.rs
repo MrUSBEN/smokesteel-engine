@@ -365,6 +365,21 @@ impl Game {
         let lo = pts.iter().fold(f32::MAX, |a, p| a.min(p.y));
         let low: Vec<V3> = pts.into_iter().filter(|p| p.y < lo + SUPPORT_BAND).collect();
         let (w, os) = (&self.world, self.outskirts.as_deref());
+        // a coarse piece rests on bricks (`world_contacts`): what fills any of the brick under it holds it up. (Asked
+        // about the 14 cm under it, it was woken and came to rest again for ever.)
+        if b.scale * 2 >= crate::coarse::B {
+            let n = crate::coarse::B;
+            let mut seen = std::collections::HashSet::new();
+            for p in &low {
+                for d in [0.0, 0.14] {
+                    let c = (*p - v3(0.0, d, 0.0)).cell();
+                    let k = [c.0.div_euclid(n), c.1.div_euclid(n), c.2.div_euclid(n)];
+                    if seen.insert(k) && (0..n * n * n / 8).any(|i| solid_at(w, os, k[0] * n + i % (n / 2) * 2, k[1] * n + i / (n * n / 4) * 2, k[2] * n + i / (n / 2) % (n / 2) * 2)) {
+                        return true;
+                    }
+                }
+            }
+        }
         for p in &low {
             for d in [0.04, 0.09, 0.14] {
                 let (x, y, z) = (*p - v3(0.0, d, 0.0)).cell();
@@ -1057,6 +1072,7 @@ impl Game {
             // in clear air, nothing to touch: a few block lookups instead of every sample
             if let Some(t) = &t {
                 let (p, r) = (self.bodies[bi].pos, self.bodies[bi].rad);
+                let _tn = Tdbg::new("wc_near");
                 if !coarse.borrow_mut().maybe_near(w, t, p, r) {
                     return 0;
                 }
@@ -1073,6 +1089,7 @@ impl Game {
                 }
                 solid_at(w, os, x, y, z)
             };
+            let _ts = Tdbg::new(if sc > 1 { "wc_coarse" } else { "wc_fine" });
             let b = &mut self.bodies[bi];
             for k in 0..b.samp.len() {
                 let p = b.q.rot(b.samp[k]) + b.pos;
@@ -1117,8 +1134,11 @@ impl Game {
                 b.pos += best_n * (best * 0.6);
             }
         }
-        for (p, s) in impacts {
-            self.impact_fx(bi, p, s);
+        {
+            let _tf = Tdbg::new("wc_fx");
+            for (p, s) in impacts {
+                self.impact_fx(bi, p, s);
+            }
         }
         // a strike can shatter or split bodies: find this one again by id each time
         let id = self.bodies[bi].id;
@@ -1290,10 +1310,10 @@ impl Game {
 
     /// A heavy piece coming down on something built breaks a hole into it as wide as the energy pays for (`SMASH_J` a
     /// cubic metre of building, which is mostly air), up to a share of the piece's own size: the floors it went
-    /// through are gone and what stood on them follows by the support rule. One a tick; the ground is not its job.
+    /// through are gone and what stood on them follows by the support rule. One every `SMASH_GAP`; the ground is not its job.
     fn smash_built(&mut self, bi: usize, p: V3, e: f32) {
         let b = &self.bodies[bi];
-        if b.scale < 2 || self.smash_at == self.tick {
+        if b.scale < 2 || self.tick < self.smash_at + SMASH_GAP {
             return;
         }
         let Some(os) = self.outskirts.as_ref() else { return };
@@ -2594,6 +2614,8 @@ const CRUMPLE_MAX: f32 = 0.35;
 const SMASH_J: f32 = 1.0e5;
 const SMASH_SHARE: f32 = 0.35;
 const SMASH_MIN: f32 = 1.2;
+/// Ticks between two such holes, over all falling pieces.
+const SMASH_GAP: u64 = 4;
 const SMASH_MAX: f32 = 9.0;
 pub const FRACTURE_NEAR_M: f32 = 30.0;
 pub const FRACTURE_FAR_M: f32 = 150.0;

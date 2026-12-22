@@ -69,6 +69,9 @@ const B3: usize = (B * B * B) as usize;
 pub const MAX_L: u8 = 5;
 /// A block is used whole only this many of its own sizes (Chebyshev) from every change.
 pub const NEAR: i32 = 2;
+/// Neighbours a waiting search (`Search`) looks at a tick, over all of them; one not known yet counts `SEARCH_NEW`.
+const SEARCH_WORK: usize = 24_000;
+const SEARCH_NEW: usize = 12;
 /// At most this many nodes per flood; a bigger structure counts as standing.
 pub const MAX_NODES: usize = 400_000;
 /// Work a tick may spend breaking off huge components (blocks, and 64 loose cells as one) before the rest wait.
@@ -96,6 +99,40 @@ struct Part {
     anchor: bool,
 }
 
+/// A search for what lost its support, which may go on over several ticks (`Coarse::search`).
+#[derive(Default)]
+struct Search {
+    near: Vec<([i32; 6], u8)>,
+    seeds: Vec<Node>,
+    /// Blocks already told: standing, or falling.
+    held: FxMap<Node, bool>,
+    out: Vec<Comp>,
+    /// The piece being walked when the tick's work ran out.
+    front: Option<Front>,
+    nodes: usize,
+    big: usize,
+}
+
+struct Front {
+    seen: Vec<Node>,
+    q: VecDeque<Node>,
+    local: FxSet<Node>,
+}
+
+impl Search {
+    fn new(near: Vec<([i32; 6], u8)>, mut seeds: Vec<Node>) -> Search {
+        // (taken from the back)
+        seeds.reverse();
+        Search { near, seeds, ..Default::default() }
+    }
+}
+
+/// A search waiting its turn, and the way what it finds leans.
+pub(crate) struct Waiting {
+    s: Search,
+    lean: V3,
+}
+
 /// A brick near a change: its parts.
 struct Fine {
     parts: Vec<Part>,
@@ -111,6 +148,10 @@ pub struct Coarse {
     /// Blocks of each level 1.. holding a stored page, and the page count they were made at.
     stored: Vec<FxSet<[i32; 3]>>,
     stored_n: usize,
+    /// Holes whose rim is still to be searched for what they left hanging (`void_sphere`): cell, radius, rim level.
+    pub(crate) shells: VecDeque<([i32; 3], i32, u8)>,
+    /// Searches under way, oldest first.
+    pub(crate) searches: VecDeque<Waiting>,
     /// Nodes flooded in the last `find`, and of them blocks above bricks (F3 / tests).
     pub last_nodes: usize,
     pub last_big: usize,
@@ -166,6 +207,20 @@ impl Coarse {
         self.cache.clear();
     }
 
+    /// Blocks inside cells `lo..hi` became voids, which took the generator from version `was` to `now`: forget what was
+    /// known there and keep the rest. (Forgetting the whole city at every hole, a meteor storm's falling pieces spent
+    /// 9 ms a frame finding out again what is solid.)
+    fn forget(&mut self, lo: [i32; 3], hi: [i32; 3], was: usize, now: usize) {
+        if self.gen != was {
+            return;
+        }
+        self.cache.retain(|b, _| {
+            let n = side(b.0) * B;
+            (0..3).any(|a| b.1[a] * n >= hi[a] || (b.1[a] + 1) * n <= lo[a])
+        });
+        self.gen = now;
+    }
+
     /// Unsupported components around the changed boxes (inclusive global cell boxes x0, x1, z0, z1, y0, y1, as
     /// `World::stab_boxes`), each grown by `reach` cells: bricks touching a grown box are split into parts, the rest
     /// are read as blocks of the level their distance gives. Every part of a changed brick that cannot reach the
@@ -209,7 +264,7 @@ impl Coarse {
 
     /// Unsupported components around a hole of radius `rr` cells at cell `c` whose rim is blocks of level `lb`
     /// (`void_sphere`): solid blocks of that level along the rim are the seeds; detail around the hole is `lb`.
-    pub fn find_shell(&mut self, w: &World, t: &Terrain, c: [i32; 3], rr: i32, lb: u8) -> Vec<Comp> {
+    fn find_shell(&mut self, w: &World, t: &Terrain, c: [i32; 3], rr: i32, lb: u8) -> Search {
         self.refresh(w, t);
         let n = side(lb) * B;
         let reach = rr + n * 2;
@@ -247,7 +302,7 @@ impl Coarse {
                 let far_p = [0, 1, 2].map(|a| if (c[a] - o[a]).abs() > (c[a] - (o[a] + m - 1)).abs() { o[a] } else { o[a] + m - 1 });
                 !(d(near_p) > r_out + m as f32 || d(far_p) + (m as f32) < r_in || o[1] + m <= 0)
             });
-            self.warm(t, &stack);
+            self.warm(w, t, &stack);
             let mut next: Vec<Blk> = Vec::new();
             for b in std::mem::take(&mut stack) {
                 if self.occ(w, t, b) & SOLID == 0 {
@@ -267,18 +322,34 @@ impl Coarse {
             }
             stack = next;
         }
-        self.flood(w, t, &FxMap::default(), &near, seeds)
+        Search::new(near, seeds)
     }
 
-    /// Work out what the blocks above brick size in `list` hold, on every core, into the cache.
-    fn warm(&mut self, t: &Terrain, list: &[Blk]) {
-        let mut miss: Vec<(Blk, u8)> = list.iter().filter(|b| b.0 > 0 && !self.cache.contains_key(*b)).map(|b| (*b, 0)).collect();
+    /// Work out what the blocks in `list` hold, on every core, into the cache (`occ` asks one at a time).
+    fn warm(&mut self, w: &World, t: &Terrain, list: &[Blk]) {
+        let known = |b: &Blk| self.cache.contains_key(b) || b.0 == 0 && w.mat.has_page(idx(b.1[0] * B, b.1[1] * B, b.1[2] * B));
+        let mut miss: Vec<(Blk, u8, (i32, i32))> = list.iter().filter(|b| !known(b)).map(|b| (*b, 0, (0, 0))).collect();
         if miss.len() < 64 {
             return;
         }
-        let mut parts: Vec<&mut [(Blk, u8)]> = miss.chunks_mut(16).collect();
-        crate::pool::par_each(&mut parts, |_, p| p.iter_mut().for_each(|(b, v)| *v = occ_block(t, *b)));
-        self.cache.extend(miss);
+        let cols = &self.cols;
+        let mut parts: Vec<&mut [(Blk, u8, (i32, i32))]> = miss.chunks_mut(16).collect();
+        crate::pool::par_each(&mut parts, |_, p| {
+            for (b, v, g) in p.iter_mut() {
+                if b.0 > 0 {
+                    *v = occ_block(t, *b);
+                } else {
+                    *g = cols.get(&[b.1[0], b.1[2]]).copied().unwrap_or_else(|| ground(t, b.1));
+                    *v = occ_brick(w, t, b.1, *g);
+                }
+            }
+        });
+        for (b, v, g) in miss {
+            self.cache.insert(b, v);
+            if b.0 == 0 {
+                self.cols.insert([b.1[0], b.1[2]], g);
+            }
+        }
     }
 
     /// Drop caches the generator or the stored pages outdated.
@@ -306,7 +377,16 @@ impl Coarse {
     /// Flood from `seeds` over split bricks `fine` and blocks whose level follows the distance to `near` (boxes in
     /// bricks, inclusive, each with the finest level used next to it).
     fn flood(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, near: &[([i32; 6], u8)], seeds: Vec<Node>) -> Vec<Comp> {
+        let mut s = Search::new(near.to_vec(), seeds);
+        self.search(w, t, fine, &mut s, &mut usize::MAX.clone());
+        s.out
+    }
+
+    /// Carry search `s` on until it is through (true) or `work` neighbours were looked at. The world may change in
+    /// between: a change brings its own search, and what is gone by the end is left out by the caller.
+    fn search(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, s: &mut Search, work: &mut usize) -> bool {
         let _tf = crate::bodies::Tdbg::new("coarse_flood");
+        let Search { near, seeds, held, out, front, nodes, big } = s;
         // the level of the block holding brick b: the biggest whose box is far enough from every change (or no finer
         // than that change's own level)
         let level_of = |b: [i32; 3]| -> u8 {
@@ -327,21 +407,26 @@ impl Coarse {
             let n = side(l);
             Node { l, k: [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)], p: 0 }
         };
-        let mut held: FxMap<Node, bool> = FxMap::default();
-        let mut out = Vec::new();
-        let (mut nodes, mut big) = (0usize, 0usize);
         const DIRS: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
         let mut nbs: Vec<[i32; 3]> = Vec::new();
-        for seed in seeds {
-            if held.contains_key(&seed) {
-                continue;
-            }
-            let mut seen: Vec<Node> = vec![seed];
-            let mut q = VecDeque::from([seed]);
-            let mut local: FxSet<Node> = FxSet::default();
-            local.insert(seed);
+        loop {
+            let Front { mut seen, mut q, mut local } = match front.take() {
+                Some(f) => f,
+                None => {
+                    let Some(seed) = seeds.pop() else { break };
+                    if held.contains_key(&seed) {
+                        continue;
+                    }
+                    Front { seen: vec![seed], q: VecDeque::from([seed]), local: FxSet::from_iter([seed]) }
+                }
+            };
             let mut stands = false;
-            while let Some(n) = q.pop_front() {
+            loop {
+                if *work == 0 {
+                    *front = Some(Front { seen, q, local });
+                    return false;
+                }
+                let Some(n) = q.pop_front() else { break };
                 let split_here = if n.l == 0 { fine.get(&n.k) } else { None };
                 let anchor = match split_here {
                     Some(f) => f.parts[n.p as usize].anchor,
@@ -385,6 +470,7 @@ impl Coarse {
                         }
                         u += st;
                     }
+                    let known = self.cache.len();
                     for &b in nbs.iter() {
                         let m = node_of(b);
                         if m.l == 0 {
@@ -419,10 +505,11 @@ impl Coarse {
                             q.push_back(m);
                         }
                     }
+                    *work = work.saturating_sub(nbs.len() + (self.cache.len() - known) * SEARCH_NEW);
                 }
             }
-            nodes += seen.len();
-            big += seen.iter().filter(|n| n.l > 0).count();
+            *nodes += seen.len();
+            *big += seen.iter().filter(|n| n.l > 0).count();
             if stands {
                 for n in seen {
                     held.insert(n, true);
@@ -459,9 +546,9 @@ impl Coarse {
                 out.push(comp);
             }
         }
-        self.last_nodes = nodes;
-        self.last_big = big;
-        out
+        self.last_nodes = *nodes;
+        self.last_big = *big;
+        true
     }
 
     /// Occupancy of a far block (cached; a brick with a stored page is read every time: rubble settling, fire and
@@ -913,6 +1000,8 @@ impl Game {
     /// Take whole blocks out of the world: voids in the generator, stored pages `pages` (inside them) and stored
     /// chunks cleared, caches and water columns redone over `lo..hi`, the renderer told (`scar_boxes`).
     fn drop_blocks(&mut self, t: &Terrain, blocks: &[Blk], pages: &[usize], lo: [i32; 3], hi: [i32; 3]) {
+        let ver = || t.structures.version() + t.version();
+        let was = ver();
         t.add_voids(blocks);
         for &p in pages {
             for layer in [&mut self.world.mat, &mut self.world.shade, &mut self.world.crack, &mut self.world.burn] {
@@ -947,6 +1036,7 @@ impl Game {
                 b[k] = b[k].max((q.1[k] + 1) * n);
             }
         }
+        self.coarse.forget(a, b, was, ver());
         self.world.mat.regen_box(a, b);
         self.world.shade.regen_box(a, b);
         let _tc = crate::bodies::Tdbg::new("dc_cols");
@@ -976,14 +1066,7 @@ impl Game {
             }
         }
         let near = vec![([foot.0[0].div_euclid(B), lo[1].div_euclid(B), foot.0[2].div_euclid(B), (foot.1[0] - 1).div_euclid(B), (hi[1] - 1).div_euclid(B), (foot.1[2] - 1).div_euclid(B)], 0)];
-        let comps = self.coarse.flood(&self.world, t, &FxMap::default(), &near, seeds);
-        // (the huge ones next tick: finding them and breaking them off is a frame's work each)
-        let (mut big, small): (Vec<Comp>, Vec<Comp>) = comps.into_iter().partition(|c| c.bound() >= COARSE_FROM);
-        big.iter_mut().for_each(|c| c.lean = lean);
-        self.coarse_q.extend(big);
-        if !small.is_empty() {
-            self.break_off(small);
-        }
+        self.coarse.searches.push_back(Waiting { s: Search::new(near, seeds), lean });
     }
 
     /// Blow a hole of radius `r` m at global point `c` through everything built (a mega missile, `BIG` rows with
@@ -1076,11 +1159,47 @@ impl Game {
             self.remove_body(id);
         }
         drop(_t2);
-        let _t3 = crate::bodies::Tdbg::new("vs_shell");
-        let comps = self.coarse.find_shell(&self.world, &t, cc, rr, lmin);
-        if !comps.is_empty() {
-            self.break_off(comps);
-        }
+        // (what it left hanging is the next ticks' work: the hole and the search were up to 120 ms in one)
+        self.coarse.shells.push_back((cc, rr, lmin));
         voids.len()
+    }
+
+    /// Search the rim of the oldest hole still waiting for what lost its support, and break that off.
+    pub(crate) fn step_shell(&mut self) {
+        let Some((c, rr, lb)) = self.coarse.shells.pop_front() else { return };
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
+        let _t = crate::bodies::Tdbg::new("vs_shell");
+        let s = self.coarse.find_shell(&self.world, &t, c, rr, lb);
+        self.coarse.searches.push_back(Waiting { s, lean: V3::ZERO });
+    }
+
+    /// Carry the waiting searches on by one tick's work, and break off what a finished one found.
+    pub(crate) fn step_searches(&mut self) {
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
+        self.coarse.refresh(&self.world, &t);
+        let mut work = SEARCH_WORK;
+        while let Some(mut j) = self.coarse.searches.pop_front() {
+            if !self.coarse.search(&self.world, &t, &FxMap::default(), &mut j.s, &mut work) {
+                self.coarse.searches.push_front(j);
+                return;
+            }
+            let mut comps = std::mem::take(&mut j.s.out);
+            // (what another change took meanwhile)
+            for c in &mut comps {
+                c.blocks.retain(|b| self.coarse.occ(&self.world, &t, *b) & SOLID != 0);
+            }
+            comps.retain(|c| c.bound() > 0);
+            if comps.is_empty() {
+                continue;
+            }
+            // (the huge ones next tick: finding them and breaking them off is a frame's work each)
+            let (mut big, small): (Vec<Comp>, Vec<Comp>) = comps.into_iter().partition(|c| c.bound() >= COARSE_FROM);
+            big.iter_mut().for_each(|c| c.lean = j.lean);
+            self.coarse_q.extend(big);
+            if !small.is_empty() {
+                self.break_off(small);
+            }
+            return;
+        }
     }
 }

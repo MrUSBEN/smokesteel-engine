@@ -2190,7 +2190,7 @@ impl Renderer {
 
     /// Far LOD clusters drawn, and finished meshes waiting to upload.
     pub fn far_load(&self) -> (usize, f32) {
-        self.lod.as_ref().map_or((0, 0.0), |l| (l.seg_todo + self.lod_todo.len() + self.slice_todo.len(), l.used_mb))
+        self.lod.as_ref().map_or((0, 0.0), |l| (l.seg_pending() + self.lod_todo.len() + self.slice_todo.len(), l.used_mb))
     }
     pub fn lod_counts(&self) -> (usize, usize) {
         (self.lod_mesh.len(), self.lod_todo.len())

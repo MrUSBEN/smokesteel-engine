@@ -1400,6 +1400,10 @@ impl Game {
         // (a tick breaks off what waits or looks for more, not both)
         if !self.coarse_q.is_empty() {
             self.drain_coarse(crate::coarse::COARSE_WORK);
+        } else if !self.coarse.searches.is_empty() {
+            self.step_searches();
+        } else if !self.coarse.shells.is_empty() {
+            self.step_shell();
         } else if !self.is_frozen(sys::STRUCTURE) {
             self.step_load();
         }

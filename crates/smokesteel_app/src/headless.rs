@@ -153,7 +153,9 @@ impl Ctx {
             "load" => g.loads.last_use as f64,
             "collapses" => g.loads.collapses as f64,
             "voids" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.void_count()) as f64,
-            "hovering" => (0..g.bodies.len()).filter(|&i| g.bodies[i].sleep && !g.has_support(i)).count() as f64,
+            // (at rest for longer than the audit takes to come round, `AUDIT_TICKS`: it wakes what lost its support, so
+            // only a piece it fails to bring down counts)
+            "hovering" => (0..g.bodies.len()).filter(|&i| g.bodies[i].sleep && g.bodies[i].still > 0.5 && !g.has_support(i)).count() as f64,
             "building_floors" => g.buildings.iter().flatten().last().map_or(0.0, |p| p.floors as f64),
             "edit_undo" => g.edits.history().0 as f64,
             "edit_redo" => g.edits.history().1 as f64,
@@ -689,7 +691,7 @@ impl Ctx {
                     }
                 }
             }
-            // veg [off]: the vegetation layer (off by default)
+            // veg [off]: the vegetation layer (on by default)
             "veg" => g.veg.on = parts.get(1) != Some(&"off"),
             // jeep X Z [YAW]: park a jeep on the ground at global metres (x, z)
             "jeep" => {
@@ -773,19 +775,19 @@ impl Ctx {
             "wait" => self.step(f(1)?),
             "ready" => {
                 // ready [S]: run whole frames until the world around the camera has loaded (window chunks, ground tiles,
-                // far LOD, near meshes all caught up), at most S seconds of frames (default 20): a bench after it
+                // far LOD, near meshes, whole buildings all caught up), at most S seconds of frames (default 20): a bench after it
                 // times the scene, not the load (the stress rows measured the load's tail: lava flood 23 vs 15 ms)
                 let max = (parts.get(1).and_then(|v| v.parse::<f32>().ok()).unwrap_or(20.0) / DT) as usize;
                 let mut n = 0;
                 let mut calm = 0;
                 // last frame each queue was busy, and its largest length: window chunks, ground tiles, far LOD, near
-                let mut last = [0usize; 4];
-                let mut most = [0usize; 4];
+                let mut last = [0usize; 5];
+                let mut most = [0usize; 5];
                 while n < max {
                     self.frame_once();
                     n += 1;
-                    let q = [self.r.stats.stream.0, self.r.ground_counts().1, self.r.lod_counts().1, self.r.near_pending()];
-                    for i in 0..4 {
+                    let q = [self.r.stats.stream.0, self.r.ground_counts().1, self.r.lod_counts().1, self.r.near_pending(), self.r.far_load().0];
+                    for i in 0..5 {
                         if q[i] > 0 {
                             last[i] = n;
                             most[i] = most[i].max(q[i]);
@@ -797,9 +799,9 @@ impl Ctx {
                     }
                 }
                 self.log.push(format!(
-                    "ready after {n} frames{} (busy until frame / most queued: window {}/{}, ground {}/{}, lod {}/{}, near {}/{})",
+                    "ready after {n} frames{} (busy until frame / most queued: window {}/{}, ground {}/{}, lod {}/{}, near {}/{}, buildings {}/{})",
                     if calm >= 10 { "" } else { " (still loading)" },
-                    last[0], most[0], last[1], most[1], last[2], most[2], last[3], most[3]
+                    last[0], most[0], last[1], most[1], last[2], most[2], last[3], most[3], last[4], most[4]
                 ));
             }
             "money" => g.money = f(1)? as i64,

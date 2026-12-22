@@ -180,7 +180,10 @@ fn ground_albedo(base: vec3<f32>, wpos: vec3<f32>, n: vec3<f32>, grain: f32, gra
         fine += grain * (hash3i(vec3<i32>(floor(gp / VS_M * grain_res)) + vec3<i32>(7, 3, 11)) - 0.5) * 2.0;
     }
     let k_mid = 1.0 - smoothstep(0.12, 0.45, px);
-    let mid = (vnoise3(gp * 2.0) - 0.5) * 0.22 + (vnoise3(gp * 0.45 + 5.3) - 0.5) * 0.14;
+    var mid = 0.0;
+    if (k_mid > 0.0) {
+        mid = (vnoise3(gp * 2.0) - 0.5) * 0.22 + (vnoise3(gp * 0.45 + 5.3) - 0.5) * 0.14;
+    }
     var a = base * (1.0 + fine * k_fine + mid * k_mid);
     if (g.origin.w > 0.5) {
         let q = vec3<f32>(gp.x, 0.0, gp.z);
@@ -405,6 +408,9 @@ fn big_fog(c: vec3<f32>, wpos: vec3<f32>) -> vec3<f32> {
     ins *= mix(vec3<f32>(0.05, 0.07, 0.12), vec3<f32>(1.0), g.wsun.w);
     var col = c * tr + ins * (1.0 - tr);
     let edge = smoothstep(g.fog_far.x * 0.85, g.fog_far.x, d);
+    if (edge <= 0.0) {
+        return col;
+    }
     let hz = normalize(vec3<f32>(dir.x, max(dir.y, 0.0) * 0.35, dir.z));
     return mix(col, sky_haze(hz), edge);
 }
@@ -662,6 +668,9 @@ fn reflect_trace(p: vec3<f32>, d: vec3<f32>, nf: i32) -> vec4<f32> {
             }
         }
     }
+    if (big_world()) {
+        return vec4<f32>(acc + thru * outdoor_env(d), 1.0);
+    }
     return vec4<f32>(acc + thru * g.fog.rgb, 1.0);
 }
 
@@ -689,12 +698,15 @@ fn dyn_lights(n: vec3<f32>, v: vec3<f32>, wpos: vec3<f32>, shin: f32) -> array<v
     var spec = vec3<f32>(0.0);
     let count = u32(g.misc.x);
     for (var i = 0u; i < count; i++) {
-        let l = lights[i];
-        let lv = l.p.xyz - wpos;
-        let d = length(lv);
-        if (d >= l.p.w) {
+        // (out of reach is told from the position alone: copying every lamp's row for every pixel cost 2 ms)
+        let lp = lights[i].p;
+        let lv = lp.xyz - wpos;
+        let d2 = dot(lv, lv);
+        if (d2 >= lp.w * lp.w) {
             continue;
         }
+        let l = lights[i];
+        let d = sqrt(d2);
         let ld = lv / max(d, 1e-4);
         var a = clamp(1.0 - d / l.p.w, 0.0, 1.0);
         a = a * a;
@@ -752,7 +764,7 @@ fn outdoor_env(r: vec3<f32>) -> vec3<f32> {
 /// with a lamp, a blind at some height; lit from the window by day, some by their lamps after dark.
 fn room_view(p: vec3<f32>, d: vec3<f32>, n: vec3<f32>, px: f32) -> vec3<f32> {
     let side = abs(n.x) > abs(n.z);
-    let q = vec2<f32>(select(p.x, p.z, side), p.y) ;
+    let q = vec2<f32>(select(p.x, p.z, side), p.y);
     let dir = vec3<f32>(select(d.x, d.z, side), d.y, max(-dot(d, n), 0.02));
     let cell = floor(q / WINROOM.xy);
     let f = q - cell * WINROOM.xy;
@@ -760,6 +772,15 @@ fn room_view(p: vec3<f32>, d: vec3<f32>, n: vec3<f32>, px: f32) -> vec3<f32> {
     let id = vec3<i32>(i32(cell.x), i32(cell.y), face);
     let h1 = hash3i(id);
     let h2_ = hash3i(id + vec3<i32>(17, 5, 29));
+    // offices keep some lamps on by day; at night about half the rooms are lit
+    let night = 1.0 - clamp(g.wsun.w, 0.0, 1.0);
+    let on = select(0.0, 1.0, h2_ < mix(0.30, 0.36, night));
+    let warm = mix(vec3<f32>(1.0, 0.80, 0.55), vec3<f32>(0.85, 0.94, 1.0), step(0.55, h1));
+    // too small to make out: the average room
+    let mean = vec3<f32>(0.42, 0.40, 0.38) * (sky_amb() * 0.32 + warm * on * mix(0.10, 1.9, night));
+    if (px >= 0.6) {
+        return mean;
+    }
     let far = select(vec2<f32>(0.0), WINROOM.xy, dir.xy > vec2<f32>(0.0));
     let t3 = vec3<f32>((far - f) / select(dir.xy, vec2<f32>(1e-4), abs(dir.xy) < vec2<f32>(1e-4)), WINROOM.z / dir.z);
     let t = min(t3.x, min(t3.y, t3.z));
@@ -779,18 +800,12 @@ fn room_view(p: vec3<f32>, d: vec3<f32>, n: vec3<f32>, px: f32) -> vec3<f32> {
     }
     let z = dir.z * t;
     let day = (sky_amb() * 0.75 + sun_c() * 0.12) * exp(-z * 0.42);
-    // offices keep some lamps on by day; at night about half the rooms are lit
-    let night = 1.0 - clamp(g.wsun.w, 0.0, 1.0);
-    let on = select(0.0, 1.0, h2_ < mix(0.30, 0.36, night));
-    let warm = mix(vec3<f32>(1.0, 0.80, 0.55), vec3<f32>(0.85, 0.94, 1.0), step(0.55, h1));
     var c = alb * (day + warm * on * mix(0.16, 1.7, night)) + warm * lamp * on * mix(1.2, 2.4, night);
     // blinds
     let drop = WINROOM.y * (1.0 - 0.75 * max(h1 * 1.6 - 0.75, 0.0));
     if (f.y > drop) {
         c = vec3<f32>(0.62, 0.61, 0.58) * (sky_amb() * 0.8 + warm * on * night * 1.1) * (0.85 + 0.15 * step(0.5, fract(f.y * 9.0)));
     }
-    // too small to make out: the average room
-    let mean = vec3<f32>(0.42, 0.40, 0.38) * (sky_amb() * 0.32 + warm * on * mix(0.10, 1.9, night));
     return mix(c, mean, smoothstep(0.12, 0.6, px));
 }
 
@@ -868,8 +883,11 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     var n = n0;
     // metal finish: wear (patches of different roughness, scratches, pits, a slightly wavy surface that breaks up
     // reflections) and rolling / grinding streaks along the face
-    let scuff = s.d.w;
-    let brush = s.c.z;
+    // (each kind of detail fades out before a pixel outgrows it and is not worked out past that: far off it only
+    // cost time and shimmered)
+    let px = view_px(wpos);
+    let scuff = s.d.w * (1.0 - smoothstep(0.03, 0.12, px));
+    let brush = s.c.z * (1.0 - smoothstep(0.008, 0.035, px));
     if (scuff > 0.0 || brush > 0.0) {
         let p = wpos * 7.0;
         if (scuff > 0.0) {
@@ -911,10 +929,9 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
         // gentle ground is a stair of 5 cm steps: light it by its lie, not by each step (dark furrows on every meadow)
         n = normalize(n + vec3<f32>(0.0, 3.0, 0.0) * smoothstep(0.55, 0.9, n0.y));
         if (s.c.w > 1.5) {
-            alb *= slabs(wpos, n0, view_px(wpos));
+            alb *= slabs(wpos, n0, px);
         }
     } else {
-        let px = view_px(wpos);
         // voxel tones, joints and speckle melt into the material's mean colour as a pixel grows past them: kept, they
         // shimmer in every street. (Soot and deep cracks are far off the mean: they stay.)
         if (s.e.r + s.e.g + s.e.b > 0.0) {
@@ -932,8 +949,10 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
         }
         if (metal < 0.5 && rough > 0.6 && s.e.r + s.e.g + s.e.b > 0.0) {
             // hand-sized stains, and a surface that is not quite flat: light catches it close up
-            let stain = vnoise3(wpos * 1.9) * 0.6 + vnoise3(wpos * 5.3 + 3.7) * 0.4 - 0.5;
-            alb *= 1.0 + stain * 0.2 * (1.0 - smoothstep(0.1, 0.4, px));
+            let ks = 1.0 - smoothstep(0.06, 0.25, px);
+            if (ks > 0.0) {
+                alb *= 1.0 + (vnoise3(wpos * 1.9) * 0.6 + vnoise3(wpos * 5.3 + 3.7) * 0.4 - 0.5) * 0.2 * ks;
+            }
             let kr = (1.0 - smoothstep(0.004, 0.02, px)) * (rough - 0.6) * 0.45;
             if (kr > 0.0) {
                 let q = wpos * 23.7;
@@ -953,8 +972,11 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     // walls outdoors weather: broad blotches, and rain streaks down upright faces
     if (big_world() && s.c.w < 0.5 && metal < 0.5 && (far_frag || baked_frag)) {
         let up = abs(n0.y);
-        let blot = vnoise3(wpos * vec3<f32>(0.33, 0.21, 0.33)) - 0.5;
-        var k = blot * 0.24;
+        let kb = 1.0 - smoothstep(0.5, 1.5, px);
+        var k = 0.0;
+        if (kb > 0.0) {
+            k = (vnoise3(wpos * vec3<f32>(0.33, 0.21, 0.33)) - 0.5) * 0.24 * kb;
+        }
         let dd = distance(g.cam_pos.xyz, wpos);
         if (up < 0.5 && dd < 160.0) {
             k += (vnoise3(wpos * vec3<f32>(2.6, 0.16, 2.6)) - 0.5) * 0.22 * (1.0 - smoothstep(90.0, 160.0, dd));
@@ -1008,8 +1030,13 @@ fn surface(n0: vec3<f32>, base: vec3<f32>, ao: f32, wpos: vec3<f32>, id: u32, sh
     let fres_r = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0) * (1.0 - rough);
     let wgt = max(fres_r.r, max(fres_r.g, fres_r.b));
     if (q > 0.5 && sharp > 0.01 && wgt > 0.03 && shadows) {
-        let tr = reflect_trace(wpos + n * 0.02, r, select(16, 48, q > 1.5));
-        env = mix(env_rough, tr.rgb, sharp);
+        // (the grids to march through lie round the player: outside them there is only sky and town to mirror)
+        let gp = wpos - g.origin.xyz;
+        if (big_world() && (any(gp < vec3<f32>(0.0)) || any(gp > GI_DIM * GI_CELL))) {
+            env = mix(env_rough, outdoor_env(r) * mix(ao, 1.0, 0.4), sharp);
+        } else {
+            env = mix(env_rough, reflect_trace(wpos + n * 0.02, r, select(16, 48, q > 1.5)).rgb, sharp);
+        }
     }
     c += env * fres_r * mix(ao, 1.0, 0.5);
     // sun

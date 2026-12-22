@@ -60,10 +60,13 @@ pub struct Workers {
     tx: mpsc::Sender<Job>,
     rx: mpsc::Receiver<Done>,
     pub edits: Edits,
-    /// Jobs out now, and the most to have out (one a thread).
+    /// Jobs out now, and the most to have out (`QUEUE` a thread).
     pub out: usize,
     pub cap: usize,
 }
+
+/// Jobs handed to each slice worker ahead of time.
+const QUEUE: usize = 3;
 
 impl Workers {
     pub fn new(terrain: Arc<Terrain>) -> Workers {
@@ -71,7 +74,7 @@ impl Workers {
         let (dtx, rx) = mpsc::channel::<Done>();
         let edits: Edits = Default::default();
         let jrx = Arc::new(Mutex::new(jrx));
-        let cap = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(1, 4);
+        let cap = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(1, 6);
         for i in 0..cap {
             let (jrx, dtx, terrain, edits) = (jrx.clone(), dtx.clone(), terrain.clone(), edits.clone());
             std::thread::Builder::new()
@@ -87,7 +90,8 @@ impl Workers {
                 })
                 .expect("segment worker");
         }
-        Workers { tx, rx, edits, out: 0, cap }
+        // (a few queued behind each: one that is done does not wait for the next frame)
+        Workers { tx, rx, edits, out: 0, cap: cap * QUEUE }
     }
     pub fn send(&mut self, j: Job) {
         if self.tx.send(j).is_ok() {

@@ -391,7 +391,9 @@ impl Game {
                 let (lo, hi) = (f.s.lo[1], f.s.hi[1]);
                 f.weigh(&self.world, &t, lo, hi);
                 self.loads.frames.push(f);
-                self.loads.frames.len() - 1
+                // (weighing a whole tower is a tick's work of its own: judged on the next)
+                self.loads.checks.push(Check { due: tick + 1, ..c });
+                return;
             }
         };
         self.loads.frames[fi].weigh(&self.world, &t, c.lo, c.hi);

@@ -61,9 +61,8 @@ pub struct Plant {
     pub id: u64,
 }
 
-#[derive(Default)]
 pub struct Vegetation {
-    /// The layer switch: off (the default since the 2026-12-22 play-test) no plant is made, drawn or hit.
+    /// The layer switch: off, no plant is made, drawn or hit.
     pub on: bool,
     pub tiles: HashMap<(i32, i32), Vec<Plant>>,
     pub cleared: HashSet<u64>,
@@ -71,6 +70,12 @@ pub struct Vegetation {
     pub count: usize,
     /// Bumped whenever what is drawn changes (renderers may cache).
     pub version: u64,
+}
+
+impl Default for Vegetation {
+    fn default() -> Vegetation {
+        Vegetation { on: true, tiles: HashMap::new(), cleared: HashSet::new(), count: 0, version: 0 }
+    }
 }
 
 fn plant_id(tx: i32, tz: i32, row: usize, cx: i32, cz: i32) -> u64 {

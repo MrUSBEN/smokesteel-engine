@@ -215,3 +215,8 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - perf museum: avg 44.76 ms, worst 94.95 ms (baseline 12.96 / 16.45)
   - perf outskirts-walk: avg 33.05 ms, worst 102.38 ms (baseline 9.57 / 15.07)
   - perf outskirts-fly: avg 74.89 ms, worst 232.14 ms (baseline 11.07 / 17.23)
+- 2026-12-22 — qa quick: 44 passed, 4 failed, 0 notes (218 s)
+  - view village: mean diff 9.93, changed 8.4 % (diff-village.png; `--qa accept` if intended)
+  - view mountains: mean diff 5.24, changed 2.9 % (diff-mountains.png; `--qa accept` if intended)
+  - view weather-fog: mean diff 5.76, changed 3.9 % (diff-weather-fog.png; `--qa accept` if intended)
+  - view weather-storm: mean diff 5.54, changed 8.5 % (diff-weather-storm.png; `--qa accept` if intended)
