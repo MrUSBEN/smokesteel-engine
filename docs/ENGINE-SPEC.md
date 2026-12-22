@@ -1523,6 +1523,16 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
 - Test `a_tower_stands_on_enough_and_falls_towards_what_it_lost`; stress rows `tower-stands`, `tower-foot`; metrics `load`, `collapses`;
   `SMOKESTEEL_TDBG=1` prints each verdict. Cost: 2-4 ms a check, 8-20 ms the tick a storey is lost.
 
+## [blast] Energy against hold (Built 2026-12-22; `blast.rs`)
+One rule for what any blast breaks: every material has a `hold` (by tier: 0.5, 2, 10, 30, 90, 300; rows override: soil,
+grass, ice 1, sandstone 8, asphalt 14, marble 16, basalt 45), every power tier a `PUSH` (0.2, 0.7, 3, 10, 30, 100).
+- Reach = blast radius × (push / hold)^⅓, at most the radius; under half of it no hole, only cracks. A pipe bomb takes a
+  whole brick wall, a 0.7 hole in concrete, and only cracks reinforced concrete.
+- Each crack level takes 28 % off the hold, so the next blast breaks what this one cracked (the second pipe bomb is
+  through reinforced concrete). Rim pieces fly up to 1.8× faster the more they were beaten by.
+- Loose bodies follow the same rule. Hand tools still break by tier (`can_break`), metal by `metalblast.rs`. Blasts from
+  2.5 m up still clear their inside whole (`void_sphere`); the rule shapes their rim.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.

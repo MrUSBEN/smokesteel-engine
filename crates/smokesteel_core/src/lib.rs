@@ -32,6 +32,7 @@ pub mod feedback;
 pub mod fire;
 pub mod fireclock;
 pub mod roomair;
+pub mod blast;
 pub mod blockfire;
 pub mod fluids;
 pub mod fx;

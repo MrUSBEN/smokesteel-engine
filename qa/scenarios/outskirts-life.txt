@@ -3,8 +3,8 @@
 outskirts
 veg
 clock 7.9
-gpos 660 742
-gaim 666.6 33 748.3
+gpos 660 757
+gaim 664.8 33 764.8
 ready
 wait 1
 expect plants > 2000

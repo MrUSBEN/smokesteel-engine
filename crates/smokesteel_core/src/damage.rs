@@ -522,7 +522,20 @@ impl Game {
         // which cells break is worked out a layer at a time on every core (3 M cells for a 3.6 m reach took one core
         // 30 ms); what they do to the world follows here in layer order, so every run and every player gets the same
         let tscan = crate::bodies::Tdbg::new("cw_scan");
-        let brk: Vec<[bool; 2]> = (0..crate::material::MATERIALS.len() as u8).map(|m| [can_break(t, m, p), can_break(t, m, if o.expl { p.saturating_sub(1) } else { p })]).collect();
+        // (tools break by tier; a blast by its strength against each material's hold)
+        let mats = 0..crate::material::MATERIALS.len() as u8;
+        let brk: Vec<bool> = mats.clone().map(|m| !o.expl && can_break(t, m, p)).collect();
+        let beat: Vec<f32> = mats.map(|m| if o.expl { crate::blast::beats(m, p) } else { 0.0 }).collect();
+        let world = &self.world;
+        let breaks = |m: u8, k2: f32, i: usize| -> bool {
+            let b = beat[m as usize];
+            if b == 0.0 {
+                return brk[m as usize];
+            }
+            // (cracks are only looked up where they decide)
+            let e = crate::blast::bite(b, 0);
+            k2 <= e * e || (b < 1.0 && k2 <= crate::blast::bite(b, world.crack[i]).powi(2))
+        };
         #[derive(Default)]
         struct Layer {
             /// Broken cells: box index, squared distance; loose grains among them stay in the box until thrown.
@@ -565,9 +578,11 @@ impl Game {
                     let rb = if jit > 0.0 { r + jit * (hash(x.div_euclid(AREA_BLOCK), y.div_euclid(AREA_BLOCK), z.div_euclid(AREA_BLOCK)) * 2.0 - 1.0) } else { r };
                     let inside = d2 <= rb * rb;
                     let mt = material(m);
-                    if inside && brk[m as usize][(d2 > rb * rb * 0.3) as usize] {
+                    if inside && breaks(m, d2 / (rb * rb).max(1e-9), idx(x, y, z)) {
                         // the far part of the hole is marked by the sign (it may leave as chunks)
-                        out.out.push(((ly * layer + q) as u32, if d2 > rb * rb * 0.5 { -d2 } else { d2 }));
+                        let e = crate::blast::bite(beat[m as usize], 0);
+                        let edge = if e > 0.0 { e * e * 0.5 } else { 0.5 };
+                        out.out.push(((ly * layer + q) as u32, if d2 > rb * rb * edge { -d2 } else { d2 }));
                         if mt.loose == 0 {
                             cells[q] = 0;
                         }
@@ -753,7 +768,7 @@ impl Game {
                 let d = pc - c;
                 let out = if d.len() > 1e-4 { d.norm() } else { v3(0.0, 1.0, 0.0) };
                 let rng = &mut self.fx.rng;
-                let v = out * ((4.0 + rng.f() * 3.0) / (np / 64.0).powf(0.15)) + v3(rng.r(0.8), 1.5, rng.r(0.8));
+                let v = out * ((4.0 + rng.f() * 3.0) * crate::blast::fling(beat[piece[0].m as usize]) / (np / 64.0).powf(0.15)) + v3(rng.r(0.8), 1.5, rng.r(0.8));
                 let w = v3(rng.r(6.0), rng.r(6.0), rng.r(6.0));
                 if let Some(id) = self.create_body(&piece, crate::bodies::WORLD_FRAME, Some(v), Some(w)) {
                     self.gov.pieces_made += 1;
@@ -854,8 +869,13 @@ impl Game {
                         if m == 0 {
                             continue;
                         }
-                        let pw = if o.expl && d2 > r2 * 0.3 { p.saturating_sub(1) } else { p };
-                        if d2 <= r2 && can_break(t, m, pw) {
+                        let broken = if o.expl {
+                            let e = r * crate::blast::bite(crate::blast::beats(m, p), b.gc[k]);
+                            d2 <= e * e
+                        } else {
+                            d2 <= r2 && can_break(t, m, p)
+                        };
+                        if broken {
                             let odds = if material(m).glass { 0.4 } else if o.chunks > 0.0 { o.chunks } else { 0.5 };
                             if self.fx.rng.f() < odds * CHP {
                                 let wp = b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * bvs);
