@@ -233,10 +233,15 @@ impl Game {
                 os.store.saved.push(k);
             }
         }
-        self.world.mat.regen();
-        self.world.shade.regen();
+        if sc.ball.is_some() {
+            self.world.mat.regen_box(lo, hi);
+            self.world.shade.regen_box(lo, hi);
+        } else {
+            self.world.mat.regen();
+            self.world.shade.regen();
+        }
         let tb = std::time::Instant::now();
-        self.cols.scar(&self.world, lo, hi);
+        { let _t = crate::bodies::Tdbg::new("sc_cols"); self.cols.scar(&self.world, lo, hi); }
         let tc = std::time::Instant::now();
         // pages in memory: cut per column
         let cs = crate::world::CS;

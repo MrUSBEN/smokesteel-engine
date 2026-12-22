@@ -1071,7 +1071,10 @@ impl Game {
         // the cells it stands for along the surface (st²); the heat rule spreads it from there
         let st = (((n * n * n) as f32 / 4.0e6).cbrt().ceil() as i32).max(1);
         let h = h * (st * st) as f32;
-        for ly in (1..n - 1).step_by(st as usize) {
+        // a layer at a time on every core, joined in layer order
+        let mut found: Vec<(i32, Vec<(usize, f32)>, Vec<(usize, u8)>)> = (1..n - 1).step_by(st as usize).map(|ly| (ly, Vec::new(), Vec::new())).collect();
+        crate::pool::par_each(&mut found, |_, (ly, lit, soot)| {
+            let ly = *ly;
             for lz in (1..n - 1).step_by(st as usize) {
                 for lx in (1..n - 1).step_by(st as usize) {
                     let i = at(lx, ly, lz);
@@ -1101,6 +1104,10 @@ impl Game {
                     }
                 }
             }
+        });
+        for (_, l, s) in found {
+            lit.extend(l);
+            soot.extend(s);
         }
         for (k, d) in lit {
             self.flame_world(k, tf, h * FACE * fireball_edge(d, r), FIREBALL_S);

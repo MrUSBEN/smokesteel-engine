@@ -38,3 +38,5 @@ edit-spam: outskirts; gpos 640 2540; gaim 648 45 2575; ready; bench 600; spam 30
 edit-spam-after: outskirts; gpos 640 2540; gaim 648 45 2575; ready; bench 600; spam 300 2 648 50 2575 14; bench 1000; bench 200; mem; expect far_todo < 5; expect near_pending < 5; expect nonfinite == 0
 # towers come down when a titan missile takes the ground from under them: nothing may be left standing on air
 titan-downtown: outskirts; geye 1000 260 2200; gaim 650 150 2564; ready; grocket 8 650 115.8 2564; wait 14; bench 30; bench 300; mem; expect hovering == 0; expect nonfinite == 0
+# the user's pile-up (play-test 2026-12-22): holes, a lake of water, one of lava and a meteor shower on the same blocks
+pile-up: outskirts; geye 337 98 2302; gaim 395 35 2345; ready; bench 60; blasts 40 395 2345 50 11; call water L 380 2340; call lava L 410 2350; wait 2; call meteor_shower L 395 2345; bench 30; bench 480; mem; expect nonfinite == 0

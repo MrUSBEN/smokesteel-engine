@@ -261,3 +261,38 @@ fn a_charge_at_the_foot_leaves_the_wall_above() {
     let left = count(&g, 10.0, 30.0);
     assert!(left > high * 9 / 10, "the wall above stands: {left} of {high} cells");
 }
+
+/// Two blasts at a tower's foot leave the same cells whether or not everything there was read (and cached) before
+/// them: ground and generated pages kept from before a crater are not served after it, and carving on every core
+/// gives one answer.
+#[test]
+fn a_blast_leaves_the_same_world_with_warm_or_cold_caches() {
+    let run = |warm: bool| {
+        let mut g = plaza();
+        let s = placed(&g, 0);
+        let (x, z) = ((s.lo[0] + s.hi[0]) as f32 * 0.5 * VS, s.lo[2] as f32 * VS);
+        let y = g.outskirts.as_ref().unwrap().store.terrain.height(x, z);
+        let read = |g: &Game| {
+            let c = smokesteel_core::math::v3(x, y, z).cell();
+            let mut v = Vec::new();
+            for cy in (c.1 - 140..c.1 + 200).step_by(3) {
+                for cz in (c.2 - 160..c.2 + 160).step_by(3) {
+                    for cx in (c.0 - 160..c.0 + 160).step_by(3) {
+                        v.push(g.world.get(cx, cy, cz));
+                    }
+                }
+            }
+            v
+        };
+        let before = warm.then(|| read(&g));
+        for (dx, dy) in [(0.0, 1.0), (2.5, 0.2)] {
+            g.explode_r(smokesteel_core::math::v3(x + dx, y + dy, z - 0.2), smokesteel_core::tools::RPG, 5.0, None);
+        }
+        let after = read(&g);
+        assert!(before.map_or(true, |b| b != after), "the blasts changed something");
+        after
+    };
+    let (a, b) = (run(true), run(false));
+    let off = a.iter().zip(&b).filter(|(p, q)| p != q).count();
+    assert!(off == 0, "{off} of {} cells differ", a.len());
+}

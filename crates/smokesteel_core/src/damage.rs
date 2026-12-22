@@ -484,7 +484,9 @@ impl Game {
         }
         let n = [x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1];
         let mut mb = vec![0u8; (n[0] * n[1] * n[2]) as usize];
+        let tread = crate::bodies::Tdbg::new("cw_read");
         self.world.mat.read_box([x0, y0, z0], n, &mut mb);
+        drop(tread);
         // what the box held (chunks are cut from it); `mb` loses the removed cells as the pass goes
         let mut orig = mb.clone();
         let bi = |x: i32, y: i32, z: i32| ((x - x0) + n[0] * ((z - z0) + n[2] * (y - y0))) as usize;
@@ -498,74 +500,126 @@ impl Game {
         // cells left standing in the shell: cracked (and charred) after the pass, where they face the hole or air
         let mut shell: Vec<(i32, i32, i32, f32, bool)> = Vec::new();
         let mut mass: std::collections::BTreeMap<u8, u32> = Default::default();
-        for y in y0..=y1 {
+        // which cells break is worked out a layer at a time on every core (3 M cells for a 3.6 m reach took one core
+        // 30 ms); what they do to the world follows here in layer order, so every run and every player gets the same
+        let tscan = crate::bodies::Tdbg::new("cw_scan");
+        let brk: Vec<[bool; 2]> = (0..crate::material::MATERIALS.len() as u8).map(|m| [can_break(t, m, p), can_break(t, m, if o.expl { p.saturating_sub(1) } else { p })]).collect();
+        #[derive(Default)]
+        struct Layer {
+            /// Broken cells: box index, squared distance; loose grains among them stay in the box until thrown.
+            out: Vec<(u32, f32)>,
+            shell: Vec<(i32, i32, i32, f32, bool)>,
+            /// Grains and loot the pass met (loot: inside the hole).
+            grain: Vec<usize>,
+            loot: Vec<(usize, u8)>,
+        }
+        let layer = (n[0] * n[2]) as usize;
+        let mut layers: Vec<(&mut [u8], Layer)> = mb.chunks_mut(layer).map(|b| (b, Layer::default())).collect();
+        crate::pool::par_each(&mut layers, |ly, (cells, out)| {
+            let y = y0 + ly as i32;
+            let dy = (y as f32 + 0.5) * VS - c.y;
             for z in z0..=z1 {
-                for x in x0..=x1 {
-                    let m = mb[bi(x, y, z)];
+                let dz = (z as f32 + 0.5) * VS - c.z;
+                let half = r2_out - dy * dy - dz * dz;
+                if half < 0.0 {
+                    continue;
+                }
+                // the row's part inside the sphere (a cell more each side; the exact test is below)
+                let half = half.sqrt();
+                let xa = (((c.x - half) / VS).floor() as i32 - 1).max(x0);
+                let xb = (((c.x + half) / VS).floor() as i32 + 1).min(x1);
+                let row = (n[0] * (z - z0)) as usize;
+                for x in xa..=xb {
+                    let q = row + (x - x0) as usize;
+                    let m = cells[q];
                     if m == 0 || m == id::BEDROCK {
                         continue;
                     }
                     if o.ground_below.is_some_and(|g| ((y as f32) * VS) < g && crate::edit::natural(m)) {
                         continue;
                     }
-                    let (dx, dy, dz) = ((x as f32 + 0.5) * VS - c.x, (y as f32 + 0.5) * VS - c.y, (z as f32 + 0.5) * VS - c.z);
+                    let dx = (x as f32 + 0.5) * VS - c.x;
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 > r2_out {
                         continue;
                     }
                     let rb = if jit > 0.0 { r + jit * (hash(x.div_euclid(AREA_BLOCK), y.div_euclid(AREA_BLOCK), z.div_euclid(AREA_BLOCK)) * 2.0 - 1.0) } else { r };
                     let inside = d2 <= rb * rb;
-                    let i = idx(x, y, z);
                     let mt = material(m);
-                    let pw = if o.expl && d2 > rb * rb * 0.3 { p.saturating_sub(1) } else { p };
-                    if inside && can_break(t, m, pw) {
-                        if mt.loose > 0 {
-                            // grains keep their mass: thrown out as particles that land and settle again
-                            let l = d2.sqrt().max(1e-6);
-                            let dir = v3(dx / l, dy / l, dz / l);
-                            let sp = if o.expl { 1.0 + 4.0 * (1.0 - l / r.max(1e-3)) } else { 0.6 + o.push };
-                            if self.knock_loose(i, cell_center(x, y, z), m, dir * sp + v3(0.0, if o.expl { 1.5 } else { 0.4 }, 0.0)) {
-                                mb[bi(x, y, z)] = 0;
-                                res.n += 1;
-                                res.last_m = m;
-                            }
-                            continue;
+                    if inside && brk[m as usize][(d2 > rb * rb * 0.3) as usize] {
+                        // the far part of the hole is marked by the sign (it may leave as chunks)
+                        out.out.push(((ly * layer + q) as u32, if d2 > rb * rb * 0.5 { -d2 } else { d2 }));
+                        if mt.loose == 0 {
+                            cells[q] = 0;
                         }
-                        mb[bi(x, y, z)] = 0;
-                        if o.keep && !mt.glass {
-                            kept.push(i);
-                            res.n += 1;
-                            res.last_m = m;
-                            continue;
-                        }
-                        if mt.glass {
-                            glass.push(i);
-                        } else if o.area {
-                            *mass.entry(m).or_default() += 1;
-                            if d2 > rb * rb * 0.5 && mt.class & class::LOOT == 0 {
-                                rim.push(bi(x, y, z));
-                            }
-                        } else if self.fx.rng.f() < (if o.chunks > 0.0 { o.chunks } else { 0.5 }) * CHP {
-                            let l = d2.sqrt().max(1e-6);
-                            let w = &self.world;
-                            let col = color_of(m, w.shade[i], w.crack[i], w.burn[i]);
-                            self.fx.chunk(cell_center(x, y, z), col, dx / l, dy / l, dz / l, if o.expl { 5.0 } else { 1.2 + o.push });
-                        }
-                        self.sheet_loss(i);
-                        gone.push(i);
-                        res.n += 1;
-                        res.last_m = m;
                     } else if mt.class & class::GRAIN != 0 {
-                        // a grain beside the hole may now fall into it
-                        self.world.grain_wake.push(i);
+                        out.grain.push(idx(x, y, z));
                     } else if mt.class & class::LOOT == 0 {
-                        shell.push((x, y, z, d2, inside));
-                    } else if self.world.owner[i] != 0 && inside {
-                        res.blocked = m;
+                        out.shell.push((x, y, z, d2, inside));
+                    } else if inside {
+                        out.loot.push((idx(x, y, z), m));
                     }
                 }
             }
+        });
+        let layers: Vec<Layer> = layers.into_iter().map(|l| l.1).collect();
+        drop(tscan);
+        let tapply = crate::bodies::Tdbg::new("cw_apply");
+        for l in layers {
+            for (q, d2) in l.out {
+                let (far, d2, q) = (d2 < 0.0, d2.abs(), q as usize);
+                let m = orig[q];
+                let so = q as i32;
+                let (x, z, y) = (x0 + so % n[0], z0 + (so / n[0]) % n[2], y0 + so / (n[0] * n[2]));
+                let i = idx(x, y, z);
+                let mt = material(m);
+                let dir = || {
+                    let l = d2.sqrt().max(1e-6);
+                    v3((x as f32 + 0.5) * VS - c.x, (y as f32 + 0.5) * VS - c.y, (z as f32 + 0.5) * VS - c.z) / l
+                };
+                if mt.loose > 0 {
+                    // grains keep their mass: thrown out as particles that land and settle again
+                    let sp = if o.expl { 1.0 + 4.0 * (1.0 - d2.sqrt() / r.max(1e-3)) } else { 0.6 + o.push };
+                    if self.knock_loose(i, cell_center(x, y, z), m, dir() * sp + v3(0.0, if o.expl { 1.5 } else { 0.4 }, 0.0)) {
+                        mb[q] = 0;
+                        res.n += 1;
+                        res.last_m = m;
+                    }
+                    continue;
+                }
+                res.n += 1;
+                res.last_m = m;
+                if o.keep && !mt.glass {
+                    kept.push(i);
+                    continue;
+                }
+                if mt.glass {
+                    glass.push(i);
+                } else if o.area {
+                    *mass.entry(m).or_default() += 1;
+                    if far && mt.class & class::LOOT == 0 {
+                        rim.push(q);
+                    }
+                } else if self.fx.rng.f() < (if o.chunks > 0.0 { o.chunks } else { 0.5 }) * CHP {
+                    let u = dir();
+                    let w = &self.world;
+                    let col = color_of(m, w.shade[i], w.crack[i], w.burn[i]);
+                    self.fx.chunk(cell_center(x, y, z), col, u.x, u.y, u.z, if o.expl { 5.0 } else { 1.2 + o.push });
+                }
+                self.sheet_loss(i);
+                gone.push(i);
+            }
+            // a grain beside the hole may now fall into it
+            self.world.grain_wake.extend(l.grain);
+            for (i, m) in l.loot {
+                if self.world.owner[i] != 0 {
+                    res.blocked = m;
+                }
+            }
+            shell.extend(l.shell);
         }
+        drop(tapply);
+        let tshell = crate::bodies::Tdbg::new("cw_shell");
         // cracks and char only where they can be seen (a face on air or the hole): buried cells stay as generated
         for &(x, y, z, d2, inside) in &shell {
             let open = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, b, d)| {
@@ -600,6 +654,7 @@ impl Game {
                 }
             }
         }
+        drop(tshell);
         // area: material-sized chunks from the rim, taken before the cells are cleared
         let mut chunks: Vec<Vec<crate::bodies::Cell>> = Vec::new();
         if o.area && !rim.is_empty() {
@@ -643,14 +698,18 @@ impl Game {
                 }
             }
         }
+        let tclear = crate::bodies::Tdbg::new("cw_clear");
         self.world.clear_many(&gone);
+        drop(tclear);
         if !glass.is_empty() {
+            let _t = crate::bodies::Tdbg::new("cw_glass");
             self.shatter(&glass);
         }
         if !kept.is_empty() {
             self.mine_out(kept, c);
         }
         if o.area {
+            let _t = crate::bodies::Tdbg::new("cw_bodies");
             self.piece_burst.1 += chunks.len() as u32;
             for piece in chunks {
                 let np = piece.len() as f32;
@@ -842,29 +901,57 @@ impl Game {
 
     /// Breaking any glass shatters the whole connected pane.
     pub fn shatter(&mut self, seed: &[usize]) {
-        let mut all = HashSet::new();
+        // (in the order found: a set's own order changed from run to run, and with it every random number after it)
+        let mut seen: crate::coarse::FxSet<usize> = Default::default();
+        let mut all: Vec<usize> = Vec::with_capacity(seed.len());
         for &s in seed {
-            all.insert(s);
+            if seen.insert(s) {
+                all.push(s);
+            }
+        }
+        const SIDES: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
+        // cells one break may take beyond those hit: a glass-fronted tower is one pane, and a blast took all of it
+        const PANE: usize = 5_000;
+        let most = all.len() + PANE;
+        for &s in seed {
             let (x, y, z) = xyz(s);
-            for (a, b, c) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            for (a, b, c) in SIDES {
                 let (nx, ny, nz) = (x + a, y + b, z + c);
                 if !in_bounds(nx, ny, nz) {
                     continue;
                 }
                 let j = idx(nx, ny, nz);
                 let mj = self.world.mat[j];
-                if mj != 0 && material(mj).glass && !all.contains(&j) {
-                    let w = &self.world;
-                    for k in self.flood(j, |q| w.mat[q] == mj, 8000) {
-                        all.insert(k);
+                if mj == 0 || !material(mj).glass || all.len() >= most || !seen.insert(j) {
+                    continue;
+                }
+                // the rest of the pane, at most 8000 cells of it
+                let first = all.len();
+                all.push(j);
+                let mut k = first;
+                while k < all.len() && all.len() - first < 8000 && all.len() < most {
+                    let (x, y, z) = xyz(all[k]);
+                    k += 1;
+                    for (a, b, c) in SIDES {
+                        let (nx, ny, nz) = (x + a, y + b, z + c);
+                        if in_bounds(nx, ny, nz) {
+                            let q = idx(nx, ny, nz);
+                            if self.world.mat[q] == mj && seen.insert(q) {
+                                all.push(q);
+                            }
+                        }
                     }
                 }
             }
         }
         let a = self.cam_dir;
+        if all.len() > 2000 {
+            self.world.clear_many(&all);
+        } else {
+            all.iter().for_each(|&k| self.world.clear_cell(k));
+        }
         for k in all {
             let (x, y, z) = xyz(k);
-            self.world.clear_cell(k);
             let p = cell_center(x, y, z);
             let r = &mut self.fx.rng;
             if r.f() < 0.1 {
@@ -1017,7 +1104,7 @@ impl Game {
         tl.p = tier;
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
         let mut o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0, ground_below: None };
-        self.blast_softs(p, tl.r * 3.0, 18.0);
+        { let _t = crate::bodies::Tdbg::new("bn_softs"); self.blast_softs(p, tl.r * 3.0, 18.0); }
         // bodies there before the blast (the rim chunks it throws out are not carved again)
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
         // a big blast in a big world: its inside goes as block voids first (`void_sphere`, what mega missiles do), so
@@ -1029,7 +1116,7 @@ impl Game {
             let h = p.y - y;
             if h < tl.r {
                 let cut = (tl.r * tl.r - h * h).sqrt();
-                self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0, ball: Some((p.y, tl.r)) });
+                { let _t = crate::bodies::Tdbg::new("bn_scar"); self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0, ball: Some((p.y, tl.r)) }); }
                 o.ground_below = Some(y + 0.1);
             }
             self.void_sphere(p, tl.r - BIG_BLAST_RIM);
@@ -1038,21 +1125,23 @@ impl Game {
             let _t = crate::bodies::Tdbg::new("blast_carve");
             self.carve_world(p, tl.r, t, tl.p, &o);
         }
-        self.blast_chars(p, tl.r);
-        self.blast_vehicles(p, tl.r);
-        self.blast_vegetation(p, tl.r);
-        self.blast_people(p, tl.r);
-        self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0);
-        self.alert(p, 25.0);
+        { let _t = crate::bodies::Tdbg::new("bn_chars"); self.blast_chars(p, tl.r); }
+        { let _t = crate::bodies::Tdbg::new("bn_veh"); self.blast_vehicles(p, tl.r); }
+        { let _t = crate::bodies::Tdbg::new("bn_veg"); self.blast_vegetation(p, tl.r); }
+        { let _t = crate::bodies::Tdbg::new("bn_people"); self.blast_people(p, tl.r); }
+        { let _t = crate::bodies::Tdbg::new("bn_ignite"); self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0); }
+        { let _t = crate::bodies::Tdbg::new("bn_alert"); self.alert(p, 25.0); }
+        let tcb = crate::bodies::Tdbg::new("bn_bodies");
         for (id, pos, rad) in ids {
             if pos.dist(p) < rad + tl.r + 0.4 {
                 self.carve_body(id, p, tl.r, t, tl.p, &o);
             }
         }
+        drop(tcb);
         let _t2 = crate::bodies::Tdbg::new("blast_rest");
-        self.blast_metal_tl(p, tl, primary);
+        { let _t = crate::bodies::Tdbg::new("bn_sheet"); self.blast_metal_tl(p, tl, primary); }
         // solid metal (beams, legs, plates, armour) bends and tears by the blast's strength against its own numbers
-        self.blast_solid_metal(p, tl.r, tl.cap);
+        { let _t = crate::bodies::Tdbg::new("bn_metal"); self.blast_solid_metal(p, tl.r, tl.cap); }
         self.last_boom = Some((p, self.now, tl.r));
         self.stab_t = 1.0;
         self.fx.fire(p, 45, 4.0, true);

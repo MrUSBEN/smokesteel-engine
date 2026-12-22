@@ -70,7 +70,10 @@ impl Game {
         };
         // exposed metal cells in reach, with their push
         let mut cand: Vec<(f32, i32, i32, i32, f32)> = Vec::new();
-        'scan: for y in lo[1]..=hi[1] {
+        let (world, wear) = (&self.world, &self.wear);
+        let mut found: Vec<Vec<(f32, i32, i32, i32, f32)>> = vec![Vec::new(); n[1] as usize];
+        crate::pool::par_each(&mut found, |ly, cand| {
+            let y = lo[1] + ly as i32;
             for z in lo[2]..=hi[2] {
                 for x in lo[0]..=hi[0] {
                     let m = mb[at(x, y, z).unwrap()];
@@ -82,29 +85,28 @@ impl Game {
                     if d > reach {
                         continue;
                     }
-                    let open = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, b, cc)| at(x + a, y + b, z + cc).map_or(!self.world.solid(x + a, y + b, z + cc), |k| mb[k] == 0));
+                    let open = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].iter().any(|&(a, b, cc)| at(x + a, y + b, z + cc).map_or(!world.solid(x + a, y + b, z + cc), |k| mb[k] == 0));
                     if !open {
                         continue;
                     }
                     let i = idx(x, y, z);
-                    if self.world.owner[i] != 0 {
+                    if world.owner[i] != 0 {
                         // sheets dent by their own rule
                         continue;
                     }
                     let (k, _, _) = response(m);
                     let e = 1.0 - d / reach;
-                    let fat = self.wear.get(&i).copied().unwrap_or(0.0) / chip_at(m);
+                    let fat = wear.get(&i).copied().unwrap_or(0.0) / chip_at(m);
                     let push = cap * e * k * (1.0 + fat);
                     if push < 0.05 {
                         continue;
                     }
                     cand.push((d, x, y, z, push));
-                    if cand.len() >= BUDGET {
-                        break 'scan;
-                    }
                 }
             }
-        }
+        });
+        found.into_iter().for_each(|l| cand.extend(l));
+        cand.truncate(BUDGET);
         // farthest first: the cells in front move out of the way of the ones behind them
         cand.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut sparks: Vec<(V3, V3)> = Vec::new();

@@ -300,6 +300,8 @@ pub struct Game {
     pub(crate) contact_due: bool,
     /// Unsupported components waiting to break off (`drain_detach`).
     pub detach_q: std::collections::VecDeque<Vec<usize>>,
+    /// Huge ones (`Game::drain_coarse`).
+    pub coarse_q: std::collections::VecDeque<crate::coarse::Comp>,
     /// Resting pieces found hanging and woken (`wake_unsupported`), since the start.
     pub prof_hover: u64,
     /// Support on bricks (`coarse.rs`): big unsupported components found without the 5 cm solve.
@@ -678,6 +680,7 @@ impl Game {
             blocks: Default::default(),
             vapour_l: 0.0,
             detach_q: Default::default(),
+            coarse_q: Default::default(),
             prof_hover: 0,
             coarse: Default::default(),
             coarse_made: 0,
@@ -1256,12 +1259,12 @@ impl Game {
             }
         }
         self.prof.tools = lap(&mut t);
-        self.update_explosives(dt);
-        self.update_calls(dt);
-        self.update_shows(dt);
-        self.update_rockets(dt);
-        self.update_slicers(dt);
-        self.update_puffs(dt);
+        { let _t = crate::bodies::Tdbg::new("ex_explosives"); self.update_explosives(dt); }
+        { let _t = crate::bodies::Tdbg::new("ex_calls"); self.update_calls(dt); }
+        { let _t = crate::bodies::Tdbg::new("ex_shows"); self.update_shows(dt); }
+        { let _t = crate::bodies::Tdbg::new("ex_rockets"); self.update_rockets(dt); }
+        { let _t = crate::bodies::Tdbg::new("ex_slicers"); self.update_slicers(dt); }
+        { let _t = crate::bodies::Tdbg::new("ex_puffs"); self.update_puffs(dt); }
         self.prof.explosives = lap(&mut t);
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {
@@ -1372,6 +1375,9 @@ impl Game {
             }
         }
         self.stab_t += dt;
+        if !self.coarse_q.is_empty() {
+            self.drain_coarse(crate::coarse::COARSE_MS);
+        }
         if !self.detach_q.is_empty() {
             self.drain_detach();
         }
@@ -1708,7 +1714,6 @@ impl Game {
         let budget = if self.outskirts.is_some() { DETACH_CELLS } else { usize::MAX };
         let mut done = 0usize;
         let t0 = std::time::Instant::now();
-        let _ = crate::bodies::tdbg_sum_take();
         let _td = crate::bodies::Tdbg::new("drain_detach");
         let mut ncomp = 0usize;
         while let Some(mut c) = self.detach_q.pop_front() {
@@ -1744,7 +1749,7 @@ impl Game {
             }
         }
         if ncomp > 0 && std::env::var_os("SMOKESTEEL_TDBG").is_some() {
-            println!("DRAIN {ncomp} components {done} cells, {} queued: {}", self.detach_q.len(), crate::bodies::tdbg_sum_take());
+            println!("DRAIN {ncomp} components {done} cells, {} queued", self.detach_q.len());
         }
     }
 
@@ -1758,6 +1763,7 @@ impl Game {
             work += self.launch_stability();
             self.land_stability();
         }
+        self.drain_coarse(f32::INFINITY);
         work
     }
 }

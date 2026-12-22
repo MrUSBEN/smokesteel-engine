@@ -721,7 +721,7 @@ impl Game {
         b.inv = [1.0 / ((ix + e) * cw), 1.0 / ((iy + e) * cw), 1.0 / ((iz + e) * cw)];
         b.rad = rad.sqrt() + vs;
         let cnt = smp.len();
-        let step = (cnt.div_ceil(380)).max(1);
+        let step = (cnt.div_ceil(if b.scale > 1 { COARSE_SAMPLES } else { 380 })).max(1);
         b.samp = smp.into_iter().step_by(step).collect();
         b.bsamp = spread_pick(&b.samp, PIECE_SAMPLES);
         b.rev += 1;
@@ -756,7 +756,7 @@ impl Game {
         b.inv = [1.0 / (mo[1] + mo[2] + e), 1.0 / (mo[0] + mo[2] + e), 1.0 / (mo[0] + mo[1] + e)];
         b.rad = sm.radius(cn) + 0.5 * VS;
         let smp = crate::blocks::samples(&sm.blocks, cn);
-        let step = (smp.len().div_ceil(380)).max(1);
+        let step = (smp.len().div_ceil(if b.scale > 1 { COARSE_SAMPLES } else { 380 })).max(1);
         b.samp = smp.into_iter().step_by(step).collect();
         b.bsamp = spread_pick(&b.samp, PIECE_SAMPLES);
         b.blk = Some(Box::new(sm.blocks));
@@ -1054,7 +1054,14 @@ impl Game {
             // a body whose cells are a brick or more (0.8 m) collides with bricks alone: the cells inside a 4 km
             // tower's stump it slides down are pages of a 87k-shape generator (30 ms a tick)
             let sc = self.bodies[bi].scale;
-            let bricks = sc >= crate::coarse::B;
+            // in clear air, nothing to touch: a few block lookups instead of every sample
+            if let Some(t) = &t {
+                let (p, r) = (self.bodies[bi].pos, self.bodies[bi].rad);
+                if !coarse.borrow_mut().maybe_near(w, t, p, r) {
+                    return 0;
+                }
+            }
+            let bricks = sc * 2 >= crate::coarse::B;
             let sol = |x: i32, y: i32, z: i32| {
                 if let Some(t) = &t {
                     if !coarse.borrow_mut().maybe_solid_at(w, t, x, y, z, sc) {
@@ -1504,7 +1511,12 @@ impl Game {
             let _tw = Tdbg::new("ub_world");
             while i < self.bodies.len() {
                 if !self.bodies[i].sleep {
+                    let tc = std::time::Instant::now();
+                    let (sc, sn) = (self.bodies[i].scale, self.bodies[i].samp.len());
                     let n = self.world_contacts(i);
+                    if tc.elapsed().as_millis() > 8 && tdbg_on() {
+                        println!("SLOWBODY {:.0} ms scale {sc} samples {sn} hits {n}", tc.elapsed().as_secs_f32() * 1e3);
+                    }
                     if let Some(b) = self.bodies.get_mut(i) {
                         b.hits += n;
                     }
@@ -2516,6 +2528,8 @@ pub fn piece_m(d: f32) -> f32 {
 }
 /// Most coarse pieces (`Body::scale` > 1) impacts break things into: past it a coarse piece lands whole.
 pub const COARSE_PIECES: usize = 48;
+/// Contact points of a coarse piece.
+const COARSE_SAMPLES: usize = 160;
 /// Past that cap, or its event's, a coarse piece landing with this many times the energy that cracks it is crushed.
 const CRUSH_OVER: f32 = 6.0;
 pub const FRACTURE_NEAR_M: f32 = 30.0;

@@ -59,7 +59,7 @@ impl Hasher for Fx {
     }
 }
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
+pub(crate) type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 
 
 /// Brick size (cells): one world page.
@@ -71,6 +71,8 @@ pub const MAX_L: u8 = 5;
 pub const NEAR: i32 = 2;
 /// At most this many nodes per flood; a bigger structure counts as standing.
 pub const MAX_NODES: usize = 400_000;
+/// Time a tick may spend breaking off huge components (ms) before the rest wait for the next.
+pub const COARSE_MS: f32 = 6.0;
 
 /// Occupancy bits: solid, anchored (holds solid ground: part of the terrain body).
 const SOLID: u8 = 1;
@@ -228,34 +230,52 @@ impl Coarse {
             }
         }
         let d = |p: [i32; 3]| (((p[0] - c[0]) as f32).powi(2) + ((p[1] - c[1]) as f32).powi(2) + ((p[2] - c[2]) as f32).powi(2)).sqrt();
-        while let Some(b) = stack.pop() {
-            let m = side(b.0) * B;
-            let o = [b.1[0] * m, b.1[1] * m, b.1[2] * m];
-            if b.0 == lb {
-                let dc = d([o[0] + m / 2, o[1] + m / 2, o[2] + m / 2]);
-                if dc >= r_in && dc <= r_out && self.occ(w, t, b) & SOLID != 0 {
-                    seeds.push(Node { l: lb, k: b.1, p: 0 });
+        // a level at a time, what each block holds worked out on every core (asked one by one under a downtown hit by a
+        // titan missile: 290 ms)
+        while !stack.is_empty() {
+            stack.retain(|b| {
+                let m = side(b.0) * B;
+                let o = [b.1[0] * m, b.1[1] * m, b.1[2] * m];
+                if b.0 == lb {
+                    let dc = d([o[0] + m / 2, o[1] + m / 2, o[2] + m / 2]);
+                    return dc >= r_in && dc <= r_out;
                 }
-                continue;
-            }
-            // the block misses the shell (all of it nearer than r_in or farther than r_out), or holds nothing
-            let near_p = [0, 1, 2].map(|a| c[a].clamp(o[a], o[a] + m - 1));
-            let far_p = [0, 1, 2].map(|a| if (c[a] - o[a]).abs() > (c[a] - (o[a] + m - 1)).abs() { o[a] } else { o[a] + m - 1 });
-            if d(near_p) > r_out + m as f32 || d(far_p) + (m as f32) < r_in || o[1] + m <= 0 {
-                continue;
-            }
-            if self.occ(w, t, b) & SOLID == 0 {
-                continue;
-            }
-            for y in 0..4 {
-                for z in 0..4 {
-                    for x in 0..4 {
-                        stack.push((b.0 - 1, [b.1[0] * 4 + x, b.1[1] * 4 + y, b.1[2] * 4 + z]));
+                // the block misses the shell: all of it nearer than r_in or farther than r_out
+                let near_p = [0, 1, 2].map(|a| c[a].clamp(o[a], o[a] + m - 1));
+                let far_p = [0, 1, 2].map(|a| if (c[a] - o[a]).abs() > (c[a] - (o[a] + m - 1)).abs() { o[a] } else { o[a] + m - 1 });
+                !(d(near_p) > r_out + m as f32 || d(far_p) + (m as f32) < r_in || o[1] + m <= 0)
+            });
+            self.warm(t, &stack);
+            let mut next: Vec<Blk> = Vec::new();
+            for b in std::mem::take(&mut stack) {
+                if self.occ(w, t, b) & SOLID == 0 {
+                    continue;
+                }
+                if b.0 == lb {
+                    seeds.push(Node { l: lb, k: b.1, p: 0 });
+                    continue;
+                }
+                for y in 0..4 {
+                    for z in 0..4 {
+                        for x in 0..4 {
+                            next.push((b.0 - 1, [b.1[0] * 4 + x, b.1[1] * 4 + y, b.1[2] * 4 + z]));
+                        }
                     }
                 }
             }
+            stack = next;
         }
         self.flood(w, t, &FxMap::default(), &near, seeds)
+    }
+
+    /// Work out what the blocks above brick size in `list` hold, on every core, into the cache.
+    fn warm(&mut self, t: &Terrain, list: &[Blk]) {
+        let mut miss: Vec<(Blk, u8)> = list.iter().filter(|b| b.0 > 0 && !self.cache.contains_key(*b)).map(|b| (*b, 0)).collect();
+        if miss.len() < 64 {
+            return;
+        }
+        crate::pool::par_for(&mut miss, |_, (b, v)| *v = occ_block(t, *b));
+        self.cache.extend(miss);
     }
 
     /// Drop caches the generator or the stored pages outdated.
@@ -456,6 +476,19 @@ impl Coarse {
         self.occ(w, t, (l, [x.div_euclid(n), y.div_euclid(n), z.div_euclid(n)])) & SOLID != 0
     }
 
+    /// May anything solid be within `r` m of `p`? Asked of blocks about that size: a handful of lookups.
+    pub(crate) fn maybe_near(&mut self, w: &World, t: &Terrain, p: V3, r: f32) -> bool {
+        let cells = (r / VS).ceil() as i32;
+        let mut l = 0u8;
+        while l < MAX_L && side(l) * B < cells {
+            l += 1;
+        }
+        let n = side(l) * B;
+        let (cx, cy, cz) = p.cell();
+        let (a, b) = ([cx, cy, cz].map(|v| (v - cells).div_euclid(n)), [cx, cy, cz].map(|v| (v + cells).div_euclid(n)));
+        (a[1]..=b[1]).any(|y| (a[2]..=b[2]).any(|z| (a[0]..=b[0]).any(|x| y < 0 || self.occ(w, t, (l, [x, y, z])) & SOLID != 0)))
+    }
+
     pub(crate) fn occ(&mut self, w: &World, t: &Terrain, b: Blk) -> u8 {
         if b.0 == 0 {
             let g = *self.cols.entry([b.1[0], b.1[2]]).or_insert_with(|| ground(t, b.1));
@@ -497,6 +530,7 @@ fn ground_box(t: &Terrain, x0: i32, z0: i32, n: i32) -> (i32, i32) {
 
 /// Is any structure shape solid at a few points inside its overlap with box `o..hi` (cells), outside voided bricks?
 fn shapes_in(t: &Terrain, o: [i32; 3], hi: [i32; 3]) -> bool {
+    let gone = t.void_test();
     for s in t.structures.overlapping(o, hi) {
         for p in s.prims_in(o, hi) {
             if p.mat == 0 {
@@ -507,7 +541,8 @@ fn shapes_in(t: &Terrain, o: [i32; 3], hi: [i32; 3]) -> bool {
             let m = [(a[0] + z[0]) / 2, (a[1] + z[1]) / 2, (a[2] + z[2]) / 2];
             // the structure's own cell (an opening carved later in its list clears it); scars ignored here
             for q in [m, a, z, [a[0], m[1], z[2]], [z[0], m[1], a[2]]] {
-                if s.cell(q[0], q[1], q[2]).is_some_and(|c| c != 0) && !t.is_void([q[0].div_euclid(B), q[1].div_euclid(B), q[2].div_euclid(B)]) {
+                // (gone first: in a blown-out block every shape was looked up in the building before being skipped, 100 ms)
+                if !gone([q[0].div_euclid(B), q[1].div_euclid(B), q[2].div_euclid(B)]) && s.cell(q[0], q[1], q[2]).is_some_and(|c| c != 0) {
                     return true;
                 }
             }
@@ -639,7 +674,7 @@ impl Game {
     pub(crate) fn break_off(&mut self, comps: Vec<Comp>) {
         for c in comps {
             if c.bound() >= COARSE_FROM && self.outskirts.is_some() {
-                self.detach_coarse(c);
+                self.coarse_q.push_back(c);
             } else {
                 let mut cells = c.cells;
                 for b in &c.blocks {
@@ -652,6 +687,26 @@ impl Game {
         }
         if !self.detach_q.is_empty() {
             self.drain_detach();
+        }
+        self.drain_coarse(COARSE_MS);
+    }
+
+    /// Huge components waiting to break off: one at least, then more while under `ms` this tick (a titan missile in a
+    /// downtown cuts a dozen towers loose: 160 ms at once; they come away over the next ticks instead).
+    pub(crate) fn drain_coarse(&mut self, ms: f32) {
+        let t0 = std::time::Instant::now();
+        while let Some(mut c) = self.coarse_q.pop_front() {
+            // (another hole may have taken some of it meanwhile)
+            if let Some(o) = self.outskirts.as_ref() {
+                let t = &o.store.terrain;
+                c.blocks.retain(|b| !t.is_void_blk(*b));
+            }
+            if c.bound() > 0 {
+                self.detach_coarse(c);
+            }
+            if t0.elapsed().as_secs_f32() * 1000.0 > ms {
+                break;
+            }
         }
     }
 
@@ -866,8 +921,16 @@ impl Game {
                 }
             }
         }
-        self.world.mat.regen();
-        self.world.shade.regen();
+        let (mut a, mut b) = (lo, hi);
+        for q in blocks {
+            let n = side(q.0) * B;
+            for k in 0..3 {
+                a[k] = a[k].min(q.1[k] * n);
+                b[k] = b[k].max((q.1[k] + 1) * n);
+            }
+        }
+        self.world.mat.regen_box(a, b);
+        self.world.shade.regen_box(a, b);
         let _tc = crate::bodies::Tdbg::new("dc_cols");
         self.cols.scar(&self.world, lo, hi);
         self.scar_boxes.push((lo, hi));

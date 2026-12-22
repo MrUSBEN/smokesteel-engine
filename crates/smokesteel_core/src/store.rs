@@ -140,7 +140,7 @@ impl Store {
         }
         // deeper than every layer boundary (+ wobble + any top layer): all bedrock material
         let deepest = crate::terrain::STRATA.iter().filter(|s| s.depth.is_finite()).map(|s| s.depth + s.wobble).fold(0.0, f32::max) + 1.0;
-        if top < lo - deepest && cols.iter().all(|c| c.2.strip == 0.0) {
+        if top < lo - deepest && cols.iter().all(|c| c.2.strip >= 0.0) {
             return Chunk::Uniform(crate::terrain::STRATA[crate::terrain::STRATA.len() - 1].mat);
         }
         let mut v = vec![0u8; SC3].into_boxed_slice();
@@ -370,7 +370,7 @@ impl Store {
         let (t1, t2, t3, t4) = (self.terrain.clone(), self.terrain.clone(), self.terrain.clone(), self.terrain.clone());
         let mat = world::Def::Gen {
             cell: Arc::new(move |x, y, z| t1.cell(x, y, z)),
-            page: Arc::new(move |o, out: &mut [u8]| gen_box(&t2, [o.0, o.1, o.2], world::CS, out)),
+            page: Arc::new(move |o, out: &mut [u8]| gen_box(&t2, [o.0, o.1, o.2], out)),
         };
         let shade = world::Def::Gen {
             cell: Arc::new(move |x, y, z| {
@@ -378,7 +378,7 @@ impl Store {
                 if m != 0 { shade_for(m, x, y, z) } else { 0 }
             }),
             page: Arc::new(move |o, out: &mut [u8]| {
-                gen_box(&t4, [o.0, o.1, o.2], world::CS, out);
+                gen_box(&t4, [o.0, o.1, o.2], out);
                 let n = world::CS;
                 for (i, v) in out.iter_mut().enumerate() {
                     let i = i as i32;
@@ -431,66 +431,70 @@ impl Store {
     }
 }
 
-/// Lowest and highest ground (m) over an `n` × `n` column patch at cell (x, z), and whether any column is dug
-/// (quarry): cached per thread, so the pages of one column of pages share it.
-fn patch_bounds(t: &Terrain, x: i32, z: i32, n: i32) -> (f32, f32, bool) {
-    use std::cell::RefCell;
-    thread_local! {
-        static CACHE: RefCell<HashMap<(i32, i32, i32), (f32, f32, bool)>> = RefCell::new(HashMap::new());
-    }
-    if let Some(v) = CACHE.with(|c| c.borrow().get(&(x, z, n)).copied()) {
-        return v;
-    }
-    let vs = world::VS;
-    let (mut lo, mut hi, mut strip) = (f32::MAX, f32::MIN, false);
-    for dz in 0..n {
-        for dx in 0..n {
-            let c = t.column((x + dx) as f32 * vs + vs * 0.5, (z + dz) as f32 * vs + vs * 0.5);
-            lo = lo.min(c.h);
-            hi = hi.max(c.h);
-            strip |= c.strip != 0.0;
-        }
-    }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() > 200_000 {
-            c.clear();
-        }
-        c.insert((x, z, n), (lo, hi, strip));
-    });
-    (lo, hi, strip)
-}
-
-/// Generate the box of `n`³ cells at global cell `o` from the terrain and its structures, index `x + n (z + n y)`.
-pub fn gen_box(t: &Terrain, o: [i32; 3], n: i32, out: &mut [u8]) {
+/// Generate the world page (16³ cells) at global cell `o` from the terrain and its structures, index
+/// `x + n (z + n y)`.
+pub fn gen_box(t: &Terrain, o: [i32; 3], out: &mut [u8]) {
+    let n = crate::terrain::PATCH;
     let vs = world::VS;
     let (lo, hi) = (o, [o[0] + n, o[1] + n, o[2] + n]);
     let (bot, top) = (o[1] as f32 * vs, (o[1] + n) as f32 * vs);
-    let (gl, gh, strip) = patch_bounds(t, o[0], o[2], n);
+    let k = (o[0].div_euclid(n), o[2].div_euclid(n));
+    // well above the ground at its middle it is air whatever the exact ground does (0.8 m on, ground is not `CLEAR` m
+    // higher): every flying meteor worked out 256 columns a page on its way down, 0.8 ms a tick each
+    const CLEAR: f32 = 12.0;
+    let mid = ((o[0] + n / 2) as f32 * vs, (o[2] + n / 2) as f32 * vs);
+    if bot > t.height(mid.0, mid.1) + CLEAR {
+        out.fill(0);
+        for s in t.structures.overlapping(lo, hi) {
+            s.stamp(o, [n, n, n], out);
+        }
+        cut_scars(t, o, n, out);
+        t.void_filter(o, [n, n, n], out);
+        return;
+    }
+    let (gl, gh, heaped) = t.patch_bounds(k);
     let deepest = crate::terrain::STRATA.iter().filter(|s| s.depth.is_finite()).map(|s| s.depth + s.wobble).fold(0.0, f32::max) + 1.0;
     if bot >= gh {
         out.fill(0);
-    } else if top < gl - deepest && !strip {
+    } else if top < gl - deepest && !heaped {
         out.fill(crate::terrain::STRATA[crate::terrain::STRATA.len() - 1].mat);
     } else {
-        let mut cols = Vec::with_capacity((n * n) as usize);
-        for z in 0..n {
-            for x in 0..n {
-                let (wx, wz) = ((o[0] + x) as f32 * vs + vs * 0.5, (o[2] + z) as f32 * vs + vs * 0.5);
-                cols.push((wx, wz, t.column(wx, wz)));
-            }
-        }
-        for y in 0..n {
-            let wy = (o[1] + y) as f32 * vs + vs * 0.5;
-            let row = &mut out[(y * n * n) as usize..((y + 1) * n * n) as usize];
-            for (j, (wx, wz, c)) in cols.iter().enumerate() {
-                row[j] = t.mat_below(c, *wx, *wz, c.h - wy);
+        let p = t.patch(k);
+        for (j, c) in p.cols.iter().enumerate() {
+            let (x, z) = (j as i32 % n, j as i32 / n);
+            let (wx, wz) = ((o[0] + x) as f32 * vs + vs * 0.5, (o[2] + z) as f32 * vs + vs * 0.5);
+            for y in 0..n {
+                let wy = (o[1] + y) as f32 * vs + vs * 0.5;
+                out[(y * n * n) as usize + j] = if wy > c.h { 0 } else { t.mat_below(c, wx, wz, c.h - wy) };
             }
         }
     }
-    for s in t.structures.overlapping(lo, hi) {
+    let structs = t.structures.overlapping(lo, hi);
+    if structs.is_empty() {
+        t.void_filter(o, [n, n, n], out);
+        return;
+    }
+    for s in structs {
         s.stamp(o, [n, n, n], out);
     }
-    t.scar_filter(o, [n, n, n], out);
+    cut_scars(t, o, n, out);
     t.void_filter(o, [n, n, n], out);
+}
+
+/// Clear what scars levelled in the world page at `o`.
+fn cut_scars(t: &Terrain, o: [i32; 3], n: i32, out: &mut [u8]) {
+    let vs = world::VS;
+    let k = (o[0].div_euclid(n), o[2].div_euclid(n));
+    if t.scarred(o, n) && out.iter().any(|&m| m != 0) {
+        if let Some(cuts) = &t.patch(k).cuts {
+            for (j, c) in cuts.iter().enumerate() {
+                let Some(c) = c else { continue };
+                let y0 = ((c.from / vs).ceil() as i32 - o[1]).max(0);
+                let y1 = ((c.to / vs).floor() as i32).saturating_sub(o[1]).min(n);
+                for y in y0..y1 {
+                    out[(y * n * n) as usize + j] = 0;
+                }
+            }
+        }
+    }
 }

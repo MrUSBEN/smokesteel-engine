@@ -231,7 +231,8 @@ pub struct Column {
     pub top: u8,
     /// Thickness (m) of the `top` override layer.
     pub top_d: f32,
-    /// Metres dug away above this surface (quarry): the layers start that far down, so cuts expose clay and rock.
+    /// Metres dug away above this surface (quarry, crater): the layers start that far down, so cuts expose clay and
+    /// rock. Below zero: thrown on top of them (a crater's rim).
     pub strip: f32,
 }
 
@@ -250,6 +251,35 @@ pub struct Terrain {
     /// Water standing in the craters (`Pool`), and a count that moves with them.
     pools: std::sync::RwLock<Vec<Pool>>,
     pool_n: std::sync::atomic::AtomicUsize,
+    patches: Patches,
+}
+
+/// Edge (cells) of a cached ground patch: one world page.
+pub const PATCH: i32 = crate::world::CS;
+/// Patches kept with their columns, and with bounds only, per shard.
+const PATCH_CAP: usize = 256;
+const BOUNDS_CAP: usize = 1 << 14;
+
+/// The ground under one page column: every column worked out, and what scars cleared there.
+pub struct Patch {
+    pub cols: Vec<Column>,
+    pub cuts: Option<Vec<Option<Cut>>>,
+}
+
+/// Lowest and highest ground (m) of a patch, and whether any column is dug (quarry).
+type Bounds = (f32, f32, bool);
+
+/// Ground patches worked out so far, shared by every thread; a scar drops the ones it reaches.
+#[derive(Default)]
+struct Patches {
+    full: [std::sync::Mutex<std::collections::HashMap<(i32, i32), std::sync::Arc<Patch>>>; 16],
+    bounds: [std::sync::Mutex<std::collections::HashMap<(i32, i32), Bounds>>; 16],
+    /// Moves when patches are dropped: one worked out from the old ground meanwhile is not kept.
+    epoch: std::sync::atomic::AtomicUsize,
+}
+
+fn patch_shard(k: (i32, i32)) -> usize {
+    (k.0.wrapping_mul(73_856_093) ^ k.1.wrapping_mul(19_349_663)) as usize & 15
 }
 
 /// Is brick `b` inside a voided block of any level?
@@ -364,7 +394,7 @@ impl Scar {
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default(), pools: Default::default(), pool_n: Default::default() };
+        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default(), pools: Default::default(), pool_n: Default::default(), patches: Default::default() };
         t.structures = crate::structures::place(&t, t.d.start);
         t
     }
@@ -574,6 +604,8 @@ impl Terrain {
                     let k = d / sc.r;
                     let floor = sc.y - sc.depth * (1.0 - k * k);
                     if floor < h {
+                        // (the layers stay where they were: the bowl cuts down through them)
+                        strip += h - floor;
                         h = floor;
                         // fused only at the very centre; the bowl is churned soil with clay showing and stones
                         top = if k < 0.12 + 0.08 * patch {
@@ -590,13 +622,15 @@ impl Terrain {
                 } else if h > sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0 {
                     // a mountainside over the hole slides down to a slope that holds, its inside laid bare
                     let to = sc.slump(d) + (patch - 0.5) * 14.0 + (streak - 0.5) * 10.0;
-                    strip = strip.max(h - to);
+                    strip += h - to;
                     h = to;
                     top = 0;
                 } else if d < sc.r * 1.3 {
                     // the thrown-out rim
                     let k = (d - sc.r) / (sc.r * 0.3);
-                    h += sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0);
+                    let up = sc.depth * 0.12 * (1.0 - k) * (k * 4.0).min(1.0);
+                    h += up;
+                    strip -= up;
                 }
                 // the levelled ring is burnt bare: soil and thrown-out clay and stones where the grass was, grass
                 // surviving in tufts toward its outer edge (no hard circle)
@@ -623,7 +657,74 @@ impl Terrain {
     pub fn add_scar(&self, sc: Scar) {
         self.scars.write().unwrap().push(sc);
         self.scar_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.patches.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (lo, hi) = sc.cell_box();
+        let (a, b) = ([lo[0].div_euclid(PATCH), lo[2].div_euclid(PATCH)], [(hi[0] - 1).div_euclid(PATCH), (hi[2] - 1).div_euclid(PATCH)]);
+        let hit = |k: &(i32, i32)| k.0 >= a[0] && k.0 <= b[0] && k.1 >= a[1] && k.1 <= b[1];
+        for i in 0..16 {
+            self.patches.full[i].lock().unwrap().retain(|k, _| !hit(k));
+        }
+        if (b[0] - a[0] + 1) as i64 * (b[1] - a[1] + 1) as i64 > 20_000 {
+            for m in &self.patches.bounds {
+                m.lock().unwrap().retain(|k, _| !hit(k));
+            }
+        } else {
+            for z in a[1]..=b[1] {
+                for x in a[0]..=b[0] {
+                    self.patches.bounds[patch_shard((x, z))].lock().unwrap().remove(&(x, z));
+                }
+            }
+        }
         self.add_pool(&sc);
+    }
+
+    /// The ground patch at patch coordinates `k` (from the cache, or worked out now).
+    pub fn patch(&self, k: (i32, i32)) -> std::sync::Arc<Patch> {
+        let si = patch_shard(k);
+        if let Some(p) = self.patches.full[si].lock().unwrap().get(&k) {
+            return p.clone();
+        }
+        let e = self.patches.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let at = |i: i32| ((k.0 * PATCH + i % PATCH) as f32 * VS + VS * 0.5, (k.1 * PATCH + i / PATCH) as f32 * VS + VS * 0.5);
+        let cols: Vec<Column> = (0..PATCH * PATCH).map(|i| { let (x, z) = at(i); self.column(x, z) }).collect();
+        let mut cuts = None;
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let v: Vec<Option<Cut>> = (0..PATCH * PATCH).map(|i| { let (x, z) = at(i); self.scar_cut(x, z, cols[i as usize].h) }).collect();
+            if v.iter().any(|c| c.is_some()) {
+                cuts = Some(v);
+            }
+        }
+        let p = std::sync::Arc::new(Patch { cols, cuts });
+        let mut m = self.patches.full[si].lock().unwrap();
+        if self.patches.epoch.load(std::sync::atomic::Ordering::SeqCst) == e {
+            if m.len() >= PATCH_CAP {
+                let old: Vec<(i32, i32)> = m.keys().take(PATCH_CAP / 8).copied().collect();
+                for k in old {
+                    m.remove(&k);
+                }
+            }
+            m.insert(k, p.clone());
+        }
+        p
+    }
+
+    /// Lowest and highest ground (m) of patch `k`, and whether any of it is heaped up.
+    pub fn patch_bounds(&self, k: (i32, i32)) -> Bounds {
+        let si = patch_shard(k);
+        if let Some(b) = self.patches.bounds[si].lock().unwrap().get(&k) {
+            return *b;
+        }
+        let e = self.patches.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let p = self.patch(k);
+        let b = p.cols.iter().fold((f32::MAX, f32::MIN, false), |b, c| (b.0.min(c.h), b.1.max(c.h), b.2 || c.strip < 0.0));
+        let mut m = self.patches.bounds[si].lock().unwrap();
+        if self.patches.epoch.load(std::sync::atomic::Ordering::SeqCst) == e {
+            if m.len() >= BOUNDS_CAP {
+                m.clear();
+            }
+            m.insert(k, b);
+        }
+        b
     }
 
     /// Changes to the generator so far (scars, voids): anything caching what it gives starts again when this moves.
@@ -639,6 +740,18 @@ impl Terrain {
         }
         self.voids.write().unwrap().extend(b.iter().copied());
         self.void_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// `is_void` for many bricks in a row: the list is held once, the last answer kept.
+    pub fn void_test(&self) -> impl Fn([i32; 3]) -> bool + '_ {
+        let v = (self.void_n.load(std::sync::atomic::Ordering::Relaxed) != 0).then(|| self.voids.read().unwrap());
+        let last = std::cell::Cell::new(([i32::MIN; 3], false));
+        move |b| {
+            let Some(v) = &v else { return false };
+            if last.get().0 != b {
+                last.set((b, void_in(v, b)));
+            }
+            last.get().1
+        }
     }
     /// Is brick `b` taken out?
     #[inline]
@@ -720,6 +833,16 @@ impl Terrain {
         cut
     }
 
+    /// Does any scar reach the columns of the box of `n` cells a side at `o`?
+    pub fn scarred(&self, o: [i32; 3], n: i32) -> bool {
+        if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let (x0, x1) = (o[0] as f32 * VS, (o[0] + n) as f32 * VS);
+        let (z0, z1) = (o[2] as f32 * VS, (o[2] + n) as f32 * VS);
+        self.scars.read().unwrap().iter().any(|sc| sc.x + sc.level_r > x0 && sc.x - sc.level_r < x1 && sc.z + sc.level_r > z0 && sc.z - sc.level_r < z1)
+    }
+
     /// Clear what scars levelled in a generated box at global cell `o`, `n` cells a side, index `x + n0 (z + n2 y)`.
     pub fn scar_filter(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
         if self.scar_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -761,7 +884,12 @@ impl Terrain {
         if c.top != 0 && depth < c.top_d {
             return c.top;
         }
+        let own = depth;
         let depth = depth + c.strip;
+        if depth < 0.0 {
+            // spoil heaped on the old surface
+            return if own < STRATA[0].depth { STRATA[0].mat } else { STRATA[1].mat };
+        }
         for (k, s) in STRATA.iter().enumerate() {
             let wob = if s.wobble > 0.0 { s.wobble * (vnoise(self.d.seed + 31 + k as u32, x / 37.0, z / 37.0) * 2.0 - 1.0) } else { 0.0 };
             if depth < s.depth + wob {

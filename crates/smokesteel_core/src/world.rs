@@ -155,8 +155,9 @@ pub enum Def {
 /// weather, the renderer's volumes all read untouched ground). Sharded so pool threads rarely meet on a lock; a full
 /// shard is emptied (the generator is deterministic, so a dropped page is only made again).
 struct GenCache {
-    /// Unique per cache (never reused, unlike an address), for the per-thread last-page check.
-    id: usize,
+    /// Unique per cache and state (never reused, unlike an address): a new one each time pages are dropped, so the
+    /// per-thread last page and pages being made meanwhile from the old state are not taken for current ones.
+    id: std::sync::atomic::AtomicUsize,
     shards: Vec<std::sync::Mutex<std::collections::HashMap<u64, Arc<[u8; PS3]>>>>,
     /// Pages of one value throughout (open air, deep rock): only the value is kept, so far more of them stay known
     /// (spray flying over a crater reads thousands of air pages a step; building each again cost 0.5 s a frame).
@@ -168,7 +169,7 @@ struct GenCache {
 impl GenCache {
     fn new(id: usize) -> GenCache {
         GenCache {
-            id,
+            id: id.into(),
             shards: (0..GEN_SHARDS).map(|_| Default::default()).collect(),
             flat: (0..GEN_SHARDS).map(|_| Default::default()).collect(),
             flat_pages: Default::default(),
@@ -177,6 +178,9 @@ impl GenCache {
     fn flat_page(&self, v: u8) -> Arc<[u8; PS3]> {
         self.flat_pages.lock().unwrap().entry(v).or_insert_with(|| Arc::from(Box::new([v; PS3]))).clone()
     }
+}
+fn shard_of(k: u64) -> usize {
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % GEN_SHARDS
 }
 /// Flat pages known per shard.
 const FLAT_CAP: usize = 1 << 15;
@@ -220,7 +224,7 @@ impl Layer {
     }
 
     fn gen_page(&self, k: u64) -> Arc<[u8; PS3]> {
-        let id = self.gen.id;
+        let id = self.gen.id.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(p) = GEN_LAST.with(|l| {
             let l = l.borrow();
             if l.0 == id && l.1 == k {
@@ -231,7 +235,7 @@ impl Layer {
         }) {
             return p;
         }
-        let si = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % GEN_SHARDS;
+        let si = shard_of(k);
         let shard = &self.gen.shards[si];
         let hit = shard.lock().unwrap().get(&k).cloned();
         let flat = if hit.is_none() { self.gen.flat[si].lock().unwrap().get(&k).copied() } else { None };
@@ -250,7 +254,9 @@ impl Layer {
                     if f.len() >= FLAT_CAP {
                         f.clear();
                     }
-                    f.insert(k, v0);
+                    if self.gen.id.load(std::sync::atomic::Ordering::SeqCst) == id {
+                        f.insert(k, v0);
+                    }
                     drop(f);
                     let p = self.gen.flat_page(v0);
                     GEN_LAST.with(|l| *l.borrow_mut() = (id, k, Some(p.clone())));
@@ -266,7 +272,9 @@ impl Layer {
                         s.remove(&k);
                     }
                 }
-                s.insert(k, p.clone());
+                if self.gen.id.load(std::sync::atomic::Ordering::SeqCst) == id {
+                    s.insert(k, p.clone());
+                }
                 p
             }
         };
@@ -549,8 +557,33 @@ impl Layer {
     }
     /// The generator changed (a scar, `terrain::Scar`): forget every generated page so the next read makes it anew.
     pub fn regen(&mut self) {
+        self.gen = Arc::new(GenCache::new(Self::next_gen()));
+    }
+    fn next_gen() -> usize {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 40);
-        self.gen = Arc::new(GenCache::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    /// The generator changed inside global cell box `lo..hi`: forget only the pages there. (Each blast dropped them
+    /// all, and the next one 50 m on generated every page it read again: 40 ms of a 50 ms blast.)
+    pub fn regen_box(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
+        let p1 = [0, 1, 2].map(|a| (hi[a] - 1).div_euclid(CS));
+        let n: i64 = (0..3).map(|a| (p1[a] - p0[a] + 1).max(0) as i64).product();
+        if n > 40_000 {
+            return self.regen();
+        }
+        // first the new state, then the pages: one made from the old state is either dropped here or not kept
+        self.gen.id.store(Self::next_gen(), std::sync::atomic::Ordering::SeqCst);
+        for y in p0[1].max(0)..=p1[1] {
+            for z in p0[2]..=p1[2] {
+                for x in p0[0]..=p1[0] {
+                    let k = page_key(idx(x * CS, y * CS, z * CS));
+                    let si = shard_of(k);
+                    self.gen.shards[si].lock().unwrap().remove(&k);
+                    self.gen.flat[si].lock().unwrap().remove(&k);
+                }
+            }
+        }
     }
     /// Drop every page (everything reads as the default again).
     pub fn clear(&mut self) {

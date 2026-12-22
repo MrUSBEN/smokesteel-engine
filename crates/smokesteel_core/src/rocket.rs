@@ -250,7 +250,9 @@ impl Game {
             let step = r.v * dt;
             let len = step.len().max(1e-4);
             let d = step * (1.0 / len);
+            let tc = crate::bodies::Tdbg::new("rocket_cast");
             let hit = self.rocket_cast(r.p - om, d, len);
+            drop(tc);
             let flown = hit.map_or(len, |h| h.0);
             // smoke trail and flame along what it flew this step
             if r.burning() {
