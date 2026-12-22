@@ -367,10 +367,11 @@ impl Game {
             self.flame_world(j, FLAME_T, ha, tick);
         }
         // a block with enough burning cells burns as one from now on (`blockfire`)
-        for (bk, n) in per_block {
-            if n >= crate::blockfire::TAKE {
-                self.light_block(bk);
-            }
+        // (a few a tick, in cell order: the rest are counted again next tick; a street catching at once was 44 ms)
+        let mut take: Vec<crate::blockfire::BKey> = per_block.into_iter().filter(|&(_, n)| n >= crate::blockfire::TAKE).map(|(k, _)| k).collect();
+        take.sort_unstable();
+        for bk in take.into_iter().take(BLOCKS_PER_PASS) {
+            self.light_block(bk);
         }
         self.burn_blocks(tick, flames, &mut exhaust, life_scale);
         // a big fire's smoke rises as plume clouds per column (`Game::clouds`), not through the 20 cm gas grid:

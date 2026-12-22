@@ -1077,6 +1077,18 @@ fn fs_puff(i: POut) -> @location(0) vec4<f32> {
     if (r >= 1.0) {
         discard;
     }
+    if (i.col.r > 1.5) {
+        // a flare (`feedback.rs`): r = 2 + heat, g = hue; boiling fire that cools from the rim in and ends as smoke
+        let heat = clamp(i.col.r - 2.0, 0.0, 1.0);
+        let boil = dnoise(i.uv * 2.6 + s) * 0.55 + dnoise(i.uv * 6.5 + s.yx) * 0.3 + dnoise(i.uv * 15.0 + s) * 0.15;
+        let t = clamp(heat * 1.5 * (1.15 - 0.75 * r) * (0.45 + 1.1 * boil), 0.0, 1.0);
+        let fire = mix(mix(vec3<f32>(0.5, 0.05, 0.01), vec3<f32>(3.6, 1.05, 0.14), smoothstep(0.1, 0.5, t)), vec3<f32>(9.0, 6.4, 3.0), smoothstep(0.5, 1.0, t));
+        let arc = mix(vec3<f32>(0.4, 0.8, 2.6), vec3<f32>(5.0, 7.0, 10.0), smoothstep(0.2, 0.8, t));
+        let soot = vec3<f32>(0.11, 0.1, 0.095) * (sky_amb() + sun_c() * 0.4) * (0.7 + 0.6 * boil);
+        let c = mix(mix(soot, fire, smoothstep(0.14, 0.36, t)), arc, i.col.g);
+        let edge = 1.0 - smoothstep(0.45, 1.0, r + (0.5 - boil) * 0.55);
+        return vec4<f32>(fog_mix(c, i.wpos), clamp(i.col.a * edge, 0.0, 1.0));
+    }
     let wet = smoothstep(0.76, 0.86, i.col.b);
     var dens = (1.0 - smoothstep(0.25, 1.0, r)) * (0.75 + 0.25 * dnoise(i.uv * 5.0 + s.yx));
     // (water dust hangs in wisps with holes in it, not in balls)

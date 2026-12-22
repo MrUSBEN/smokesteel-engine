@@ -4,6 +4,7 @@
 //! cell takes `tier / factor` of its rate, 0 = it cannot cut that at all. Sweep the aim to draw the cut; what the cut
 //! frees falls by the support rule like anything else.
 
+use crate::feedback::Act;
 use crate::game::Game;
 use crate::material::{class, material};
 use crate::math::{v3, V3};
@@ -86,7 +87,7 @@ impl Game {
             let p = o + d * h.t;
             if h.body.is_some() {
                 // loose pieces: it skids off them
-                self.fx.sparks(p, 3, k.spark, 2.0, -d);
+                self.fx.jet(p, -d, 3.0, k.spark, 4.0, 0.6, 0.5);
                 self.cut.acc = 0.0;
                 return;
             }
@@ -112,15 +113,16 @@ impl Game {
                 // it cannot cut this: it skids and sparks
                 self.cut.acc = 0.0;
                 if self.fx.rng.f() < 0.4 {
-                    self.fx.sparks(p, 4, k.spark, 3.0, -d);
+                    self.fx.jet(p, -d, 6.0, k.spark, 5.0, 0.4, 0.5);
                     self.fx.at(p, |fx| fx.clang());
                 }
                 return;
             };
             let n = v3(h.n.x, h.n.y, h.n.z);
             if self.cut.acc < per {
-                if step == 0 && self.fx.rng.f() < 0.5 {
-                    self.fx.sparks(p, 2, k.spark, 3.0, n);
+                // (between cells the wheel still throws what it grinds off, down and back at you)
+                if step == 0 && !k.wet {
+                    self.fx.feedback(Act::Cut, m, p, (n * 0.5 + self.cam_q.rot(v3(0.5, -0.7, 0.3))).norm(), 0.6);
                 }
                 return;
             }
@@ -134,10 +136,9 @@ impl Game {
             if k.wet {
                 let j = v3(self.fx.rng.r(0.6), 0.4, self.fx.rng.r(0.6));
                 self.water.add(p + n * 0.03, n * 1.5 + j);
-            } else if material(m).class & class::METAL != 0 {
-                self.fx.sparks(p, 10, k.spark, 6.0, n);
             } else {
-                self.fx.dust(p, col, 2, 0.03, 0.2);
+                let _ = col;
+                self.fx.feedback(Act::Cut, m, p, (n * 0.5 + self.cam_q.rot(v3(0.5, -0.7, 0.3))).norm(), 1.2);
             }
         }
         // (a frame owes at most 8 cells)

@@ -1,6 +1,7 @@
 //! Destruction: sheet-metal dents/fatigue/tears (`deformSheet`, `rasterSheet`, `sheetLoss`), surface wear and chipping,
 //! carving the world and loose bodies, glass shattering, metal impacts and explosions. Ported 1:1 from the prototype.
 
+use crate::feedback::Act;
 use std::collections::HashSet;
 
 use crate::bodies::Body;
@@ -82,8 +83,10 @@ pub const BIG_BLAST_R: f32 = 2.5;
 
 /// What is left to do of a big blast after its first tick (hole, crater, the push and the look), one stage a tick:
 /// the rim cell by cell, metal bent and torn, fires lit. Global points.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Stage {
+    /// Panes the rim broke, which shatter whole (finding them on a glass front was half of a 33 ms tick).
+    Glass(Vec<usize>),
     Rim { p: V3, t: usize, r: f32, tier: u8, ground_below: Option<f32> },
     Metal { p: V3, t: usize, r: f32, cap: f32, tier: u8 },
     Fire { p: V3, t: usize, r: f32 },
@@ -453,16 +456,16 @@ impl Game {
         let n = h.n;
         if res.tore {
             self.fx.at(hp, |fx| fx.tear());
-            self.fx.sparks(hp, 16, 0xffe6b0, 5.0, -dir);
-            self.fx.sparks(hp + dir * 0.1, 8, 0xffc070, 4.0, dir);
+            self.fx.feedback(Act::Tear, m.max(1), hp, -dir, if o.bullet { 0.6 } else { 1.0 });
+            self.fx.jet(hp + dir * 0.1, dir, 8.0, 0xffc070, 5.0, 0.5, 0.4);
         } else if res.inc > 0 {
             self.fx.at(hp, |fx| fx.dent(res.inc as f32));
-            self.fx.sparks(hp, 5 + res.inc as usize * 3, 0xffd890, 3.0, n);
+            self.fx.feedback(if o.bullet { Act::Shoot } else { Act::Bend }, m.max(1), hp, n, 0.7 + res.inc as f32 * 0.3);
         } else {
             if !o.bullet {
                 self.fx.at(hp, |fx| fx.clang());
             }
-            self.fx.sparks(hp, if res.chips > 0 { 14 } else { 8 }, 0xfff0c0, 3.5, n);
+            self.fx.feedback(if o.bullet { Act::Shoot } else { Act::Hit }, m.max(1), hp, n, if res.chips > 0 { 1.0 } else { 0.6 });
         }
         if let Some(bid) = h.body {
             if let Some(b) = self.body_mut(bid) {
@@ -728,8 +731,14 @@ impl Game {
         self.world.clear_many(&gone);
         drop(tclear);
         if !glass.is_empty() {
+            /// Glass cells broken at once that make the rest of their panes work of its own tick.
+            const PANE_CELLS: usize = 400;
             let _t = crate::bodies::Tdbg::new("cw_glass");
-            self.shatter(&glass);
+            if o.area && glass.len() > PANE_CELLS && self.outskirts.is_some() {
+                self.blast_stages.push_front(Stage::Glass(glass));
+            } else {
+                self.shatter(&glass);
+            }
         }
         if !kept.is_empty() {
             self.mine_out(kept, c);
@@ -1177,6 +1186,7 @@ impl Game {
     fn blast_stage(&mut self, s: Stage) {
         let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
         match s {
+            Stage::Glass(cells) => self.shatter(&cells),
             Stage::Rim { p, t, r, tier, ground_below } => {
                 let _t = crate::bodies::Tdbg::new("blast_carve");
                 let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: TOOLS[t].detail > 0, ground_below };
@@ -1256,8 +1266,7 @@ impl Game {
         }
         self.last_boom = Some((p, self.now, tl.r));
         self.stab_t = 1.0;
-        self.fx.fire(p, 45, 4.0, true);
-        self.fx.sparks(p, 40, 0xffe2a0, 8.0, V3::ZERO);
+        self.fx.blast_fire(p, tl.r, wet);
         // (one in the water throws water, not smoke)
         if wet < 0.8 {
             self.smoke.blast(p, tl.r / 0.85 * (1.0 - 0.7 * wet), &mut self.fx.rng);

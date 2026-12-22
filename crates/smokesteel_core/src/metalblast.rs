@@ -180,7 +180,7 @@ impl Game {
             out.bent += 1;
         }
         for (c, dir) in sparks {
-            self.fx.sparks(c, 6, 0xffd890, 5.0, dir);
+            self.fx.feedback(crate::feedback::Act::Tear, crate::material::id::STEEL_PLATE, c, dir, 0.5);
         }
         if out.torn > 0 {
             self.fx.at(p, |fx| fx.tear());

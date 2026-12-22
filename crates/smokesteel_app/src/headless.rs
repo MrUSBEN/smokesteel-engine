@@ -675,6 +675,18 @@ impl Ctx {
                 g.weather.now.hour = h;
                 g.weather.target.hour = h;
             }
+            // feedback [E]: every action of the effects table on every material family, in a grid ahead (QA sheet)
+            "feedback" => {
+                use smokesteel_core::{feedback::ACTS, material::id, math::v3};
+                let e = f(1).unwrap_or(1.0);
+                let (o, q) = (g.cam_pos, g.cam_q);
+                for (j, act) in ACTS.iter().enumerate() {
+                    for (i, m) in [id::CONCRETE, id::GLASS, id::STEEL_PLATE, id::WOOD, id::SOIL, id::RUBBER].into_iter().enumerate() {
+                        let p = o + q.rot(v3((i as f32 - 2.5) * 0.95, 1.55 - (j % 8) as f32 * 0.45 + 0.0, -4.0 - (j / 8) as f32 * 2.0));
+                        g.fx.feedback(*act, m, p, v3(0.0, 1.0, 0.0), e);
+                    }
+                }
+            }
             // veg [off]: the vegetation layer (off by default)
             "veg" => g.veg.on = parts.get(1) != Some(&"off"),
             // jeep X Z [YAW]: park a jeep on the ground at global metres (x, z)
@@ -1433,6 +1445,8 @@ impl Ctx {
                 let mut worst = 0f64;
                 let (mut gsum, mut gbusy, mut gper, mut gworst, mut gn) = ([0f32; 6], 0f32, 0f32, 0f32, 0);
                 let (mut wall_sum, mut wall_worst, mut up_sum, mut up_worst) = (0f32, 0f32, 0f32, 0f32);
+                // a played frame: the CPU works on the next one while the GPU draws this one, so the longer of the two
+                let (mut play_sum, mut play_worst, mut play_slow) = (0f32, 0f32, 0u32);
                 let mut worst_sync = ([0f32; 5], [0f32; 3], 0u32, 0u32);
                 let mut worst_rec = [0f32; 4];
                 let mut worst_build = [0f32; 5];
@@ -1473,6 +1487,10 @@ impl Ctx {
                     let el = ft.elapsed().as_secs_f64();
                     // submit → GPU idle: the whole GPU frame, queue writes included (the GPU was idle before it)
                     let wall = self.r.submit_t.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+                    let play = (el as f32 * 1e3 - wall).max(wall);
+                    play_sum += play;
+                    play_worst = play_worst.max(play);
+                    play_slow += (play > 33.3) as u32;
                     wall_sum += wall;
                     wall_worst = wall_worst.max(wall);
                     up_sum += self.r.stats.upload_kb;
@@ -1518,6 +1536,9 @@ impl Ctx {
                 }
                 let kn = 1.0 / n.max(1) as f32;
                 self.log.push(format!("METRIC bench_gpu_wall_ms {:.3}", wall_sum * kn));
+                self.log.push(format!("METRIC bench_play_ms {:.3}", play_sum * kn));
+                self.log.push(format!("METRIC bench_play_worst_ms {play_worst:.3}"));
+                self.log.push(format!("bench in play (CPU and GPU overlap): avg {:.2} ms, worst {play_worst:.2}, {play_slow} over 33.3 ms", play_sum * kn));
                 self.log.push(format!("METRIC bench_upload_kb {:.1}", up_sum * kn));
                 self.log.push(format!(
                     "gpu wall (submit to idle, uploads included): avg {:.2} ms, worst {:.2} · queue writes avg {:.0} KB, worst {:.0} KB",

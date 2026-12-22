@@ -88,7 +88,7 @@ impl Game {
                 b.impulse(dir, PUNCH_IMP / crate::bodies::KG_PER_M, r);
             }
         }
-        self.fx.dust(hp, crate::fx::mat_rgb(m), 2, 0.02, 0.2);
+        self.fx.feedback(crate::feedback::Act::Hit, m.max(1), hp, h.n, 0.25);
     }
 
     /// The material of the stack in hand, if it is raw stuff that can be put down as a piece.

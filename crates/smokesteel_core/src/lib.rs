@@ -27,6 +27,7 @@ pub mod damage;
 pub mod debris;
 pub mod edit;
 pub mod demos;
+pub mod feedback;
 pub mod fire;
 pub mod fireclock;
 pub mod roomair;

@@ -146,15 +146,17 @@ impl Game {
         let (miss, t) = seg_dist(muzzle, d, wall, self.pl.p + v3(0.0, 0.15, 0.0), self.pl.p + v3(0.0, self.pl.h, 0.0));
         let hit = miss < HIT_R && self.pl_down <= 0.0;
         let end = muzzle + d * if hit { t } else { wall };
-        self.tracers.push(Tracer { a: muzzle, b: end, t: 0.07, ap: false });
-        self.fx.fire(muzzle, 3, 1.2, false);
+        self.tracers.push(Tracer { a: muzzle, b: end, t: crate::game::TRACER_S, ap: false });
+        self.fx.muzzle_flash(muzzle, d, 1.0);
         self.fx.gun(false);
         self.npc_shots += 1;
         if hit {
             self.npc_hits += 1;
             self.hurt_player(wp.damage, muzzle);
         } else if wall < 80.0 {
-            self.fx.fire(end, 3, 1.0, false);
+            let at = self.raycast(muzzle, d, 80.0, None);
+            let m = at.as_ref().map_or(0, |h| self.cell_mat(h));
+            self.fx.feedback(crate::feedback::Act::Shoot, if m == 0 { crate::material::id::CONCRETE } else { m }, end, -d, 1.0);
         }
     }
 

@@ -1498,6 +1498,19 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
   second blast in a later tick, so the same barrage came out differently.
 - Tests: `the_lake_ends_at_a_craters_lip`, `a_blast_leaves_the_same_world_with_warm_or_cold_caches`.
 
+## [feedback] One effects table for every action (Built 2026-12-22)
+- `feedback.rs` `FEEDBACK`: (action, material family) -> sparks, shards, dust, flare, light. Code calls
+  `fx.feedback(Act, material, at, direction, energy)`; nothing simulated changes (own random stream, governor thins it).
+- Used by melee, punches, bullets, bullets of armed people, cutters, slicers, beams (melt), metal dents and tears, shocks, catching
+  fire, landings. Rows exist for freeze, corrode, break, slide, place and take, but nothing calls those yet.
+- **Flares** (`Fx::flares`): hot balls that boil, cool to smoke and light the scene (4 strongest). Blasts (`blast_fire`), muzzle
+  flashes. Drawn by `fs_puff` where red > 1.5 (not 2: a cooled flare sits on 2 and rounding turned it into red smoke).
+- **Tracers** fly along their path (`TRACER_S`), white core in a coloured glow, a vapour thread behind.
+- Script `feedback [E]` draws every row in a grid; test `every_action_shows_on_every_material`.
+- **Blasts:** broken panes shatter in a tick of their own (`Stage::Glass`), at most 6 fire blocks light a tick. `--bench` also prints
+  "in play": the longer of CPU and GPU per frame, as a window overlaps them (the plain figure adds them). Flood + shower: 16.4 ms
+  in play, 25.3 added up; **worst still 80-90**, 65 of 900 frames over 33.3.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.

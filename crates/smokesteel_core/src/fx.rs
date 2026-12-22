@@ -227,6 +227,8 @@ pub struct Fx {
     pub glow: Particles,
     /// Shards and soft dust thrown about by whatever breaks (`debris.rs`).
     pub debris: crate::debris::Debris,
+    /// Balls of fire and light (`feedback.rs`).
+    pub flares: Vec<crate::feedback::Flare>,
     pub sounds: Vec<Sound>,
     /// Shared stream (sim code draws from it too: recoil, flicker, puff velocities).
     pub rng: Rng,
@@ -247,7 +249,7 @@ impl Particles {
 
 impl Fx {
     pub fn new(seed: u64) -> Self {
-        Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles { streak: true, ..Particles::new(2400) }, debris: crate::debris::Debris::new(seed), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
+        Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles { streak: true, ..Particles::new(2400) }, debris: crate::debris::Debris::new(seed), flares: Vec::new(), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
     }
     pub fn update(&mut self, dt: f32, w: &World) {
         self.chunks.update(dt, w);
@@ -255,6 +257,7 @@ impl Fx {
         self.debris.eye = self.ear;
         self.debris.detail = self.detail;
         self.debris.update(dt, w);
+        self.update_flares(dt);
     }
 
     /// `n` effects scaled by the governor's `fx_particles` level (a fraction becomes a chance).

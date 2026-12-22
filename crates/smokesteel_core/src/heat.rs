@@ -265,6 +265,7 @@ impl Game {
             !self.blocks.covers(x, y, z)
         } {
             self.fires.insert(k, mt.fuel);
+            self.fx.feedback(crate::feedback::Act::Ignite, self.world.mat[k].max(1), crate::probe::cell_pos(k), V3::Y, 0.35);
             self.events.log(self.now, "Fire", "ignite", crate::probe::cell_pos(k), || format!("{} caught fire at {t:.0} °C", mt.name));
             out = Heated::Ignited;
         }

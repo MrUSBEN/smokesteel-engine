@@ -4210,6 +4210,7 @@ impl Renderer {
                 let a = d.opacity() * ((d2.sqrt() - r * 0.35) / (r * 0.9)).clamp(0.0, 1.0);
                 (a > 0.01).then(|| (d2, SpriteInst { center: [d.p.x, d.p.y, d.p.z, r * 2.0], col: [d.col[0], d.col[1], d.col[2], a] }))
             }));
+            ps.extend(game.fx.flares.iter().map(|f| (f.p.dist_sq(cam), SpriteInst { center: [f.p.x, f.p.y, f.p.z, f.radius() * 2.0], col: [2.0 + f.heat(), f.hue, 0.0, f.opacity()] })));
             ps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let start = sprites.len() as u32;
             sprites.extend(ps.into_iter().map(|(_, s)| s));
@@ -4319,10 +4320,30 @@ impl Renderer {
             Some(Mat4::from_scale_rotation_translation(Vec3::new(w, l, w), y_to(d / l), mid))
         };
         for t in &game.tracers {
-            if let Some(m) = line(gv(t.a), gv(t.b), 1.5) {
-                let first = insts.len() as u32;
-                insts.push(inst(m, hex(if t.ap { 0x9fd8ff } else { 0xffd27a }), (t.t / 0.07).clamp(0.0, 1.0), [0.0; 3], 0.0));
-                draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: 1 });
+            // the round flies the path in the first part of its time: a white-hot core in a coloured glow, both a few
+            // pixels wide however far; the thread of vapour behind it hangs a little longer
+            let (a, b) = (gv(t.a), gv(t.b));
+            let l = (b - a).length();
+            let u = 1.0 - (t.t / smokesteel_core::game::TRACER_S).clamp(0.0, 1.0);
+            let head = (u / 0.45 * l.max(6.0)).min(l);
+            let tail = (u / 0.45 * l.max(6.0) - 7.0).clamp(0.0, l);
+            let dir = (b - a) / l.max(1e-4);
+            let glow = hex(if t.ap { 0x7fc4ff } else { 0xffa040 });
+            // (never fatter than a finger beside the muzzle)
+            let line = |a: Vec3, b: Vec3, px: f32| line(a, b, px.min(0.012 / (((a + b) * 0.5 - cam).length().max(0.05) * pix)));
+            let first = insts.len() as u32;
+            if let Some(m) = line(a + dir * tail, a + dir * head, 5.0) {
+                insts.push(inst(m, glow, 0.7, [0.0; 3], 0.0));
+            }
+            if let Some(m) = line(a + dir * (tail + (head - tail) * 0.4), a + dir * head, 2.0) {
+                insts.push(inst(m, [1.0, 0.96, 0.85], 3.0, [0.0; 3], 0.0));
+            }
+            if let Some(m) = line(a, a + dir * head, 2.5) {
+                insts.push(inst(m, [0.5, 0.52, 0.55], 0.16 * (1.0 - u), [0.0; 3], 0.0));
+            }
+            let n = insts.len() as u32 - first;
+            if n > 0 {
+                draws.push(Draw { pipe: Pipe::Add, mesh: MeshRef::Prim(Prim::Cube), first, count: n });
             }
         }
         // Field radio: where a call would land (an area ring, or a column at a flood's entry point), drawn through

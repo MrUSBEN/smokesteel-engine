@@ -1027,7 +1027,7 @@ impl Game {
                 fx.noise(0.3, Filter::Low, 200.0, vol * 0.5);
             }
         });
-        self.fx.dust(p, mat_rgb(m), ((2.0 + speed * mass / 1600.0) as usize).min(12), 0.1, 0.4);
+        self.fx.feedback(crate::feedback::Act::Land, m.max(1), p, V3::Y, (0.25 + speed * mass / 6000.0).min(4.0));
         if mass > 300.0 && speed > 3.5 {
             // chips and a skirt of dust, by how much came down how hard
             let r = (mass * VS * VS * VS).cbrt().min(12.0);

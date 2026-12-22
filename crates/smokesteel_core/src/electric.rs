@@ -268,7 +268,7 @@ impl Game {
                 }
             }
             for p in at {
-                self.fx.sparks(p, 16, 0xbfe0ff, 2.2, v3(0.0, 1.0, 0.0));
+                self.fx.feedback(crate::feedback::Act::Shock, crate::material::id::STEEL_PLATE, p, V3::Y, 1.0);
                 self.fx.noise(0.08, crate::fx::Filter::High, 2800.0, 0.3);
             }
         }
@@ -391,7 +391,7 @@ impl Game {
             if amps >= SHOCK_DROP && self.chars[ci].conscious {
                 self.chars[ci].collapse("electrocuted");
                 self.events.log(self.now, "Electric", "shock", p, || format!("a person was electrocuted ({amps:.2} A)"));
-                self.fx.sparks(p, 12, 0xbfe0ff, 2.5, v3(0.0, 1.0, 0.0));
+                self.fx.feedback(crate::feedback::Act::Shock, crate::material::id::STEEL_PLATE, p, V3::Y, 0.8);
             }
         }
     }

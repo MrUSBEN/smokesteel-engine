@@ -106,9 +106,14 @@ pub struct Charge {
     pub remote: Option<u8>,
 }
 
+/// Seconds a tracer is seen.
+pub const TRACER_S: f32 = 0.16;
+
+/// A shot's path, seen as a short bright streak flying along it and a thread of smoke left behind.
 pub struct Tracer {
     pub a: V3,
     pub b: V3,
+    /// Seconds left of `TRACER_S`.
     pub t: f32,
     pub ap: bool,
 }
@@ -1102,6 +1107,13 @@ impl Game {
         for &(p, t) in &self.debug_fires {
             let f = 0.8 + 0.2 * ((self.now * 23.0 + p.x * 7.0).sin() * (self.now * 31.0).cos());
             v.push(Light { pos: p + v3(0.0, 0.25, 0.0), color: [1.0, 0.55, 0.2], intensity: 1.2 * f * t.min(1.0), range: 4.5, ..Default::default() });
+        }
+        // the strongest flares (muzzle flashes, sparks, fireballs)
+        let mut hot: Vec<(f32, &crate::feedback::Flare)> = self.fx.flares.iter().filter(|f| f.light > 0.0).map(|f| (f.light * f.heat(), f)).filter(|f| f.0 > 0.05).collect();
+        hot.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (k, f) in hot.into_iter().take(crate::feedback::FLARE_LIGHTS) {
+            let c = f.hue;
+            v.push(Light { pos: f.p, color: [1.0 - 0.45 * c, 0.62 + 0.18 * c, 0.3 + 0.7 * c], intensity: k, range: (3.0 + f.r1 * 9.0).min(40.0), ..Default::default() });
         }
         self.fire_light_list(&mut v);
         self.sandbox_lights(&mut v);

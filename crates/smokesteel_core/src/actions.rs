@@ -1,11 +1,12 @@
 //! Tool use: melee swings, beams, the rifle, explosives, grab & flick, looting and the crosshair text.
 //! Prototype `startSwing` … `updLook`.
 
+use crate::feedback::Act;
 use crate::bodies::{GRAB_F, GRAB_MAX};
 use crate::damage::{CarveOpts, MetalOpts};
 use crate::fluids::SmokeKind;
-use crate::fx::{hex, mat_rgb, POpt, DUSTC};
-use crate::game::{fmt_money, Bomb, Charge, Cross, Game, Held, HintKind, Pop, Swing, Tracer};
+use crate::fx::{hex, mat_rgb, POpt};
+use crate::game::{fmt_money, Bomb, Charge, Cross, Game, Held, HintKind, Pop, Swing, Tracer, TRACER_S};
 use crate::material::{class, id, material};
 use crate::math::{v3, V3};
 use crate::raycast::Hit;
@@ -149,10 +150,7 @@ impl Game {
                     }
                     self.trauma = (self.trauma + if sw.tool == 1 { 0.32 } else { 0.16 }).min(1.0);
                     self.hit_feedback(Cross::Hit);
-                    self.fx.dust(hp, mat_rgb(res.last_m), if sw.tool == 1 { 10 } else { 5 }, 0.12, 0.6);
-                    if material(res.last_m).class & class::SOFT == 0 {
-                        self.fx.sparks(hp, 4, 0xffe0a0, 2.0, h.n);
-                    }
+                    self.fx.feedback(Act::Hit, res.last_m, hp, h.n, if sw.tool == 1 { 2.6 } else { 1.2 });
                 } else {
                     let mt = material(m0);
                     self.fx.mat_sound(m0, 0.7);
@@ -161,7 +159,7 @@ impl Game {
                     if m0 != 0 && m0 != id::BEDROCK && mt.class & class::LOOT == 0 && h.body.is_none() {
                         self.surface_wear(&h, tl.wear, 1.5);
                     }
-                    self.fx.sparks(hp, 12, 0xffd27a, 3.0, h.n);
+                    self.fx.feedback(Act::Hit, if m0 == id::BEDROCK { id::STEEL_PLATE } else { m0.max(1) }, hp, h.n, 0.7);
                     self.set_swing_hit(false);
                     self.recoil = 1.0;
                     if mt.class & class::LOOT != 0 {
@@ -345,8 +343,8 @@ impl Game {
         let fl = 0.7 + self.fx.rng.f() * 0.6;
         self.torch.intensity = (if lance { 4.5 } else { 2.0 }) * fl * if lance { self.lance_spool } else { 1.0 };
         if lance {
-            self.fx.sparks(hp, 9, 0xfff3c0, 7.0, n);
-            self.fx.sparks(hp, 5, 0xff9a40, 4.0, n);
+            self.fx.jet(hp, n, 9.0, 0xfff3c0, 8.0, 0.3, 0.6);
+            self.fx.jet(hp, n, 4.0, 0xff9a40, 4.0, 0.2, 1.1);
             for _ in 0..2 {
                 let r = &mut self.fx.rng;
                 let v = v3(n.x * 2.0 + r.r(3.0), n.y * 2.0 + r.f() * 2.0, n.z * 2.0 + r.r(3.0));
@@ -369,7 +367,8 @@ impl Game {
             }
         }
         if res.melted > 0 {
-            self.fx.sparks(hp, if lance { 4 } else { 3 }, if lance { 0xfff1b0 } else { 0xffb060 }, 3.0, n);
+            let m = self.cell_mat(&h);
+            self.fx.feedback(Act::Melt, if m == 0 { id::STEEL_PLATE } else { m }, hp, n, if lance { 1.6 } else { 0.8 });
             if self.fx.rng.f() < 0.25 {
                 self.fx.noise(0.08, crate::fx::Filter::High, 3000.0, 0.12);
             }
@@ -489,8 +488,7 @@ impl Game {
         self.kick_p += 0.022;
         self.kick_y += self.fx.rng.r(0.01);
         self.trauma = (self.trauma + 0.08).min(1.0);
-        self.fx.fire(mz, 5, 1.5, false);
-        self.smoke.spawn(mz, v3(cd.x * 0.8, 0.2, cd.z * 0.8), [0.6, 0.6, 0.6], 0.25, 0.03, 0.18, 0.8, 0.3);
+        self.fx.muzzle_flash(mz, cd, if self.ammo_ap { 1.25 } else { 1.0 });
         let side = self.cam_q.rot(v3(0.08, 0.02, 0.0));
         {
             let r = &mut self.fx.rng;
@@ -506,7 +504,7 @@ impl Game {
             let wh = self.raycast(o, d, 60.0, None);
             if let Some(ch) = self.raycast_chars(o, d, wh.map_or(60.0, |h| h.t)) {
                 let hp = o + d * ch.t;
-                self.tracers.push(Tracer { a: from, b: hp, t: 0.07, ap });
+                self.tracers.push(Tracer { a: from, b: hp, t: TRACER_S, ap });
                 from = hp;
                 self.hit_feedback(Cross::Hit);
                 match self.bullet_char(ch, d, pc.max(0) as u8, e * ek) {
@@ -519,13 +517,13 @@ impl Game {
                 }
             }
             let Some(h) = wh else {
-                self.tracers.push(Tracer { a: from, b: o + d * 60.0, t: 0.07, ap });
+                self.tracers.push(Tracer { a: from, b: o + d * 60.0, t: TRACER_S, ap });
                 break;
             };
             let hp = o + d * h.t;
             let m = self.cell_mat(&h);
             let mt = material(m);
-            self.tracers.push(Tracer { a: from, b: hp, t: 0.07, ap });
+            self.tracers.push(Tracer { a: from, b: hp, t: TRACER_S, ap });
             from = hp;
             if let Some(bid) = h.body {
                 if let Some(b) = self.body_mut(bid) {
@@ -566,7 +564,7 @@ impl Game {
             if mt.glass || mt.class & class::SOFT != 0 {
                 self.carve_at(&h, hp + d * 0.03, 0.04, 0, 1, &CarveOpts { shell: 0.03, chunks: 2.0, ..Default::default() });
                 self.fx.mat_sound(m, 0.5);
-                self.fx.dust(hp, mat_rgb(m), 3, 0.03, 0.4);
+                self.fx.feedback(Act::Shoot, m, hp, h.n, 1.0);
                 e *= 0.75;
                 o = hp + d * 0.05;
                 continue;
@@ -578,14 +576,10 @@ impl Game {
                     self.surface_wear(&h, a.spall, 1.2);
                 }
                 self.fx.mat_sound(m, 0.45);
-                self.fx.dust(hp, mat_rgb(m), 6, 0.04, 0.5);
-                self.fx.sparks(hp, 3, 0xffe0a0, 2.0, h.n);
+                self.fx.feedback(Act::Shoot, m, hp, h.n, if ap { 1.4 } else { 1.0 });
                 break;
             }
-            self.fx.dust(hp, if m == 0 { DUSTC } else { mat_rgb(m) }, 4, 0.03, 0.4);
-            if mt.class & class::LOOT != 0 {
-                self.fx.sparks(hp, 6, 0xfff0a0, 2.0, h.n);
-            }
+            self.fx.feedback(Act::Shoot, if m == 0 { id::CONCRETE } else { m }, hp, h.n, 1.0);
             break;
         }
     }

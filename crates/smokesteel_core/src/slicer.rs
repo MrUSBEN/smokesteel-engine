@@ -5,6 +5,7 @@
 //! stopped. People in its path are slashed, and a blade with power to spare takes the limb off. New blades (arrows,
 //! heavier variants) are new rows of `SLICERS`.
 
+use crate::feedback::Act;
 use crate::game::{Game, Light};
 use crate::material::{class, material};
 use crate::math::{v3, V3};
@@ -204,12 +205,8 @@ impl Game {
                             s.power -= c;
                             s.cut += 1;
                             let mt = material(m);
-                            if mt.class & class::METAL != 0 {
-                                self.fx.sparks(q, 3, if k.plasma { k.glow } else { 0xffd890 }, 4.0, -dir);
-                            } else if self.fx.rng.f() < 0.3 {
-                                let col = crate::material::color_of(m, self.world.shade[ci], 0, self.world.burn[ci]);
-                                self.fx.dust(q, col, 1, 0.03, 0.2);
-                            }
+                            let _ = mt;
+                            self.fx.feedback(Act::Cut, m, q, -dir, 0.35);
                             self.sheet_loss(ci);
                             self.wear.remove(&ci);
                             self.heat.remove(&ci);
@@ -230,13 +227,14 @@ impl Game {
             if stopped {
                 let p = s.p;
                 if k.plasma {
-                    self.fx.sparks(p, 24, k.glow, 6.0, -dir);
+                    self.fx.jet(p, -dir, 30.0, k.glow, 7.0, 0.3, 0.6);
+                    self.fx.flare(crate::feedback::Flare { p, v: V3::ZERO, r0: 0.1, r1: 0.45, age: 0.0, life: 0.18, hue: 1.0, light: 3.0, smoky: false });
                     self.fx.at(p, |fx| fx.clang());
                     self.events.log(self.now, "Blade", "spent", p, || format!("{} spent after {} cells", k.name, s.cut));
                     self.slicers.swap_remove(i);
                     continue;
                 }
-                self.fx.sparks(p, 8, 0xfff0c0, 3.0, -dir);
+                self.fx.jet(p, -dir, 12.0, 0xfff0c0, 4.0, 0.4, 0.4);
                 self.fx.at(p, |fx| fx.clang());
                 s.stuck = Some(k.stick_s);
                 s.v = dir * 0.001;
