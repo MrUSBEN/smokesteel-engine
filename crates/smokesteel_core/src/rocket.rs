@@ -237,6 +237,9 @@ impl Game {
     pub(crate) fn update_rockets(&mut self, dt: f32) {
         let om = self.world_origin();
         let mut i = 0;
+        // one blast a tick in the big world: of meteors landing together the rest go off a tick or two later (three in one
+        // tick were 80 ms)
+        let mut went_off = false;
         while i < self.rockets.len() {
             let mut r = self.rockets[i];
             let k = ROCKETS[r.kind];
@@ -253,6 +256,10 @@ impl Game {
             let tc = crate::bodies::Tdbg::new("rocket_cast");
             let hit = self.rocket_cast(r.p - om, d, len);
             drop(tc);
+            if went_off && self.outskirts.is_some() && (hit.is_some() || r.age > k.life) {
+                i += 1;
+                continue;
+            }
             let flown = hit.map_or(len, |h| h.0);
             // smoke trail and flame along what it flew this step
             if r.burning() {
@@ -278,12 +285,14 @@ impl Game {
                 let at = r.p + d * t;
                 self.rockets.swap_remove(i);
                 self.rocket_blast(at - d * 0.05, n, r.kind);
+                went_off = true;
                 continue;
             }
             r.p += step;
             if r.age > k.life {
                 self.rockets.swap_remove(i);
                 self.rocket_blast(r.p, v3(0.0, 1.0, 0.0), r.kind);
+                went_off = true;
                 continue;
             }
             if r.p.y < -500.0 {

@@ -235,7 +235,9 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
                     }
                 }
             }
-            fill[i + nv * j] = best.map(|c| Col { d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, ..c });
+            // (against a wall the water keeps its depth: the sheet thins out only where it runs over open ground)
+            let wall = best.is_some_and(|c| cols.column_at(ox + i as f32 * h, oz + j as f32 * h).is_some_and(|(p, k)| p.bed[k] > c.lv));
+            fill[i + nv * j] = best.map(|c| Col { d: if wall { c.d } else { 0.0 }, foam: 0.0, vx: 0.0, vz: 0.0, ..c });
         }
     }
     // two smoothing passes over inner vertices (borders stay exact, so neighbouring pages still meet): a surging

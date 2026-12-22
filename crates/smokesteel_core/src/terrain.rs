@@ -572,8 +572,10 @@ impl Terrain {
     }
 
     fn column_with(&self, x: f32, z: f32, scars: bool) -> Column {
-        let (mut h, river, mut strip, lift) = self.natural_full(x, z);
-        let mut top = if river && h < self.d.water_y { id::GRAVEL } else if h > lift.2 { id::SNOW } else { 0 };
+        let (mut h, _, mut strip, lift) = self.natural_full(x, z);
+        // beds and banks are stones, in a band that wanders a little up the shore (a quarry's floor stays bare rock)
+        let bank = self.d.water_y + 0.05 + if (h - self.d.water_y).abs() < 1.0 { 0.22 * vnoise(94, x * 0.3, z * 0.3) } else { 0.0 };
+        let mut top = if h < bank && strip < 1.0 { id::GRAVEL } else if h > lift.2 { id::SNOW } else { 0 };
         let mut top_d = 0.6;
         for r in &self.d.roads {
             for w in r.pts.windows(2) {

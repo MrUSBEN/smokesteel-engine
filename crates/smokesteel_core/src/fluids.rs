@@ -690,7 +690,7 @@ pub static FLUIDS: crate::live::LiveTable<FluidDef, 15> = crate::live::LiveTable
         spent: NO_FLUID,
         activity: 0.0,
         burn: 0.0,
-        look: FluidLook { col: 0x2a7f9e, tex: None, size: 0.085, smooth: 0.04, absorb: [0.9, 0.22, 0.12], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
+        look: FluidLook { col: 0x1a4a50, tex: None, size: 0.085, smooth: 0.04, absorb: [0.6, 0.19, 0.2], refract: 0.035, f0: 0.02, mirror: 1.0, spec_pow: 220.0, spec: 1.6, wrap: 0.0, foam: 1.0, trail: 0.0, emit: 0.0, glow: 0 },
     },
     FluidDef {
         name: "Honey",

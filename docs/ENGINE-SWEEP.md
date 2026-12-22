@@ -124,12 +124,12 @@ target machine is several times weaker.
 ## 10. Order (agreed with the user 2026-12-22)
 | Step | What | Why here |
 |---|---|---|
-| 1 | Damage off the main thread; cheaper falling pieces (9) | everything below adds load |
+| 1 | Damage off the main thread; cheaper falling pieces (9). **Built 2026-12-22** (`[pileup]`): heavy scans on every core, not yet as jobs that return at once; the pile-up still averages 27–30 ms | everything below adds load |
 | 2 | Feedback table, tool effects, better debris and dust (5, 6, 7) | the biggest visible gain, and the cover step 3 needs |
 | 3 | Load graph and the new building generator (2); better procgen in general, better building designs | collapse that behaves; the user's priority |
 | 4 | Energy rule for blasts (3) | uses the graph and the shards |
 | 5 | Materials and shaders (8) | with the street shimmer |
-| 6 | Water bodies and tiers (4) | craters already hold |
+| 6 | Water bodies and tiers (4). The look was redone early, 2026-12-22 (`[pileup]`) | craters already hold |
 | 7 | Residents near the player as full people, then vegetation: a complete redo of how both look | the earlier order, moved behind this |
 
 Each step ends with a test, a QA scenario, a shot and its cost in F3.

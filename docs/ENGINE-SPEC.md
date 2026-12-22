@@ -1430,6 +1430,34 @@ Seven findings on `fa3b4d7`; what comes next is in `docs/ENGINE-SWEEP.md`.
   `outskirts-titan-lake`, stress row `titan-downtown`.
 - Lesson: one queue with one slow item stalls everything behind it; give slow work its own lane.
 
+## [pileup] Blasts, falling pieces and water after the pile-up test (Built 2026-12-22)
+The user piled holes, water, lava and a meteor shower on one downtown block: 5–9 fps in their log. Stress row `pile-up`:
+about 41 → 27–30 ms on average, worst about 130 → 87–109 ms over three runs (RTX 4070). Still over the 16.7 / 33.3 ms
+target: what is left is spread out (carving 35–55 ms a big blast, columns up to 60 ms, a 12 ms GPU), and needs blasts as
+jobs that return at once.
+- **Carving** (`damage.rs` `carve_world`), the flash (`fire.rs` `blast_ignite`) and the metal scan (`metalblast.rs`) work a
+  layer at a time on every core; the results are applied in layer order on the main thread, so the answer never varies.
+- **Glass** (`shatter`): found in a fixed order (a set's own order had made runs differ); one break takes at most `PANE`
+  cells beyond those hit, and the untouched pages it reaches are made on every core first (60 ms one by one).
+- **Rockets and meteors**: one blast a tick in the big world; others landing with it go off a tick or two later.
+- **Craters** clear only what the blast's sphere reaches (`Scar.ball`, `Cut`); `None` levels to the sky (nukes).
+- **Soil layers** stay where they were under a crater, slump or rim (`Column.strip`, below zero = heaped on top). They used
+  to be laid again under the new floor, and pages below the refreshed box kept the old ones.
+- **Caches**: ground patches are shared by all threads and dropped only where a scar reaches (`Terrain::patch`);
+  `Layer::regen_box` drops only the pages in a box. Pages well above the ground are air without working out 256 columns
+  (0.8 ms a tick for every flying meteor).
+- **Falling pieces**: in clear air a few block lookups replace all contact points (`Coarse::maybe_near`); coarse pieces
+  carry at most `COARSE_SAMPLES`. The seconds after a downtown titan: 25–29 → 12–15 ms.
+- **Huge break-offs** wait in `coarse_q`, `COARSE_MS` a tick; the hole's rim is searched on every core. The titan's own
+  tick: 346 → 110 ms.
+- **Water look** (`fluid.wgsl`): dark clear body, five sizes of small waves (`wavelets`) that fade into roughness when too
+  small to see, sky with clouds and what is on screen mirrored (`water_ssr`), light net on the bed, lace foam that
+  averages out far off, sheet edges that thin to nothing, a round window of sky from below. Level sheets mark themselves
+  in the look code and take their slope from the wave functions, not from depth. Banks and beds are stones. About 0.2 ms.
+- Tests: `a_charge_at_the_foot_leaves_the_wall_above`, `a_blast_leaves_the_same_world_with_warm_or_cold_caches`.
+- Lesson: `pool::par_for` runs lists under 512 items on one thread; use `par_each` for a few heavy items.
+- Lesson: compare a run that read everything first with one that read nothing; it finds stale caches at once.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.

@@ -901,6 +901,7 @@ impl Game {
 
     /// Breaking any glass shatters the whole connected pane.
     pub fn shatter(&mut self, seed: &[usize]) {
+        let tf = crate::bodies::Tdbg::new("sg_find");
         // (in the order found: a set's own order changed from run to run, and with it every random number after it)
         let mut seen: crate::coarse::FxSet<usize> = Default::default();
         let mut all: Vec<usize> = Vec::with_capacity(seed.len());
@@ -913,7 +914,48 @@ impl Game {
         // cells one break may take beyond those hit: a glass-fronted tower is one pane, and a blast took all of it
         const PANE: usize = 5_000;
         let most = all.len() + PANE;
+        // the pages the search starts in, made on every core first: a glass tower's untouched ones were generated one by one
+        // as it reached them (60 ms)
+        let mat = &self.world.mat;
+        {
+            let mut have: crate::coarse::FxSet<u64> = Default::default();
+            let mut pages: Vec<usize> = Vec::new();
+            let mut want = |i: usize| {
+                if have.insert(crate::world::page_of(i)) {
+                    pages.push(i);
+                }
+            };
+            let e = crate::world::CS;
+            for &s in seed {
+                want(s);
+                let (x, y, z) = xyz(s);
+                for (a, b, c) in SIDES {
+                    let n = [x + a, y + b, z + c];
+                    if (n[0].div_euclid(e), n[1].div_euclid(e), n[2].div_euclid(e)) != (x.div_euclid(e), y.div_euclid(e), z.div_euclid(e)) && in_bounds(n[0], n[1], n[2]) {
+                        want(idx(n[0], n[1], n[2]));
+                    }
+                }
+            }
+            if pages.len() > 16 {
+                crate::pool::par_each(&mut pages, |_, i| {
+                    let _ = mat.page_ref(*i).cell(*i);
+                });
+            }
+        }
+        // (cells asked for lie side by side: the last page is kept)
+        let mut last: Option<(u64, crate::world::PageRef<'_>)> = None;
+        let mut at = |i: usize| -> u8 {
+            let k = crate::world::page_of(i);
+            if last.as_ref().map_or(true, |l| l.0 != k) {
+                last = Some((k, mat.page_ref(i)));
+            }
+            last.as_ref().unwrap().1.cell(i)
+        };
         for &s in seed {
+            // (full: nothing more to find, and asking after every other cell's sides was 40 ms on a glass tower)
+            if all.len() >= most {
+                break;
+            }
             let (x, y, z) = xyz(s);
             for (a, b, c) in SIDES {
                 let (nx, ny, nz) = (x + a, y + b, z + c);
@@ -921,7 +963,7 @@ impl Game {
                     continue;
                 }
                 let j = idx(nx, ny, nz);
-                let mj = self.world.mat[j];
+                let mj = at(j);
                 if mj == 0 || !material(mj).glass || all.len() >= most || !seen.insert(j) {
                     continue;
                 }
@@ -936,7 +978,7 @@ impl Game {
                         let (nx, ny, nz) = (x + a, y + b, z + c);
                         if in_bounds(nx, ny, nz) {
                             let q = idx(nx, ny, nz);
-                            if self.world.mat[q] == mj && seen.insert(q) {
+                            if at(q) == mj && seen.insert(q) {
                                 all.push(q);
                             }
                         }
@@ -944,12 +986,16 @@ impl Game {
                 }
             }
         }
+        drop(tf);
+        let tc = crate::bodies::Tdbg::new("sg_clear");
         let a = self.cam_dir;
         if all.len() > 2000 {
             self.world.clear_many(&all);
         } else {
             all.iter().for_each(|&k| self.world.clear_cell(k));
         }
+        drop(tc);
+        let _tx = crate::bodies::Tdbg::new("sg_fx");
         for k in all {
             let (x, y, z) = xyz(k);
             let p = cell_center(x, y, z);

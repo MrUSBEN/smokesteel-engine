@@ -496,6 +496,32 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     return o;
 }
 
+/// The cloud layer (1.8 km up, drifting; cover from the weather) over sky colour `c0` seen along `d` from `from_p`.
+fn sky_clouds(c0: vec3<f32>, d: vec3<f32>, from_p: vec3<f32>) -> vec3<f32> {
+    if (d.y <= 0.0) {
+        return c0;
+    }
+    let mu = dot(d, g.sun_dir.xyz);
+    let lo = 0.48 - (g.wx.z - 0.25) * 0.62;
+    let t = (1800.0 - from_p.y) / max(d.y, 0.02);
+    let p = (from_p.xz + d.xz * t) / 2600.0 + vec2<f32>(g.smoke_max.w * 0.0025, g.smoke_max.w * 0.0011);
+    let n = fbm2(p * 3.0);
+    let cov = smoothstep(lo, lo + 0.24, n);
+    // light from the sun side: denser cloud toward the sun reads as shade
+    let n_sun = fbm2(p * 3.0 + g.sun_dir.xz * 0.06);
+    let lit = clamp(1.0 - (n_sun - n) * 4.0, 0.55, 1.15);
+    var base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
+    // a low sun lights the clouds from below: warm toward it, pink-grey away
+    let hs = vec2<f32>(g.sun_dir.x, g.sun_dir.z) / max(length(vec2<f32>(g.sun_dir.x, g.sun_dir.z)), 1e-4);
+    let toward = dot(d.xz / max(length(d.xz), 1e-4), hs) * 0.5 + 0.5;
+    base = mix(base, base * mix(vec3<f32>(0.85, 0.72, 0.8), SUNSET * 1.35, toward), sun_low() * 0.85);
+    let storm = clamp((g.wx.z - 0.6) / 0.4, 0.0, 1.0);
+    let ccol = (base * (1.0 - 0.45 * storm) + SUN_GLOW * g.wsun.rgb * pow(max(mu, 0.0), 12.0) * 0.25) * mix(0.06, 1.0, g.wsun.w);
+    // far clouds sink into the horizon haze
+    let fade = smoothstep(0.02, 0.2, d.y) * exp(-t / 60000.0);
+    return mix(c0, ccol, cov * fade * 0.92);
+}
+
 @fragment
 fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     let d = normalize(g.cam_fwd.xyz + g.cam_right.xyz * (i.ndc.x / g.proj.x) + g.cam_up.xyz * (i.ndc.y / g.proj.y));
@@ -503,27 +529,7 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     let mu = dot(d, g.sun_dir.xyz);
     // sun disc (HDR: bloom gives it a glow)
     c += vec3<f32>(14.0, 12.0, 9.0) * g.wsun.rgb * smoothstep(0.99955, 0.99975, mu);
-    // cloud layer 1.8 km up, drifting; cover from the weather
-    if (d.y > 0.0) {
-        let lo = 0.48 - (g.wx.z - 0.25) * 0.62;
-        let t = (1800.0 - g.cam_pos.y) / max(d.y, 0.02);
-        let p = (g.cam_pos.xz + d.xz * t) / 2600.0 + vec2<f32>(g.smoke_max.w * 0.0025, g.smoke_max.w * 0.0011);
-        let n = fbm2(p * 3.0);
-        let cov = smoothstep(lo, lo + 0.24, n);
-        // light from the sun side: denser cloud toward the sun reads as shade
-        let n_sun = fbm2(p * 3.0 + g.sun_dir.xz * 0.06);
-        let lit = clamp(1.0 - (n_sun - n) * 4.0, 0.55, 1.15);
-        var base = mix(vec3<f32>(0.56, 0.6, 0.66), vec3<f32>(0.98, 0.97, 0.95), lit - 0.4);
-        // a low sun lights the clouds from below: warm toward it, pink-grey away
-        let hs = vec2<f32>(g.sun_dir.x, g.sun_dir.z) / max(length(vec2<f32>(g.sun_dir.x, g.sun_dir.z)), 1e-4);
-        let toward = dot(d.xz / max(length(d.xz), 1e-4), hs) * 0.5 + 0.5;
-        base = mix(base, base * mix(vec3<f32>(0.85, 0.72, 0.8), SUNSET * 1.35, toward), sun_low() * 0.85);
-        let storm = clamp((g.wx.z - 0.6) / 0.4, 0.0, 1.0);
-        let ccol = (base * (1.0 - 0.45 * storm) + SUN_GLOW * g.wsun.rgb * pow(max(mu, 0.0), 12.0) * 0.25) * mix(0.06, 1.0, g.wsun.w);
-        // far clouds sink into the horizon haze
-        let fade = smoothstep(0.02, 0.2, d.y) * exp(-t / 60000.0);
-        c = mix(c, ccol, cov * fade * 0.92);
-    }
+    c = sky_clouds(c, d, g.cam_pos.xyz);
     if (g.fog_far.w > 100.0) {
         c = weather_fog(c, g.cam_pos.xyz + d * 4000.0);
     }

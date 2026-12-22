@@ -274,7 +274,8 @@ impl Coarse {
         if miss.len() < 64 {
             return;
         }
-        crate::pool::par_for(&mut miss, |_, (b, v)| *v = occ_block(t, *b));
+        let mut parts: Vec<&mut [(Blk, u8)]> = miss.chunks_mut(16).collect();
+        crate::pool::par_each(&mut parts, |_, p| p.iter_mut().for_each(|(b, v)| *v = occ_block(t, *b)));
         self.cache.extend(miss);
     }
 

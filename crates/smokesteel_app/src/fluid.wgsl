@@ -275,33 +275,135 @@ fn flow_ripples(p: vec2<f32>, flow: vec2<f32>) -> f32 {
     return (mix(nb, na, ph.z) - 0.75) * min(sp, 3.0);
 }
 
-// Foam texture carried by the flow: broken white patches and streaks (0..1), denser with more foam.
-fn foam_pattern(p: vec2<f32>, flow: vec2<f32>, foam: f32) -> f32 {
+/// Thin bright lines where value noise crosses its middle: the lace foam breaks into (0..1).
+fn lace(q: vec2<f32>, y: f32) -> f32 {
+    let a = 1.0 - abs(vnoise3(vec3<f32>(q.x, y, q.y)) * 2.0 - 1.0);
+    let b = 1.0 - abs(vnoise3(vec3<f32>(q.x * 2.3 + 4.7, y + 3.1, q.y * 2.3)) * 2.0 - 1.0);
+    return a * 0.62 + b * 0.38;
+}
+
+// Foam carried by the flow (0..1): a net of soft white lines that closes into sheets with more foam. `px` is the size
+// of a pixel on the water (m): past the net's own size only its mean cover is left (it was white speckle far off).
+fn foam_pattern(p: vec2<f32>, flow: vec2<f32>, foam: f32, px: f32) -> f32 {
     let ph = flow_phase(flow);
-    // streaks stretched along the flow
+    // stretched along the flow
     let dir = select(vec2<f32>(1.0, 0.0), normalize(flow), length(flow) > 0.05);
     let side = vec2<f32>(-dir.y, dir.x);
     let a = p - flow * ph.x;
     let b = p - flow * ph.y + vec2<f32>(5.1, 2.3);
-    let qa = vec2<f32>(dot(a, dir) * 1.2, dot(a, side) * 3.5);
-    let qb = vec2<f32>(dot(b, dir) * 1.2, dot(b, side) * 3.5);
-    let na = vnoise3(vec3<f32>(qa.x, g.wx.w * 0.15, qa.y)) * 0.65 + vnoise3(vec3<f32>(qa.x * 3.1, 2.0, qa.y * 3.1)) * 0.35;
-    let nb = vnoise3(vec3<f32>(qb.x, g.wx.w * 0.15, qb.y)) * 0.65 + vnoise3(vec3<f32>(qb.x * 3.1, 2.0, qb.y * 3.1)) * 0.35;
-    let n = mix(nb, na, ph.z);
-    // more foam lowers the threshold: a little foam is scattered flecks, a lot is a white sheet
-    let th = mix(0.72, 0.2, clamp(foam, 0.0, 1.0));
-    return smoothstep(th, th + 0.12, n);
+    let y = g.wx.w * 0.12;
+    let n = mix(lace(vec2<f32>(dot(b, dir) * 0.8, dot(b, side) * 1.5), y), lace(vec2<f32>(dot(a, dir) * 0.8, dot(a, side) * 1.5), y), ph.z);
+    let f = clamp(foam, 0.0, 1.0);
+    let th = mix(0.88, 0.42, f);
+    let cover = f * f * 0.75;
+    return mix(smoothstep(th, th + 0.28, n), cover, smoothstep(0.08, 0.45, px));
 }
 
-// Surface height offset (m) at global x, z: a few travelling swells plus noise chop, scaled by how deep and how fast
+/// Size of a pixel (m) on a level surface `d` m off seen along `v` (toward the eye).
+fn water_px(d: f32, vy: f32, h: f32) -> f32 {
+    return d * 2.0 / (h * g.proj.y) / sqrt(max(abs(vy), 0.03));
+}
+
+/// Value noise and its slope at `p`: (value, d/dx, d/dz).
+fn wnoise(p: vec2<f32>) -> vec3<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    let a = vh3(vec3<f32>(i.x, 7.0, i.y));
+    let b = vh3(vec3<f32>(i.x + 1.0, 7.0, i.y));
+    let c = vh3(vec3<f32>(i.x, 7.0, i.y + 1.0));
+    let e = vh3(vec3<f32>(i.x + 1.0, 7.0, i.y + 1.0));
+    let k = a - b - c + e;
+    return vec3<f32>(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du.x * ((b - a) + k * u.y), du.y * ((c - a) + k * u.x));
+}
+
+/// Small waves on level water at `p`: (slope x, slope z, what a pixel of `px` m can no longer show of them, as slope²).
+/// Five sizes, 5 m down to 14 cm, each running its own way.
+fn wavelets(p: vec2<f32>, px: f32) -> vec3<f32> {
+    let t = g.wx.w;
+    var s = vec2<f32>(0.0);
+    var lost = 0.0;
+    var len = 5.0;
+    var dir = vec2<f32>(0.8, 0.6);
+    // gusts: calmer and rougher patches tens of metres wide
+    let gust = 0.45 + 1.1 * vnoise3(vec3<f32>(p.x * 0.021 + t * 0.03, t * 0.02, p.y * 0.021));
+    for (var k = 0; k < 5; k++) {
+        let side = vec2<f32>(-dir.y, dir.x);
+        // crests longer than they are wide
+        let q = vec2<f32>(dot(p, dir) + t * sqrt(len) * 0.7, dot(p, side) * 0.55) / len;
+        let n = wnoise(q + f32(k) * 11.3);
+        let w = 1.0 - smoothstep(0.2, 0.7, px / len);
+        let amp = 0.075 * gust;
+        s += (dir * n.y + side * n.z * 0.55) * amp * w;
+        lost += amp * amp * 0.5 * (1.0 - w * w);
+        len *= 0.41;
+        dir = vec2<f32>(dir.x * -0.37 - dir.y * 0.93, dir.x * 0.93 - dir.y * 0.37);
+    }
+    return vec3<f32>(s, lost);
+}
+
+/// What a ray from `o` along `r` (global metres) hits on screen: its colour and how sure (0 = nothing found).
+fn water_ssr(o: vec3<f32>, r: vec3<f32>, dim: vec2<f32>) -> vec4<f32> {
+    var t0 = 0.0;
+    var t = 0.35;
+    for (var k = 0; k < 28; k++) {
+        let q = o + r * t - g.cam_pos.xyz;
+        let z = dot(q, g.cam_fwd.xyz);
+        if (z < 0.1) {
+            break;
+        }
+        var uv = vec2<f32>(dot(q, g.cam_right.xyz) * g.proj.x, dot(q, g.cam_up.xyz) * g.proj.y) / z;
+        uv = vec2<f32>(uv.x * 0.5 + 0.5, 0.5 - uv.y * 0.5);
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            break;
+        }
+        let s = textureLoad(t_b, vec2<i32>(uv * dim), 0).r;
+        if (s < z && s > z - (t - t0) * 1.6 - 0.3) {
+            // between the last two points: halve the way five times
+            var a = t0;
+            var b = t;
+            for (var m = 0; m < 5; m++) {
+                let c = (a + b) * 0.5;
+                let qc = o + r * c - g.cam_pos.xyz;
+                let zc = dot(qc, g.cam_fwd.xyz);
+                var uc = vec2<f32>(dot(qc, g.cam_right.xyz) * g.proj.x, dot(qc, g.cam_up.xyz) * g.proj.y) / zc;
+                uc = vec2<f32>(uc.x * 0.5 + 0.5, 0.5 - uc.y * 0.5);
+                if (textureLoad(t_b, vec2<i32>(uc * dim), 0).r < zc) {
+                    b = c;
+                    uv = uc;
+                } else {
+                    a = c;
+                }
+            }
+            let e = min(uv, 1.0 - uv);
+            return vec4<f32>(textureSampleLevel(t_a, s_lin, uv, 0.0).rgb, smoothstep(0.0, 0.08, min(e.x, e.y)));
+        }
+        t0 = t;
+        t *= 1.36;
+    }
+    return vec4<f32>(0.0);
+}
+
+/// Light gathered by the waves on the bed at `b`: a drifting net of bright lines, 1 on average.
+fn caustics(b: vec2<f32>) -> f32 {
+    let t = g.wx.w * 0.35;
+    let a = 1.0 - abs(vnoise3(vec3<f32>(b.x * 1.7 + t, t, b.y * 1.7)) * 2.0 - 1.0);
+    let c = 1.0 - abs(vnoise3(vec3<f32>(b.x * 2.6 - t, t + 5.0, b.y * 2.6 + t)) * 2.0 - 1.0);
+    let n = a * c;
+    return 0.84 + 1.05 * n * n * n;
+}
+
+// Surface height offset (m) at global x, z: a few travelling swells, scaled by how deep and how fast
 // the liquid is (a puddle barely moves, a lake rolls, a torrent is choppy); thick fluids (look smoothing > 6 cm) calm.
 fn surf_wave(wp: vec3<f32>, depth: f32, foam: f32, calm: f32, flow: vec2<f32>) -> f32 {
     let t = g.wx.w;
     let p = wp.xz;
-    var h = 0.5 * sin(dot(p, vec2<f32>(0.62, 0.35)) * 1.7 + t * 1.3);
-    h += 0.35 * sin(dot(p, vec2<f32>(-0.31, 0.83)) * 2.9 + t * 1.9);
-    h += 0.25 * sin(dot(p, vec2<f32>(0.9, -0.2)) * 5.3 + t * 2.7);
-    h += 0.6 * (vnoise3(vec3<f32>(p.x * 1.3, t * 0.6, p.y * 1.3)) - 0.5);
+    // (their phases wander, so no crest runs straight and none lines up with the next; the small ones are `wavelets`)
+    let wa = vnoise3(vec3<f32>(p.x * 0.11, t * 0.05, p.y * 0.11)) * 9.0;
+    let wb = vnoise3(vec3<f32>(p.x * 0.17 + 7.0, t * 0.06, p.y * 0.17)) * 9.0;
+    var h = 0.55 * sin(dot(p, vec2<f32>(0.62, 0.35)) * 1.1 + wa + t * 1.2);
+    h += 0.4 * sin(dot(p, vec2<f32>(-0.31, 0.83)) * 1.7 + wb + t * 1.6);
     // ripples running with the current show which way it flows
     h += 0.9 * flow_ripples(p, flow);
     // every input here is per mesh corner and interpolated, so the amplitude never steps at a column edge
@@ -345,15 +447,25 @@ fn surf_lin(i: CsOut) -> f32 {
     return lin + h / ry * dot(rd, g.cam_fwd.xyz);
 }
 
+/// Runny and clear, not glowing: drawn with the look of water (thick, hot and grainy fluids keep their own skins).
+fn is_runny(code: f32) -> bool {
+    let lk = fu.looks[code_kind(code)];
+    return lk.e.w < 0.5 && lk.b.w < 0.06 && lk.k.r < 50.0;
+}
+
 @fragment
 fn fs_wsdepth(i: CsOut) -> DOut {
+    // a level sheet says so (half in the look code, which only glowing fluids use): its slope then comes from the wave
+    // functions, not from the depth of neighbouring pixels, which breaks into shards with the eye close to the water
+    let gn = normalize(cross(dpdx(i.wp), dpdy(i.wp)));
+    let level = abs(gn.y) > 0.985 && is_runny(i.code);
     let lin = surf_lin(i);
     let scene = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r;
     if (lin > scene || lin < NEAR) {
         discard;
     }
     var o: DOut;
-    o.c = vec4<f32>(lin, i.code, 0.0, 0.0);
+    o.c = vec4<f32>(lin, select(i.code, floor(i.code) + 0.5, level), 0.0, 0.0);
     o.depth = ndc_depth(lin);
     return o;
 }
@@ -368,8 +480,11 @@ fn fs_wsthick(i: CsOut) -> @location(0) vec4<f32> {
     let rd = normalize(i.wp - g.cam_pos.xyz);
     let t = (scene - lin) / max(dot(rd, g.cam_fwd.xyz), 0.2);
     // foam as a flow-carried texture of white patches, not a tint (thin water at the very edge carries none)
-    let fm = foam_pattern(i.wp.xz, i.flow, i.foam) * smoothstep(0.0, 0.25, i.foam) * smoothstep(0.0, 0.04, t);
-    return vec4<f32>(t, fm, 0.0, 0.0);
+    let px = water_px(lin, rd.y, f32(textureDimensions(t_b).y));
+    let fm = foam_pattern(i.wp.xz, i.flow, i.foam, px) * smoothstep(0.05, 0.4, i.foam) * smoothstep(0.0, 0.06, t);
+    // a flood's front thins to nothing where its sheet ends (it ended in white teeth hanging over the ground)
+    let rim = smoothstep(0.0, 0.03, i.depth);
+    return vec4<f32>(t * rim, fm * rim, 0.0, 0.0);
 }
 
 fn view_pos(p: vec2<f32>, d: f32, dim: vec2<f32>) -> vec3<f32> {
@@ -420,27 +535,65 @@ fn fs_wcomp(i: FOut) -> COut {
         nv = -nv;
     }
     let back = -g.cam_fwd.xyz;
-    let n = normalize(g.cam_right.xyz * nv.x + g.cam_up.xyz * nv.y + back * nv.z);
+    var n = normalize(g.cam_right.xyz * nv.x + g.cam_up.xyz * nv.y + back * nv.z);
     let wpos = g.cam_pos.xyz + g.cam_fwd.xyz * d + g.cam_right.xyz * vp.x + g.cam_up.xyz * vp.y;
-    // shore foam: a broken white line where the water thins against the ground (not for glowing or thick fluids)
-    if (fu.looks[code_kind(f.a)].e.w < 0.5 && fu.looks[code_kind(f.a)].b.w < 0.06) {
-        let br = vnoise3(vec3<f32>(wpos.x * 2.3, g.wx.w * 0.4, wpos.z * 2.3));
-        let fe = 0.006 + d * 0.0015;
-        foam = max(foam, (1.0 - smoothstep(0.015 + fe, 0.09 + fe + 0.05 * br, thick)) * smoothstep(0.3, 0.7, br) * 0.8 * smoothstep(fe, fe * 2.5 + 0.01, thick));
-    }
     let v = normalize(g.cam_pos.xyz - wpos);
-    let ndv = max(dot(n, v), 0.0);
-    let fres = lk.k.w + (1.0 - lk.k.w) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    let runny = is_runny(f.a);
+    if (runny && code_mix(f.a) > 0.4) {
+        // level water: up, tilted by the rings running over it
+        let e = 0.12;
+        let h0 = ripple_h(wpos.xz);
+        n = normalize(vec3<f32>(h0 - ripple_h(wpos.xz + vec2<f32>(e, 0.0)), e, h0 - ripple_h(wpos.xz + vec2<f32>(0.0, e))));
+        if (v.y < 0.0) {
+            n = -n;
+        }
+    }
+    var lost = 0.0;
+    if (runny && g.under.x > 0.5) {
+        // seen from below: the sky squeezed into a round window overhead, past it the water's own colour mirrored
+        let w = wavelets(wpos.xz, water_px(d, v.y, dim.y));
+        let dn = normalize(vec3<f32>(w.x, -1.0, w.y));
+        let c = dot(v, dn);
+        let k2 = 1.0 - 1.33 * 1.33 * (1.0 - c * c);
+        let out = normalize(-v * 1.33 + dn * (1.33 * c - sqrt(max(k2, 0.0))));
+        let deep = UNDER_COL * max(g.wsun.w, 0.15) * 0.6;
+        let up = normalize(vec3<f32>(out.x, max(out.y, 0.03), out.z));
+        let sky = sky_clouds(sky_haze(up), up, wpos) + sun_c() * 1.5 * pow(max(dot(up, g.sun_dir.xyz), 0.0), 90.0);
+        var u: COut;
+        u.c = vec4<f32>(fog_mix(mix(deep, sky, smoothstep(0.0, 0.25, k2)), wpos), 1.0);
+        u.depth = ndc_depth(d);
+        return u;
+    }
+    if (runny && n.y > 0.5 && g.origin.w >= 1.0) {
+        let w = wavelets(wpos.xz, water_px(d, v.y, dim.y));
+        let k = smoothstep(0.02, 0.3, thick) * smoothstep(0.5, 0.9, n.y);
+        n = normalize(n + vec3<f32>(-w.x, 0.0, -w.y) * k);
+        lost = w.z * k;
+        nv = vec3<f32>(dot(n, g.cam_right.xyz), dot(n, g.cam_up.xyz), dot(n, back));
+    }
+    // shore foam: a thin broken line where the water runs out against the ground
+    if (runny) {
+        let br = vnoise3(vec3<f32>(wpos.x * 1.6, g.wx.w * 0.3, wpos.z * 1.6));
+        let fe = 0.006 + d * 0.0015;
+        foam = max(foam, (1.0 - smoothstep(0.01 + fe, 0.05 + fe + 0.05 * br, thick)) * smoothstep(0.45, 0.8, br) * 0.45 * smoothstep(fe, fe * 2.5 + 0.01, thick) * (1.0 - smoothstep(25.0, 60.0, d)));
+    }
+    // waves too small to see still tilt the surface: far water never turns into a full mirror
+    let ndv = clamp(max(dot(n, v), 0.0) + sqrt(lost) * 0.55, 0.0, 1.0);
+    let fres = lk.k.w + (1.0 - lk.k.w) * pow(1.0 - ndv, 5.0);
 
     // refraction: bend the background by the surface normal, more for thicker water; never pull in things in front
     let uv0 = (pf + 0.5) / dim;
-    var ruv = uv0 + vec2<f32>(nv.x, -nv.y) * (lk.a.w * clamp(thick * 4.0, 0.15, 1.0)) * g.proj.y / max(d, 0.3);
+    // (against the level surface's own normal, so calm water does not shift what is under it)
+    let up_v = vec2<f32>(g.cam_right.y, g.cam_up.y);
+    let bend = select(nv.xy, nv.xy - up_v, runny && n.y > 0.5);
+    var ruv = uv0 + vec2<f32>(bend.x, -bend.y) * (lk.a.w * clamp(thick * 4.0, 0.15, 1.0)) * g.proj.y / max(d, 0.3) * select(1.0, 4.0, runny);
     ruv = clamp(ruv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let rz = textureLoad(t_b, vec2<i32>(ruv * dim), 0).r;
+    var rz = textureLoad(t_b, vec2<i32>(ruv * dim), 0).r;
     if (rz < d) {
         ruv = uv0;
+        rz = textureLoad(t_b, p, 0).r;
     }
-    let bg = textureSampleLevel(t_a, s_lin, ruv, 0.0).rgb;
+    var bg = textureSampleLevel(t_a, s_lin, ruv, 0.0).rgb;
 
     // light at the surface
     let wrap = lk.p.z;
@@ -451,24 +604,39 @@ fn fs_wcomp(i: FOut) -> COut {
     }
     var light = gi_irr(wpos, n) + ndl * sh * sun_c() * g.misc.w;
     light += dyn_lights(n, v, wpos, 8.0)[0];
+    if (runny && d < 45.0 && thick > 0.03) {
+        let q = vec2<f32>(ruv.x * 2.0 - 1.0, 1.0 - ruv.y * 2.0);
+        let bed = g.cam_pos.xyz + (g.cam_fwd.xyz + g.cam_right.xyz * (q.x / g.proj.x) + g.cam_up.xyz * (q.y / g.proj.y)) * rz;
+        let deep = max(wpos.y - bed.y, 0.0);
+        let k = smoothstep(0.1, 0.7, deep) * exp(-deep * 0.35) * (1.0 - smoothstep(20.0, 45.0, d)) * sh * clamp(g.wsun.w, 0.0, 1.0);
+        bg *= mix(1.0, caustics(bed.xz + g.sun_dir.xz * deep), k);
+    }
 
     // Beer-Lambert: the background seen through the fluid, plus light scattered back out by its body
     let absorb = exp(-thick * lk.k.rgb);
-    let scatter = alb * light * (1.0 - absorb.g);
+    let scatter = alb * light * select(vec3<f32>(1.0 - absorb.g), 1.0 - absorb, runny);
     var col = bg * absorb + scatter;
     // reflection of the room: dark walls low, sky above (open ceiling)
-    let r = reflect(-v, n);
+    var r = reflect(-v, n);
     var env = mix(vec3<f32>(0.3, 0.31, 0.33), g.fog.rgb * 1.05, smoothstep(-0.05, 0.6, r.y));
     if (g.origin.w >= 1.0) {
-        // big world: open sky over the water (the far shore and hills reflect darker at the horizon)
-        env = mix(vec3<f32>(0.2, 0.23, 0.22) * sky_amb(), sky_haze(normalize(vec3<f32>(r.x, max(r.y, 0.02), r.z))), smoothstep(-0.02, 0.06, r.y));
+        // big world: the sky with its clouds, and over it whatever on screen the ray meets
+        r = normalize(vec3<f32>(r.x, max(r.y, 0.015), r.z));
+        env = sky_haze(r);
+        if (runny && fres > 0.03) {
+            env = sky_clouds(env, r, wpos);
+            let hit = water_ssr(wpos, r, dim);
+            env = mix(env, hit.rgb, hit.a);
+        }
     }
     col = mix(col, env, fres * lk.p.w);
     let hv = normalize(g.sun_dir.xyz + v);
-    col += vec3<f32>(1.0, 0.97, 0.9) * pow(max(dot(n, hv), 0.0), lk.p.x) * sh * lk.p.y * smoothstep(0.0, 0.03, thick);
+    // (a wider, weaker glint where the waves carrying it are too small to see)
+    let sp = 1.0 / (1.0 / lk.p.x + lost * 1.5);
+    col += sun_c() * 0.45 * pow(max(dot(n, hv), 0.0), sp) * sh * lk.p.y * (sp / lk.p.x) * smoothstep(0.0, 0.03, thick);
     // foam is white water lit by the sky and sun (bright even in shade: it scatters light in every direction)
     let flum = dot(light, vec3<f32>(0.3, 0.5, 0.2));
-    col = mix(col, vec3<f32>(0.93, 0.96, 0.98) * clamp(0.45 + 0.6 * flum, 0.45, 1.15), foam);
+    col = mix(col, vec3<f32>(0.8, 0.85, 0.87) * clamp(0.25 + 0.5 * flum, 0.08 + 0.3 * g.wsun.w, 0.95), foam * 0.85);
     // incandescence: a hot crust cracks open to a bright core (glow^2 keeps cooling fluid dark at the edges); the
     // crust is a world-pinned crack pattern: freshly hot all of it glows, cooling it closes to glowing seams
     let seam = 1.0 - smoothstep(0.0, 0.07, abs(vnoise3(wpos * 1.3 + vec3<f32>(0.0, g.wx.w * 0.03, 0.0)) - 0.5));

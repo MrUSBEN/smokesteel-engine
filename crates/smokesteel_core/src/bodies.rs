@@ -2707,7 +2707,7 @@ pub static DEBUG: SystemDebug = SystemDebug {
 /// Timing of whole-piece work, printed (over 2 ms) when `SMOKESTEEL_TDBG` is set: round 11 measures what big pieces
 /// cost with it (`TDBG name ms` lines in a headless run).
 pub struct Tdbg(&'static str, std::time::Instant);
-fn tdbg_on() -> bool {
+pub(crate) fn tdbg_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SMOKESTEEL_TDBG").is_some())
 }

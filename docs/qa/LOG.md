@@ -192,3 +192,5 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-22 — qa quick: 45 passed, 2 failed, 0 notes (193 s)
   - scenario outskirts-chain-nuke-river: FAIL expect cols_volume > 50 (got 0)
   - scenario outskirts-titan-lake: error: unknown command `the`
+- 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (205 s)
+- 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (203 s)

@@ -217,7 +217,8 @@ pub fn build_at(t: &Terrain, o: (i32, i32, i32), par: bool, tops: &Tops) -> (Mes
     for (i, j) in water {
         let b = lake.verts.len() as u32;
         for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
-            let d = (water_y - h[ii + nx * jj]).max(0.0);
+            // (never nothing: water whose sheet has no depth is not drawn, and the ground cuts this one)
+            let d = (water_y - h[ii + nx * jj]).max(0.05);
             lake.verts.push(Vertex { pos: [xs[ii], water_y, zs[jj]], nrm: [0.0, 0.0, d], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
         }
         lake.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
@@ -251,7 +252,7 @@ pub fn pool_water(t: &Terrain, skip: &dyn Fn(f32, f32) -> bool) -> MeshData {
                 for (ii, jj) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
                     let (x, z) = (ii as f32 * s, jj as f32 * s);
                     let deep = (p.level - bed((x - p.x).hypot(z - p.z))).max(0.0);
-                    m.verts.push(Vertex { pos: [x, p.level, z], nrm: [0.0, 0.0, deep], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
+                    m.verts.push(Vertex { pos: [x, p.level, z], nrm: [0.0, 0.0, deep.max(0.05)], col: [WATER[0], WATER[1], WATER[2], 1.0], surf: 0.0 });
                 }
                 m.idx.extend_from_slice(&[k, k + 1, k + 2, k, k + 2, k + 3]);
             }
