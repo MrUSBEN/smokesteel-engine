@@ -63,6 +63,8 @@ pub struct Plant {
 
 #[derive(Default)]
 pub struct Vegetation {
+    /// The layer switch: off (the default since the 2026-12-22 play-test) no plant is made, drawn or hit.
+    pub on: bool,
     pub tiles: HashMap<(i32, i32), Vec<Plant>>,
     pub cleared: HashSet<u64>,
     /// Plants alive in the kept tiles (counted when tiles change).
@@ -126,6 +128,14 @@ impl Game {
     /// Keep the tiles round the player made (a few a tick, nearest first) and drop the far ones.
     pub(crate) fn update_vegetation(&mut self) {
         if self.outskirts.is_none() {
+            return;
+        }
+        if !self.veg.on {
+            if !self.veg.tiles.is_empty() {
+                self.veg.tiles.clear();
+                self.veg.count = 0;
+                self.veg.version += 1;
+            }
             return;
         }
         let me = self.pl.p;

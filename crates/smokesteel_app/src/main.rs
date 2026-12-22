@@ -460,6 +460,10 @@ impl State {
                     Err(e) => d.error(e),
                 }
             }
+            "veg" => {
+                g.veg.on = on(1).unwrap_or(!g.veg.on);
+                d.print(format!("vegetation {}", if g.veg.on { "on" } else { "off" }));
+            }
             "sandbox" => g.start(true),
             "money" => g.money = num(1).unwrap_or(0.0) as i64,
             "tool" => g.select((num(1).unwrap_or(1.0) as usize).clamp(1, 8) - 1),

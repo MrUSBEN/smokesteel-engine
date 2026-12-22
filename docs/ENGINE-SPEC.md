@@ -1267,7 +1267,15 @@ far; the budget picks the block size, so load changes how finely far things brea
      (chips of leaves); the instances stay resident in the instance buffer (uploaded only when tiles change),
      bushes are one ball past 60 m, gone past 220 m (shrubs 120 m), and cast no shadow: +0.6 ms on the Outskirts
      walk (9.0 → 9.6 ms, measured against the pre-step-8 build). Test `plants_grow_on_grass_and_blasts_clear_them`. Not yet: grass blades (GPU), impostors
-     past 320 m, trees as voxels when touched, burning trees.
+     past 320 m, trees as voxels when touched, burning trees. **Off by default since 2026-12-22** (user: looks bad):
+     `Vegetation::on`, console and headless `veg [on|off]`.
+   - Play-test 2026-12-22, investigated, not fixed yet: (1) skyscrapers near the player load about two floors at a time.
+     Play log: far LOD built 32 clusters/s downtown (up to 320/s elsewhere) = one `LEVEL_BATCH` a second, frames fine.
+     Cause: `occ.rs` `build` and `near.rs` `mesh_key` call `Structure::cell` for every cell, which walks the whole 64-cell
+     height band: 348 shapes on average (max 1213) where 4.3 reach the chunk (counted over the downtown's towers).
+     `lod.rs` `reduce` already stamps instead; these two do not. A batch is also shown only when all of it is done.
+     (2) Jeep stutter: `present.rs` `Snap` blends the camera but not `vehicles`, so the jeep is drawn at tick
+     positions under a blended camera (up to 0.5 m apart at 30 m/s); the chase camera also follows every suspension move.
    - NPC routines, first cut (built 2026-12-18, core `routines.rs`, `ROUTINES` rows office worker, shopkeeper,
      retiree): houses and apartment buildings get residents (2 a house, more by floors), each a workplace (a shop,
      bank, office or skyscraper within 300 m, else a spot 150–250 m out of town). Where someone is is a closed-form

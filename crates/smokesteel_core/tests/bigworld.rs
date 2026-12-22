@@ -655,6 +655,9 @@ fn plants_grow_on_grass_and_blasts_clear_them() {
     use smokesteel_core::Game;
     let mut g = Game::new_outskirts(1);
     g.start(true);
+    g.step(1.0 / 60.0);
+    assert_eq!(g.veg.tiles.len(), 0, "the layer is off by default");
+    g.veg.on = true;
     for _ in 0..240 {
         g.step(1.0 / 60.0);
     }
@@ -681,6 +684,9 @@ fn plants_grow_on_grass_and_blasts_clear_them() {
         g.step(1.0 / 60.0);
     }
     assert!(g.veg.tiles.values().flatten().all(|p| p.id != tree.id), "stays cleared when its tile is made again");
+    g.veg.on = false;
+    g.step(1.0 / 60.0);
+    assert!(g.veg.tiles.is_empty() && g.veg.count == 0, "switched off, the plants go");
 }
 
 /// NPC routines (batch 14 step 8): homes get residents and workplaces near them; at night the streets are empty

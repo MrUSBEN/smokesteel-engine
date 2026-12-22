@@ -1,6 +1,7 @@
 # World life (batch 14 step 8): trees and bushes round the start, residents commuting at 7.9 h near the village,
 # nobody out at night, and the day clock moves the hour.
 outskirts
+veg
 clock 7.9
 gpos 660 742
 gaim 666.6 33 748.3
