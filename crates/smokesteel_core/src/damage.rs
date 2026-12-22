@@ -78,6 +78,16 @@ fn is_metal(m: u8) -> bool {
 const BLAST_MS: f32 = 5.0;
 /// Blasts this big (m) clear their inside as block voids before the cell pass; the cell pass keeps a rim this thick.
 pub const BIG_BLAST_R: f32 = 2.5;
+
+/// What is left to do of a big blast after its first tick (hole, crater, the push and the look), one stage a tick:
+/// the rim cell by cell, metal bent and torn, fires lit. Global points.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Stage {
+    Rim { p: V3, t: usize, r: f32, tier: u8, ground_below: Option<f32> },
+    Metal { p: V3, t: usize, r: f32, cap: f32, tier: u8 },
+    Fire { p: V3, t: usize, r: f32 },
+}
+
 pub const BIG_BLAST_RIM: f32 = 1.0;
 
 impl Game {
@@ -1133,13 +1143,45 @@ impl Game {
         self.blast_ms += t0.elapsed().as_secs_f32() * 1e3;
     }
 
-    /// A new tick: set off waiting blasts within its budget.
+    /// A new tick: the next stage of a big blast under way, else waiting blasts within the budget.
     pub(crate) fn blast_tick(&mut self) {
         self.blast_ms = 0.0;
+        if let Some(s) = self.blast_stages.pop_front() {
+            let t0 = std::time::Instant::now();
+            self.blast_stage(s);
+            self.blast_ms = t0.elapsed().as_secs_f32() * 1e3;
+            // (blasts landing meanwhile wait for the tick after: `explode_with`)
+            self.blast_ms += BLAST_MS;
+        }
         while self.blast_ms <= BLAST_MS {
             let Some((p, t, r, cap, tier)) = self.blast_q.pop_front() else { return };
             let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
             self.explode_with(p - om, t, r, cap, tier, None);
+        }
+    }
+
+    /// One of the later stages of a big blast (`blast_now`), at global points.
+    fn blast_stage(&mut self, s: Stage) {
+        let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
+        match s {
+            Stage::Rim { p, t, r, tier, ground_below } => {
+                let _t = crate::bodies::Tdbg::new("blast_carve");
+                let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: TOOLS[t].detail > 0, ground_below };
+                self.carve_world(p - om, r, t, tier, &o);
+                self.stab_t = 1.0;
+            }
+            Stage::Metal { p, t, r, cap, tier } => {
+                let _t = crate::bodies::Tdbg::new("bn_metal");
+                let mut tl = TOOLS[t];
+                (tl.r, tl.cap, tl.p) = (r, cap, tier);
+                self.blast_metal_tl(p - om, tl, None);
+                self.blast_solid_metal(p - om, r, cap);
+            }
+            Stage::Fire { p, t, r } => {
+                let _t = crate::bodies::Tdbg::new("bn_ignite");
+                let tl = &TOOLS[t];
+                self.blast_ignite(p - om, r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0);
+            }
         }
     }
 
@@ -1151,6 +1193,7 @@ impl Game {
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
         let mut o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0, ground_below: None };
         { let _t = crate::bodies::Tdbg::new("bn_softs"); self.blast_softs(p, tl.r * 3.0, 18.0); }
+        let wet = self.splash_look(p, tl.r * 2.0);
         // bodies there before the blast (the rim chunks it throws out are not carved again)
         let ids: Vec<(u32, V3, f32)> = self.bodies.iter().map(|b| (b.id, b.pos, b.rad)).collect();
         // a big blast in a big world: its inside goes as block voids first (`void_sphere`, what mega missiles do), so
@@ -1167,7 +1210,15 @@ impl Game {
             }
             self.void_sphere(p, tl.r - BIG_BLAST_RIM);
         }
-        {
+        // a big one's rim, its fires and its metal are the next ticks' work (a 3.2 m meteor was 35 ms in one tick, up
+        // to 60: a shower of a hundred stuttered where a storm of far bigger holes did not)
+        let om = self.outskirts.as_ref().map(|os| os.origin_m());
+        let staged = om.filter(|_| tl.r >= BIG_BLAST_R && primary.is_none());
+        if let Some(om) = staged {
+            self.blast_stages.push_back(Stage::Rim { p: p + om, t, r: tl.r, tier: tl.p, ground_below: o.ground_below });
+            self.blast_stages.push_back(Stage::Metal { p: p + om, t, r: tl.r, cap: tl.cap, tier: tl.p });
+            self.blast_stages.push_back(Stage::Fire { p: p + om, t, r: tl.r });
+        } else {
             let _t = crate::bodies::Tdbg::new("blast_carve");
             self.carve_world(p, tl.r, t, tl.p, &o);
         }
@@ -1175,7 +1226,7 @@ impl Game {
         { let _t = crate::bodies::Tdbg::new("bn_veh"); self.blast_vehicles(p, tl.r); }
         { let _t = crate::bodies::Tdbg::new("bn_veg"); self.blast_vegetation(p, tl.r); }
         { let _t = crate::bodies::Tdbg::new("bn_people"); self.blast_people(p, tl.r); }
-        { let _t = crate::bodies::Tdbg::new("bn_ignite"); self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0); }
+        if staged.is_none() { let _t = crate::bodies::Tdbg::new("bn_ignite"); self.blast_ignite(p, tl.r * crate::fire::FIREBALL_R, tl.fire_t, tl.fire_h, tl.detail > 0); }
         { let _t = crate::bodies::Tdbg::new("bn_alert"); self.alert(p, 25.0); }
         let tcb = crate::bodies::Tdbg::new("bn_bodies");
         for (id, pos, rad) in ids {
@@ -1185,14 +1236,19 @@ impl Game {
         }
         drop(tcb);
         let _t2 = crate::bodies::Tdbg::new("blast_rest");
-        { let _t = crate::bodies::Tdbg::new("bn_sheet"); self.blast_metal_tl(p, tl, primary); }
-        // solid metal (beams, legs, plates, armour) bends and tears by the blast's strength against its own numbers
-        { let _t = crate::bodies::Tdbg::new("bn_metal"); self.blast_solid_metal(p, tl.r, tl.cap); }
+        if staged.is_none() {
+            { let _t = crate::bodies::Tdbg::new("bn_sheet"); self.blast_metal_tl(p, tl, primary); }
+            // solid metal (beams, legs, plates, armour) bends and tears by the blast's strength against its own numbers
+            { let _t = crate::bodies::Tdbg::new("bn_metal"); self.blast_solid_metal(p, tl.r, tl.cap); }
+        }
         self.last_boom = Some((p, self.now, tl.r));
         self.stab_t = 1.0;
         self.fx.fire(p, 45, 4.0, true);
         self.fx.sparks(p, 40, 0xffe2a0, 8.0, V3::ZERO);
-        self.smoke.blast(p, tl.r / 0.85, &mut self.fx.rng);
+        // (one in the water throws water, not smoke)
+        if wet < 0.8 {
+            self.smoke.blast(p, tl.r / 0.85 * (1.0 - 0.7 * wet), &mut self.fx.rng);
+        }
         self.push_fluids(p, tl.r * 3.0, 7.0);
         self.splash_cols(p, tl.r * 2.0);
         for i in 0..36 {

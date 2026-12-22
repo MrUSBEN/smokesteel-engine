@@ -206,6 +206,9 @@ impl Ctx {
             // water standing in craters (their own level, wherever the player is)
             "pool_volume" => g.outskirts.as_ref().map_or(0.0, |o| o.store.terrain.pools().iter().map(|p| p.volume() as f64).sum()),
             "cols_lava" => g.cols.volume(Some(smokesteel_core::fluids::fluid::LAVA)) as f64,
+            "falls" => g.cols.falls.len() as f64,
+            "ripples" => g.cols.ripples.len() as f64,
+            "puffs" => g.puffs.len() as f64,
             "cols_pages" => g.cols.pages.len() as f64,
             "cols_quenched" => g.cols.stats.quenched as f64,
             "cols_splashed" => g.cols.stats.splashed as f64,
@@ -889,7 +892,12 @@ impl Ctx {
             }
             "gboom" => {
                 let off = g.outskirts.as_ref().ok_or("needs the outskirts")?.origin_m();
-                g.explode(v3(f(1)?, f(2)?, f(3)?) - off, smokesteel_core::tools::BOMB, None)
+                // gboom x y z [R]: a pipe bomb, or a building charge of radius R m
+                let p = v3(f(1)?, f(2)?, f(3)?) - off;
+                match parts.get(4).and_then(|v| v.parse::<f32>().ok()) {
+                    Some(r) => g.explode_r(p, smokesteel_core::tools::REMOTE, r, None),
+                    None => g.explode(p, smokesteel_core::tools::BOMB, None),
+                }
             }
             "gacid" => {
                 // gacid x y z N: N acid particles at a global point (big world)
@@ -1214,6 +1222,7 @@ impl Ctx {
                 }
                 None => self.log.push("inspect: nothing under the crosshair".into()),
             },
+            "events" if parts.get(1) == Some(&"on") => self.game.events.on = true,
             "events" => {
                 let n = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(30usize);
                 let k = self.game.events.buf.len().saturating_sub(n);

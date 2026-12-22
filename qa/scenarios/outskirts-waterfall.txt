@@ -1,0 +1,17 @@
+# A flood on a roof comes off its edge as falls, and a small rocket in the lake throws up water (play-test 2026-12-22).
+outskirts
+geye 616 52 2368
+gaim 648 42 2379
+ready
+call water 1 645 2379
+wait 9
+expect falls > 0
+expect cols_pages < 60
+expect nonfinite == 0
+geye 770 33 1310
+gaim 795 27 1285
+ready
+grocket 1 795 25.5 1285
+wait 0.3
+expect ripples > 0
+expect puffs > 15

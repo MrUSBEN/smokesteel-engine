@@ -315,6 +315,7 @@ impl Game {
     /// `FAR_HEAT_PER_TICK` every `FAR_HEAT_EVERY` thermal ticks. Heat far away only mattered to fire and glow, and far
     /// fires are resolved.
     fn resolve_far_heat(&mut self) {
+        let _t = crate::bodies::Tdbg::new("th_far");
         let eye = self.eye();
         if self.heat.is_empty() || !eye.big && self.fire_clock.zones.is_empty() {
             return;
@@ -357,6 +358,7 @@ impl Game {
 
     /// List the fed heat sources (`Material::hold_t`) so they start at their temperature.
     pub(crate) fn seed_heat_sources(&mut self) {
+        let _t = crate::bodies::Tdbg::new("th_seed");
         let fed: Vec<u8> = (0..crate::material::MATERIALS.len() as u8).filter(|&m| material(m).hold_t > 0.0).collect();
         if fed.is_empty() {
             return;
@@ -372,6 +374,7 @@ impl Game {
     /// that file. Heat goes from the hotter side only (so each pair is counted once); a hot piece also warms the cold
     /// world cells it rests on.
     fn thermal_contact(&mut self, dt: f32) {
+        let _t = crate::bodies::Tdbg::new("th_contact");
         if self.bodies.is_empty() {
             return;
         }
@@ -590,6 +593,7 @@ impl Game {
     }
 
     fn thermal_world(&mut self, dt: f32) {
+        let _t = crate::bodies::Tdbg::new("th_world");
         if self.heat.is_empty() {
             return;
         }
@@ -744,6 +748,7 @@ impl Game {
     }
 
     fn thermal_bodies(&mut self, dt: f32) {
+        let _t = crate::bodies::Tdbg::new("th_bodies");
         let amb = self.ambient;
         let mut split: Vec<u32> = Vec::new();
         let gas = &self.gas;

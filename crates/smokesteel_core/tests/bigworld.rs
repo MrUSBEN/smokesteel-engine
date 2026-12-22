@@ -735,3 +735,76 @@ fn residents_follow_the_clock_and_flee_blasts() {
     }
     assert!((g.weather.now.hour - 8.2).abs() < 0.05, "an hour of a 1-minute day per 2.5 s: {}", g.weather.now.hour);
 }
+
+#[test]
+fn a_blast_in_the_lake_throws_water_not_smoke() {
+    use smokesteel_core::rocket::puff;
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    let (x, z) = (795.0, 1285.0);
+    let l = g.open_water_level(v3(x, 20.0, z)).expect("a lake point");
+    // (the smoke and spray budget is for what is near the player)
+    g.pl.p = g.top_of_column(v3(770.0, 0.0, 1310.0));
+    g.step(1.0 / 60.0);
+    let plume = |g: &Game| g.puffs.iter().filter(|p| p.kind == puff::SPRAY).count();
+    // well over the water: nothing
+    g.rocket_blast(v3(x, l + 30.0, z), v3(0.0, 1.0, 0.0), 1);
+    // (one blast a tick: a step each)
+    g.step(1.0 / 60.0);
+    assert_eq!(plume(&g), 0, "an air burst 30 m up throws no water");
+    g.rocket_blast(v3(x, l, z), v3(0.0, 1.0, 0.0), 1);
+    g.step(1.0 / 60.0);
+    let n = plume(&g);
+    assert!(n > 15, "a small rocket throws a plume: {n} puffs");
+    assert!(!g.cols.ripples.is_empty(), "and a ring runs out from it");
+    let mut top = 0.0f32;
+    for _ in 0..90 {
+        g.step(1.0 / 60.0);
+        top = g.puffs.iter().filter(|p| p.kind == puff::SPRAY).map(|p| p.p.y - l).fold(top, f32::max);
+    }
+    println!("plume {top:.1} m high");
+    assert!(top > 5.0 && top < 40.0, "as high as a few of its own radii: {top:.1} m");
+}
+
+#[test]
+fn water_poured_on_a_roof_falls_off_its_edge() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    g.pl.p = g.top_of_column(v3(610.0, 0.0, 2366.0));
+    g.pl.v = v3(0.0, 0.0, 0.0);
+    g.step(1.0 / 60.0);
+    let at = g.top_of_column(v3(645.0, 0.0, 2379.0));
+    g.call_in(smokesteel_core::calls::find("water").unwrap(), at, 1);
+    let mut tall = 0.0f32;
+    for _ in 0..600 {
+        g.step(1.0 / 60.0);
+        tall = g.cols.falls.values().map(|f| f.top - f.foot).fold(tall, f32::max);
+    }
+    println!("{} falls, the tallest {tall:.1} m", g.cols.falls.len());
+    assert!(tall > 5.0, "it comes off the roof as a fall: {tall:.1} m");
+    for f in g.cols.falls.values() {
+        assert!(f.top > f.foot && f.q.is_finite() && f.v > 0.0, "{f:?}");
+    }
+}
+
+#[test]
+fn falling_towers_smash_what_they_land_on_and_crumple() {
+    use smokesteel_core::{v3, Game};
+    let mut g = Game::new_outskirts(1);
+    g.start(true);
+    g.events.on = true;
+    g.rocket_blast(v3(650.0, 115.8, 2564.0), v3(0.0, 1.0, 0.0), 7);
+    let (mut smashed, mut crumpled) = (false, false);
+    for _ in 0..720 {
+        g.step(1.0 / 60.0);
+        smashed |= g.events.buf.iter().any(|e| e.msg.contains("smashed"));
+        crumpled |= g.events.buf.iter().any(|e| e.msg.contains("crumpled"));
+        if smashed && crumpled {
+            break;
+        }
+    }
+    assert!(crumpled, "a piece past the cap crumples and stays instead of vanishing");
+    assert!(smashed, "and one breaks into what it lands on");
+}

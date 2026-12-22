@@ -190,6 +190,7 @@ impl Game {
 
     /// Step burning world voxels.
     fn burn_world(&mut self, tick: f32, flames: &mut Vec<V3>) {
+        let _t = crate::bodies::Tdbg::new("fi_world");
         // over budget: the next `BUDGET` in cell order, so a region burns through together (spread evenly, every
         // part of a big fire draws the air down at once and most of it smothers). The order is sorted once a pass,
         // not every tick (a house fire lists 240k cells: that sort was most of the fire step); fires lit since wait
@@ -418,6 +419,7 @@ impl Game {
     /// gas, heat or flames; each burnt spot keeps a stand-in plume smoking for `PLUME_S`. A cell that came back into
     /// the bubble before its turn burns normally again (it is skipped here and picked up by the near step).
     fn resolve_far_fires(&mut self, eye: &Eye) {
+        let _t = crate::bodies::Tdbg::new("fi_far");
         let take = self.fire_far.len().min(FAR_FIRES_PER_TICK);
         if take == 0 {
             return;
@@ -710,6 +712,7 @@ impl Game {
 
     /// Step burning cells of loose bodies (same rule, in the body's own grid; flames also heat the world).
     fn burn_bodies(&mut self, tick: f32, flames: &mut Vec<V3>) {
+        let _t = crate::bodies::Tdbg::new("fi_bodies");
         let now = self.now;
         let mut split: Vec<u32> = Vec::new();
         let mut world_heat: Vec<V3> = Vec::new();
@@ -876,6 +879,7 @@ impl Game {
 
     /// Flames heat loose bodies and people next to them (world fires set crates and vegetables alight).
     fn flames_heat(&mut self, tick: f32, flames: &[V3]) {
+        let _t = crate::bodies::Tdbg::new("fi_heat");
         if flames.is_empty() {
             return;
         }
@@ -940,6 +944,7 @@ impl Game {
 
     /// Flames, soot and crackle for a sample of the flame points, and lights for the biggest clusters.
     fn fire_fx(&mut self, flames: &[V3]) {
+        let _t = crate::bodies::Tdbg::new("fi_fx");
         let n = flames.len();
         let shown = n.div_ceil(4).min(18);
         for s in 0..shown {

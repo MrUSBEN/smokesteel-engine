@@ -1222,7 +1222,7 @@ far; the budget picks the block size, so load changes how finely far things brea
    distance-adaptive tall cells (1–16 m, unbounded depth). Fixed the jagged, vanishing crater fill: the columns' focus
    went stale while idle, so a pour 25 m away made 16 m columns (a film that dried); now fine pages beside the player,
    a crater keeps 4.6 of 5 m³ as one smooth pool (test `poured_particles_keep_their_water_after_the_player_moved`).
-   Falls: water running over a drop ≥ 1 m (a roof, a floor's edge, a crater lip) is a white curtain on the column face,
+   Falls: water running over a drop ≥ 1 m (a roof, a floor's edge, a crater lip) was a white curtain on the column face (now `[playtest5]`),
    inside a page and across page borders (`cols.rs` `curtains`). Not built (time-boxed): layered pages (water on a
    floor above other water; a ground flood under a wet floor) — design in the research note.
 6. Fire, smoke, gas, heat on the hierarchy (measured 2026-12-18): already coarse where it counts — far fires resolved
@@ -1457,6 +1457,31 @@ jobs that return at once.
 - Tests: `a_charge_at_the_foot_leaves_the_wall_above`, `a_blast_leaves_the_same_world_with_warm_or_cold_caches`.
 - Lesson: `pool::par_for` runs lists under 512 items on one thread; use `par_each` for a few heavy items.
 - Lesson: compare a run that read everything first with one that read nothing; it finds stale caches at once.
+
+## [playtest5] Water core, landings, shower after the play-test of `df057e2` (Built 2026-12-22)
+- **Carving seen from close** (`lod.rs`): the far mesh skipped rebuilding damaged clusters inside 30 m, but memory can
+  shrink the 5 cm reach to 10 m, so the uncarved coarse wall stayed. The renderer now says which clusters it draws
+  fine (`Lod::near`); all others are rebuilt.
+- **Falls** (`columns.rs` `find_falls`, `Columns::falls`): faces whose flow goes over a drop (`FALL_BUILT` 0.6 m off
+  something built, `FALL_GROUND` 2.2 m off natural ground), eased so they swell and thin. `cols.rs` `falls_mesh` joins
+  the edges into one smoothed line and throws two sheets off it on a ballistic arc; `fs_fall` tears them into strands
+  and white drops, with the streaks fixed to the moment the water left. Mist and drops at the foot (`fall_spray`).
+  Replaces the per-column curtains.
+- **Streams**: thin water on sloping ground takes its height from the terrain (`cols.rs` `drape`, `ground_of` cached per
+  page by `Page::gver`), so it runs down a crater's side as one sheet. Foam goes by speed against the water's own wave
+  speed (`foam_of`), not speed alone.
+- **Splashes** (`splash_look`, `plume`): before the crater opens, a blast in or over water throws a column, a crown,
+  drops, mist and a ring, sized by its radius and by how much of it the water takes; that share also cuts its smoke.
+  Puff kinds `SPRAY` and `MIST`. A rocket goes off at the surface where the water is deeper than its blast (`water_hit`).
+- **Landings** (`bodies.rs`): past the piece cap a piece crumples from the struck end (`CRUMPLE*`) and stays; a coarse
+  piece breaks a hole into what it lands on by its energy (`smash_built`, `SMASH_*`).
+- **Meteor shower** (flooded roof, 900 frames, 1280x720, RTX 4070): 28.6 → 25.6 ms on average, worst 119 → 78 ms. Rim,
+  metal and fire of a blast from 2.5 m run one a tick (`Stage`); at most 40 simulated drops a splash; slices reduced on
+  every core; 2 water pages made and 3 re-read a step. Still over target: `blast_carve` is ~18 ms a blast.
+- Tests: `a_blast_in_the_lake_throws_water_not_smoke`, `water_poured_on_a_roof_falls_off_its_edge`,
+  `falling_towers_smash_what_they_land_on_and_crumple`. QA scenario `outskirts-waterfall`; metrics `falls`, `ripples`,
+  `puffs`. Script: `gboom x y z R` sets off a building charge, `events on` turns the event log on.
+- Open: a first flood still costs one ~35 ms tick; no single water body yet (sweep step 6).
 
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one

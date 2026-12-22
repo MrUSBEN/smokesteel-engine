@@ -176,6 +176,8 @@ impl Near {
             (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
         };
         self.known.retain(|c, _| !inb(c));
+        // (what is being meshed now was read before the change)
+        self.redo.extend(self.inflight.iter().filter(|k| inb(&cluster_of(**k))));
         let hit: Vec<CKey> = self.clusters.keys().copied().filter(|c| inb(c)).collect();
         for c in hit {
             if let Some(cl) = self.clusters.remove(&c) {
@@ -211,6 +213,20 @@ impl Near {
         self.clusters.contains_key(&c)
     }
 
+    /// What becomes of an old mesh of chunk `k` now its cluster is tracked anew: `Some(true)` the mesher makes that
+    /// chunk's mesh again, `Some(false)` nothing is left there to mesh (a blast took it) and the cluster's other
+    /// meshes are in, `None` not known yet.
+    pub fn remakes(&self, k: Key) -> Option<bool> {
+        let cl = self.clusters.get(&cluster_of(k))?;
+        if cl.keys.contains(&k) {
+            Some(true)
+        } else if cl.keys.iter().all(|k| self.done.contains(k)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Work still queued or running (for tests and load screens).
     pub fn pending(&self) -> usize {
         self.inflight.len() + self.urgent.len() + self.clusters.values().flat_map(|c| c.keys.iter()).filter(|k| !self.done.contains(k)).count()
@@ -224,7 +240,12 @@ impl Near {
             self.busy = false;
             for m in v {
                 self.inflight.remove(&m.key);
-                if self.redo.remove(&m.key) {
+                let redo = self.redo.remove(&m.key);
+                // (its cluster went, or holds nothing there any more, while it was made: a mesh of what stood before)
+                if !self.clusters.get(&cluster_of(m.key)).is_some_and(|c| c.keys.contains(&m.key)) {
+                    continue;
+                }
+                if redo {
                     self.urgent.push(m.key);
                 }
                 if self.done.insert(m.key) {

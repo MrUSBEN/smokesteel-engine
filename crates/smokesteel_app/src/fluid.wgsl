@@ -237,6 +237,60 @@ struct CsOut {
     @location(4) flow: vec2<f32>,
 };
 
+// ---------------- falling water (`cols::falls_mesh`) ----------------
+struct FallOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wp: vec3<f32>,
+    /// The lip it left (x, z) with the seconds since between them, how much of it is there.
+    @location(1) lip: vec3<f32>,
+    @location(2) cover: f32,
+    /// The way out (x, z), glow, whiteness.
+    @location(3) dat: vec4<f32>,
+};
+
+@vertex
+fn vs_fall(v: CIn) -> FallOut {
+    var o: FallOut;
+    o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    o.wp = v.pos;
+    o.lip = v.dat;
+    o.cover = v.surf;
+    o.dat = v.col;
+    return o;
+}
+
+// The streaks live in (place on the lip, moment it left it): they fall with the water and draw out as it speeds up. A
+// clear tongue at the lip that tears into strands, then into white drops.
+@fragment
+fn fs_fall(i: FallOut) -> @location(0) vec4<f32> {
+    let left = i.lip.y - g.wx.w;
+    let p = vec3<f32>(i.lip.x, 0.0, i.lip.z);
+    let y = vec3<f32>(0.0, left, 0.0);
+    // (finer strands fade to their mean where they are under a pixel)
+    let px = length(fwidth(i.wp));
+    let n1 = vnoise3(p * 1.7 + y * 2.3);
+    let n2 = mix(vnoise3(p * 6.5 + y * 5.0 + 7.1), 0.5, smoothstep(0.06, 0.2, px));
+    let n3 = mix(vnoise3(p * 19.0 + y * 9.0 + 3.3), 0.5, smoothstep(0.02, 0.07, px));
+    let n = n1 * 0.42 + n2 * 0.34 + n3 * 0.24;
+    let th = mix(0.72, 0.2, clamp(i.cover, 0.0, 1.0));
+    let soft = mix(0.1, 0.2, i.dat.w) + min(px, 0.2);
+    let a = smoothstep(th - soft * 0.4, th + soft, n) * smoothstep(0.0, 0.08, i.cover);
+    if (a < 0.01) {
+        discard;
+    }
+    let out = normalize(vec3<f32>(i.dat.x, 0.25, i.dat.y) + vec3<f32>(n2 - 0.5, n3 - 0.5, n1 - 0.5) * 1.2);
+    let v = normalize(g.cam_pos.xyz - i.wp);
+    // light comes through a thin sheet from behind too
+    let sun = 0.45 + 0.4 * abs(dot(out, g.sun_dir.xyz)) + 0.15 * n1;
+    let sky = mix(ground_amb(), sky_amb(), 0.65);
+    let light = sky * 0.95 + sun_c() * 0.7 * sun;
+    let white = clamp(i.dat.w * 0.75 + (n - th) * 0.9, 0.0, 1.0);
+    let clear = vec3<f32>(0.16, 0.3, 0.34) * light + sky_amb() * pow(1.0 - abs(dot(out, v)), 3.0) * 0.6;
+    var c = mix(clear, vec3<f32>(0.86, 0.91, 0.95) * light, white);
+    c = mix(c, vec3<f32>(5.0, 1.1, 0.12) * (0.5 + n), clamp(i.dat.z, 0.0, 1.0));
+    return vec4<f32>(fog_mix(c, i.wp), a * mix(0.5, 0.93, max(white, i.dat.z)));
+}
+
 @vertex
 fn vs_wsurf(v: CIn) -> CsOut {
     var o: CsOut;

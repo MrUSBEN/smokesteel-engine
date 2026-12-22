@@ -13,6 +13,13 @@
 use crate::mesh::{MeshData, Vertex};
 use smokesteel_core::columns::{col_glow, Columns, Page, FILM};
 
+/// How foamy (0..1) water going `v` m/s in depth `d` m is: it breaks up where it runs about as fast as its own waves
+/// (shallow and quick), not where deep water moves along (a lake filling a dip had a white band round it).
+fn foam_of(v: f32, d: f32) -> f32 {
+    let own = (9.81 * d.max(0.01)).sqrt();
+    (v / FOAM_V).clamp(0.0, 1.0) * ((v / own - 0.3) / 0.5).clamp(0.0, 1.0)
+}
+
 /// Speed (m/s) at which a column is fully foamy.
 const FOAM_V: f32 = 2.5;
 /// Thinnest water (m) drawn.
@@ -74,6 +81,9 @@ struct Col {
     cd: f32,
     /// Floor under the water (m): level − depth. Levels over one floor are one body of water, however rough.
     fl: f32,
+    /// How far apart the beds round it are (m), and how much the sheet follows the ground here (0..1, `drape`).
+    rg: f32,
+    hug: f32,
 }
 
 /// One body of water: levels close, or the same floor under them (a surging flood is steep but continuous; only
@@ -127,14 +137,22 @@ fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, 
         let col = cols.column_at(cx, cz).and_then(|(op, oc)| {
             (op.d[oc] > FILM.max(SHOW)).then(|| {
                 let (vx, vz) = flow(op, oc);
-                Col { lv: shown(op, oc), d: op.d[oc], foam: (op.speed[oc] / FOAM_V).clamp(0.0, 1.0), vx, vz, cd: code(op.kind[oc], op.e[oc]), fl: shown(op, oc) - op.d[oc] }
+                Col { lv: shown(op, oc), d: op.d[oc], foam: foam_of(op.speed[oc], op.d[oc]), vx, vz, cd: code(op.kind[oc], op.e[oc]), fl: shown(op, oc) - op.d[oc], rg: 0.0, hug: 0.0 }
             })
         });
         c[q] = (w, col);
     }
+    let mut beds = (f32::MAX, f32::MIN);
+    for (a, b) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        if let Some((op, oc)) = cols.column_at(ox + (i0 + a + 0.5) * s, oz + (j0 + b + 0.5) * s) {
+            if op.bed[oc] < smokesteel_core::columns::WALL {
+                beds = (beds.0.min(op.bed[oc]), beds.1.max(op.bed[oc]));
+            }
+        }
+    }
     // the level that weighs most leads; wet columns far off it are left out
     let lead = c.iter().filter_map(|(w, k)| k.map(|k| (*w, k))).max_by(|a, b| a.0.total_cmp(&b.0))?.1;
-    let (mut sum, mut wsum) = (Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, cd: lead.cd, fl: 0.0 }, 0.0f32);
+    let (mut sum, mut wsum) = (Col { lv: 0.0, d: 0.0, foam: 0.0, vx: 0.0, vz: 0.0, cd: lead.cd, fl: 0.0, rg: 0.0, hug: 0.0 }, 0.0f32);
     for (w, k) in c.iter() {
         if let Some(k) = k {
             if same_body(k, &lead) {
@@ -151,7 +169,26 @@ fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, 
     let wsum = wsum.max(1e-4);
     // depth by the wet share of all four (the edge thins out); the rest averaged over the wet ones
     let share = wsum.min(1.0);
-    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd, fl: sum.fl / wsum })
+    Some(Col { lv: sum.lv / wsum, d: sum.d / wsum * share * share, foam: sum.foam / wsum, vx: sum.vx / wsum, vz: sum.vz / wsum, cd: lead.cd, fl: sum.fl / wsum, rg: (beds.1 - beds.0).max(0.0), hug: 0.0 })
+}
+
+/// Water running thinly down sloping ground lies on that ground, whose height here is `gh`: between columns a metre
+/// apart the straight line cut in and out of a crater's side (saw-teeth, and pages of water standing in the air). Deep
+/// or level water, and water on something built, keeps its own level.
+fn drape(mut c: Col, gh: f32) -> Col {
+    if (gh - c.fl).abs() < 0.5 + c.rg {
+        c.hug = ((c.rg / c.d.max(0.06) - 0.5) / 1.2).clamp(0.0, 1.0);
+        c.lv += (gh + c.d.max(0.02) - c.lv) * c.hug;
+    }
+    c
+}
+
+/// Ground height at every vertex of the sheet over page `pg` at spacing `h`, for `page_mesh`.
+pub fn ground_of(pg: &Page, h: f32, t: &smokesteel_core::terrain::Terrain) -> Vec<f32> {
+    let n = (16.0 / h).round() as usize;
+    let h = 16.0 / n as f32;
+    let (ox, oz) = pg.origin();
+    (0..(n + 1) * (n + 1)).map(|k| t.height(ox + (k % (n + 1)) as f32 * h, oz + (k / (n + 1)) as f32 * h)).collect()
 }
 
 /// Surface mesh of one page (global metres); empty if nothing in or right beside it is wet.
@@ -163,7 +200,7 @@ fn sample(cols: &Columns, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), x: f32, 
 /// edge line (no cracks). Foam comes from speed and from the surface's slope, so water pouring over a drop is a
 /// steep white sheet. A grid cell is drawn when any corner is wet; dry corners carry the nearest wet one's level
 /// with no depth (the shore fades; where the ground rises the terrain cuts the surface).
-pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: &Columns, h: f32, h_of: &(dyn Fn((i32, i32)) -> f32 + Sync)) -> MeshData {
+pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: &Columns, h: f32, h_of: &(dyn Fn((i32, i32)) -> f32 + Sync), ground: Option<&[f32]>) -> MeshData {
     let mut m = MeshData::default();
     // nothing wet in the page or within a column of it
     if !pg.d.iter().any(|&d| d > FILM.max(SHOW)) {
@@ -176,11 +213,14 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
     // neighbour spacing toward -x, +x, -z, +z (coarser than ours: stitch to it)
     let k = pg.key;
     let hn = [h_of((k.0 - 1, k.1)), h_of((k.0 + 1, k.1)), h_of((k.0, k.1 - 1)), h_of((k.0, k.1 + 1))];
-    let at = |x: f32, z: f32| sample(cols, shown, x, z);
+    let ground = ground.filter(|g| g.len() == nv * nv);
+    let at = |i: usize, j: usize| {
+        let c = sample(cols, shown, ox + i as f32 * h, oz + j as f32 * h)?;
+        Some(ground.map_or(c, |g| drape(c, g[i + nv * j])))
+    };
     let mut grid: Vec<Option<Col>> = Vec::with_capacity(nv * nv);
     for j in 0..nv {
         for i in 0..nv {
-            let (x, z) = (ox + i as f32 * h, oz + j as f32 * h);
             // on an edge toward a coarser page: on that page's edge line between its two vertices
             let edge = if i == 0 && hn[0] > h * 1.5 {
                 Some((hn[0], false))
@@ -195,21 +235,22 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
             };
             let v = match edge {
                 Some((hc, along_x)) => {
-                    let t = if along_x { x - ox } else { z - oz };
-                    let a = (t / hc).floor() * hc;
-                    let f = (t - a) / hc;
-                    if f < 1e-3 {
-                        at(x, z)
+                    let q = if along_x { i } else { j };
+                    let r = (hc / h).round() as usize;
+                    let a = q / r * r;
+                    let f = (q - a) as f32 / r as f32;
+                    if q == a {
+                        at(i, j)
                     } else {
-                        let (pa, pb) = if along_x { ((ox + a, z), (ox + a + hc, z)) } else { ((x, oz + a), (x, oz + a + hc)) };
+                        let (pa, pb) = if along_x { ((a, j), ((a + r).min(n), j)) } else { ((i, a), (i, (a + r).min(n))) };
                         match (at(pa.0, pa.1), at(pb.0, pb.1)) {
-                            (Some(p), Some(q)) => Some(Col { lv: p.lv + (q.lv - p.lv) * f, d: p.d + (q.d - p.d) * f, foam: p.foam + (q.foam - p.foam) * f, vx: p.vx + (q.vx - p.vx) * f, vz: p.vz + (q.vz - p.vz) * f, cd: p.cd, fl: p.fl + (q.fl - p.fl) * f }),
+                            (Some(p), Some(q)) => Some(Col { lv: p.lv + (q.lv - p.lv) * f, d: p.d + (q.d - p.d) * f, foam: p.foam + (q.foam - p.foam) * f, vx: p.vx + (q.vx - p.vx) * f, vz: p.vz + (q.vz - p.vz) * f, cd: p.cd, fl: p.fl + (q.fl - p.fl) * f, ..p }),
                             (Some(p), None) | (None, Some(p)) => Some(Col { d: 0.0, ..p }),
                             (None, None) => None,
                         }
                     }
                 }
-                None => at(x, z),
+                None => at(i, j),
             };
             grid.push(v);
         }
@@ -237,7 +278,14 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
             }
             // (against a wall the water keeps its depth: the sheet thins out only where it runs over open ground)
             let wall = best.is_some_and(|c| cols.column_at(ox + i as f32 * h, oz + j as f32 * h).is_some_and(|(p, k)| p.bed[k] > c.lv));
-            fill[i + nv * j] = best.map(|c| Col { d: if wall { c.d } else { 0.0 }, foam: 0.0, vx: 0.0, vz: 0.0, ..c });
+            fill[i + nv * j] = best.map(|c| {
+                // (over ground that falls away the edge goes down to it instead of standing out in the air)
+                let lv = match ground {
+                    Some(g) if !wall && c.d < 0.4 && g[i + nv * j] < c.lv && (c.fl - g[i + nv * j]).abs() < 0.5 + c.rg + h => g[i + nv * j] - 0.02,
+                    _ => c.lv,
+                };
+                Col { lv, d: if wall { c.d } else { 0.0 }, foam: 0.0, vx: 0.0, vz: 0.0, ..c }
+            });
         }
     }
     // two smoothing passes over inner vertices (borders stay exact, so neighbouring pages still meet): a surging
@@ -260,6 +308,9 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
                 }
                 if let Some(f) = fill[i + nv * j].as_mut() {
                     f.lv = sum / cnt;
+                    if let Some(g) = ground.filter(|_| f.hug > 0.0) {
+                        f.lv = f.lv.max(g[i + nv * j] + f.d.min(0.3) * f.hug);
+                    }
                 }
             }
         }
@@ -302,70 +353,106 @@ pub fn page_mesh(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: 
             m.idx.extend_from_slice(&[a, b, c, a, c, d]);
         }
     }
-    curtains(pg, shown, cols, &mut m);
     m
 }
 
-/// Least flow (m³/s per metre of edge) over a drop that is drawn as a falling curtain, and the least drop (m).
-const CURTAIN_Q: f32 = 0.01;
-const CURTAIN_DROP: f32 = 1.0;
+/// Seconds of flight between two rows of a falling sheet, and the most rows.
+const FALL_ROW_S: f32 = 0.11;
+const FALL_ROWS: usize = 28;
 
-/// Water running over a drop inside the page (a floor's edge into a stairwell, a roof's edge, a crater's lip) as a
-/// falling white curtain on the face between the two columns, from the upper surface down to the lower one, its foot
-/// thrown out a little along the flow (play-test 2026-12-18: water falling through a building showed no sheet; the
-/// surface itself stops at a drop taller than `MAX_DROP`).
-fn curtains(pg: &Page, shown: &(dyn Fn(&Page, usize) -> f32 + Sync), cols: &Columns, m: &mut MeshData) {
-    let n = pg.n;
-    let s = pg.s;
-    let (ox, oz) = pg.origin();
-    let k = pg.key;
-    // a page border's flows live on the page toward -x / -z of it (`bq`, + out of that page), when both pages have
-    // the same columns along it
-    let border = |key: (i32, i32), axis: usize, at: usize| -> Option<f32> {
-        let p = cols.page_at((key.0 as f32 + 0.5) * 16.0, (key.1 as f32 + 0.5) * 16.0)?;
-        (p.key == key && p.n == n && p.bq[axis].len() == n).then(|| p.bq[axis][at])
-    };
-    for c in 0..n * n {
-        if pg.d[c] <= FILM.max(SHOW) {
-            continue;
-        }
-        let (i, j) = (c % n, c / n);
-        let (cx, cz) = pg.centre(i, j);
-        // the four faces: (flow out of c across it, axis x?, face coordinate, + or − along the axis)
-        let faces: [Option<(f32, bool, f32, f32)>; 4] = [
-            if i + 1 < n { Some(pg.qx[c]) } else { border(k, 0, j) }.map(|q| (q, true, ox + (i + 1) as f32 * s, 1.0)),
-            if i > 0 { Some(-pg.qx[c - 1]) } else { border((k.0 - 1, k.1), 0, j).map(|q| -q) }.map(|q| (q, true, ox + i as f32 * s, -1.0)),
-            if j + 1 < n { Some(pg.qz[c]) } else { border(k, 1, i) }.map(|q| (q, false, oz + (j + 1) as f32 * s, 1.0)),
-            if j > 0 { Some(-pg.qz[c - n]) } else { border((k.0, k.1 - 1), 1, i).map(|q| -q) }.map(|q| (q, false, oz + j as f32 * s, -1.0)),
-        ];
-        for (q, along_x, at, sign) in faces.into_iter().flatten() {
-            if q / s < CURTAIN_Q {
-                continue;
-            }
-            // the column it runs into (this page or the next)
-            let (nx, nz) = if along_x { (cx + s * sign, cz) } else { (cx, cz + s * sign) };
-            let Some((tp, to)) = cols.column_at(nx, nz) else { continue };
-            if pg.bed[c] - tp.bed[to] < CURTAIN_DROP {
-                continue;
-            }
-            let top = shown(pg, c);
-            let foot = if tp.d[to] > FILM { shown(tp, to) } else { tp.bed[to] };
-            if top - foot < CURTAIN_DROP {
-                continue;
-            }
-            // thrown out by how fast it leaves (m/s over the edge, ~ a quarter second's fall)
-            let v = (q / s / pg.d[c].max(0.02)).min(6.0);
-            let out = (v * 0.25).min(s * 0.45);
-            let cd = code(pg.kind[c], pg.e[c]);
-            let (u0, u1) = if along_x { (oz + j as f32 * s, oz + (j + 1) as f32 * s) } else { (ox + i as f32 * s, ox + (i + 1) as f32 * s) };
-            let pos = |u: f32, y: f32, o: f32| if along_x { [at + o * sign, y, u] } else { [u, y, at + o * sign] };
-            let base = m.verts.len() as u32;
-            let thick = (q / s * 2.0).clamp(0.05, 0.4);
-            for (u, y, o) in [(u0, top, 0.0), (u1, top, 0.0), (u1, foot, out), (u0, foot, out)] {
-                let (vx, vz) = if along_x { (v * sign, 0.0) } else { (0.0, v * sign) };
-                m.verts.push(Vertex { pos: pos(u, y, o), nrm: [1.0, cd, thick], col: [vx, vz, 0.0, 1.0], surf: 0.0 });
-            }
-            m.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+/// The falling sheets (`Columns::falls`) as one mesh for `vs_fall` / `fs_fall`. The edges join end to end into one line
+/// (an edge that steps from column to column, as round a crater's lip, is drawn smooth), each point of it throws the
+/// liquid out the way its edges face, and it falls as thrown things do. A second, thinner sheet goes a little farther out.
+///
+/// What a vertex carries: `nrm` = the lip's x, seconds since it left, the lip's z (the shader's streaks live in those, so
+/// they fall with the liquid and stretch as it speeds up); `col` = the way out (x, z), glow, how far it has broken up into
+/// white (0..1); `surf` = how much of the sheet is there (0..1).
+pub fn falls_mesh(cols: &Columns) -> MeshData {
+    use std::collections::HashMap;
+    const G: f32 = 9.81;
+    #[derive(Clone, Copy, Default)]
+    struct End {
+        p: [f32; 2],
+        dir: [f32; 2],
+        w: f32,
+        v: f32,
+        top: f32,
+        foot: f32,
+        q: f32,
+        glow: f32,
+        n: u32,
+        /// The other ends of its edges.
+        nb: [f32; 2],
+    }
+    let mut m = MeshData::default();
+    if cols.falls.is_empty() {
+        return m;
+    }
+    // (tops far apart are different edges, one over the other)
+    let key = |p: [f32; 2], top: f32| ((p[0] * 4.0).round() as i32, (p[1] * 4.0).round() as i32, (top / 2.5).round() as i32);
+    let mut falls: Vec<&smokesteel_core::columns::Fall> = cols.falls.values().collect();
+    falls.sort_by(|a, b| (a.a[0], a.a[1], a.b[0]).partial_cmp(&(b.a[0], b.a[1], b.b[0])).unwrap());
+    let mut ends: HashMap<(i32, i32, i32), End> = HashMap::new();
+    for f in &falls {
+        for (p, o) in [(f.a, f.b), (f.b, f.a)] {
+            let e = ends.entry(key(p, f.top)).or_default();
+            let w = f.q.max(1e-4);
+            e.p = p;
+            e.dir = [e.dir[0] + f.dir[0] * w, e.dir[1] + f.dir[1] * w];
+            e.v += f.v * w;
+            e.top += f.top * w;
+            e.foot += f.foot * w;
+            e.glow += col_glow(f.kind, f.e) * w;
+            e.w += w;
+            e.q += f.q;
+            e.nb = [e.nb[0] + o[0], e.nb[1] + o[1]];
+            e.n += 1;
         }
     }
+    for e in ends.values_mut() {
+        let l = e.dir[0].hypot(e.dir[1]).max(1e-6);
+        e.dir = [e.dir[0] / l, e.dir[1] / l];
+        (e.v, e.top, e.foot, e.glow) = (e.v / e.w, e.top / e.w, e.foot / e.w, e.glow / e.w);
+        if e.n > 1 {
+            let k = 1.0 / e.n as f32;
+            // toward the middle of its neighbours: steps become a slant
+            e.p = [e.p[0] * 0.5 + e.nb[0] * k * 0.5, e.p[1] * 0.5 + e.nb[1] * k * 0.5];
+            e.q *= k;
+        } else {
+            // the end of the line thins out
+            e.q = 0.0;
+        }
+    }
+    for f in &falls {
+        let (Some(a), Some(b)) = (ends.get(&key(f.a, f.top)), ends.get(&key(f.b, f.top))) else { continue };
+        // (a lone edge, both ends thinning to nothing, keeps some of itself)
+        let lone = a.n == 1 && b.n == 1;
+        for layer in 0..2 {
+            let lf = layer as f32;
+            let t1 = [a, b].map(|e| ((e.top - e.foot).max(0.1) * 2.0 / G).sqrt());
+            let rows = ((t1[0].max(t1[1]) / FALL_ROW_S).ceil() as usize).clamp(4, FALL_ROWS);
+            let base = m.verts.len() as u32;
+            for r in 0..=rows + 1 {
+                for (e, t1) in [(a, t1[0]), (b, t1[1])] {
+                    // the first row lies back on the surface it leaves
+                    let t = if r == 0 { 0.0 } else { t1 * (r - 1) as f32 / rows as f32 };
+                    let back = if r == 0 { -0.45 } else { 0.0 };
+                    let v = e.v * (1.0 + 0.35 * lf);
+                    let out = back + smokesteel_core::columns::fall_reach(v, t) + 0.12 * lf * (t * 4.0).min(1.0);
+                    let y = e.top + 0.015 - 0.5 * G * t * t;
+                    let q = if lone { f.q * 0.6 } else { e.q };
+                    let fell = e.top - y;
+                    let cover = (0.2 + q.sqrt() * 1.5).min(1.0) * (1.0 - 0.35 * (fell / 25.0).min(1.0)) * (1.0 - 0.4 * lf) * (q / 0.004).min(1.0) * if r == 0 { 0.0 } else { 1.0 };
+                    let white = (0.15 + fell / 2.5).min(1.0);
+                    let (px, pz) = (e.p[0] + lf * 31.7, e.p[1] + lf * 17.3);
+                    m.verts.push(Vertex { pos: [e.p[0] + e.dir[0] * out, y, e.p[1] + e.dir[1] * out], nrm: [px, t, pz], col: [e.dir[0], e.dir[1], e.glow, white], surf: cover });
+                }
+            }
+            for r in 0..=rows as u32 {
+                let k = base + r * 2;
+                m.idx.extend_from_slice(&[k, k + 1, k + 3, k, k + 3, k + 2]);
+            }
+        }
+    }
+    m
 }

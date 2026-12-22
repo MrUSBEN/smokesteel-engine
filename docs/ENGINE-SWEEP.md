@@ -71,7 +71,7 @@ step, dry higher neighbours act as walls, edges absorb waves, particles for what
 3. **Particles** for jets, falls and splashes, which give their volume back when they land.
 
 Volume is counted across tiers and tested: nothing is created. Looks: waves that fade into the far surface, foam by
-speed, shore wetness, and falls drawn as sheets instead of today's striped white pages.
+speed (built), shore wetness, and falls drawn as sheets (built).
 
 ## 5. Debris, dust and smoke
 **Now (first version, `debris.rs`).** `THROWS` rows per material group decide shard size, spin, bounce, trail and dust.
@@ -129,7 +129,7 @@ target machine is several times weaker.
 | 3 | Load graph and the new building generator (2); better procgen in general, better building designs | collapse that behaves; the user's priority |
 | 4 | Energy rule for blasts (3) | uses the graph and the shards |
 | 5 | Materials and shaders (8) | with the street shimmer |
-| 6 | Water bodies and tiers (4). The look was redone early, 2026-12-22 (`[pileup]`) | craters already hold |
+| 6 | Water bodies and tiers (4). The look was redone early (`[pileup]`), falls, streams and splashes too (`[playtest5]`); one volume per body is left | craters already hold |
 | 7 | Residents near the player as full people, then vegetation: a complete redo of how both look | the earlier order, moved behind this |
 
 Each step ends with a test, a QA scenario, a shot and its cost in F3.

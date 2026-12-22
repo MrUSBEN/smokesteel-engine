@@ -42,9 +42,11 @@ pub mod puff {
     pub const BACKBLAST: u8 = 3;
     pub const FIRE_SMOKE: u8 = 4;
     pub const FAR_SMOKE: u8 = 5;
+    pub const SPRAY: u8 = 6;
+    pub const MIST: u8 = 7;
 }
 
-pub static PUFFS: [PuffKind; 6] = [
+pub static PUFFS: [PuffKind; 8] = [
     PuffKind { name: "rocket trail", hold: 2.6, life: 6.0, r0: 0.32, grow_hold: 0.12, grow_after: 1.4, lift: 0.0, drag: 2.5, alpha: 0.55, col: [0.86, 0.86, 0.84] },
     PuffKind { name: "blast cloud", hold: 1.4, life: 11.0, r0: 1.1, grow_hold: 1.3, grow_after: 0.5, lift: 1.4, drag: 1.2, alpha: 0.8, col: [0.3, 0.29, 0.28] },
     PuffKind { name: "blast dust", hold: 0.6, life: 7.0, r0: 0.8, grow_hold: 1.6, grow_after: 0.7, lift: 0.15, drag: 2.0, alpha: 0.6, col: [0.47, 0.41, 0.33] },
@@ -52,6 +54,9 @@ pub static PUFFS: [PuffKind; 6] = [
     PuffKind { name: "fire smoke", hold: 1.5, life: 20.0, r0: 0.7, grow_hold: 0.6, grow_after: 0.75, lift: 1.4, drag: 0.9, alpha: 0.5, col: [0.3, 0.29, 0.28] },
     // drawn over a far smoke cell (`farsim.rs`): the cell already rises and drifts, so the puff only rides the wind
     PuffKind { name: "far smoke", hold: 1.0, life: 7.0, r0: 0.9, grow_hold: 0.4, grow_after: 0.35, lift: 0.0, drag: 1.5, alpha: 0.42, col: [0.3, 0.29, 0.28] },
+    // water thrown up: white and heavy, it falls back; and what is left of it hanging in the air
+    PuffKind { name: "water spray", hold: 0.9, life: 4.5, r0: 0.55, grow_hold: 0.55, grow_after: 0.7, lift: -9.0, drag: 0.35, alpha: 0.8, col: [0.86, 0.91, 0.95] },
+    PuffKind { name: "water mist", hold: 0.8, life: 5.0, r0: 0.8, grow_hold: 1.1, grow_after: 0.8, lift: -0.5, drag: 1.4, alpha: 0.24, col: [0.84, 0.88, 0.92] },
 ];
 
 /// Gentle air drift every puff rides on (m/s) in a room; a big world's puffs ride its wind (`Game::wind`).
@@ -69,6 +74,8 @@ pub struct Puff {
     pub age: f32,
     /// Per-puff shade and size variation (0..1).
     pub seed: f32,
+    /// Size against its kind's.
+    pub k: f32,
 }
 
 impl Puff {
@@ -80,7 +87,7 @@ impl Puff {
             return k.alpha * (self.age / 0.08).min(1.0);
         }
         let u = ((self.age - k.hold) / (k.life - k.hold)).clamp(0.0, 1.0);
-        let spread = (r_hold / self.r.max(1e-3)).powi(2).min(1.0);
+        let spread = (r_hold * self.k / self.r.max(1e-3)).powi(2).min(1.0);
         k.alpha * spread.sqrt() * (1.0 - u) * (1.0 - u)
     }
 }
@@ -207,6 +214,11 @@ impl Game {
 
     /// Add one puff at global `p` (skipped when the pool is full).
     pub fn add_puff(&mut self, kind: u8, p: V3, v: V3) {
+        self.add_puff_r(kind, p, v, 1.0);
+    }
+
+    /// `add_puff` of `size` times its kind's size.
+    pub fn add_puff_r(&mut self, kind: u8, p: V3, v: V3, size: f32) {
         if self.puffs.len() >= MAX_PUFFS {
             self.gov.pools[crate::governor::pool::PUFFS].dropped += 1;
             return;
@@ -217,7 +229,7 @@ impl Game {
         }
         let k = &PUFFS[kind as usize];
         let seed = self.fx.erng.f();
-        self.puffs.push(Puff { kind, p, v, r: k.r0 * (0.8 + 0.4 * seed), age: 0.0, seed });
+        self.puffs.push(Puff { kind, p, v, r: k.r0 * size * (0.8 + 0.4 * seed), age: 0.0, seed, k: size });
     }
 
     /// First thing a segment from window-local `o` along unit `d` meets within `max` m: the window's cells, the
@@ -256,6 +268,8 @@ impl Game {
             let tc = crate::bodies::Tdbg::new("rocket_cast");
             let hit = self.rocket_cast(r.p - om, d, len);
             drop(tc);
+            // a water surface: one deeper than its blast reaches sets it off there; through less it goes on to the bed
+            let hit = if self.outskirts.is_some() && d.y < -0.05 { self.water_hit(r.p - om, d, hit.map_or(len, |h| h.0), r.kind).or(hit) } else { hit };
             if went_off && self.outskirts.is_some() && (hit.is_some() || r.age > k.life) {
                 i += 1;
                 continue;
@@ -304,6 +318,22 @@ impl Game {
         }
     }
 
+    /// Where a rocket of `kind` going along `d` meets open or column water within `max` m, if the water there is deeper
+    /// than its blast is wide.
+    fn water_hit(&self, o: V3, d: V3, max: f32, kind: usize) -> Option<(f32, V3)> {
+        let e = o + d * max;
+        let (l, bed, _, _) = self.cols.surface(e.x, e.z)?;
+        if o.y <= l || e.y > l {
+            return None;
+        }
+        let k = &ROCKETS[kind];
+        let r = if k.big >= 0 { return None } else if k.blast_r > 0.0 { k.blast_r } else { crate::tools::TOOLS[k.tool].r };
+        let t = (o.y - l) / -d.y;
+        let p = o + d * t;
+        let bed = if bed == f32::MIN { self.outskirts.as_ref()?.store.terrain.height(p.x, p.z) } else { bed };
+        (l - bed > r).then_some((t, V3::Y))
+    }
+
     /// Drift, grow and retire puffs.
     pub(crate) fn update_puffs(&mut self, dt: f32) {
         let air = if self.outskirts.is_some() { self.wind * 0.8 } else { WIND };
@@ -316,7 +346,7 @@ impl Game {
             p.v.y += k.lift * dt;
             p.v = p.v * (1.0 - k.drag * dt).max(0.0);
             p.p += (p.v + air) * dt;
-            p.r += if p.age < k.hold { k.grow_hold } else { k.grow_after } * dt;
+            p.r += if p.age < k.hold { k.grow_hold } else { k.grow_after } * p.k * dt;
             true
         });
     }

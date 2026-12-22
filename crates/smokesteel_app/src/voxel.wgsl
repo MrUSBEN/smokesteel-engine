@@ -1080,8 +1080,10 @@ fn fs_puff(i: POut) -> @location(0) vec4<f32> {
     let dens = (1.0 - smoothstep(0.25, 1.0, r)) * (0.75 + 0.25 * dnoise(i.uv * 5.0 + s.yx));
     let z = sqrt(max(1.0 - r * r, 0.0));
     let n = normalize(g.cam_right.xyz * i.uv.x + g.cam_up.xyz * i.uv.y - g.cam_fwd.xyz * z);
-    let sun = 0.55 + 0.45 * dot(n, g.sun_dir.xyz);
-    let sky = mix(ground_amb(), sky_amb(), 0.5 + 0.5 * n.y);
+    // (thrown water is white from every side: light goes through it and comes out scattered)
+    let wet = smoothstep(0.76, 0.86, i.col.b);
+    let sun = mix(0.55 + 0.45 * dot(n, g.sun_dir.xyz), 1.05 + 0.2 * dot(n, g.sun_dir.xyz), wet);
+    let sky = mix(ground_amb(), sky_amb(), 0.5 + 0.5 * n.y) * (1.0 + 0.35 * wet);
     let lit = i.col.rgb * (sky * 0.95 + sun_c() * 0.75 * sun);
     let c = fog_mix(lit, i.wpos);
     return vec4<f32>(c, clamp(i.col.a * dens, 0.0, 1.0));

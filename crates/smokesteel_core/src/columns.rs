@@ -84,7 +84,9 @@ const SILL_UP: i32 = 70;
 /// A blocked column or face.
 pub const WALL: f32 = 1.0e9;
 /// Pages made per step at most (each finds its beds and walls: a few hundred µs on the pool).
-const MAKE_PER_STEP: usize = 8;
+const MAKE_PER_STEP: usize = 2;
+/// Pages whose beds are read again per step at most, in turn (blasts round a flood flagged a dozen at once: 49 ms).
+const REFRESH_PER_STEP: usize = 3;
 /// Top layer (m) of a column that what touches it heats or cools first: one voxel, so a crust grows a cell at a time.
 pub const SKIN: f32 = VS;
 /// How fast (1/s) a column's skin mixes into the rest of it. Slow: a pour on a lake chills or heats its top long
@@ -176,6 +178,8 @@ pub struct Page {
     idle_t: f32,
     /// Bumped whenever the surface changes (the renderer rebuilds this page's mesh).
     pub ver: u32,
+    /// Bumped whenever its beds were found again.
+    pub gver: u32,
     /// Beds and sills must be found again (an edit, a scar, a level change, a neighbour appeared).
     pub geom: bool,
     /// Columns (i0, j0, i1, j1 inclusive) whose ground changed: only these are scanned again (a pour setting cell by
@@ -220,6 +224,7 @@ impl Page {
             still: 0,
             idle_t: 0.0,
             ver: 0,
+            gver: 0,
             geom: true,
             geom_rect: None,
             speed: vec![0.0; c],
@@ -299,9 +304,48 @@ pub struct Events {
     pub hot_edges: Vec<V3>,
     /// Where a kind boiled off meeting another (steam puffs): point, volume (m³), kind that boiled.
     pub boiled: Vec<(V3, f32, u8)>,
-    /// Liquid falling off a high edge: point, direction, flow (m³/s), kind (spray for the effects).
-    pub falls: Vec<(V3, V3, f32, u8)>,
 }
+
+/// One metre or so of edge liquid falls off: the edge's two ends (x, z), the way it leaves, where it starts and lands
+/// (m), how fast it goes over (m/s), its flow (m²/s: m³/s per metre of edge; eased, so it swells and thins instead of
+/// blinking) and depth on the edge.
+#[derive(Clone, Copy, Debug)]
+pub struct Fall {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub dir: [f32; 2],
+    pub top: f32,
+    pub foot: f32,
+    pub v: f32,
+    pub q: f32,
+    pub d: f32,
+    pub kind: u8,
+    pub e: f32,
+    want: f32,
+}
+
+impl Fall {
+    /// How far out (m) it is after share `k` of its flight.
+    pub fn reach(&self, k: f32) -> f32 {
+        fall_reach(self.v, ((self.top - self.foot).max(0.0) * 2.0 / G).sqrt() * k)
+    }
+}
+
+/// How far out (m) liquid that left an edge at `v` m/s is after `t` s: air soon takes its sideways speed.
+pub fn fall_reach(v: f32, t: f32) -> f32 {
+    const AIR: f32 = 1.4;
+    v * (1.0 - (-AIR * t).exp()) / AIR
+}
+
+/// Least drop (m) off something built that is a fall, and off natural ground (steep ground carries a sheet, only a
+/// cliff lets go of it).
+const FALL_BUILT: f32 = 0.6;
+const FALL_GROUND: f32 = 2.2;
+/// Least flow (m²/s) that starts one, and the flow at which one ends.
+const FALL_Q: f32 = 0.004;
+const FALL_END: f32 = 0.0015;
+/// Falls are looked for this near the player (m).
+const FALL_M: f32 = 260.0;
 
 /// Counters for F3 and tests.
 #[derive(Clone, Copy, Debug, Default)]
@@ -348,6 +392,10 @@ pub struct Columns {
     /// Rings spreading from impacts on liquid (x, z, game time, radius of the hit): drawn only (`fluid.wgsl`
     /// ripples), the newest `RIPPLES`.
     pub ripples: Vec<[f32; 4]>,
+    /// Where liquid comes off an edge and falls free, by the face it crosses (`find_falls`): drawn as falling sheets.
+    pub falls: HashMap<(i32, i32, u8), Fall>,
+    /// Page the next bed refresh starts from (`REFRESH_PER_STEP`).
+    geom_at: usize,
 }
 
 /// Impact rings kept for the renderer, and how long one lasts (s).
@@ -537,6 +585,82 @@ impl Columns {
         }
         let l = self.lake_level(x, z)?;
         Some((l, f32::MIN, crate::fluids::fluid::WATER, self.ambient))
+    }
+
+    /// Keep `falls` current: faces of awake pages whose flow goes over a drop; the ones that stopped thin out.
+    pub fn find_falls(&mut self, dt: f32) {
+        for f in self.falls.values_mut() {
+            f.want = 0.0;
+        }
+        let mut found: Vec<((i32, i32, u8), Fall)> = Vec::new();
+        for pg in &self.pages {
+            let (ox, oz) = pg.origin();
+            if !pg.awake || pg.lvl > 1 || (ox + 8.0 - self.focus.x).hypot(oz + 8.0 - self.focus.z) > FALL_M {
+                continue;
+            }
+            let (n, s) = (pg.n, pg.s);
+            for ax in 0..2usize {
+                let (dx, dz) = SIDES[ax * 2 + 1];
+                let next = self.map.get(&(pg.key.0 + dx, pg.key.1 + dz)).map(|&j| &self.pages[j]).filter(|p| p.n == n && pg.bq[ax].len() == n);
+                for j in 0..n {
+                    for i in 0..n {
+                        let c = i + n * j;
+                        let (at, along) = if ax == 0 { (i, j) } else { (j, i) };
+                        // the other column: in the page, or the next page's edge
+                        let (q, op, o) = if at + 1 < n {
+                            (if ax == 0 { pg.qx[c] } else { pg.qz[c] }, pg, if ax == 0 { c + 1 } else { c + n })
+                        } else if let Some(p) = next {
+                            (pg.bq[ax][along], p, if ax == 0 { n * j } else { i })
+                        } else {
+                            continue;
+                        };
+                        if q.abs() / s < FALL_END || pg.bed[c] >= WALL || op.bed[o] >= WALL {
+                            continue;
+                        }
+                        let ((fp, f), (tp, t), sg) = if q > 0.0 { ((pg, c), (op, o), 1.0) } else { ((op, o), (pg, c), -1.0) };
+                        let (top, foot) = (fp.level(f), tp.level(t));
+                        let drop = (top - foot).min(fp.bed[f] - tp.bed[t]);
+                        if drop < FALL_BUILT || fp.d[f] <= FILM {
+                            continue;
+                        }
+                        let (x, z) = pg.centre(i, j);
+                        if drop < FALL_GROUND {
+                            if let Some(t) = &self.terrain {
+                                let (hx, hz) = (if ax == 0 { s } else { 0.0 }, if ax == 0 { 0.0 } else { s });
+                                let (fx, fz) = if q > 0.0 { (x, z) } else { (x + hx, z + hz) };
+                                if (fp.bed[f] - t.height(fx, fz)).abs() < 0.3 {
+                                    continue;
+                                }
+                            }
+                        }
+                        let h = s * 0.5;
+                        let (a, b, dir) = if ax == 0 { ([x + h, z - h], [x + h, z + h], [sg, 0.0]) } else { ([x - h, z + h], [x + h, z + h], [0.0, sg]) };
+                        let key = ((a[0] * 2.0).round() as i32, (a[1] * 2.0).round() as i32, ax as u8);
+                        let q = q.abs() / s;
+                        let v = (q / fp.d[f].max(0.02)).clamp(0.4, 6.0);
+                        found.push((key, Fall { a, b, dir, top, foot, v, q: 0.0, d: fp.d[f], kind: fp.kind[f], e: fp.e[f], want: q }));
+                    }
+                }
+            }
+        }
+        let k = |r: f32| 1.0 - (-r * dt).exp();
+        let (soft, up, down) = (k(6.0), k(5.0), k(1.6));
+        for (key, n) in found {
+            match self.falls.get_mut(&key) {
+                Some(f) => {
+                    let (q, top, foot, v) = (f.q, f.top + (n.top - f.top) * soft, f.foot + (n.foot - f.foot) * soft, f.v + (n.v - f.v) * soft);
+                    *f = Fall { q, top, foot, v, ..n };
+                }
+                None if n.want > FALL_Q => {
+                    self.falls.insert(key, n);
+                }
+                None => {}
+            }
+        }
+        self.falls.retain(|_, f| {
+            f.q += (f.want - f.q) * if f.want > f.q { up } else { down };
+            f.want > 0.0 || f.q > FALL_END
+        });
     }
 
     /// Total liquid volume in pages (m³), and of one kind.
@@ -821,7 +945,12 @@ impl Columns {
         // level changes as the player moves: a few pages per step
         self.relevel(w);
         // geometry refresh (edits, scars, new neighbours, level changes), on the pool
-        let need: Vec<usize> = (0..self.pages.len()).filter(|&i| self.pages[i].geom).collect();
+        let np = self.pages.len();
+        let from = self.geom_at;
+        let need: Vec<usize> = (0..np).map(|k| (from + k) % np.max(1)).filter(|&i| self.pages[i].geom).take(REFRESH_PER_STEP).collect();
+        if let Some(l) = need.last() {
+            self.geom_at = l + 1;
+        }
         if !need.is_empty() {
             let tg = std::time::Instant::now();
             let terrain = self.terrain.clone();
@@ -880,7 +1009,6 @@ impl Columns {
             self.ev.freeze.append(&mut e.freeze);
             self.ev.hot_edges.append(&mut e.hot_edges);
             self.ev.boiled.append(&mut e.boiled);
-            self.ev.falls.append(&mut e.falls);
         }
         let fq = std::mem::take(&mut self.ev.freeze);
         self.freeze_q.extend(fq);
@@ -1190,6 +1318,7 @@ fn geometry_of(world: &World, t: Option<&Terrain>, pg: &mut Page) {
         pg.virt[side] = v;
     }
     pg.geom = false;
+    pg.gver = pg.gver.wrapping_add(1);
     pg.ver = pg.ver.wrapping_add(1);
 }
 
@@ -1450,15 +1579,6 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
                     inn.3 += v;
                     inn.4 += v * pg.e[from];
                 }
-                // a fall: liquid running off an edge at least a metre high
-                if hot_sample && (pg.bed[from] - pg.bed[to]) > 1.0 && v / dt > 0.05 && ev.falls.len() < 4 {
-                    let (fi, fj) = (from % n, from / n);
-                    let (ti, tj) = (to % n, to / n);
-                    let (x0, z0) = pg.centre(fi, fj);
-                    let (x1, z1) = pg.centre(ti, tj);
-                    let edge = v3((x0 + x1) * 0.5, pg.level(from), (z0 + z1) * 0.5);
-                    ev.falls.push((edge, v3(x1 - x0, 0.0, z1 - z0).norm(), v / dt, pg.kind[from]));
-                }
             }
         }
     }
@@ -1700,20 +1820,48 @@ impl crate::game::Game {
             self.fx_smoke(p + v3(0.0, 0.1, 0.0), n, 0.4, crate::fluids::SmokeKind::Steam);
         }
         self.col_burns(dt);
+        self.cols.find_falls(dt);
+        self.fall_spray(dt);
+    }
+
+    /// What a fall throws up where it lands: drops leaping off the surface or the ground, and mist that hangs about it,
+    /// by how much comes down and how far it fell. Drawn only.
+    fn fall_spray(&mut self, dt: f32) {
+        /// Puffs a second per m³/s landing, and most made a tick (all falls together).
+        const MIST: f32 = 9.0;
+        const PER_TICK: usize = 5;
+        if self.cols.falls.is_empty() {
+            return;
+        }
         let me = self.pl.p;
-        for &(p, dir, q, k) in &ev.falls {
-            if p.dist_sq(me) > 90.0 * 90.0 {
+        let mut left = PER_TICK;
+        let falls: Vec<Fall> = self.cols.falls.values().filter(|f| v3(f.a[0], f.foot, f.a[1]).dist_sq(me) < 120.0 * 120.0).copied().collect();
+        let skip = (self.fx.erng.f() * falls.len() as f32) as usize;
+        for f in falls.iter().cycle().skip(skip).take(falls.len()) {
+            if left == 0 {
+                break;
+            }
+            let r = &mut self.fx.erng;
+            let w = (f.b[0] - f.a[0]).hypot(f.b[1] - f.a[1]);
+            let h = (f.top - f.foot).max(0.0);
+            let rate = (f.q * w * MIST * (h / 4.0).sqrt().min(2.0) + 0.8).min(12.0);
+            if r.f() > rate * dt {
                 continue;
             }
-            let glow = FLUIDS[k as usize].look.emit > 0.0;
-            let n = ((q * 4.0) as usize).clamp(1, 4);
-            for _ in 0..n {
-                if glow {
-                    self.fx.sparks(p, 2, 0xff6a20, 1.5, dir);
-                } else {
-                    self.fx.chunk(p, [0.86, 0.9, 0.95], dir.x, 0.2, dir.z, 1.6);
-                }
+            left -= 1;
+            let u = r.f();
+            let out = f.reach(1.0);
+            let at = v3(f.a[0] + (f.b[0] - f.a[0]) * u + f.dir[0] * out, f.foot + 0.1, f.a[1] + (f.b[1] - f.a[1]) * u + f.dir[1] * out);
+            if FLUIDS[f.kind as usize].look.emit > 0.0 {
+                self.fx.sparks(at, 2, 0xff6a20, 1.5, V3::Y);
+                continue;
             }
+            let up = (2.0 * G * h).sqrt().min(14.0) * 0.16;
+            let (sx, sz) = (r.r(0.8), r.r(0.8));
+            let big = (0.5 + f.q.sqrt() * 0.8 + h * 0.03).min(1.8);
+            let mist = r.f() < 0.55;
+            self.add_puff_r(if mist { crate::rocket::puff::MIST } else { crate::rocket::puff::SPRAY }, at, v3(sx + f.dir[0] * 0.8, up * 0.8, sz + f.dir[1] * 0.8), big);
+            self.fx.spray(at, 3, up + 0.8, 0.3);
         }
     }
 
@@ -1774,27 +1922,13 @@ impl crate::game::Game {
     /// the columns again (`absorb_particles`). The volume comes out of the columns, so nothing is made from nothing.
     pub(crate) fn splash_cols(&mut self, p: V3, r: f32) {
         /// Splash particles per blast at most, and the most liquid (m³) one particle stands for.
-        const MAX_N: usize = 150;
-        const MAX_MASS: f32 = 8.0;
+        const MAX_N: usize = 40;
+        const MAX_MASS: f32 = 20.0;
         /// Splash particles in flight at most over all blasts (a meteor shower on a lake: 100 blasts in 12 s). Most of
         /// the look is the drawn spray and ring (`Fx::spray`, `ripples`), not simulated water.
-        const IN_FLIGHT: usize = 1200;
+        const IN_FLIGHT: usize = 250;
         if self.cols.pages.is_empty() && self.outskirts.is_none() {
             return;
-        }
-        // the look: a ring spreading over the surface and white spray thrown up (drawn only, never starved by the pool)
-        if let Some((l, b, _, _)) = self.cols.surface(p.x, p.z) {
-            if l - b > 0.03 && (p.y - l).abs() < r + 0.5 {
-                let now = self.now;
-                let rp = &mut self.cols.ripples;
-                rp.retain(|q| now - q[2] < RIPPLE_S);
-                if rp.len() >= RIPPLES {
-                    rp.remove(0);
-                }
-                rp.push([p.x, p.z, now, r]);
-                let k = (r / 3.0).clamp(0.3, 3.0);
-                self.fx.spray(v3(p.x, l + 0.05, p.z), (90.0 * k) as usize, 6.0 * k.sqrt(), r * 0.6);
-            }
         }
         let room = (crate::fluids::WMAX - crate::fluids::GRAIN_RESERVE).saturating_sub(self.water.n).min(IN_FLIGHT.saturating_sub(self.water.n));
         let n = ((MAX_N as f32 * (r / 3.0).clamp(0.25, 1.0)) as usize).min(room);
@@ -1837,6 +1971,71 @@ impl crate::game::Game {
         if made > 0 {
             self.cols.stats.splashed += made as usize;
         }
+    }
+
+    /// The look of a blast reaching `r` m at `p` in or over water: ring and plume. Asked before the blast digs its
+    /// crater (the water is gone from there after). Returns how much of the blast the water took (0..1).
+    pub(crate) fn splash_look(&mut self, p: V3, r: f32) -> f32 {
+        let mut wet = 0.0;
+        // the look, by how much of the blast the water feels: what goes off over it only as far as it reaches down, what
+        // goes off under it less and less with depth
+        if let Some((l, b, _, _)) = self.cols.surface(p.x, p.z) {
+            let a = p.y - l;
+            let k = if a > 0.0 { 1.0 - a / (r + 0.5) } else { (-(a / (r * 2.5)).powi(2)).exp() };
+            if l - b > 0.03 && k > 0.08 {
+                let now = self.now;
+                let rp = &mut self.cols.ripples;
+                rp.retain(|q| now - q[2] < RIPPLE_S);
+                if rp.len() >= RIPPLES {
+                    rp.remove(0);
+                }
+                rp.push([p.x, p.z, now, r]);
+                // (a puddle has little to throw)
+                wet = ((l - b) / (r * 0.4)).min(1.0).sqrt() * k.sqrt();
+                let r = r * wet;
+                self.plume(v3(p.x, l, p.z), r);
+            }
+        }
+        wet
+    }
+
+    /// Water thrown up by a blast of radius `r` m under or on the surface at `p`: a column shot straight up, highest in
+    /// the middle, a crown leaning out round it, drops, and mist left hanging as it falls back. Its height grows with
+    /// the blast (`PLUME_H` radii). Drawn only.
+    pub(crate) fn plume(&mut self, p: V3, r: f32) {
+        use crate::rocket::puff;
+        /// Height of the column in blast radii, and its limit (m).
+        const PLUME_H: f32 = 4.6;
+        const PLUME_MAX: f32 = 90.0;
+        let h = (r * PLUME_H).min(PLUME_MAX);
+        // (its own drag takes some of it: a little faster than a bare throw to that height)
+        let v = (2.0 * G * h).sqrt() * 1.15;
+        let size = (r * 0.5).clamp(0.5, 14.0);
+        let n = (26.0 + r * 10.0).min(110.0) as usize;
+        for i in 0..n {
+            let e = &mut self.fx.erng;
+            let (a, q, u) = (e.f() * std::f32::consts::TAU, e.f().sqrt(), e.f());
+            let (pos, vel, s) = if i * 3 < n * 2 {
+                // the column: narrow, some of it slower, so it stands as a pillar and not a ball
+                let k = 0.25 + 0.75 * u;
+                (r * 0.3 * q, v3(a.cos() * v * 0.07 * q, v * k * (1.0 - 0.35 * q), a.sin() * v * 0.07 * q), size * (0.55 + 0.5 * (1.0 - k)))
+            } else {
+                // the crown
+                let k = 0.6 + 0.4 * u;
+                (r * 0.55, v3(a.cos() * v * 0.38 * k, v * 0.5 * k, a.sin() * v * 0.38 * k), size * 0.6)
+            };
+            let at = p + v3(a.cos() * pos, 0.1, a.sin() * pos);
+            self.add_puff_r(puff::SPRAY, at, vel, s);
+            if i % 4 == 0 {
+                self.add_puff_r(puff::MIST, at, vel * 0.35, s * 1.3);
+            }
+        }
+        let k = (r / 3.0).clamp(0.3, 4.0);
+        self.fx.spray(p + v3(0.0, 0.05, 0.0), (160.0 * k) as usize, v * 0.95, r * 0.5);
+        self.fx.at_reach(p, 3.0, |fx| {
+            fx.noise(0.9, crate::fx::Filter::Low, 700.0, (0.35 * k).min(0.9));
+            fx.noise(1.6, crate::fx::Filter::Band, 1800.0, (0.18 * k).min(0.5));
+        });
     }
 
     /// Particles of another kind inside column or open water: lift by the liquid's density over theirs (Archimedes;

@@ -317,6 +317,10 @@ pub struct Game {
     /// Blasts waiting for a tick with room (centre in global metres, tool, radius, metal strength, tier), and what
     /// this tick's blasts cost so far (ms).
     pub(crate) blast_q: std::collections::VecDeque<(V3, usize, f32, f32, u8)>,
+    /// Later stages of big blasts that went off (`damage::Stage`), one a tick.
+    pub(crate) blast_stages: std::collections::VecDeque<crate::damage::Stage>,
+    /// Tick a falling piece last smashed into a building (`smash_built`).
+    pub(crate) smash_at: u64,
     pub(crate) blast_ms: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
     pub(crate) stab_job: Option<StabJob>,
@@ -624,6 +628,8 @@ impl Game {
             stab_more: false,
             stab_recent: Default::default(),
             blast_q: Default::default(),
+            blast_stages: Default::default(),
+            smash_at: 0,
             blast_ms: 0.0,
             stab_job: None,
             tick: 0,

@@ -975,6 +975,11 @@ pub struct Renderer {
     add: wgpu::RenderPipeline,
     /// Soft smoke puffs (rocket trails, far blast clouds): alpha sprites, depth-tested.
     p_puff: wgpu::RenderPipeline,
+    /// Falling sheets of water (`cols::falls_mesh`), and the mesh, made again every few frames.
+    p_fall: wgpu::RenderPipeline,
+    falls: Option<GpuMesh>,
+    /// Ground heights under the water sheets by page: the beds' version, the grid's points a side, the heights.
+    col_ground: std::collections::HashMap<(i32, i32), (u32, u32, Vec<f32>)>,
     /// Near flame cards on burning surfaces (additive, depth-tested).
     p_flame: wgpu::RenderPipeline,
     tmp_flames: Vec<smokesteel_core::fire::FlameSpot>,
@@ -1398,6 +1403,22 @@ impl Renderer {
         });
         let add = make("vs_main", "fs_add", false, Some(additive), false, Greater, None);
         let p_puff = make("vs_puff", "fs_puff", true, alpha, false, wgpu::CompareFunction::GreaterEqual, None);
+        let p_fall = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fall"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_fall", compilation_options: Default::default(), buffers: &[vlayout_full.clone()] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_fall",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         let p_flame = make("vs_flame", "fs_flame", true, Some(additive), false, wgpu::CompareFunction::GreaterEqual, None);
         let flat = make("vs_main", "fs_flat", false, alpha, false, Always, None);
         let tint = make("vs_main", "fs_flat", false, alpha, false, wgpu::CompareFunction::GreaterEqual, None);
@@ -1836,6 +1857,9 @@ impl Renderer {
             glass_back,
             add,
             p_puff,
+            p_fall,
+            falls: None,
+            col_ground: Default::default(),
             p_flame,
             tmp_flames: Vec::new(),
             flat,
@@ -2359,12 +2383,19 @@ impl Renderer {
         self.near_hold.retain(|&(k, t)| {
             let c = crate::lod::cluster_of(k);
             let ready = !lod_ref.has_content(c) || self.lod_lv.contains_key(&c) || self.lod_old.contains_key(&c) || (now_h - t).as_secs_f32() > NEAR_HOLD_S;
-            // back in the near reach: the near mesher tracks it again and owns its meshes
-            let back = near.has(c);
-            if ready && !back {
+            // back in the near reach: the near mesher makes it again, or nothing is left of that chunk (its old mesh
+            // stayed for good: a charged wall stood whole up close until the player walked off and came back)
+            if near.has(c) {
+                let r = near.remakes(k);
+                if r == Some(false) {
+                    drop_now.push(k);
+                }
+                return r.is_none();
+            }
+            if ready {
                 drop_now.push(k);
             }
-            !(ready || back)
+            !ready
         });
         for k in drop_now {
             self.near_mesh.remove(&k);
@@ -2376,6 +2407,8 @@ impl Renderer {
         }
         drop(_tn);
         let _tl = smokesteel_core::bodies::Tdbg::new("lod_step");
+        lod.near.clear();
+        lod.near.extend(self.near_on.keys());
         let done = lod.step(&mut os.store, cam, [game.cam_dir.x, game.cam_dir.y, game.cam_dir.z]);
         for c in std::mem::take(&mut lod.dropped) {
             self.lod_mesh.remove(&c);
@@ -4069,15 +4102,35 @@ impl Renderer {
             // built on every core (2026-12-17, play-test 7: one thread spent 18-22 ms a frame on these near water)
             todo.truncate(COL_MESHES_PER_FRAME);
             let mut made: Vec<((i32, i32), u32, crate::mesh::MeshData)> = todo.iter().map(|&(_, i, sig)| (game.cols.pages[i].key, sig, crate::mesh::MeshData::default())).collect();
+            // the ground under them, once per page and grid (thin water on a slope lies on it)
+            if let Some(os) = game.outskirts.as_ref() {
+                let t = &os.store.terrain;
+                let mut new: Vec<(usize, u32, Vec<f32>)> = todo
+                    .iter()
+                    .filter_map(|&(d, i, _)| {
+                        let (pg, n) = (&cols.pages[i], (16.0 / crate::cols::spacing(d)).round() as u32);
+                        self.col_ground.get(&pg.key).is_none_or(|g| (g.0, g.1) != (pg.gver, n)).then(|| (i, n, Vec::new()))
+                    })
+                    .collect();
+                smokesteel_core::pool::par_each(&mut new, |_, g| g.2 = crate::cols::ground_of(&cols.pages[g.0], 16.0 / g.1 as f32, t));
+                for (i, n, g) in new {
+                    self.col_ground.insert(cols.pages[i].key, (cols.pages[i].gver, n, g));
+                }
+                self.col_ground.retain(|k, _| live.contains(k));
+            }
+            let ground = &self.col_ground;
             smokesteel_core::pool::par_each(&mut made, |q, out| {
                 let (d, i, _) = todo[q];
-                out.2 = crate::cols::page_mesh(&cols.pages[i], &shown, cols, crate::cols::spacing(d), &h_of);
+                out.2 = crate::cols::page_mesh(&cols.pages[i], &shown, cols, crate::cols::spacing(d), &h_of, ground.get(&out.0).map(|g| &g.2[..]));
             });
             for (k, sig, m) in made {
                 let gm = self.upload_full(&m);
                 self.col_meshes.insert(k, (sig, gm));
                 self.col_built.insert(k, self.frame_no as u64);
             }
+        }
+        if self.frame_no % 3 == 0 && (self.falls.is_some() || !game.cols.falls.is_empty()) {
+            self.falls = self.upload_full(&crate::cols::falls_mesh(&game.cols));
         }
         let t_b3 = std::time::Instant::now();
         self.stats.build_parts[3] = (t_b3 - t_b2).as_secs_f32() * 1e3;
@@ -4820,6 +4873,12 @@ impl Renderer {
                 pass.set_bind_group(1, &pp.bg_comp, &[]);
                 pass.set_bind_group(2, &self.fog.bind_fs, &[]);
                 pass.draw(0..3, 0..1);
+            }
+            if let Some(m) = &self.falls {
+                pass.set_pipeline(&self.p_fall);
+                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.count, 0, 0..1);
             }
             if puff_range.1 > 0 {
                 pass.set_pipeline(&self.p_puff);

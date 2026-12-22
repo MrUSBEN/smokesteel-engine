@@ -85,8 +85,6 @@ const SEG_CELLS: i32 = crate::standin::SEG * crate::standin::CELL;
 /// a frame.
 const SEG_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
 const SEG_EDITS: usize = 24;
-/// And at most this long on them (ms).
-const SEG_EDIT_MS: f32 = 1.5;
 /// Slices let go of a frame once out of reach (a jump across the map leaves a whole district behind).
 const SEG_LEAVE: usize = 6;
 
@@ -154,6 +152,8 @@ pub struct Lod {
     /// Last slice's build time (ms), slices still wanted.
     pub seg_ms: f32,
     pub seg_todo: usize,
+    /// Clusters drawn at 5 cm now, told by the renderer each frame: only their far mesh may wait after a change.
+    pub near: HashSet<CKey>,
     /// MB the clusters' meshes hold now (told by the renderer each frame).
     pub used_mb: f32,
     /// Camera at the last full scan, and that scan's clusters still to build (nearest last); `todo_full` when the
@@ -174,7 +174,7 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || worker(terrain, wrx, wtx))
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, used_mb: 0.0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
@@ -286,14 +286,18 @@ impl Lod {
         let now = Instant::now();
         if !self.seg_edits.is_empty() {
             let mut e = Vec::new();
-            for _ in 0..SEG_EDITS {
-                if now.elapsed().as_secs_f32() * 1e3 > SEG_EDIT_MS {
-                    break;
-                }
-                let Some(k) = self.seg_edits.pop_front() else { break };
+            // (reduced on every core: one by one it took its whole time budget each frame of a bombardment)
+            let n = self.seg_edits.len().min(SEG_EDITS);
+            let keys: Vec<Key> = self.seg_edits.drain(..n).collect();
+            // (no copy any more: the chunk is as generated again)
+            let mut grids: Vec<Option<Grid>> = vec![None; n];
+            {
+                let (terrain, edited, keys) = (&store.terrain, &store.edited, &keys);
+                smokesteel_core::pool::par_each(&mut grids, |i, g| *g = edited.get(&keys[i]).map(|c| reduce_edited(terrain, keys[i], c)));
+            }
+            for (k, g) in keys.into_iter().zip(grids) {
                 self.seg_queued.remove(&k);
-                // (no copy any more: the chunk is as generated again)
-                e.push((k, store.edited.get(&k).map(|c| reduce_edited(&store.terrain, k, c))));
+                e.push((k, g));
                 let c = cluster_of(k);
                 for s in self.segs.values_mut() {
                     if c.0 >= s.a[0] && c.0 <= s.b[0] && c.1 >= s.a[1] && c.1 <= s.b[1] && c.2 >= s.a[2] && c.2 <= s.b[2] && s.level.or(s.out).is_some() {
@@ -464,8 +468,9 @@ impl Lod {
                 self.todo = list;
             }
             let mut want: Vec<(f32, CKey, u8)> = Vec::new();
-            // a changed cluster well inside the near mesher's reach is drawn at 5 cm: its far mesh waits until the
-            // camera nears the edge (a burning house beside the player re-sent its ring of store chunks to the worker
+            // a changed cluster drawn at 5 cm: its far mesh waits until the camera nears the edge. (The reach itself
+            // shrinks in a dense place: going by distance alone, a charged tower base 14 m off, drawn by its far mesh,
+            // stood uncarved until the player walked away.) (a burning house beside the player re-sent its ring of store chunks to the worker
             // every batch: 5-8 ms a frame of copying). Changed clusters first (round 6: an edited cluster the camera
             // flew away from waited behind level changes while its near meshes were gone: an empty spot for a moment)
             for &c in &self.stale {
@@ -474,7 +479,7 @@ impl Lod {
                     continue;
                 }
                 let cur = self.level.get(&c).copied();
-                if cur.is_none() || d > FINE_REACH - STALE_MARGIN_M {
+                if cur.is_none() || !self.near.contains(&c) || d > FINE_REACH - STALE_MARGIN_M {
                     want.push((d - 1e5, c, level_for(d, cur)));
                 }
             }

@@ -121,6 +121,7 @@ impl Game {
         self.events.log(self.now, "Big", "event", g, || format!("{} at ({:.0}, {:.0}): {}", k.name, at.x, at.z, k.desc));
         // landing in water throws it up before the crater opens under it (on the shore it throws ground, not lake)
         if let Some((l, ..)) = self.cols.surface(at.x, at.z) {
+            self.splash_look(v3(at.x, l.max(y), at.z), k.crater_r.max(2.0));
             self.splash_cols(v3(at.x, l.max(y), at.z), k.crater_r.max(2.0));
         }
         let t0 = std::time::Instant::now();

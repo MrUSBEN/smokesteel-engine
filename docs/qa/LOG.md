@@ -194,3 +194,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - scenario outskirts-titan-lake: error: unknown command `the`
 - 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (205 s)
 - 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (203 s)
+- 2026-12-22 — qa quick: 48 passed, 0 failed, 0 notes (207 s)
