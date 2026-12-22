@@ -953,6 +953,34 @@ fn the_jeep_parks_drives_and_lets_you_out() {
     assert!(g.pl.p.dist(g.vehicles[i].pos) < 3.0, "beside it");
 }
 
+/// Driving, a drawn frame between two ticks shows the jeep and its camera moved by the same share, so the jeep stands
+/// still on screen (play-test 2026-12-22: only the camera was blended and the jeep jittered under it).
+#[test]
+fn the_jeep_and_its_camera_blend_together() {
+    let mut g = game();
+    let i = g.spawn_vehicle(0, v3(12.0, 0.2, 20.0), 0.0);
+    run(&mut g, 2.0);
+    stand_and_aim(&mut g, 12.0, 22.0, v3(12.0, 0.5, 20.0));
+    g.key_down(Key::E);
+    g.key_up(Key::E);
+    g.key_down(Key::W);
+    run(&mut g, 1.2);
+    assert!(g.vehicles[i].speed() > 2.0, "moving: {}", g.vehicles[i].speed());
+    let tick = g.vehicles[i].pos;
+    let mut last: Option<(V3, V3)> = None;
+    for a in [0.1, 0.4, 0.7, 1.0] {
+        let s = g.present(a);
+        let (vp, off) = (g.vehicles[i].pos, g.vehicles[i].pos - g.cam_pos);
+        if let Some((p0, o0)) = last {
+            assert!(vp.dist(p0) > 0.005, "the jeep moves between ticks");
+            assert!(v3(off.x - o0.x, 0.0, off.z - o0.z).len() < 1e-3, "and keeps its place under the camera");
+        }
+        last = Some((vp, off));
+        g.restore(s);
+        assert_eq!(g.vehicles[i].pos, tick, "the tick state comes back");
+    }
+}
+
 /// Remote charges wait without a fuse; R sets every one off in the order planted, `REMOTE_CHAIN_S` apart, each with
 /// the size picked when it was planted (batch 14 step 8).
 #[test]

@@ -25,7 +25,11 @@ pub struct Snap {
     cam_pos: V3,
     bodies: Vec<(u32, V3, Quat)>,
     chars: Vec<(u32, V3, f32)>,
+    /// By index (vehicles are only ever added): position, attitude, wheel spin, steering, suspension, camera height.
+    vehicles: Vec<VehicleSnap>,
 }
+
+type VehicleSnap = (V3, Quat, f32, f32, [f32; 4], f32);
 
 /// What `present` replaced.
 pub struct Saved {
@@ -34,6 +38,7 @@ pub struct Saved {
     cam_dir: V3,
     bodies: Vec<(usize, V3, Quat)>,
     chars: Vec<(usize, V3, f32)>,
+    vehicles: Vec<(usize, VehicleSnap)>,
 }
 
 /// Fixed-step clock for the app: feed real frame time, get how many ticks to run and the blend for drawing.
@@ -85,6 +90,8 @@ impl Game {
         s.bodies.extend(self.bodies.iter().map(|b| (b.id, b.pos, b.q)));
         s.chars.clear();
         s.chars.extend(self.chars.iter().map(|c| (c.id, c.pos, c.yaw)));
+        s.vehicles.clear();
+        s.vehicles.extend(self.vehicles.iter().map(|v| (v.pos, v.q, v.spin, v.steer, v.comp, v.cam_y)));
     }
 
     /// Write the state `alpha` of the way from the previous tick to the current one into the game, for drawing.
@@ -95,6 +102,7 @@ impl Game {
             cam_dir: self.cam_dir,
             bodies: Vec::new(),
             chars: Vec::new(),
+            vehicles: Vec::new(),
         };
         // the view turns with the latest mouse look, whatever the tick
         let q_new = self.look_q();
@@ -136,7 +144,24 @@ impl Game {
                 }
             }
         }
+        for (i, (v, &(p, q, spin, steer, comp, cam_y))) in self.vehicles.iter_mut().zip(&s.vehicles).enumerate() {
+            if (v.pos - p).len() < SNAP_DIST {
+                saved.vehicles.push((i, (v.pos, v.q, v.spin, v.steer, v.comp, v.cam_y)));
+                let f = |a: f32, b: f32| a + (b - a) * alpha;
+                v.pos = lerp(p, v.pos, alpha);
+                v.q = nlerp(q, v.q, alpha);
+                v.spin = f(spin, v.spin);
+                v.steer = f(steer, v.steer);
+                v.comp = [0, 1, 2, 3].map(|k| f(comp[k], v.comp[k]));
+                v.cam_y = f(cam_y, v.cam_y);
+            }
+        }
         self.prev = Some(s);
+        // driving: the chase camera hangs on the blended vehicle and this frame's look (blending the camera alone made
+        // the jeep jump about under it, up to 0.5 m at top speed)
+        if let Some(c) = self.vehicle_camera(self.cam_dir) {
+            self.cam_pos = c;
+        }
         saved
     }
 
@@ -155,6 +180,11 @@ impl Game {
             if let Some(c) = self.chars.get_mut(i) {
                 c.pos = p;
                 c.yaw = y;
+            }
+        }
+        for (i, (p, q, spin, steer, comp, cam_y)) in s.vehicles {
+            if let Some(v) = self.vehicles.get_mut(i) {
+                (v.pos, v.q, v.spin, v.steer, v.comp, v.cam_y) = (p, q, spin, steer, comp, cam_y);
             }
         }
     }

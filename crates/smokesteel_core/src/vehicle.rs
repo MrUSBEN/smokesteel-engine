@@ -82,6 +82,11 @@ pub const ENTER_R: f32 = 3.5;
 /// Chase camera distance and height (m).
 pub const CAM_BACK: f32 = 7.5;
 pub const CAM_UP: f32 = 1.6;
+/// How fast the camera's height follows the chassis (1/s: lower = softer over bumps), the furthest it may lag (m), and
+/// how fast its arm lets out again after something pushed it in (m/s; it pulls in at once).
+pub const CAM_FOLLOW: f32 = 7.0;
+pub const CAM_LAG: f32 = 0.6;
+pub const CAM_ARM: f32 = 8.0;
 
 #[derive(Clone, Debug)]
 pub struct Vehicle {
@@ -97,11 +102,14 @@ pub struct Vehicle {
     pub spin: f32,
     /// Seconds spent upside down or on its side (self-righting starts after a moment).
     pub tipped: f32,
+    /// Chase camera: the smoothed chassis height it hangs on, and its arm length now (m).
+    pub cam_y: f32,
+    pub cam_arm: f32,
 }
 
 impl Vehicle {
     pub fn new(kind: usize, pos: V3, yaw: f32) -> Vehicle {
-        Vehicle { kind, pos, q: Quat::from_axis_angle(V3::Y, yaw), v: V3::ZERO, w: V3::ZERO, steer: 0.0, comp: [0.0; 4], spin: 0.0, tipped: 0.0 }
+        Vehicle { kind, pos, q: Quat::from_axis_angle(V3::Y, yaw), v: V3::ZERO, w: V3::ZERO, steer: 0.0, comp: [0.0; 4], spin: 0.0, tipped: 0.0, cam_y: pos.y, cam_arm: CAM_BACK }
     }
     pub fn def(&self) -> &'static VehicleKind {
         &VEHICLES[self.kind.min(VEHICLES.len() - 1)]
@@ -178,6 +186,8 @@ impl Game {
         let near = (0..self.vehicles.len()).filter(|&i| self.vehicles[i].pos.dist(me) < ENTER_R).min_by(|&a, &b| self.vehicles[a].pos.dist(me).total_cmp(&self.vehicles[b].pos.dist(me)));
         let Some(i) = near else { return false };
         self.driving = Some(i);
+        self.vehicles[i].cam_y = self.vehicles[i].pos.y;
+        self.vehicles[i].cam_arm = CAM_BACK;
         self.pl.fly = false;
         self.pl.pitch = -0.25;
         let f = self.vehicles[i].q.rot(v3(0.0, 0.0, -1.0));
@@ -205,7 +215,11 @@ impl Game {
             self.vehicles[i] = vh;
         }
         if let Some(i) = driven {
-            let vh = &self.vehicles[i];
+            let arm = self.camera_arm(i, self.cam_dir);
+            let vh = &mut self.vehicles[i];
+            vh.cam_y += (vh.pos.y - vh.cam_y) * (dt * CAM_FOLLOW).min(1.0);
+            vh.cam_y = vh.cam_y.clamp(vh.pos.y - CAM_LAG, vh.pos.y + CAM_LAG);
+            vh.cam_arm = arm.min(vh.cam_arm + CAM_ARM * dt);
             self.pl.p = vh.pos - V3::Y * 0.6;
             self.pl.v = vh.v;
             self.pl.ground = true;
@@ -366,8 +380,16 @@ impl Game {
     /// look), sits `CAM_BACK` behind a point `CAM_UP` above the chassis and is kept out of walls.
     pub(crate) fn vehicle_camera(&self, dir: V3) -> Option<V3> {
         let i = self.driving?;
-        let target = self.vehicles[i].pos + V3::Y * CAM_UP;
-        let t = self.raycast(target, -dir, CAM_BACK, None).map_or(CAM_BACK, |h| (h.t - 0.3).max(0.5));
-        Some(target - dir * t)
+        Some(self.camera_target(i) - dir * self.camera_arm(i, dir).min(self.vehicles[i].cam_arm))
+    }
+
+    fn camera_target(&self, i: usize) -> V3 {
+        let vh = &self.vehicles[i];
+        v3(vh.pos.x, vh.cam_y + CAM_UP, vh.pos.z)
+    }
+
+    /// How long the camera arm may be looking along `dir` before something is in the way.
+    fn camera_arm(&self, i: usize, dir: V3) -> f32 {
+        self.raycast(self.camera_target(i), -dir, CAM_BACK, None).map_or(CAM_BACK, |h| (h.t - 0.3).max(0.5))
     }
 }
