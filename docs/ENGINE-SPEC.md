@@ -1274,6 +1274,12 @@ far; the budget picks the block size, so load changes how finely far things brea
      Cause: `occ.rs` `build` and `near.rs` `mesh_key` call `Structure::cell` for every cell, which walks the whole 64-cell
      height band: 348 shapes on average (max 1213) where 4.3 reach the chunk (counted over the downtown's towers).
      `lod.rs` `reduce` already stamps instead; these two do not. A batch is also shown only when all of it is done.
+     Trial 2026-12-22 (stamping in both, reverted): LOD batch 4100 → 130 ms, near reach whole within 5 s instead of
+     over 20 s. But the fast load shows what the slow one hid: a far cluster's mesh is ~0.8 MB (20 cm surface nets, flat
+     walls not merged, interiors included) and nothing caps them. Standing at (640, 2540): 602 → 3983 clusters in 20 s
+     and still growing, LOD meshes 0.4 → 3.2 GB, GPU 8.7 → 18.8 ms; left alone it filled 11.5 GB VRAM. So the
+     `[districts]` numbers timed a mostly unloaded city (346 clusters), and `ready` can stop before LOD is done.
+     The lookup fix must land together with small meshes (merged flat faces, outside only) and a mesh memory cap.
      (2) Jeep stutter: `present.rs` `Snap` blends the camera but not `vehicles`, so the jeep is drawn at tick
      positions under a blended camera (up to 0.5 m apart at 30 m/s); the chase camera also follows every suspension move.
    - NPC routines, first cut (built 2026-12-18, core `routines.rs`, `ROUTINES` rows office worker, shopkeeper,
