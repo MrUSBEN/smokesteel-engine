@@ -312,6 +312,8 @@ pub struct Game {
     pub prof_hover: u64,
     /// Support on bricks (`coarse.rs`): big unsupported components found without the 5 cm solve.
     pub coarse: crate::coarse::Coarse,
+    /// Weight against strength of damaged structures (`load.rs`).
+    pub loads: crate::load::Loads,
     /// Coarse pieces made so far (`detach_coarse`).
     pub coarse_made: u64,
     /// How many columns the last support check covered: see `STAB_GAP`.
@@ -695,6 +697,7 @@ impl Game {
             coarse_q: Default::default(),
             prof_hover: 0,
             coarse: Default::default(),
+            loads: Default::default(),
             coarse_made: 0,
             fire_big: false,
             shows: Vec::new(),
@@ -1394,8 +1397,11 @@ impl Game {
             }
         }
         self.stab_t += dt;
+        // (a tick breaks off what waits or looks for more, not both)
         if !self.coarse_q.is_empty() {
             self.drain_coarse(crate::coarse::COARSE_WORK);
+        } else if !self.is_frozen(sys::STRUCTURE) {
+            self.step_load();
         }
         if !self.detach_q.is_empty() {
             self.drain_detach();
@@ -1662,6 +1668,9 @@ impl Game {
             }
             self.world.stab_boxes = boxes.split_off(n);
             self.stab_more = !self.world.stab_boxes.is_empty();
+            for b in &boxes {
+                self.note_load([b[0], b[4], b[2]], [b[1], b[5], b[3]]);
+            }
         }
         let _tl = crate::bodies::Tdbg::new("stab_launch");
         // big world: what the changes left with no path to the ground is found on bricks first (`coarse.rs`) and

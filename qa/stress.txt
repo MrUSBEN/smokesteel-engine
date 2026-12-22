@@ -40,3 +40,6 @@ edit-spam-after: outskirts; gpos 640 2540; gaim 648 45 2575; ready; bench 600; s
 titan-downtown: outskirts; geye 1000 260 2200; gaim 650 150 2564; ready; grocket 8 650 115.8 2564; wait 14; bench 30; bench 300; mem; expect hovering == 0; expect nonfinite == 0
 # the user's pile-up (play-test 2026-12-22): holes, a lake of water, one of lava and a meteor shower on the same blocks
 pile-up: outskirts; geye 337 98 2302; gaim 395 35 2345; ready; bench 60; blasts 40 395 2345 50 11; call water L 380 2340; call lava L 410 2350; wait 2; call meteor_shower L 395 2345; bench 30; bench 480; mem; expect nonfinite == 0
+# weight against strength: a strip off the plaza tower's foot and it stands; most of the foot gone and the top comes down
+tower-stands: outskirts; geye 800 45 800; gaim 834 45 852; ready; gboom 835 33 842 3; wait 2; bench 30; bench 120; mem; expect coarse == 0; expect load < 1; expect nonfinite == 0
+tower-foot: outskirts; geye 800 45 800; gaim 834 45 852; ready; gboom 830 32 843 5; gboom 838 32 843 5; gboom 828 32 851 5; gboom 838 32 851 5; gboom 832 32 855 5; wait 1; bench 30; bench 300; mem; expect coarse > 0; expect hovering == 0; expect nonfinite == 0

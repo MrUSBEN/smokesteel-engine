@@ -19,7 +19,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bodies::{Frame, Grids};
 use crate::game::Game;
-use crate::math::{Quat, V3};
+use crate::math::{v3, Quat, V3};
 use crate::terrain::Terrain;
 use crate::world::{idx, shade_for, xyz, World, CS, VS};
 
@@ -121,6 +121,8 @@ pub struct Coarse {
 pub struct Comp {
     pub cells: Vec<usize>,
     pub blocks: Vec<Blk>,
+    /// Turn it starts with, as the way its top goes (`load.rs`).
+    pub lean: V3,
 }
 
 impl Comp {
@@ -795,6 +797,14 @@ impl Game {
                     let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
                     let z = [p.hi[0].min(bh[0]), p.hi[1].min(bh[1]), p.hi[2].min(bh[2])];
                     if p.mat != 0 {
+                        // a pane shows where it covers a grid cell's face by half or more: a wall keeps its windows on
+                        // the piece, the edge of a slab touching a pane does not turn into glass
+                        let glass = crate::material::material(p.mat).glass;
+                        let half = |k: usize, g: i32| {
+                            let c = lo[k] + g * s;
+                            (p.hi[k].min(c + s) - p.lo[k].max(c)) * 2 >= s
+                        };
+                        let thin = if p.hi[0] - p.lo[0] < p.hi[2] - p.lo[2] { 2 } else { 0 };
                         // every grid cell the shape reaches
                         for y in (a[1] - lo[1]) / s..=(z[1] - 1 - lo[1]) / s {
                             for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
@@ -802,7 +812,7 @@ impl Game {
                                     // a pane thinner than the grid does not turn the slab it touches into glass (whole
                                     // towers fell as pale blue blocks of it, which nothing could break)
                                     let k = (x + gw * (zz + gd * y)) as usize;
-                                    if g.gm[k] == 0 || !crate::material::material(p.mat).glass {
+                                    if g.gm[k] == 0 || !glass || (half(1, y) && half(thin, if thin == 0 { x } else { zz })) {
                                         g.gm[k] = p.mat;
                                     }
                                 }
@@ -857,7 +867,10 @@ impl Game {
         }
         // the piece, then broken on its grid by distance (far: a few huge blocks; near: smaller)
         let f = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO, scale: s };
-        let Some(id) = self.push_grid_body(g, [lo[0] / s, lo[1] / s, lo[2] / s], f, None, Some(V3::ZERO)) else { return };
+        // (a storey that gave way on one side: it turns about its foot, towards that side)
+        let tall = (hi[1] - lo[1]) as f32 * VS * 0.5;
+        let turn = c.lean * (1.0f32).min(crate::load::LEAN_V / (c.lean.len() * tall).max(1e-3));
+        let Some(id) = self.push_grid_body(g, [lo[0] / s, lo[1] / s, lo[2] / s], f, Some(turn * tall), Some(v3(turn.z, 0.0, -turn.x))) else { return };
         self.coarse_made += 1;
         let made = match self.body_index(id) {
             Some(bi) => {
@@ -936,6 +949,38 @@ impl Game {
         let _tc = crate::bodies::Tdbg::new("dc_cols");
         self.cols.scar(&self.world, lo, hi);
         self.scar_boxes.push((lo, hi));
+        // (a tower's whole top breaking off is a box hundreds of metres tall: its lowest storeys say the rest)
+        self.note_load(a, b);
+    }
+
+    /// Take bricks `list` (inside cells `lo..hi`) out of the world and break off what they alone held up.
+    pub(crate) fn take_blocks(&mut self, t: &Terrain, list: &[Blk], lo: [i32; 3], hi: [i32; 3], foot: Option<([i32; 3], [i32; 3])>, lean: V3) {
+        let set: FxSet<Blk> = list.iter().copied().collect();
+        let mut pages: Vec<usize> = list.iter().map(|b| idx(b.1[0] * B, b.1[1] * B, b.1[2] * B)).filter(|&p| self.world.mat.has_page(p)).collect();
+        pages.sort_unstable();
+        self.drop_blocks(t, list, &pages, lo, hi);
+        let Some(foot) = foot else { return };
+        self.coarse.refresh(&self.world, t);
+        // what touches them, brick by brick
+        let mut seeds = Vec::new();
+        let mut seen: FxSet<[i32; 3]> = FxSet::default();
+        for b in list {
+            for d in [[0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]] {
+                let k = [b.1[0] + d[0], b.1[1] + d[1], b.1[2] + d[2]];
+                if !set.contains(&(0, k)) && seen.insert(k) && self.coarse.occ(&self.world, t, (0, k)) & SOLID != 0 {
+                    seeds.push(Node { l: 0, k, p: 0 });
+                }
+            }
+        }
+        let near = vec![([foot.0[0].div_euclid(B), lo[1].div_euclid(B), foot.0[2].div_euclid(B), (foot.1[0] - 1).div_euclid(B), (hi[1] - 1).div_euclid(B), (foot.1[2] - 1).div_euclid(B)], 0)];
+        let comps = self.coarse.flood(&self.world, t, &FxMap::default(), &near, seeds);
+        // (the huge ones next tick: finding them and breaking them off is a frame's work each)
+        let (mut big, small): (Vec<Comp>, Vec<Comp>) = comps.into_iter().partition(|c| c.bound() >= COARSE_FROM);
+        big.iter_mut().for_each(|c| c.lean = lean);
+        self.coarse_q.extend(big);
+        if !small.is_empty() {
+            self.break_off(small);
+        }
     }
 
     /// Blow a hole of radius `r` m at global point `c` through everything built (a mega missile, `BIG` rows with

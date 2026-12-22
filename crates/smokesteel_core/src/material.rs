@@ -236,6 +236,8 @@ pub struct Material {
     /// Density (kg/m³): what floats (below water's 1000) and what sinks. Set from the class (metal 7800, masonry
     /// 2300, grains 1600, anything else 900), flammable things 600, glass 2500; `dens` overrides a row.
     pub density: f32,
+    /// What it bears under pressure before it is crushed (MPa; 0 = carries nothing: panes, boards, loose ground).
+    pub strength: f32,
 }
 
 /// Thermal properties, in real units, of a material or a fluid. One voxel (or particle) is 5 cm across: it holds
@@ -300,6 +302,13 @@ const fn m(name: &'static str, tier: u8, class: u8, span: u8, color: u32, melt: 
             1600.0
         } else {
             900.0
+        },
+        strength: if class & class::METAL != 0 {
+            250.0
+        } else if class & class::MASONRY != 0 {
+            30.0
+        } else {
+            0.0
         },
         name,
         smooth: false,
@@ -392,6 +401,11 @@ const fn source(mut mt: Material, v: f32) -> Material {
     mt
 }
 /// Density override (kg/m³).
+/// Strength override (MPa).
+const fn bears(mut mt: Material, s: f32) -> Material {
+    mt.strength = s;
+    mt
+}
 const fn dens(mut mt: Material, d: f32) -> Material {
     mt.density = d;
     mt
@@ -523,9 +537,9 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
         g.surf.scuff = 0.3;
         g
     },
-    burns(veins(pat(sf(m("Wood", 1, SOFT, 16, 0xa8743f, 600.0, "Crowbar · bullets go through · torch burns it"), 0.75, 0.0, 0.1), Pattern::Planks { h: 3, len: 18 }), 0x7a5028, 0.35, 9.0)),
+    burns(veins(pat(sf(bears(m("Wood", 1, SOFT, 16, 0xa8743f, 600.0, "Crowbar · bullets go through · torch burns it"), 8.0), 0.75, 0.0, 0.1), Pattern::Planks { h: 3, len: 18 }), 0x7a5028, 0.35, 9.0)),
     absorb(th(frag(sf(m("Drywall", 1, SOFT, 6, 0xe4ddd0, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.05), 5), 0.8, 0.2, 0.0, 0.9), 0.04),
-    chem(th(frag(pat(sf(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9), chem::SILICA),
+    chem(th(frag(pat(sf(bears(m("Brick", 2, MASONRY, 8, 0xa4473a, 1600.0, "Sledgehammer"), 10.0), 0.85, 0.0, 0.16), Pattern::Courses { h: 3, len: 6, mortar: 0xc8bfae }), 5), 1.6, 0.7, 900.0, 0.9), chem::SILICA),
     // a couple of millimetres of sheet in a 5 cm cell: the cell holds and passes a sheet's worth of heat
     cond_e(chem(th(worn(pat(sf(sheet(m("Thin sheet", 3, METAL, 40, 0x9aa4ad, 1420.0, "Dents deep · bullets punch holes · splits after heavy hammering · torch cuts it"), 1.0, 7.0, 2, 1.0), 0.3, 0.9, 0.05), METAL_MOTTLE), 0.45, 0.35), 0.4, 5.0, 210.0, 0.7), chem::IRON), 20.0),
     chem(th(frag(sf(m("Concrete", 3, MASONRY, 20, 0x9c9b95, 1500.0, "Pipe bomb"), 0.9, 0.0, 0.2), 7), 2.0, 1.4, 900.0, 0.9), chem::CARBONATE),
@@ -548,12 +562,12 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     worn(th(pat(sf(sheet(m("Armor plate", 5, METAL, 40, 0x55584c, 1650.0, "AP rounds dent it — keep hitting one spot to break through · charge rips a small hole · stainless: it won't burn in the torch's jet — lance"), 0.25, 2.9, 5, 7.0), 0.68, 0.7, 0.16), METAL_MOTTLE), 3.9, 30.0, 2100.0, 0.7), 0.35, 0.0),
     // museum and building materials
     chem(th(frag(veins(pat(sf(m("Marble", 2, MASONRY, 20, 0xe9e5dd, 1400.0, "Sledgehammer chips it · pipe bomb"), 0.12, 0.0, 0.02), Pattern::Blocks { size: 16, grout: 0xb9b4aa }), 0x6f6a66, 0.75, 7.0), 8), 2.2, 2.6, 900.0, 0.9), chem::CARBONATE),
-    absorb(th(frag(sf(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9), 0.04),
-    burns(veins(pat(sf(m("Dark wood", 1, SOFT, 16, 0x5c3a22, 600.0, "Crowbar · bullets go through · torch burns it"), 0.4, 0.0, 0.08), Pattern::Planks { h: 4, len: 24 }), 0x3a2414, 0.45, 11.0)),
+    absorb(th(frag(sf(bears(m("Plaster", 1, SOFT, 8, 0xd8d0bf, 700.0, "Crowbar · bullets go through"), 3.0), 0.95, 0.0, 0.07), 5), 0.9, 0.4, 0.0, 0.9), 0.04),
+    burns(veins(pat(sf(bears(m("Dark wood", 1, SOFT, 16, 0x5c3a22, 600.0, "Crowbar · bullets go through · torch burns it"), 9.0), 0.4, 0.0, 0.08), Pattern::Planks { h: 4, len: 24 }), 0x3a2414, 0.45, 11.0)),
     cond_e(chem(worn(th(pat(sf(m("Brass", 3, METAL, 30, 0xc9a24c, 930.0, "Torch melts it"), 0.2, 1.0, 0.04), METAL_MOTTLE), 3.2, 110.0, 1400.0, 0.5), 0.45, 0.25), chem::COPPER), 1500.0),
     th(glow(pat(sf(m("Lamp", 1, SOFT, 4, 0xffc070, 600.0, "Crowbar or a bullet breaks it — and the light goes out"), 0.3, 0.0, 0.0), Pattern::Noise { base: 230, var: 20 }), 1.6), 2.0, 1.0, 0.0, 0.9),
     chem(th(frag(phase(pat(sf(m("Stone", 3, MASONRY, 24, 0x8e8a82, 1250.0, "Pipe bomb · the lance melts it to lava"), 0.85, 0.0, 0.25), Pattern::Blocks { size: 8, grout: 0x5f5b55 }), LAVA), 7), 2.2, 2.5, 1000.0, 0.9), chem::SILICA),
-    chem(th(frag(pat(sf(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9), chem::SILICA),
+    chem(th(frag(pat(sf(bears(m("Tile", 2, MASONRY, 10, 0x3f4a52, 1500.0, "Sledgehammer"), 15.0), 0.25, 0.0, 0.03), Pattern::Blocks { size: 6, grout: 0x9aa0a4 }), 4), 2.0, 1.3, 900.0, 0.9), chem::SILICA),
     cond_e(chem(phase(worn(th(pat(sf(m("Copper", 3, METAL, 30, 0xb8733a, 1085.0, "Conducts the torch's heat away · the lance melts it"), 0.25, 1.0, 0.05), METAL_MOTTLE), 3.45, 390.0, 1830.0, 0.5), 0.55, 0.2), Phase::Fluid(crate::fluids::fluid::MOLTEN_COPPER)), chem::COPPER), 4000.0),
     chem(worn(pat(sf(sheet(m("Steel bars", 4, METAL, 40, 0x3c4147, 1460.0, "Too stiff to bend · torch cuts the bars"), 0.12, 3.0, 4, 20.0), 0.32, 0.9, 0.05), METAL_MOTTLE), 0.5, 0.0), chem::IRON),
     fire(sf(m("Velvet", 1, SOFT, 6, 0x7a1626, 400.0, "Crowbar · torch burns it"), 1.0, 0.0, 0.12), 250.0, 3.0),
@@ -645,7 +659,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     chem(th(pat(phase(glazed(sf(m("Rolled glass", 1, SOFT, 4, 0xbfe3d8, 1400.0, "Crowbar or a bullet shatters it · torch melts it"), 0.04, 0.0, 0.0), 0.0, 0.3, 9.0), MOLTEN_GLASS), Pattern::Noise { base: 205, var: 14 }), 2.0, 1.0, 0.0, 0.9), chem::SILICA),
     {
         // soft, heavy, low-melting: the best gamma shield per thickness (5 cm stops about 99.8 %)
-        let mut l = worn(pat(sf(m("Lead", 2, METAL, 16, 0x5d6168, 327.0, "Soft: hammers dent it deep · melts at the torch's touch · stops radiation"), 0.5, 0.85, 0.08), METAL_MOTTLE), 0.6, 0.0);
+        let mut l = worn(pat(sf(bears(m("Lead", 2, METAL, 16, 0x5d6168, 327.0, "Soft: hammers dent it deep · melts at the torch's touch · stops radiation"), 15.0), 0.5, 0.85, 0.08), METAL_MOTTLE), 0.6, 0.0);
         l.therm = Therm { cap: 1.45, cond: 35.0, latent: 260.0, emis: 0.4 };
         l.shield = 125.0;
         l
@@ -708,7 +722,7 @@ pub static MATERIALS: crate::live::LiveTable<Material, 61> = crate::live::LiveTa
     smooth(th(pat(sf(m("Grass", 1, SOFT, 3, 0x5d7f3c, 1200.0, "Turf over soil · dig it with any tool"), 0.98, 0.0, 0.4), Pattern::Noise { base: 70, var: 150 }), 1.4, 0.5, 0.0, 0.95)),
     smooth(th(pat(sf(m("Clay", 2, SOFT, 6, 0x9a6e4f, 1250.0, "Dense wet clay · slow to dig, fires hard in great heat"), 0.9, 0.0, 0.25), Pattern::Noise { base: 90, var: 90 }), 1.6, 1.0, 0.0, 0.92)),
     smooth(th(pat(sf(m("Gravel", 1, SOFT | GRAIN, 2, 0x8a857c, 1300.0, "Loose stones · shovel it with any tool"), 0.95, 0.0, 0.5), Pattern::Noise { base: 50, var: 190 }), 1.5, 0.7, 0.0, 0.92)),
-    smooth(th(pat(sf(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95)),
+    smooth(th(pat(sf(bears(m("Asphalt", 2, MASONRY, 10, 0x313133, 900.0, "Road surface · breaks under blasts and picks"), 2.0), 0.85, 0.0, 0.3), Pattern::Noise { base: 90, var: 70 }), 1.8, 0.8, 0.0, 0.95)),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach (intact generated metal: a 3 m ring

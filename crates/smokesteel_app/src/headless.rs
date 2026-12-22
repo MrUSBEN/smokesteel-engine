@@ -150,6 +150,8 @@ impl Ctx {
             "buildings" => g.buildings.iter().flatten().count() as f64,
             // resting pieces with nothing under them (must be 0: nothing hangs)
             "coarse" => g.coarse_made as f64,
+            "load" => g.loads.last_use as f64,
+            "collapses" => g.loads.collapses as f64,
             "voids" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.void_count()) as f64,
             "hovering" => (0..g.bodies.len()).filter(|&i| g.bodies[i].sleep && !g.has_support(i)).count() as f64,
             "building_floors" => g.buildings.iter().flatten().last().map_or(0.0, |p| p.floors as f64),

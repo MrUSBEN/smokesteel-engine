@@ -1511,6 +1511,19 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
   "in play": the longer of CPU and GPU per frame, as a window overlaps them (the plain figure adds them). Flood + shower: 16.4 ms
   in play, 25.3 added up; **worst still 80-90**, 65 of 900 frames over 33.3.
 
+## [load] Weight against strength (Built 2026-12-22)
+- Connectivity (`[blocks]`) still says what touches the ground; `load.rs` says whether what is left can **bear** what stands on it.
+- Any generator structure, no member list: horizontal **sections** are sampled (10 or 20 cm). Each solid sample bears its material's
+  `strength` (MPa column in `MATERIALS`); the weight above is kept per height band, as built and as now.
+- Stress by the straight-line rule: `a + b x + c z`, so a section that lost one side is worst there. Past 1 a sample is crushed and the
+  rest takes over; weight outside everything left, or nothing left = the storey goes in `STAGES` steps from its loaded side.
+- As built a section bears its materials' strength, held between `RESERVE` 1.8 and `SPARE` 2.4 times its load.
+- What breaks off turns about its foot towards the lost side (`Comp::lean`, `LEAN_V` cap) and keeps its windows (`detach_coarse`).
+- Every world change notes its box (`note_load`); one structure is checked a tick, never in a tick that also breaks a piece off.
+- Hand-built things have no built load to compare with: connectivity only. Falling mass is not added as load on what it lands on.
+- Test `a_tower_stands_on_enough_and_falls_towards_what_it_lost`; stress rows `tower-stands`, `tower-foot`; metrics `load`, `collapses`;
+  `SMOKESTEEL_TDBG=1` prints each verdict. Cost: 2-4 ms a check, 8-20 ms the tick a storey is lost.
+
 ## [project] Project folders (Built 2026-12-18, batch 13 step 2)
 - A game's data lives in `projects/<name>/` (repo: `projects/smokesteel/`): `project.txt`, `tables/<table>.txt` (one
   file per live table: materials, fluids, tools, reactions, gases, softs), `prefabs/*.prefab` (edit mode), `levels/`.
