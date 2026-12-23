@@ -1099,6 +1099,16 @@ A new start-menu sandbox next to the current test room, built to exercise all of
   chunk not edited before is read from the terrain once and reused as the "same as generated?" reference.
   `apply_marks` puts marks back when the window loads
   or moves. `save_window` on a move now writes nothing already written through.
+- **Surfaces first** (`near.rs` + `segments::shell`, built 2026-12-23): in buildings 16 m or more across, chunks that no outside air
+  reaches sleep. A building slice (51 m tall) is flooded once on 20 cm cells by a worker: open sky, then `SHELL_DEEP` 8 m in through
+  openings (without the limit a lobby's stairs opened the whole slice). Slices within 60 m are worked out ahead, nearest first.
+  Rooms wake within `ROOMS` 10 m of the camera, on its floor when it is indoors, or for good where damage falls within 3 chunks.
+  Panes before sleeping rooms show the far windows' shaded room (`fluid.wgsl` `glass_shade`): past 4.5-7 m, where what shows
+  behind lies past the made rooms, or everywhere while the rooms load; past 12 m they cast shadow (else the sun shone through
+  empty floors). Measured 4 m off the tallest tower: 1,086 chunks / 439 MB instead of 3,028 / 1,053, first load queue 1,730
+  instead of 23,320, GPU 5.8 instead of 7.3 ms; a 30 m jump up its face is loaded in under 120 frames instead of over 200.
+  Street level and houses gain little (most chunks there are seen from outside). Not covered: the simulation window still
+  loads whole.
 - **Near mesher** (`near.rs`): in a big world every store chunk within `FINE_REACH` (40 m) that a structure reaches
   or an edit touched is meshed at 5 cm from the store (structures, then terrain, edited chunks as stored, marks for
   char and cracks, the live fill of cells the simulation is thinning), with the baked sky light, on its own worker.

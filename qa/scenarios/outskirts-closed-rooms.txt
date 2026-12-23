@@ -1,0 +1,16 @@
+# Surfaces first (the user, 2026-12-23): off a tower's face its closed rooms are not made, only what shows from outside.
+# Inside, the rooms round the camera are, and outside again they are let go.
+outskirts
+god
+geye 596.4 215 2598.0
+gaim 650.4 215 2598.0
+ready 40
+expect rooms_asleep > 500
+expect rooms_made == 0
+geye 622.4 215 2598.0
+ready 40
+expect rooms_made > 100
+geye 596.4 215 2598.0
+ready 40
+expect rooms_made == 0
+expect nonfinite == 0

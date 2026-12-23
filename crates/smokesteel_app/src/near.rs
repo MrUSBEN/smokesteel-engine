@@ -4,6 +4,8 @@
 //! live simulation is thinning, with the baked sky light, on worker threads. The window writes its changes through
 //! to the store every frame, so an edit anywhere re-meshes its store chunk the next frame (no cross-fade). Beyond
 //! `FINE_REACH` the far LOD clusters (20/40/80 cm) take over, cross-fading cluster by cluster.
+//! Surfaces first: chunks of a big building that no outside air reaches (`segments::shell`) sleep until the camera is
+//! close to them or on their floor, or damage opens the building there; panes before them show a shaded room.
 
 use crate::lod::{cluster_of, CKey, CL, CLC, FINE_REACH};
 use crate::mesh::MeshData;
@@ -30,6 +32,26 @@ const MIN_REACH: f32 = 10.0;
 const NEAR_MB: f32 = 900.0;
 /// How often a shrunk reach is tried again while the camera stands still.
 const REACH_AGAIN: Duration = Duration::from_millis(500);
+/// Closed rooms this near the camera (m) are made, and let go this much further off. (`voxel.wgsl` `ROOM_NEAR`: panes
+/// have turned to shaded rooms well before it.)
+const ROOMS: f32 = 10.0;
+const ROOMS_DROP: f32 = 4.0;
+/// A sleeping room's place in the queue: as if this much further off than it is (surfaces come first).
+const ROOMS_LATER: f32 = 8.0;
+/// How far (m) in from open air a building's inside counts as seen from outside.
+const SHELL_DEEP: f32 = 8.0;
+/// Buildings narrower than this (cells) are made whole: they hold next to nothing that is not near an opening.
+const SHELL_LEAST: i32 = 320;
+/// How far up (cells) a roof over the camera is looked for, and how much of a building (cells up and down) is its floor.
+const ROOF_UP: i32 = 200;
+const FLOOR: i32 = 50;
+/// Clusters in one slice of a building worked out at a time.
+const SHELL_TALL: i32 = 8;
+/// Buildings this near (m) are worked out ahead of the reach, and how many slices at once.
+const SHELL_AHEAD: f32 = 60.0;
+const SHELL_JOBS: usize = 3;
+/// Damage opens the rooms this many chunks round it.
+const OPENS: i32 = 3;
 /// Margin read past a chunk's edge.
 const PAD: i32 = 2;
 /// Chunks meshed per worker batch when nothing urgent waits.
@@ -58,15 +80,42 @@ pub static LAST: std::sync::Mutex<(f32, usize)> = std::sync::Mutex::new((0.0, 0)
 
 #[derive(Default)]
 struct Cl {
-    /// Its store chunks that can hold a surface.
+    /// Its store chunks that can hold a surface seen from outside.
     keys: Vec<Key>,
+    /// Those in closed rooms, made only while `awake`.
+    rooms: Vec<Key>,
+    awake: bool,
     /// Inside `FINE_REACH` (with hysteresis).
     inside: bool,
     /// Drawn near: inside, and every chunk was meshed once (an edit adding a chunk later does not hand it back).
     on: bool,
 }
 
+impl Cl {
+    /// The chunks it wants made now.
+    fn live(&self) -> impl Iterator<Item = &Key> + '_ {
+        self.keys.iter().chain(self.rooms.iter().filter(|_| self.awake))
+    }
+    fn holds(&self, k: &Key) -> bool {
+        self.keys.contains(k) || self.awake && self.rooms.contains(k)
+    }
+}
+
+/// A slice of a building: its box and the slice's first cluster layer.
+type ShellId = ([i32; 3], [i32; 3], i32);
+
 pub struct Near {
+    /// Chunks seen from outside, by building slice (`None` = being worked out).
+    shells: HashMap<ShellId, Option<HashSet<Key>>>,
+    /// Slices to work out, and how far off (m).
+    shell_want: HashMap<ShellId, f32>,
+    shell_tx: mpsc::Sender<ShellId>,
+    shell_rx: mpsc::Receiver<(ShellId, HashSet<Key>)>,
+    /// Where damage opened buildings: clusters, and the cell boxes of big events.
+    opened: HashSet<CKey>,
+    opened_boxes: Vec<([i32; 3], [i32; 3])>,
+    /// The box of the building the camera is in.
+    indoors: Option<([i32; 3], [i32; 3])>,
     tx: mpsc::Sender<Req>,
     rx: mpsc::Receiver<Vec<NearMesh>>,
     busy: bool,
@@ -103,8 +152,31 @@ impl Near {
     pub fn new(terrain: Arc<Terrain>) -> Near {
         let (tx, wrx) = mpsc::channel::<Req>();
         let (wtx, rx) = mpsc::channel::<Vec<NearMesh>>();
+        let (shell_tx, srx) = mpsc::channel::<ShellId>();
+        let (stx, shell_rx) = mpsc::channel();
+        let srx = Arc::new(std::sync::Mutex::new(srx));
+        for i in 0..SHELL_JOBS {
+            let (srx, stx, terrain) = (srx.clone(), stx.clone(), terrain.clone());
+            std::thread::Builder::new()
+                .name(format!("smokesteel-shell{i}"))
+                .spawn(move || loop {
+                    let id = srx.lock().unwrap().recv();
+                    let Ok(id) = id else { return };
+                    if stx.send((id, shell_of(&terrain, id))).is_err() {
+                        return;
+                    }
+                })
+                .expect("shell worker");
+        }
         std::thread::Builder::new().name("smokesteel-near".into()).spawn(move || worker(terrain, wrx, wtx)).expect("near worker");
         Near {
+            shells: HashMap::new(),
+            shell_want: HashMap::new(),
+            shell_tx,
+            shell_rx,
+            opened: HashSet::new(),
+            opened_boxes: Vec::new(),
+            indoors: None,
             tx,
             rx,
             busy: false,
@@ -135,6 +207,25 @@ impl Near {
         // membership by set (round 8: list scans made this quadratic, 20 ms for 823 keys after a nuke)
         let mut urg: HashSet<Key> = self.urgent.iter().copied().collect();
         let mut lat: HashSet<Key> = self.later.iter().map(|e| e.1).collect();
+        if mat {
+            let mut last = None;
+            for &k in keys {
+                let (a, b) = (cluster_of((k.0 - OPENS, k.1 - OPENS, k.2 - OPENS)), cluster_of((k.0 + OPENS, k.1 + OPENS, k.2 + OPENS)));
+                if last == Some((a, b)) {
+                    continue;
+                }
+                last = Some((a, b));
+                for y in a.1..=b.1 {
+                    for z in a.2..=b.2 {
+                        for x in a.0..=b.0 {
+                            if self.opened.insert((x, y, z)) {
+                                self.open((x, y, z));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for &k in keys {
             let c = cluster_of(k);
             if let Some(v) = self.known.get_mut(&c) {
@@ -143,7 +234,7 @@ impl Near {
                 }
             }
             if let Some(cl) = self.clusters.get_mut(&c) {
-                if !cl.keys.contains(&k) {
+                if !cl.keys.contains(&k) && !cl.rooms.contains(&k) {
                     cl.keys.push(k);
                     self.undone += 1;
                 }
@@ -176,12 +267,22 @@ impl Near {
             (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
         };
         self.known.retain(|c, _| !inb(c));
+        let m = OPENS * SC;
+        let (olo, ohi) = (lo.map(|v| v - m), hi.map(|v| v + m));
+        self.opened_boxes.retain(|b| !(0..3).all(|a| b.0[a] >= olo[a] && b.1[a] <= ohi[a]));
+        if !self.opened_boxes.iter().any(|b| (0..3).all(|a| b.0[a] <= olo[a] && b.1[a] >= ohi[a])) {
+            self.opened_boxes.push((olo, ohi));
+        }
+        let round: Vec<CKey> = self.clusters.iter().filter(|(c, cl)| !cl.rooms.is_empty() && touches(**c, olo, ohi)).map(|(c, _)| *c).collect();
+        for c in round {
+            self.open(c);
+        }
         // (what is being meshed now was read before the change)
         self.redo.extend(self.inflight.iter().filter(|k| inb(&cluster_of(**k))));
         let hit: Vec<CKey> = self.clusters.keys().copied().filter(|c| inb(c)).collect();
         for c in hit {
             if let Some(cl) = self.clusters.remove(&c) {
-                for k in cl.keys {
+                for &k in cl.live() {
                     if !self.done.remove(&k) {
                         self.undone = self.undone.saturating_sub(1);
                     }
@@ -222,6 +323,92 @@ impl Near {
         self.forget.extend(keys);
     }
 
+    /// Cluster `c`'s closed rooms are seen from now on: they are made like its other chunks.
+    fn open(&mut self, c: CKey) {
+        let Some(cl) = self.clusters.get_mut(&c) else { return };
+        let v = std::mem::take(&mut cl.rooms);
+        if !cl.awake {
+            self.undone += v.iter().filter(|k| !self.done.contains(k)).count();
+        }
+        cl.keys.extend(v);
+    }
+
+    /// Split what cluster `c` holds into what is seen from outside and closed rooms; `None` while a building there is
+    /// still being worked out.
+    fn split(&mut self, store: &Store, c: CKey, keys: Vec<Key>) -> Option<(Vec<Key>, Vec<Key>)> {
+        let lo = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
+        let hi = lo.map(|v| v + CLC);
+        if keys.is_empty() || self.opened.contains(&c) || self.opened_boxes.iter().any(|b| touches(c, b.0, b.1)) || keys.iter().any(|k| store.edited.contains_key(k)) {
+            return Some((keys, Vec::new()));
+        }
+        let mut ids = Vec::new();
+        let mut wait = false;
+        for id in shells_at(&store.terrain, lo, hi) {
+            match self.shells.get(&id) {
+                Some(Some(_)) => ids.push(id),
+                Some(None) => wait = true,
+                None => {
+                    self.shell_want.insert(id, 0.0);
+                    wait = true;
+                }
+            }
+        }
+        if wait {
+            return None;
+        }
+        // (closed in any building's view of it is closed: a neighbour cut by the slice's edge only opens more)
+        Some(keys.into_iter().partition(|k| ids.iter().all(|i| self.shells[i].as_ref().is_some_and(|s| s.contains(k)))))
+    }
+
+    /// Hand the nearest building slices wanted to the workers.
+    fn work_out(&mut self) {
+        while !self.shell_want.is_empty() && self.shells.values().filter(|s| s.is_none()).count() < SHELL_JOBS {
+            let id = *self.shell_want.iter().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            self.shell_want.remove(&id);
+            self.shells.insert(id, None);
+            let _ = self.shell_tx.send(id);
+        }
+    }
+
+    /// Note the slices of the buildings round the camera, so they are worked out before it gets there.
+    fn look_ahead(&mut self, store: &Store, cam: [f32; 3]) {
+        let m = (SHELL_AHEAD / VS) as i32;
+        let at = cam.map(|v| (v / VS).floor() as i32);
+        // (what it has left behind waits no more)
+        self.shell_want.clear();
+        for st in store.terrain.structures.overlapping(at.map(|v| v - m), at.map(|v| v + m)) {
+            for y in (at[1] - m).max(st.lo[1]).div_euclid(CLC * SHELL_TALL)..=(at[1] + m).min(st.hi[1] - 1).div_euclid(CLC * SHELL_TALL) {
+                let y = y * SHELL_TALL;
+                let Some(id) = shell_id(&st, y).filter(|id| !self.shells.contains_key(id)) else { continue };
+                let (lo, hi) = ([st.lo[0], y * CLC, st.lo[2]], [st.hi[0], (y + SHELL_TALL) * CLC, st.hi[2]]);
+                let d = (0..3).map(|k| (((at[k].clamp(lo[k], hi[k]) - at[k]) as f32) * VS).powi(2)).sum::<f32>().sqrt();
+                self.shell_want.insert(id, d + 0.01);
+            }
+        }
+    }
+
+    /// How the panes of chunk `k` are drawn: 0 as glass, 1 as shaded rooms from a few metres off, 2 as shaded rooms (the
+    /// rooms behind are not made yet).
+    pub fn panes(&self, k: Key) -> f32 {
+        let c = cluster_of(k);
+        let at = [k.0 * SC, k.1 * SC, k.2 * SC];
+        if self.indoors.is_some_and(|(lo, hi)| (0..3).all(|a| at[a] < hi[a] && at[a] + SC > lo[a])) {
+            return 0.0;
+        }
+        let mut v = 0.0f32;
+        for (x, y, z) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)] {
+            if let Some(cl) = self.clusters.get(&(c.0 + x, c.1 + y, c.2 + z)).filter(|cl| !cl.rooms.is_empty()) {
+                v = v.max(if cl.awake && !cl.rooms.iter().all(|k| self.done.contains(k)) { 2.0 } else { 1.0 });
+            }
+        }
+        v
+    }
+
+    /// Chunks of closed rooms round the camera: asleep, made.
+    pub fn rooms(&self) -> (usize, usize) {
+        self.clusters.values().fold((0, 0), |a, c| if c.awake { (a.0, a.1 + c.rooms.len()) } else { (a.0 + c.rooms.len(), a.1) })
+    }
+
     /// Is cluster `c` drawn near (inside the near reach and every chunk of it meshed)?
     pub fn shown(&self, c: CKey) -> bool {
         self.clusters.get(&c).is_some_and(|cl| cl.on)
@@ -229,7 +416,7 @@ impl Near {
 
     /// Clusters tracked that hold something.
     pub fn clusters(&self) -> impl Iterator<Item = CKey> + '_ {
-        self.clusters.iter().filter(|(_, c)| !c.keys.is_empty()).map(|(k, _)| *k)
+        self.clusters.iter().filter(|(_, c)| !c.keys.is_empty() || !c.rooms.is_empty()).map(|(k, _)| *k)
     }
 
     /// Mesh memory (MB) the tracked chunks come to.
@@ -247,7 +434,7 @@ impl Near {
     /// meshes are in, `None` not known yet.
     pub fn remakes(&self, k: Key) -> Option<bool> {
         let cl = self.clusters.get(&cluster_of(k))?;
-        if cl.keys.contains(&k) {
+        if cl.holds(&k) {
             Some(true)
         } else if cl.keys.iter().all(|k| self.done.contains(k)) {
             Some(false)
@@ -258,7 +445,7 @@ impl Near {
 
     /// Work still queued or running (for tests and load screens).
     pub fn pending(&self) -> usize {
-        self.inflight.len() + self.urgent.len() + self.clusters.values().flat_map(|c| c.keys.iter()).filter(|k| !self.done.contains(k)).count()
+        self.inflight.len() + self.urgent.len() + self.clusters.values().flat_map(|c| c.live()).filter(|k| !self.done.contains(k)).count() + self.shell_want.values().filter(|d| **d <= 0.0).count() + self.shells.values().filter(|s| s.is_none()).count()
     }
 
     /// One step: track the clusters around the camera (`cam` global metres), send a batch to the worker if it is
@@ -271,7 +458,7 @@ impl Near {
                 self.inflight.remove(&m.key);
                 let redo = self.redo.remove(&m.key);
                 // (its cluster went, or holds nothing there any more, while it was made: a mesh of what stood before)
-                if !self.clusters.get(&cluster_of(m.key)).is_some_and(|c| c.keys.contains(&m.key)) {
+                if !self.clusters.get(&cluster_of(m.key)).is_some_and(|c| c.holds(&m.key)) {
                     continue;
                 }
                 if redo {
@@ -283,6 +470,11 @@ impl Near {
                 out.push(m);
             }
         }
+        while let Ok((id, v)) = self.shell_rx.try_recv() {
+            self.shells.insert(id, Some(v));
+            self.tracked_at = None;
+        }
+        self.work_out();
         // (the reach may have room to grow back, or too much in it, though the camera stands still)
         let look = self.reach < FINE_REACH && self.grow_at.elapsed() > REACH_AGAIN || self.weight() > NEAR_MB && self.reach > MIN_REACH;
         if look {
@@ -297,7 +489,7 @@ impl Near {
         while i < self.later.len() {
             if self.later[i].0 <= now {
                 let k = self.later.swap_remove(i).1;
-                if self.clusters.get(&cluster_of(k)).is_some_and(|c| c.keys.contains(&k)) && !self.urgent.contains(&k) {
+                if self.clusters.get(&cluster_of(k)).is_some_and(|c| c.holds(&k)) && !self.urgent.contains(&k) {
                     self.urgent.push(k);
                 }
             } else {
@@ -316,11 +508,21 @@ impl Near {
         for _ in 0..(FINE_REACH - MIN_REACH) as usize {
             let r = self.reach;
             self.track(store, cam, true);
+            // (its buildings worked out here, on all cores)
+            let ids: Vec<ShellId> = self.shell_want.iter().filter(|(_, d)| **d <= 0.0).map(|(k, _)| *k).collect();
+            if !ids.is_empty() {
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+                for (id, v) in ids.iter().zip(crate::lod::par_map(threads, &ids, |&id| shell_of(&store.terrain, id))) {
+                    self.shell_want.remove(id);
+                    self.shells.insert(*id, Some(v));
+                }
+                self.track(store, cam, true);
+            }
             if self.tracked_at.is_some() && self.reach >= r {
                 break;
             }
         }
-        let keys: Vec<Key> = self.clusters.values().filter(|c| c.inside).flat_map(|c| c.keys.iter().copied()).filter(|k| !self.done.contains(k)).collect();
+        let keys: Vec<Key> = self.clusters.values().filter(|c| c.inside).flat_map(|c| c.live().copied()).filter(|k| !self.done.contains(k)).collect();
         let (view, fill) = snapshot(store, &keys, origin);
         let occ = crate::occ::Occ::default();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -336,6 +538,7 @@ impl Near {
     fn track(&mut self, store: &Store, cam: [f32; 3], scan: bool) {
         if scan {
             self.tracked_at = Some(cam);
+            self.look_ahead(store, cam);
             let s = CLC as f32 * VS;
             let reach = self.reach;
             // (the margins shrink with the reach)
@@ -368,8 +571,10 @@ impl Near {
             }
             for (_, c) in new_c {
                 let Some(keys) = self.known.get(&c).cloned() else { continue };
+                // (its building not worked out yet: the scan after that takes it)
+                let Some((keys, rooms)) = self.split(store, c, keys) else { continue };
                 self.undone += keys.iter().filter(|k| !self.done.contains(k)).count();
-                self.clusters.insert(c, Cl { keys, inside: false, on: false });
+                self.clusters.insert(c, Cl { keys, rooms, awake: false, inside: false, on: false });
             }
             if capped {
                 self.tracked_at = None;
@@ -377,7 +582,7 @@ impl Near {
             let far: Vec<CKey> = self.clusters.keys().copied().filter(|&c| dist(c, cam) > reach + drop).collect();
             for c in far {
                 if let Some(cl) = self.clusters.remove(&c) {
-                    for k in cl.keys {
+                    for &k in cl.live() {
                         if !self.done.remove(&k) {
                             self.undone = self.undone.saturating_sub(1);
                         }
@@ -386,11 +591,14 @@ impl Near {
                 }
             }
         }
+        if scan {
+            self.wake(store, cam);
+        }
         let done = &self.done;
         let reach = self.reach;
         let mut inside_n = 0;
         for (&c, cl) in self.clusters.iter_mut() {
-            if cl.keys.is_empty() {
+            if cl.keys.is_empty() && cl.rooms.is_empty() {
                 continue;
             }
             let d = dist(c, cam);
@@ -400,6 +608,7 @@ impl Near {
                 cl.inside = false;
             }
             if cl.inside {
+                // (rooms round the camera come on top: counted, they pulled the outside's reach in)
                 inside_n += cl.keys.len();
             }
             if !cl.inside {
@@ -417,11 +626,43 @@ impl Near {
             if inside_n > MAX_CHUNKS || mb > NEAR_MB {
                 self.limit = Some((cam, old));
                 self.reach = (self.reach - 2.0).max(MIN_REACH);
-            } else if inside_n < MAX_CHUNKS * 2 / 3 && mb < NEAR_MB * 0.6 && !tried {
+            } else if inside_n < MAX_CHUNKS * 2 / 3 && mb < NEAR_MB * 0.6 && (!tried || {
+                // (tried while the camera was still arriving: there is clearly room for the next step now)
+                let more = ((old + 2.0) / old).powi(2);
+                inside_n as f32 * more < MAX_CHUNKS as f32 * 0.8 && mb * more < NEAR_MB * 0.8
+            }) {
                 self.reach = (self.reach + 2.0).min(FINE_REACH);
             }
             if self.reach != old {
                 self.tracked_at = None;
+            }
+        }
+    }
+
+    /// Closed rooms near the camera are made, those it left are let go.
+    fn wake(&mut self, store: &Store, cam: [f32; 3]) {
+        let at = cam.map(|v| (v / VS).floor() as i32);
+        let up = [at[0] + 1, at[1] + ROOF_UP, at[2] + 1];
+        self.indoors = store.terrain.structures.overlapping(at, up).into_iter().find(|s| s.prims_in(at, up).any(|p| p.mat != 0 && p.lo[1] >= at[1] && p.contains(at[0], p.lo[1], at[2]))).map(|s| (s.lo, s.hi));
+        let Near { clusters, done, undone, dropped, indoors, reach, .. } = self;
+        for (&c, cl) in clusters.iter_mut().filter(|(_, cl)| !cl.rooms.is_empty()) {
+            let d = dist(c, cam);
+            let y = c.1 * CLC;
+            let floor = d < *reach && indoors.is_some_and(|(lo, hi)| touches(c, lo, hi) && y < at[1] + FLOOR && y + CLC > at[1] - FLOOR);
+            let on = floor || d < if cl.awake { ROOMS + ROOMS_DROP } else { ROOMS };
+            if on == cl.awake {
+                continue;
+            }
+            cl.awake = on;
+            for k in &cl.rooms {
+                if on {
+                    *undone += !done.contains(k) as usize;
+                } else {
+                    if !done.remove(k) {
+                        *undone = undone.saturating_sub(1);
+                    }
+                    dropped.push(*k);
+                }
             }
         }
     }
@@ -431,7 +672,7 @@ impl Near {
         for k in std::mem::take(&mut self.urgent) {
             if self.inflight.contains(&k) {
                 self.redo.insert(k);
-            } else if self.clusters.get(&cluster_of(k)).is_some_and(|c| c.keys.contains(&k)) && !keys.contains(&k) {
+            } else if self.clusters.get(&cluster_of(k)).is_some_and(|c| c.holds(&k)) && !keys.contains(&k) {
                 keys.push(k);
             }
         }
@@ -440,9 +681,9 @@ impl Near {
         let mut todo: Vec<(f32, Key)> = self
             .clusters
             .iter()
-            .flat_map(|(c, cl)| cl.keys.iter().map(move |k| (*c, *k)))
-            .filter(|(_, k)| !self.done.contains(k) && !self.inflight.contains(k) && !keys.contains(k))
-            .map(|(c, k)| (dist(c, cam), k))
+            .flat_map(|(c, cl)| cl.live().enumerate().map(move |(i, k)| (*c, *k, i >= cl.keys.len())))
+            .filter(|(_, k, _)| !self.done.contains(k) && !self.inflight.contains(k) && !keys.contains(k))
+            .map(|(_, k, room)| (dist_chunk(k, cam) + if room { ROOMS_LATER } else { 0.0 }, k))
             .collect();
         if !todo.is_empty() {
             todo.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -462,6 +703,29 @@ impl Near {
             self.busy = true;
         }
     }
+}
+
+/// Does cluster `c` reach into cell box `lo..hi`?
+fn touches(c: CKey, lo: [i32; 3], hi: [i32; 3]) -> bool {
+    let o = [c.0 * CLC, c.1 * CLC, c.2 * CLC];
+    (0..3).all(|a| o[a] < hi[a] && o[a] + CLC > lo[a])
+}
+
+/// The slices of the buildings with closed rooms in cell box `lo..hi`.
+fn shells_at(t: &Terrain, lo: [i32; 3], hi: [i32; 3]) -> Vec<ShellId> {
+    let y = lo[1].div_euclid(CLC).div_euclid(SHELL_TALL) * SHELL_TALL;
+    t.structures.overlapping(lo, hi).iter().filter_map(|s| shell_id(s, y)).collect()
+}
+
+/// The slice of building `s` from cluster layer `y`, if it is big enough to have closed rooms.
+fn shell_id(s: &smokesteel_core::structures::Structure, y: i32) -> Option<ShellId> {
+    ((s.hi[0] - s.lo[0]).min(s.hi[2] - s.lo[2]) >= SHELL_LEAST).then_some((s.lo, s.hi, y))
+}
+
+/// The chunks of a building's slice that are seen from outside.
+fn shell_of(t: &Terrain, (lo, hi, y): ShellId) -> HashSet<Key> {
+    let (a, b) = (lo.map(|v| v.div_euclid(CLC)), hi.map(|v| (v - 1).div_euclid(CLC)));
+    crate::segments::shell(t, &Default::default(), [a[0] - 1, y, a[2] - 1], [b[0] + 1, y + SHELL_TALL - 1, b[2] + 1], 4, SHELL_DEEP)
 }
 
 /// The store chunks of cluster `c` that can hold a surface: a structure reaches near them or they or a neighbour
@@ -494,6 +758,13 @@ fn chunk_content(store: &Store, k: Key) -> bool {
     }
     let (lo, hi) = (o.map(|v| v - PAD), o.map(|v| v + SC + PAD));
     !store.terrain.structures.overlapping(lo, hi).is_empty() || !store.terrain.heaps_in(lo, hi).is_empty()
+}
+
+/// Distance (m) from global point `p` to the middle of chunk `k`.
+fn dist_chunk(k: Key, p: [f32; 3]) -> f32 {
+    let s = SC as f32 * VS;
+    let d = [k.0, k.1, k.2].iter().zip(p).map(|(&v, p)| ((v as f32 + 0.5) * s - p).powi(2)).sum::<f32>();
+    d.sqrt()
 }
 
 /// Distance (m) from global point `p` to the nearest point of cluster `c`.
@@ -691,6 +962,124 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
     out.opaque.verts.extend(bed.verts);
     out.opaque.idx.extend(bed.idx.iter().map(|i| i + b));
     out
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    use smokesteel_core::terrain::TerrainDesc;
+
+    /// Beside a tower its closed rooms sleep; inside, those round the camera are made and handed over; damage opens them.
+    #[test]
+    fn closed_rooms_wait_until_they_are_needed() {
+        let t = Arc::new(Terrain::new(TerrainDesc::outskirts()));
+        let store = Store { terrain: t.clone(), edited: HashMap::new(), saved: Vec::new(), marks: HashMap::new() };
+        let tall = t.structures.all().into_iter().max_by_key(|s| s.hi[1] - s.lo[1]).unwrap();
+        let m = |v: i32| v as f32 * VS;
+        let mid = |k: usize| m(tall.lo[k] + tall.hi[k]) * 0.5;
+        let settle = |near: &mut Near, cam: [f32; 3]| {
+            let from = Instant::now();
+            let mut calm = 0;
+            while calm < 20 {
+                near.step(&store, cam, (0, 0, 0));
+                calm = if near.pending() == 0 { calm + 1 } else { 0 };
+                assert!(from.elapsed().as_secs() < 60, "still loading");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let mut near = Near::new(t.clone());
+        near.reach = 12.0;
+        let out = [m(tall.lo[0]) - 14.0, mid(1), mid(2)];
+        settle(&mut near, out);
+        let (asleep, made) = near.rooms();
+        eprintln!("outside: {asleep} asleep, {made} made, {} from outside", near.done.len() - made);
+        assert!(made == 0 && asleep > 0, "rooms wait: {asleep} asleep, {made} made");
+        // inside: every chunk round the camera is made and its cluster handed over
+        let cam = [m(tall.lo[0]) + 12.0, mid(1), mid(2)];
+        settle(&mut near, cam);
+        assert!(near.rooms().1 > 0, "the rooms round the camera are made");
+        let shown: HashSet<CKey> = near.clusters().collect();
+        let c0 = cam.map(|v| (v / (CLC as f32 * VS)).floor() as i32);
+        for d in [(0, 0, 0), (0, -1, 0), (0, 1, 0), (1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+            let c = (c0[0] + d.0, c0[1] + d.1, c0[2] + d.2);
+            if dist(c, cam) > 6.0 {
+                continue;
+            }
+            assert!(shown.contains(&c) && near.shown(c), "{c:?} is drawn near");
+            assert!(content(&store, c).iter().all(|k| near.done.contains(k)), "{c:?} is whole");
+        }
+        // back out, and a hole in a closed room's cluster: it is made though the camera is far
+        settle(&mut near, out);
+        assert_eq!(near.rooms().1, 0, "the rooms sleep again");
+        let (&c, k) = near.clusters.iter().find(|(_, cl)| !cl.rooms.is_empty()).map(|(c, cl)| (c, cl.rooms[0])).unwrap();
+        near.changed(&[k], true);
+        settle(&mut near, out);
+        assert!(near.done.contains(&k) && near.clusters[&c].rooms.is_empty(), "damage opens the rooms there");
+    }
+
+    /// What rooms no outside air reaches cost the near mesher (measuring only).
+    #[test]
+    #[ignore]
+    fn cost_of_closed_rooms() {
+        let t = Arc::new(Terrain::new(TerrainDesc::outskirts()));
+        let store = Store { terrain: t.clone(), edited: HashMap::new(), saved: Vec::new(), marks: HashMap::new() };
+        let edits: crate::segments::Edits = Default::default();
+        let tall = t.structures.all().into_iter().max_by_key(|s| s.hi[1] - s.lo[1]).unwrap();
+        let m = |v: i32| v as f32 * VS;
+        let mid = m(tall.lo[1] + tall.hi[1]) * 0.5;
+        let g = |x: f32, z: f32| t.height(x, z) + 1.7;
+        let spots = [
+            ("downtown street", [640.0, g(640.0, 2540.0), 2540.0]),
+            ("beside the tallest, half way up", [m(tall.lo[0]) - 4.0, mid, m(tall.lo[2] + tall.hi[2]) * 0.5]),
+            ("suburb street", [826.0, g(826.0, 995.0), 995.0]),
+        ];
+        for (name, cam) in spots {
+            eprintln!("{name} at {cam:?}");
+            let s = CLC as f32 * VS;
+            for (reach, cell, deep) in [(20.0f32, 4, 8.0f32), (20.0, 8, 8.0), (40.0, 4, 8.0), (40.0, 8, 8.0), (40.0, 8, 4.0)] {
+                let r = (reach / s).ceil() as i32 + 1;
+                let c0 = [0, 1, 2].map(|k| (cam[k] / s).floor() as i32);
+                let mut cl = Vec::new();
+                for y in -r..=r { for z in -r..=r { for x in -r..=r {
+                    let c = (c0[0] + x, c0[1] + y, c0[2] + z);
+                    if dist(c, cam) <= reach { cl.push(c); }
+                } } }
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+                let keys: Vec<Key> = crate::lod::par_map(threads, &cl, |&c| content(&store, c)).into_iter().flatten().collect();
+                let tm = Instant::now();
+                // each building's own slices, 8 clusters tall, a cluster of margin round its footprint
+                let (lo, hi) = (c0.map(|v| v - r), c0.map(|v| v + r));
+                let mut jobs = Vec::new();
+                for st in t.structures.overlapping(lo.map(|v| v * CLC), hi.map(|v| (v + 1) * CLC)) {
+                    let (a, b) = (st.lo.map(|v| v.div_euclid(CLC)), st.hi.map(|v| (v - 1).div_euclid(CLC)));
+                    let mut y = a[1];
+                    while y <= b[1] {
+                        if y <= hi[1] && y + 7 >= lo[1] {
+                            jobs.push(([a[0] - 1, y, a[2] - 1], [b[0] + 1, (y + 7).min(b[1] + 1), b[2] + 1]));
+                        }
+                        y += 8;
+                    }
+                }
+                let parts = crate::lod::par_map(threads, &jobs, |&(a, b)| { let q = Instant::now(); let sh = crate::segments::shell(&t, &edits, a, b, cell, deep); (a, b, sh, q.elapsed().as_secs_f32() * 1e3) });
+                let shell_ms = parts.iter().map(|p| p.3).sum::<f32>();
+                let slowest = parts.iter().map(|p| p.3).fold(0.0, f32::max);
+                let wall = tm.elapsed().as_secs_f32() * 1e3;
+                let closed = |k: &Key| {
+                    let c = cluster_of(*k);
+                    parts.iter().any(|(a, b, sh, _)| c.0 >= a[0] && c.1 >= a[1] && c.2 >= a[2] && c.0 <= b[0] && c.1 <= b[1] && c.2 <= b[2] && !sh.contains(k))
+                };
+                let (shut, open): (Vec<Key>, Vec<Key>) = keys.iter().partition(|k| closed(k));
+                let run = |v: &[Key]| {
+                    let occ = crate::occ::Occ::default();
+                    let f = HashMap::new();
+                    let out = crate::lod::par_map(threads, v, |&k| { let q = Instant::now(); let m = sealed(mesh_key(&store, k, &f, &occ)); (q.elapsed().as_secs_f32() * 1e3, m.opaque.idx.len() + m.glass.idx.len()) });
+                    (out.iter().map(|e| e.0).sum::<f32>(), out.iter().map(|e| e.1).sum::<usize>() / 3)
+                };
+                let (a, b) = (run(&open), run(&shut));
+                eprintln!("{name}, reach {reach} cell {cell} deep {deep}: open {} chunks {:.0} ms {} tris | closed {} chunks {:.0} ms {} tris | {} slices {shell_ms:.0} ms, slowest {slowest:.0}, wall {wall:.0}", open.len(), a.0, a.1, shut.len(), b.0, b.1, jobs.len());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

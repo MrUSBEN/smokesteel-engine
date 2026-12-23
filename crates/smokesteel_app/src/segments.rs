@@ -125,12 +125,10 @@ impl Grid {
     }
 }
 
-pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
-    let c = 4i32 << (job.level - 1);
+/// Clusters `a..=b` as coarse cells of `c` with `pad` cells round them, air no outside air reaches marked `HIDDEN`.
+/// With `deep`, air under a roof counts only that far (m) in from the open.
+fn raster(t: &Terrain, edits: &Edits, a: [i32; 3], b: [i32; 3], c: i32, pad: i32, deep: Option<f32>) -> Grid {
     let nc = CLC / c;
-    // margin: the sky rays' reach
-    let pad = 48 / c + 1;
-    let (a, b) = (job.a, job.b);
     let n = [0, 1, 2].map(|k| (b[k] - a[k] + 1) * nc + 2 * pad);
     let o = a.map(|v| v * nc - pad);
     let mut gr = Grid { n, o, g: vec![0u8; (n[0] * n[1] * n[2]) as usize] };
@@ -146,7 +144,8 @@ pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
     for s in &structs {
         // (a generated front's mullions, sills and rails, thinner than a third of a cell here, are left out: drawn a
         // whole cell thick they made far towers heavier than near ones)
-        let fine = !s.inside.is_empty();
+        // (asked for the outside only, they stay: panes and doors are as thin, and close rooms)
+        let fine = deep.is_none() && !s.inside.is_empty();
         for p in s.prims_in(flo, fhi) {
             if fine && p.mat != 0 && (0..3).any(|k| (p.hi[k] - p.lo[k]) * 3 < c) {
                 continue;
@@ -231,7 +230,42 @@ pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
             });
         }
     }
-    flood(&mut gr, c, &structs, seeds);
+    flood(&mut gr, c, &structs, seeds, deep);
+    gr
+}
+
+/// Which store chunks of clusters `a..=b` have a face on outside air (or stand behind a hole): the rest is rooms.
+pub fn shell(t: &Terrain, edits: &Edits, a: [i32; 3], b: [i32; 3], c: i32, deep: f32) -> HashSet<Key> {
+    let gr = raster(t, edits, a, b, c, SC / c, Some(deep));
+    let per = SC / c;
+    let mut out = HashSet::new();
+    for y in a[1] * crate::lod::CL..(b[1] + 1) * crate::lod::CL {
+        for z in a[2] * crate::lod::CL..(b[2] + 1) * crate::lod::CL {
+            for x in a[0] * crate::lod::CL..(b[0] + 1) * crate::lod::CL {
+                let q = [x * per - gr.o[0], y * per - gr.o[1], z * per - gr.o[2]];
+                let any = (q[1] - 1..=q[1] + per).any(|y| {
+                    (q[2] - 1..=q[2] + per).any(|z| {
+                        let i = gr.i(q[0] - 1, y, z);
+                        gr.g[i..i + per as usize + 2].contains(&0)
+                    })
+                });
+                if any {
+                    out.insert((x, y, z));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn build(t: &Terrain, edits: &Edits, job: &Job) -> Slice {
+    let c = 4i32 << (job.level - 1);
+    let nc = CLC / c;
+    // margin: the sky rays' reach
+    let pad = 48 / c + 1;
+    let (a, b) = (job.a, job.b);
+    let gr = raster(t, edits, a, b, c, pad, None);
+    let (n, o) = (gr.n, gr.o);
 
     // ground height per cluster column, for the sky rays (what is under it is dark)
     let gn = [b[0] - a[0] + 3, b[2] - a[2] + 3];
@@ -330,7 +364,7 @@ fn clear_box(gr: &mut Grid, c: i32, at: [i32; 3], size: i32, seeds: &mut Vec<[i3
 
 /// Mark air that no outside air reaches as `HIDDEN`. Outside: the grid's sides, `seeds`, and the top where nothing
 /// roofs the column just above (the slice above belongs to the same building: its shafts are not open sky).
-fn flood(gr: &mut Grid, c: i32, structs: &[Arc<Structure>], seeds: Vec<[i32; 3]>) {
+fn flood(gr: &mut Grid, c: i32, structs: &[Arc<Structure>], seeds: Vec<[i32; 3]>, deep: Option<f32>) {
     let n = gr.n;
     let mut roof = vec![false; (n[0] * n[2]) as usize];
     let top = (gr.o[1] + n[1]) * c;
@@ -344,6 +378,37 @@ fn flood(gr: &mut Grid, c: i32, structs: &[Arc<Structure>], seeds: Vec<[i32; 3]>
                 }
             }
         }
+    }
+    // (depth-limited: open sky only, then in from there like behind a hole)
+    if let Some(deep) = deep {
+        for m in gr.g.iter_mut().filter(|m| **m == 0) {
+            *m = HIDDEN;
+        }
+        let mut front: Vec<[i32; 3]> = Vec::new();
+        for z in 0..n[2] {
+            for x in 0..n[0] {
+                if roof[(x + n[0] * z) as usize] {
+                    continue;
+                }
+                for y in (0..n[1]).rev() {
+                    let i = gr.i(x, y, z);
+                    if gr.g[i] != HIDDEN && gr.g[i] != HOLE {
+                        break;
+                    }
+                    gr.g[i] = 0;
+                    front.push([x, y, z]);
+                }
+            }
+        }
+        for q in seeds {
+            let i = gr.i(q[0], q[1], q[2]);
+            if gr.g[i] == HOLE {
+                gr.g[i] = 0;
+                front.push(q);
+            }
+        }
+        spread(gr, front, (deep / (c as f32 * VS)) as i32);
+        return;
     }
     let mut stack: Vec<[i32; 3]> = Vec::new();
     for y in 0..n[1] {
@@ -404,23 +469,50 @@ fn flood(gr: &mut Grid, c: i32, structs: &[Arc<Structure>], seeds: Vec<[i32; 3]>
             front.push(q);
         }
     }
-    let steps = (HOLE_M / (c as f32 * VS)) as i32;
+    spread(gr, front, (HOLE_M / (c as f32 * VS)) as i32);
+}
+
+/// Open the hidden air within `steps` cells of `front`.
+fn spread(gr: &mut Grid, mut front: Vec<[i32; 3]>, steps: i32) {
+    let n = gr.n;
+    // (by index, the grid's rim watched)
+    let step = [1, -1, n[0] as isize, -(n[0] as isize), (n[0] * n[2]) as isize, -((n[0] * n[2]) as isize)];
+    let rim = |i: usize| {
+        let i = i as i32;
+        let (x, z, y) = (i % n[0], i / n[0] % n[2], i / (n[0] * n[2]));
+        x == 0 || y == 0 || z == 0 || x == n[0] - 1 || y == n[1] - 1 || z == n[2] - 1
+    };
+    let mut at: Vec<usize> = Vec::new();
+    for q in front.drain(..) {
+        let i = gr.i(q[0], q[1], q[2]);
+        // (only where it can go on: most of the open sky cannot)
+        if rim(i) || step.iter().any(|d| gr.g[(i as isize + d) as usize] == HIDDEN) {
+            at.push(i);
+        }
+    }
     for _ in 0..steps {
+        if at.is_empty() {
+            break;
+        }
         let mut next = Vec::new();
-        for q in front {
-            for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
-                let p = [q[0] + d[0], q[1] + d[1], q[2] + d[2]];
-                if (0..3).any(|k| p[k] < 0 || p[k] >= n[k]) {
-                    continue;
+        for i in at {
+            let edge = rim(i);
+            for (k, d) in step.iter().enumerate() {
+                if edge {
+                    let i = i as i32;
+                    let (x, z, y) = (i % n[0], i / n[0] % n[2], i / (n[0] * n[2]));
+                    if match k { 0 => x == n[0] - 1, 1 => x == 0, 2 => z == n[2] - 1, 3 => z == 0, 4 => y == n[1] - 1, _ => y == 0 } {
+                        continue;
+                    }
                 }
-                let i = gr.i(p[0], p[1], p[2]);
-                if gr.g[i] == HIDDEN {
-                    gr.g[i] = 0;
-                    next.push(p);
+                let j = (i as isize + d) as usize;
+                if gr.g[j] == HIDDEN {
+                    gr.g[j] = 0;
+                    next.push(j);
                 }
             }
         }
-        front = next;
+        at = next;
     }
 }
 

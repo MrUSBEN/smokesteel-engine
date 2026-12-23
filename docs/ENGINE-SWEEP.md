@@ -146,6 +146,6 @@ In this order; the user's words in brackets.
    fields. A Titan's bowl is worked out to ~-150 m but cut off at 0; the next missile bursts at 0, far above that ground, and
    digs nothing. Also: big missiles write a preset bowl (`BIG`, `Scar`) whatever they hit; small blasts already go by energy
    against strength (`[blast]`). Both should.
-3. **Surfaces first** ("this should be everywhere"). Everything built loads its outer layer only; what is inside is made when
+3. **Surfaces first** — built 2026-12-23 for what is drawn (`near.rs`, ENGINE-SPEC "Surfaces first"); the simulation window still loads whole ("this should be everywhere"). Everything built loads its outer layer only; what is inside is made when
    something opens the surface or someone gets close enough to see in. Measure first what interiors cost to load.
 4. **Residents and plants that belong in this world.** Better, but not there; plants are off until then (`veg on`).

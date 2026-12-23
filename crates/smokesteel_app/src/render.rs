@@ -2618,6 +2618,10 @@ impl Renderer {
     }
 
     /// Near mesher work left (meshes queued or uploading).
+    /// The near reach (m), and chunks of closed rooms asleep and made.
+    pub fn near_rooms(&self) -> (f32, usize, usize) {
+        self.near.as_ref().map_or((0.0, 0, 0), |n| { let r = n.rooms(); (n.reach, r.0, r.1) })
+    }
     pub fn near_pending(&self) -> usize {
         self.near.as_ref().map_or(0, |n| n.pending()) + self.near_todo.len()
     }
@@ -3512,6 +3516,7 @@ impl Renderer {
                     None
                 }
             };
+            let near = self.near.as_ref();
             for (&k, m) in &self.near_mesh {
                 let Some(fade) = fade_of(&crate::lod::cluster_of(k)) else { continue };
                 let lo = Vec3::new((k.0 * sc) as f32, (k.1 * sc) as f32, (k.2 * sc) as f32) * VS;
@@ -3520,11 +3525,12 @@ impl Renderer {
                 // (glass casts no shadow; a cluster fading out casts none)
                 let casts = m.0.is_some() && fade >= 0.0;
                 let (sun_sees, sun2_sees) = (casts && fr_sun.sees(lo, hi), casts && fr_sun2.sees(lo, hi));
-                if !cam_sees && !sun_sees && !sun2_sees {
+                if !cam_sees && !sun_sees && !sun2_sees && m.0.is_some() {
                     continue;
                 }
                 let first = insts.len() as u32;
-                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, 0.0, 0.0], WORLD));
+                let panes = if m.1.is_some() { near.map_or(0.0, |n| n.panes(k)) } else { 0.0 };
+                insts.push(inst(Mat4::from_translation(lo), [1.0; 3], 1.0, [fade, panes, 0.0], WORLD));
                 let d = Draw { pipe: Pipe::Lit, mesh: MeshRef::Near(k), first, count: 1 };
                 if cam_sees && m.0.is_some() {
                     draws.push(Draw { ..d });
@@ -3534,6 +3540,16 @@ impl Renderer {
                 }
                 if sun2_sees {
                     shadow2_draws.push(d);
+                }
+                // (panes drawn as shaded rooms: nothing stands behind them to stop the sun, so they do)
+                if panes > 0.5 && fade >= 0.0 && (lo + Vec3::splat(sc as f32 * VS * 0.5)).distance(Vec3::new(game.cam_pos.x, game.cam_pos.y, game.cam_pos.z)) > 12.0 {
+                    let d = Draw { pipe: Pipe::Lit, mesh: MeshRef::NearGlass(k), first, count: 1 };
+                    if fr_sun.sees(lo, hi) {
+                        shadow_draws.push(Draw { ..d });
+                    }
+                    if fr_sun2.sees(lo, hi) {
+                        shadow2_draws.push(d);
+                    }
                 }
                 if cam_sees && m.1.is_some() && fade == 0.0 {
                     near_glass.push(Draw { pipe: Pipe::Glass, mesh: MeshRef::NearGlass(k), first, count: 1 });

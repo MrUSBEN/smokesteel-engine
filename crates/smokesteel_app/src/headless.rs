@@ -220,6 +220,8 @@ impl Ctx {
             "cols_ms" => g.cols.stats.ms as f64,
             "cols_geom_ms" => g.cols.stats.geom_ms as f64,
             "cols_set" => g.cols.stats.set as f64,
+            "rooms_asleep" => self.r.near_rooms().1 as f64,
+            "rooms_made" => self.r.near_rooms().2 as f64,
             "heaps" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.heap_count()) as f64,
             "lumps" => g.rubble.lumps.len() as f64,
             "rubble" => g.rubble.made as f64,
@@ -447,7 +449,7 @@ impl Ctx {
                 // big world: where the window is and what moving it cost
                 if let Some(os) = g.outskirts.as_ref() {
                     let gp = os.to_global(g.pl.p);
-                    let line = format!("bodies {} player {:?} cam {:?} dir {:?} · view {:?} moves {} · store {} chunks {} KB · world {} pages", g.bodies.len(), gp, g.cam_pos, g.cam_dir, self.r.stats.view, self.r.stats.view_moves, os.store.edited.len(), os.store.edited_bytes() / 1024, g.world.mat.page_count()) + &format!(" · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?} · near pending {} chunks {} batch {:?}", *crate::lod::LAST.lock().unwrap(), self.r.near_pending(), self.r.near_count(), *crate::near::LAST.lock().unwrap()) + &format!(" · fires {} · gas clouds {} pages {}", g.fires.len(), g.gas.boxes.len(), g.gas.c.page_count());
+                    let line = format!("bodies {} player {:?} cam {:?} dir {:?} · view {:?} moves {} · store {} chunks {} KB · world {} pages", g.bodies.len(), gp, g.cam_pos, g.cam_dir, self.r.stats.view, self.r.stats.view_moves, os.store.edited.len(), os.store.edited_bytes() / 1024, g.world.mat.page_count()) + &format!(" · renderer shift {:.1} / stream {:.1} / far {:.1} ms · pending {:?}", self.r.stats.load_ms[0], self.r.stats.load_ms[1], self.r.stats.load_ms[2], self.r.stats.stream) + &format!(" · ground tiles {:?} tris {} · lod {:?} fading {:?}", self.r.ground_counts(), self.r.triangle_count(), self.r.lod_counts(), self.r.lod_fading()) + &format!(" · lod batch {:?} · near pending {} chunks {} batch {:?}", *crate::lod::LAST.lock().unwrap(), self.r.near_pending(), self.r.near_count(), *crate::near::LAST.lock().unwrap()) + &format!(" · near rooms {:?}", self.r.near_rooms()) + &format!(" · fires {} · gas clouds {} pages {}", g.fires.len(), g.gas.boxes.len(), g.gas.c.page_count());
                     self.log.push(line);
                 }
             }

@@ -838,7 +838,28 @@ fn fs_glass(i: VOut) -> @location(0) vec4<f32> {
     return glass_shade(i);
 }
 
+/// Panes before rooms that are not there (emis.y, `near.rs` `panes`): the shaded room and sky of the far windows,
+/// from a few metres off or where what shows behind lies past the rooms that are made (1), or everywhere (2).
+const ROOM_NEAR: vec2<f32> = vec2<f32>(4.5, 7.0);
+const ROOM_END: vec2<f32> = vec2<f32>(8.0, 9.8);
 fn glass_shade(i: VOut) -> vec4<f32> {
+    if (i.emis.y < 0.5 || !big_world() || abs(i.emis.w - WORLD_FLAG) >= 0.009) {
+        return glass_clear(i);
+    }
+    let d = distance(g.cam_pos.xyz, i.wpos);
+    let hit = textureLoad(t_b, vec2<i32>(i.clip.xy), 0).r * d / max(glass_lin(i), 0.05);
+    let k = select(max(smoothstep(ROOM_NEAR.x, ROOM_NEAR.y, d), smoothstep(ROOM_END.x, ROOM_END.y, hit)), 1.0, i.emis.y > 1.5);
+    if (k <= 0.0) {
+        return glass_clear(i);
+    }
+    let room = vec4<f32>(fog_mix(far_window(normalize(i.nrm), i.col.rgb, i.col.a, i.wpos), i.wpos), 1.0);
+    if (k >= 1.0) {
+        return room;
+    }
+    return mix(glass_clear(i), room, k);
+}
+
+fn glass_clear(i: VOut) -> vec4<f32> {
     let s = mats[i.surf];
     var rough = s.a.x;
     // wear (`Surface::scuff`, as opaque surfaces read it): world-pinned frosted patches, scratches and a slightly
