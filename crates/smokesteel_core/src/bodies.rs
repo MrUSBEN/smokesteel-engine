@@ -351,6 +351,7 @@ impl Game {
     /// Nothing hangs: a resting piece with nothing under it (what held it was cut, burnt, settled or fell away)
     /// wakes and falls. Each resting piece is looked at every `AUDIT_TICKS` ticks (by id), so the cost is spread.
     pub(crate) fn wake_unsupported(&mut self) {
+        let _t = Tdbg::new("ub_audit");
         let held = self.held.as_ref().map(|h| h.body);
         let tick = self.tick;
         let due: Vec<usize> = (0..self.bodies.len())
@@ -1026,6 +1027,7 @@ impl Game {
     /// drops and settles, small rubble (under `CAP_CRUMBLE` cells) crumbles to chips, a slow piece (under
     /// `CAP_REST_V` m/s) comes to rest. Up to `CAP_PER_TICK` a tick.
     pub(crate) fn cap_awake_pieces(&mut self) {
+        let _t = Tdbg::new("ub_cap");
         use crate::attention::Att;
         let cap = (self.gov.work_budget[0].max(16.0)) as usize;
         let awake = self.bodies.iter().filter(|b| !b.sleep).count();
@@ -2353,6 +2355,7 @@ impl Game {
     /// pieces go first whatever their time. Its cells are sampled at world cell centres (the rotated shape, voxelised)
     /// and written with their material, shade, crack, burn and heat; cells that land in solid world are lost.
     pub(crate) fn settle_rubble(&mut self, force: bool) {
+        let _t = Tdbg::new("ub_settle");
         use crate::governor::knob;
         let k_rest = self.gov.get(knob::MERGE_REST);
         let cap = (PIECE_SOFT_CAP as f32 * self.gov.get(knob::LIVE_PIECES)) as usize;
@@ -2404,6 +2407,7 @@ impl Game {
     /// object or item just comes to rest. Up to `FAR_PIECES_PER_TICK` a tick, farthest first. Hidden rubble that is
     /// already resting settles at once (no timer).
     pub(crate) fn resolve_far_pieces(&mut self) {
+        let _t = Tdbg::new("ub_far");
         use crate::attention::{Att, FAR_PIECES_PER_TICK};
         let eye = self.eye();
         if !eye.big || self.bodies.is_empty() {
@@ -2437,6 +2441,7 @@ impl Game {
 
     /// Put a piece's fire out (charred), drop it straight down onto the world and settle it (rubble) or let it rest.
     pub(crate) fn drop_and_settle(&mut self, id: u32) {
+        let _t = Tdbg::new("ub_drop");
         let Some(bi) = self.bodies.iter().position(|b| b.id == id) else {
             return;
         };

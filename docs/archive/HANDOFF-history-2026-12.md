@@ -310,3 +310,5 @@ Moved out of HANDOFF.md on 2026-12-12 to keep it under 100 lines. Search, don't 
 - 2026-12-18 — Batch 14 step 6: fire/smoke/gas/heat already coarse far (measured); village fire spike 107 ms → capped block lighting (frame 10.4 / 25 ms). Fire tick spreading tried, reverted (worse).
 - 2026-12-18 — Batch 14 step 8: flamethrower (napalm fluid row), remote charges (3 sizes, R chains them 0.2 s apart; big blasts void + scar), jeep (raycast wheels, curbs at 19 m/s, self-rights; 2 by the start), vegetation (6.7k plants in 320 m, 3 draws), residents on routines (1180, commute/stroll by the hour, flee blasts), day–night clock. QA scenarios pass; perf rows not rerun (user gaming).
 - 2026-12-18 — Batch 14 step 7: build mode on B (shop → T): free cursor aims, hold RMB look, strokes, drag boxes, Ctrl = opposite, no game HUD; procgen gallery (every kind × seeds). QA `outskirts-buildmode`.
+- 2026-12-23 — The big world goes 2.4 km down; missiles into one crater keep digging.
+- 2026-12-22 — Hovering chimneys and towers: the support search crossed streets and could not see round shapes; four tests.
