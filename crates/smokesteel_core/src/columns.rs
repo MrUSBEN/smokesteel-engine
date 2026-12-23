@@ -466,7 +466,7 @@ impl<'a> Probe<'a> {
                 return m != 0 && !cut.is_some_and(|c| c.has((y as f32 + 0.5) * VS));
             }
         }
-        (y as f32 + 0.5) * VS <= h
+        (y as f32 + 0.5) * VS <= h || t.heap_count() > 0 && t.cell(x, y, z) != 0
     }
 }
 

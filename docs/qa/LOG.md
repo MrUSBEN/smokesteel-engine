@@ -231,3 +231,8 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view weather-fog: mean diff 5.71, changed 3.8 % (diff-weather-fog.png; `--qa accept` if intended)
   - view weather-storm: mean diff 5.32, changed 8.3 % (diff-weather-storm.png; `--qa accept` if intended)
 - 2026-12-23 — qa quick: 48 passed, 0 failed, 0 notes (215 s)
+- 2026-12-23 — qa quick: 49 passed, 0 failed, 0 notes (216 s)
+- 2026-12-23 — qa quick: 49 passed, 0 failed, 0 notes (195 s)
+- 2026-12-23 — qa quick: 49 passed, 0 failed, 0 notes (220 s)
+- 2026-12-23 — qa quick: 49 passed, 0 failed, 0 notes (211 s)
+- 2026-12-23 — qa quick: 49 passed, 0 failed, 0 notes (221 s)

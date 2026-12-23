@@ -830,3 +830,40 @@ fn missiles_into_a_titan_crater_keep_digging() {
     }
     assert!(first - last > 400.0, "{} m deep", first - last);
 }
+
+/// What a break does not leave as pieces comes down as rubble and none of it is lost: a big hole through a tower leaves
+/// mounds under it, solid and standing on something, and the books balance.
+#[test]
+fn broken_mass_lies_there_as_rubble() {
+    use smokesteel_core::game::Game;
+    use smokesteel_core::math::v3;
+    let kind = |n: &str| smokesteel_core::bigevent::BIG.iter().position(|k| k.name == n).unwrap();
+    let mut g = Game::new_outskirts(3);
+    let ground = g.outskirts.as_ref().unwrap().store.terrain.height(835.0, 852.0);
+    g.pl.p = v3(835.0, ground + 1.0, 760.0);
+    g.god = true;
+    for _ in 0..30 {
+        g.step(1.0 / 60.0);
+    }
+    g.big_event(kind("Mega missile"), v3(835.0, ground + 60.0, 852.0));
+    let mut worst = 0.0f32;
+    for _ in 0..60 * 25 {
+        let t = std::time::Instant::now();
+        g.step(1.0 / 60.0);
+        worst = worst.max(t.elapsed().as_secs_f32() * 1e3);
+    }
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let heaps = t.heaps();
+    let lying: f32 = heaps.iter().map(|h| h.vol + h.more).sum();
+    let air: f32 = g.rubble.lumps.iter().map(|l| l.vol).sum();
+    let (made, wait) = (g.rubble.made, g.rubble.waiting());
+    eprintln!("made {made:.0} m3: {lying:.0} in {} heaps, {air:.0} in {} lumps, {wait:.1} waiting; worst tick {worst:.0} ms", heaps.len(), g.rubble.lumps.len());
+    assert!(made > 50.0, "a mega missile leaves rubble");
+    assert!((lying + air + wait - made).abs() < made * 0.05, "nothing lost");
+    let mut standing = 0;
+    for h in heaps.iter().filter(|h| h.r > 0.5) {
+        let c = v3(h.x, h.y + h.h * 0.3, h.z).cell();
+        standing += (t.cell(c.0, c.1, c.2) != 0) as usize;
+    }
+    assert!(standing > 0 && standing == heaps.iter().filter(|h| h.r > 0.5).count(), "heaps are solid");
+}

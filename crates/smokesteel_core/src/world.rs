@@ -800,7 +800,7 @@ impl World {
         let (xs, ys, zs) = (axis(x), axis(y), axis(z));
         for &a in &xs {
             for &b in &ys {
-                if b < 0 {
+                if b < self.floor() / CS {
                     continue;
                 }
                 for &c in &zs {
@@ -825,6 +825,26 @@ impl World {
                     }
                 }
             }
+        }
+    }
+    /// Chunk (a, b, c) and those beside it look different (rubble the generator already knows of): meshed again, and
+    /// air and water look again, but nothing was damaged: no write to the store, no support or load check.
+    pub fn mark_shown(&mut self, a: i32, b: i32, c: i32) {
+        for (x, y, z) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            if b + y < self.floor() / CS {
+                continue;
+            }
+            let ci = chunk_id(a + x, b + y, c + z);
+            if self.dirty_set.insert(ci) {
+                self.dirty.push(ci);
+            }
+        }
+        let ci = chunk_id(a, b, c);
+        if self.gas_edits_set.insert(ci) {
+            self.gas_edits.push(ci);
+        }
+        if self.col_edits_set.insert(ci) {
+            self.col_edits.push(ci);
         }
     }
     /// `mark_dirty` for many cells at once (a house breaking off): each chunk they touch (and the chunk beside a

@@ -761,6 +761,7 @@ impl Game {
         if o.area {
             let _t = crate::bodies::Tdbg::new("cw_bodies");
             self.piece_burst.1 += chunks.len() as u32;
+            let flew: usize = chunks.iter().map(|c| c.len()).sum();
             for piece in chunks {
                 let np = piece.len() as f32;
                 let (sx, sy, sz) = piece.iter().fold((0.0, 0.0, 0.0), |a, q| (a.0 + q.i as f32, a.1 + q.j as f32, a.2 + q.k as f32));
@@ -776,6 +777,11 @@ impl Game {
                         b.debris = true;
                     }
                 }
+            }
+            // what did not fly off as a chunk comes down as rubble
+            let total: u32 = mass.iter().filter(|(&m, _)| !crate::edit::natural(m)).map(|(_, &n)| n).sum();
+            if let Some((&m, _)) = mass.iter().filter(|(&m, _)| !crate::edit::natural(m)).max_by_key(|e| *e.1) {
+                self.spill(c, r * 0.5, (total as usize).saturating_sub(flew) as f32 * VS.powi(3), m, v3(0.0, r.sqrt(), 0.0));
             }
             // the rest of the broken mass: dust in the material's colour, more for a bigger hole
             if let Some((&m, _)) = mass.iter().max_by_key(|e| *e.1) {

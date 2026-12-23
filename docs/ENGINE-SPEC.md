@@ -1545,6 +1545,37 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
 - The far mesh cache (`LOD_MB`) trims by its overshoot and waits for the result (`TALL_SETTLE`): it used to drop and rebuild
   ~100 MB of downtown in a loop.
 
+## [rubble] What breaking leaves (Built 2026-12-23; `rubble.rs`)
+The user, 2026-12-23: mass that would vanish must come down as crude, sand-like rubble in the building's colours, pour onto the
+first surface (roofs too) and pile up as more lands; pieces that survive stay as they are.
+- **Where from** (`Game::spill`, `spill_parts`): blocks a hole or a crushed storey takes (`weigh_blocks`, sampled: 40 blocks x 27
+  points), what a scar levels (`weigh_ring`: points shared out by size, or one point of a 4 km tower is a mountain), the crumpled end of a coarse piece (`SHARE` = 0.1 of its cells is solid), blast
+  cells that did not fly as chunks, debris that crumbles, crumbs under 20 cells (pooled by 3.2 m tile until 0.6 m3). Natural
+  ground is left out. Big world only.
+- **Lumps** (`Lump`, 96 at most; over it they join): fall, slide down walls, land on the first solid cell. Drawn as 14 rocks
+  strung out behind the fall, trailing dust. They hurt who they land on.
+- **Heaps** (`Heap`, 256 at most; over it the smallest joins its neighbour): a bumpy cone, height 0.6 of its radius, a few numbers in
+  `Terrain`, stamped last by `gen_box` and `Terrain::cell` into empty cells only: solid, diggable, any size. `room` measures the
+  surface; past an edge the excess runs on as a new lump (3 edges at most, `HOPS`, but always over a real drop:
+  roofs grew mushroom caps). A heap 45 m in radius is full (`FULL_M`): more rolls to its foot.
+  A heap swallows small debris in it, comes down again when its footing goes (`check_heaps`, 4 a tick), and is thrown up
+  by a hole that reaches it. Debris under 0.8 m resting on one joins it (`join_heap`).
+- **Cost, and why it is built so.** Falling is free; writing a heap into cells is not. So it grows as one mesh and turns solid
+  once nothing has landed for 0.8 s (`STILL_S`; 5 s at most). `Terrain::cell` finds heaps by 3.2 m tile behind a bit test;
+  the shape is a table. Its cells are marked `World::mark_shown` (mesh, air, water), never `mark_dirty`: as edits they
+  set off store writes, load checks and whole tower slices. Measured against the build before, alternating runs (the machine
+  drifts 4 ms between runs: single ones lie): `meteor-storm` the same, `tower-demolition` (26 charges) about 20 against 17 ms
+  on average, worst frame the same; what is left is more pieces staying alive on the mounds.
+- Coarse pieces do not feel heaps: they sink in to what lies under.
+- **Drawing**: far off or still growing, one shared mesh a shape and material (`mesh::heap`); near, voxels, meshed again
+  once it has lain still 0.5 s (`Near::heap_changed`). Broken blocks half buried in it are drawn only.
+- **Books**: `Rubble::made` = air + heaps + crumbs (test `broken_mass_lies_there_as_rubble`: mega missile, 9500 m3).
+- `has_support` knows pieces balanced on something under their middle (`balanced`), which mounds made common.
+- Script: `heaplist`; metrics `heaps`, `lumps`, `rubble`. QA `outskirts-rubble-heaps`.
+- Open: stress `titan-downtown` reports `hovering` 1: a big coarse piece lying in a pile of others, woken by the audit and
+  at rest again in the same place (it does not float or move). `has_support` and the pair contacts still disagree there.
+- Not yet: heaps are not saved with a project; digging one does not make the rest slide.
+
 ## [blast] Energy against hold (Built 2026-12-22; `blast.rs`)
 One rule for what any blast breaks: every material has a `hold` (by tier: 0.5, 2, 10, 30, 90, 300; rows override: soil,
 grass, ice 1, sandstone 8, asphalt 14, marble 16, basalt 45), every power tier a `PUSH` (0.2, 0.7, 3, 10, 30, 100).

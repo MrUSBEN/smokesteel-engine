@@ -1,0 +1,16 @@
+# What a break does not leave as pieces lies there as mounds of rubble (the user, 2026-12-23): a mega missile through the
+# plaza tower. All of it has landed after a while, on something, and a frame stays short.
+outskirts
+god
+geye 960 70 730
+gaim 835 40 852
+ready
+grocket 6 835 25 852
+wait 1
+expect lumps > 0
+wait 14
+expect lumps == 0
+expect heaps > 0
+expect rubble > 1000
+expect hovering == 0
+expect nonfinite == 0

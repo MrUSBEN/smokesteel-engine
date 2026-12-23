@@ -126,6 +126,8 @@ impl Game {
         }
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
+        self.heaps_out(g, k.crater_r.max(k.level_r).max(k.air_r));
+        let stood = self.weigh_ring(at.x, y, at.z, k.level_r.max(if k.air_r > g.y - y { k.air_r } else { 0.0 }));
         if self.outskirts.is_some() && k.air_r > 0.0 {
             // the part of the sphere under the ground: a crater the size of its cut (first, so the support check after
             // the hole sees the ground that is left)
@@ -135,6 +137,7 @@ impl Game {
                 split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: cut * 0.8, depth: (k.air_r - h) * 0.5, level_r: cut, stump: k.stump, ball: Some((g.y, k.air_r)) });
                 self.throw(v3(at.x, y, at.z), cut * 0.6, 7.0 * cut.sqrt(), self.ground_mat(at), 200, 70);
             }
+            self.spill_levelled(&stood, g);
             let built = self.void_sphere(g, k.air_r);
             if built > 0 {
                 self.throw(g, k.air_r * 0.8, 8.0 * k.air_r.sqrt(), crate::material::id::CONCRETE, 200, 60);
@@ -142,6 +145,7 @@ impl Game {
             }
         } else if self.outskirts.is_some() {
             split = self.apply_scar(Scar { x: at.x, z: at.z, y, r: k.crater_r, depth: k.depth, level_r: k.level_r, stump: k.stump, ball: None });
+            self.spill_levelled(&stood, g);
             self.throw(g, k.level_r * 0.5, 7.0 * k.level_r.sqrt(), self.ground_mat(at), 120, 30);
             self.throw(g, k.level_r * 0.7, 6.0 * k.level_r.sqrt(), crate::material::id::CONCRETE, 120, 20);
         }
@@ -202,6 +206,13 @@ impl Game {
         self.flash.intensity = s.flash;
         let near = (1.0 - hdist(self.cam_pos, g) / k.push_r).max(0.0);
         self.trauma = (self.trauma + near).min(1.0);
+    }
+
+    /// What of `stood` a scar has just levelled comes down as rubble.
+    fn spill_levelled(&mut self, stood: &[(V3, f32, u8)], at: V3) {
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
+        let gone: Vec<_> = stood.iter().filter(|e| { let c = (e.0 + v3(0.01, 0.01, 0.01)).cell(); t.cell(c.0, c.1, c.2) == 0 }).copied().collect();
+        self.spill_parts(gone, at, 6.0);
     }
 
     /// Write scar `sc` into the generator and cut it into what is already in memory: edited store chunks and world

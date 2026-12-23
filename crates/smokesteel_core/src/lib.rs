@@ -66,6 +66,7 @@ pub mod ragdoll;
 pub mod raycast;
 pub mod routines;
 pub mod rocket;
+pub mod rubble;
 pub mod sandbox;
 pub mod sheet;
 pub mod slicer;

@@ -220,6 +220,9 @@ impl Ctx {
             "cols_ms" => g.cols.stats.ms as f64,
             "cols_geom_ms" => g.cols.stats.geom_ms as f64,
             "cols_set" => g.cols.stats.set as f64,
+            "heaps" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.heap_count()) as f64,
+            "lumps" => g.rubble.lumps.len() as f64,
+            "rubble" => g.rubble.made as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {
                 let p = g.pl.p;
@@ -1276,6 +1279,12 @@ impl Ctx {
                     self.log.push(format!("  high body: gap {:.1} m, v {:.2} {:.2} {:.2}, rho {:.0}, cells {}", body_gap(g, b), b.v.x, b.v.y, b.v.z, b.rho, b.m as usize));
                 }
                 self.log.push(format!("fastest body {:.1} m/s, {:.1} m over what is under it, {} cells, {:.0} kg/m³", best.0, best.1, best.2, best.3));
+            }
+            "heaplist" => {
+                for h in g.outskirts.iter().flat_map(|o| o.store.terrain.heaps()) {
+                    self.log.push(format!("heap {} at {:.1} {:.1} {:.1} r {:.1} h {:.1} skirt {:.1} vol {:.0} + {:.0} hops {} of {}", h.id, h.x, h.y, h.z, h.r, h.h, h.skirt, h.vol, h.more, h.hops, smokesteel_core::material::material(h.mat).name));
+                }
+                self.log.push(format!("rubble made {:.0} m3, {} lumps", g.rubble.made, g.rubble.lumps.len()));
             }
             "bodylist" => {
                 // every loose body: id, cells, debris/asleep, seconds still, burning cells, distance from the player

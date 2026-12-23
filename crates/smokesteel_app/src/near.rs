@@ -193,6 +193,35 @@ impl Near {
         self.tracked_at = None;
     }
 
+    /// Rubble came or went over global cell box `lo..hi`: only the chunks there are meshed again, what is shown stays
+    /// until they are.
+    pub fn heap_changed(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        let (a, b) = (lo.map(|v| (v - PAD).div_euclid(SC)), hi.map(|v| (v + PAD - 1).div_euclid(SC)));
+        // (only clusters looked at already: the rest are worked out when they are. A mound can be hundreds of metres wide)
+        let cs: HashSet<CKey> = self.known.keys().chain(self.clusters.keys()).copied().collect();
+        let mut keys = Vec::new();
+        for c in cs {
+            let at = [c.0, c.1, c.2];
+            if (0..3).any(|k| at[k] * CL > b[k] || at[k] * CL + CL <= a[k]) {
+                continue;
+            }
+            // (one not tracked now is looked at again when it is)
+            if !self.clusters.contains_key(&c) {
+                self.known.remove(&c);
+                continue;
+            }
+            for i in 0..CL * CL * CL {
+                let k = [at[0] * CL + i % CL, at[1] * CL + i / (CL * CL), at[2] * CL + (i / CL) % CL];
+                if (0..3).all(|q| k[q] >= a[q] && k[q] <= b[q]) {
+                    keys.push((k[0], k[1], k[2]));
+                }
+            }
+        }
+        keys.sort_unstable();
+        self.changed(&keys, false);
+        self.forget.extend(keys);
+    }
+
     /// Is cluster `c` drawn near (inside the near reach and every chunk of it meshed)?
     pub fn shown(&self, c: CKey) -> bool {
         self.clusters.get(&c).is_some_and(|cl| cl.on)
@@ -463,7 +492,8 @@ fn chunk_content(store: &Store, k: Key) -> bool {
             }
         }
     }
-    !store.terrain.structures.overlapping([o[0] - PAD, o[1] - PAD, o[2] - PAD], [o[0] + SC + PAD, o[1] + SC + PAD, o[2] + SC + PAD]).is_empty()
+    let (lo, hi) = (o.map(|v| v - PAD), o.map(|v| v + SC + PAD));
+    !store.terrain.structures.overlapping(lo, hi).is_empty() || !store.terrain.heaps_in(lo, hi).is_empty()
 }
 
 /// Distance (m) from global point `p` to the nearest point of cluster `c`.
@@ -573,6 +603,7 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
     view.terrain.void_filter(lo, [np, np, np], &mut built);
     let mut any = false;
     let t = &view.terrain;
+    let heaps = t.heaps_in(lo, [lo[0] + np, lo[1] + np, lo[2] + np]);
     for z in 0..np {
         for x in 0..np {
             let (gx, gz) = (lo[0] + x, lo[2] + z);
@@ -583,7 +614,8 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
             for y in 0..np {
                 let gy = lo[1] + y;
                 let sy = (gy - o[1]).div_euclid(SC) + 1;
-                let m = match &srcs[(sx + 3 * sz + 9 * sy) as usize] {
+                let src = &srcs[(sx + 3 * sz + 9 * sy) as usize];
+                let mut m = match src {
                     Src::Edited(c) => c.get(gx.rem_euclid(SC), gy.rem_euclid(SC), gz.rem_euclid(SC)),
                     Src::Gen => {
                         let mut m = Some(built[(x + np * (z + np * y)) as usize]).filter(|&v| v != 255);
@@ -604,6 +636,9 @@ fn mesh_key(view: &Store, k: Key, fill: &HashMap<(i32, i32, i32), f32>, occ: &cr
                         }
                     }
                 };
+                if m == 0 && matches!(src, Src::Gen) {
+                    m = heaps.iter().find(|h| h.has(gx, gy, gz)).map_or(0, |h| h.mat);
+                }
                 if m != 0 && !material(m).smooth {
                     any = true;
                 }

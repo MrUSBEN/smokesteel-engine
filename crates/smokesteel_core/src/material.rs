@@ -75,6 +75,11 @@ pub mod id {
     pub const ZINC: u8 = 65;
     pub const PAVING: u8 = 66;
     pub const ROAD_PAINT: u8 = 67;
+    // what broken buildings leave (`rubble.rs`)
+    pub const RUBBLE: u8 = 68;
+    pub const BRICK_RUBBLE: u8 = 69;
+    pub const PALE_RUBBLE: u8 = 70;
+    pub const DARK_RUBBLE: u8 = 71;
 }
 
 /// What a material is made of, for chemistry (`react::REACTIONS` target bits): a reaction acts on anything whose
@@ -539,7 +544,7 @@ const LAVA: Phase = Phase::Fluid(crate::fluids::fluid::LAVA);
 const METAL_MOTTLE: Pattern = Pattern::Mottle { shift: 2 };
 
 use class::*;
-pub static MATERIALS: crate::live::LiveTable<Material, 68> = crate::live::LiveTable::new([
+pub static MATERIALS: crate::live::LiveTable<Material, 72> = crate::live::LiveTable::new([
     sf(m("Air", 0, 0, 0, 0x000000, NEVER, ""), 0.85, 0.0, 0.0),
     { let mut b = sf(m("Bedrock", 99, FIXED, 0, 0x3b4047, NEVER, "Indestructible"), 0.9, 0.0, 0.08); b.earth = true; b.sigma = 2.0; b },
     {
@@ -747,6 +752,11 @@ pub static MATERIALS: crate::live::LiveTable<Material, 68> = crate::live::LiveTa
     chem(worn(th(pat(sf(sheet(m("Zinc cladding", 3, METAL, 44, 0x3d434a, 1420.0, "Dents · bullets punch holes · torch cuts it"), 0.3, 1.2, 2, 6.0), 0.5, 0.7, 0.06), METAL_MOTTLE), 0.5, 45.0, 250.0, 0.6), 0.15, 0.2), chem::IRON),
     smooth(chem(th(frag(pat(sf(bears(m("Paving", 2, MASONRY, 10, 0x8f8d88, 1500.0, "Sledgehammer · picks"), 10.0), 0.88, 0.0, 0.16), Pattern::Blocks { size: 12, grout: 0x6d6b67 }), 6), 2.0, 1.4, 900.0, 0.9), chem::CARBONATE)),
     smooth(th(pat(sf(bears(m("Road paint", 2, MASONRY, 10, 0xc9c7bd, 900.0, "Road surface · breaks under blasts and picks"), 2.0), 0.75, 0.0, 0.2), Pattern::Noise { base: 100, var: 60 }), 1.8, 0.8, 0.0, 0.92)),
+    // ---- rubble (`[rubble]`) ----
+    th(frag(pat(sf(m("Rubble", 1, SOFT, 3, 0x8a8882, 1500.0, "What a broken building leaves · dig it with any tool"), 0.95, 0.0, 0.6), Pattern::Noise { base: 40, var: 210 }), 6), 1.8, 0.9, 0.0, 0.93),
+    th(frag(pat(sf(m("Brick rubble", 1, SOFT, 3, 0x8c5743, 1500.0, "What a broken building leaves · dig it with any tool"), 0.95, 0.0, 0.6), Pattern::Noise { base: 40, var: 210 }), 6), 1.8, 0.9, 0.0, 0.93),
+    th(frag(pat(sf(m("Pale rubble", 1, SOFT, 3, 0xbdb6a6, 1500.0, "What a broken building leaves · dig it with any tool"), 0.95, 0.0, 0.6), Pattern::Noise { base: 40, var: 210 }), 6), 1.8, 0.9, 0.0, 0.93),
+    th(frag(pat(sf(m("Dark rubble", 1, SOFT, 3, 0x45444a, 1500.0, "What a broken building leaves · dig it with any tool"), 0.95, 0.0, 0.6), Pattern::Noise { base: 40, var: 210 }), 6), 1.8, 0.9, 0.0, 0.93),
 ]);
 
 /// Largest span of any material; bounds how far a structural change can reach (intact generated metal: a 3 m ring

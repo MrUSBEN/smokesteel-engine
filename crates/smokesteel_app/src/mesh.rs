@@ -662,6 +662,34 @@ pub fn rock() -> MeshData {
     m
 }
 
+/// A mound of rubble of unit radius and height, the shape its voxels have (`rubble::profile`), with a foot below 0.
+pub fn heap(shape: u32, mat: u8) -> MeshData {
+    const N: u32 = 28;
+    let f = |x: f32, z: f32| smokesteel_core::rubble::profile(x, z, shape);
+    let h = smokesteel_core::material::material(mat).color;
+    let col = [16, 8, 0].map(|s| ((h >> s) & 255) as f32 / 255.0);
+    let mut m = MeshData::default();
+    for j in 0..=N {
+        for i in 0..=N {
+            let (x, z) = (i as f32 / N as f32 * 2.0 - 1.0, j as f32 / N as f32 * 2.0 - 1.0);
+            let y = f(x, z);
+            let e = 0.04;
+            let n = norm([f(x - e, z) - f(x + e, z), 2.0 * e / 0.6, f(x, z - e) - f(x, z + e)]);
+            m.verts.push(Vertex { pos: [x, if y > 0.0 { y } else { -0.35 }, z], nrm: n, col: [col[0], col[1], col[2], 1.0], surf: mat as f32 });
+        }
+    }
+    for j in 0..N {
+        for i in 0..N {
+            let a = i + j * (N + 1);
+            let q = [a, a + 1, a + N + 1, a + N + 2];
+            if q.iter().any(|&k| m.verts[k as usize].pos[1] > 0.0) {
+                m.idx.extend_from_slice(&[q[0], q[2], q[1], q[1], q[2], q[3]]);
+            }
+        }
+    }
+    m
+}
+
 /// Cylinder along y (three.js CylinderGeometry), radii top/bottom, open ends optional.
 pub fn cylinder(rt: f32, rb: f32, h: f32, seg: u32, caps: bool) -> MeshData {
     let mut m = MeshData::default();

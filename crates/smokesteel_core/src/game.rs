@@ -418,6 +418,9 @@ pub struct Game {
     /// Fires a big event set in its burn ring, lit a few each step (finding each one's ground costs ~2 ms).
     pub blast_fires: Vec<V3>,
     pub scar_boxes: Vec<([i32; 3], [i32; 3])>,
+    /// Where rubble heaps changed (the renderer meshes those chunks again).
+    pub heap_boxes: Vec<([i32; 3], [i32; 3])>,
+    pub rubble: crate::rubble::Rubble,
     pub fire_lights: Vec<(V3, f32)>,
     pub crackle_t: f32,
     /// How long each part of the last `step` took (ms), for the performance overlay.
@@ -703,6 +706,8 @@ impl Game {
             shows: Vec::new(),
             blast_fires: Vec::new(),
             scar_boxes: Vec::new(),
+            heap_boxes: Vec::new(),
+            rubble: Default::default(),
             fire_lights: Vec::new(),
             crackle_t: 0.0,
             prof: Prof::default(),
@@ -1397,6 +1402,7 @@ impl Game {
             }
         }
         self.stab_t += dt;
+        self.step_rubble(dt);
         // (a tick breaks off what waits or looks for more, not both)
         if !self.coarse_q.is_empty() {
             self.drain_coarse(crate::coarse::COARSE_WORK);

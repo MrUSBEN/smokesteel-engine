@@ -188,6 +188,18 @@ impl Body {
     pub fn vs(&self) -> f32 {
         VS * self.scale as f32
     }
+    /// What it is made of, in m³ of solid stuff (a coarse piece's cells are mostly rooms).
+    pub fn volume(&self) -> f32 {
+        self.m * VS.powi(3) * if self.scale > 1 { crate::rubble::SHARE } else { 1.0 }
+    }
+    /// The commonest thing it is made of (glass aside).
+    pub fn main_mat(&self) -> u8 {
+        let mut n = [0u32; 256];
+        for &m in self.gm.iter().step_by(1 + self.gm.len() / 4096) {
+            n[m as usize] += 1;
+        }
+        (1..crate::material::MATERIALS.len()).filter(|&m| !material(m as u8).glass).max_by_key(|&m| n[m]).filter(|&m| n[m] > 0).unwrap_or(crate::material::id::RUBBLE as usize) as u8
+    }
     /// World cells one grid cell stands for (`scale`³).
     #[inline]
     pub fn cell_w(&self) -> f32 {
@@ -389,8 +401,43 @@ impl Game {
             }
         }
         self.bodies.iter().enumerate().any(|(j, o)| {
-            j != bi && o.pos.dist(b.pos) < o.rad + b.rad + 0.3 && low.iter().any(|p| o.touches(*p - v3(0.0, 0.1, 0.0), 0.12))
-        })
+            j != bi && o.pos.dist(b.pos) < o.rad + b.rad + 0.3 && low.iter().any(|p| o.touches(*p - v3(0.0, 0.1, 0.0), 0.12f32.max(o.vs().max(b.vs()) * 0.75)))
+        }) || self.balanced(bi)
+    }
+
+    /// Held higher up than its lowest points (over the tip of a mound, across two stumps): what is under it, world or
+    /// pieces, lies under its centre or on both sides of it.
+    fn balanced(&self, bi: usize) -> bool {
+        let b = &self.bodies[bi];
+        let (w, os) = (&self.world, self.outskirts.as_deref());
+        let near: Vec<&Body> = self.bodies.iter().enumerate().filter(|(j, o)| *j != bi && o.pos.dist(b.pos) < o.rad + b.rad + 0.3).map(|e| e.1).collect();
+        // (a coarse piece touches bricks, as in `has_support`)
+        let n = crate::coarse::B;
+        let mut bricks = std::collections::HashMap::new();
+        let mut world = |p: V3| {
+            let (x, y, z) = p.cell();
+            if b.scale * 2 < n {
+                return solid_at(w, os, x, y, z);
+            }
+            let k = [x.div_euclid(n), y.div_euclid(n), z.div_euclid(n)];
+            *bricks.entry(k).or_insert_with(|| (0..n * n * n / 8).any(|i| solid_at(w, os, k[0] * n + i % (n / 2) * 2, k[1] * n + i / (n * n / 4) * 2, k[2] * n + i / (n / 2) % (n / 2) * 2)))
+        };
+        // (half a cell of a coarse piece is more than that)
+        let gap = 0.1f32.max(b.vs() * 0.5 + 0.05);
+        let held: Vec<V3> = b
+            .samp
+            .iter()
+            .map(|s| b.q.rot(*s))
+            .filter(|d| {
+                // (an underside: nothing of the piece itself just below)
+                let p = *d + b.pos - v3(0.0, gap, 0.0);
+                !b.touches(p - v3(0.0, gap, 0.0), 0.04) && {
+                    world(p) || near.iter().any(|o| o.touches(p, 0.08f32.max(o.vs().max(b.vs()) * 0.5)))
+                }
+            })
+            .map(|d| v3(d.x, 0.0, d.z))
+            .collect();
+        held.iter().any(|a| a.len() < b.rad * 0.25) || held.iter().enumerate().any(|(i, a)| held[..i].iter().any(|c| a.dot(*c) < -0.5 * a.len() * c.len()))
     }
 
     /// Wake sleeping pieces within `r` of `p`. A small wake (a cell burning out, melting, a grain going: `r` up to
@@ -416,6 +463,10 @@ impl Game {
             return None;
         }
         if n < CRUMB {
+            let c = &cells[0];
+            let fv = VS * f.scale as f32;
+            let at = f.q.rot(v3((c.i as f32 + 0.5) * fv, (c.j as f32 + 0.5) * fv, (c.k as f32 + 0.5) * fv) - f.c) + f.pos;
+            self.spill(at, 0.1, n as f32 * fv.powi(3), c.m, v.unwrap_or(V3::ZERO) * 0.5);
             for c in cells {
                 if self.fx.rng.f() < 0.5 {
                     let fv = VS * f.scale as f32;
@@ -948,6 +999,8 @@ impl Game {
         };
         self.bodies[idx].thaw();
         let b = &self.bodies[idx];
+        let (at, vol, bm, bv) = (b.pos, b.volume(), b.main_mat(), b.v);
+        let debris = b.debris;
         let chips: Vec<(V3, [f32; 3])> = (0..b.gm.len())
             .filter(|&k| b.gm[k] != 0)
             .map(|k| {
@@ -963,6 +1016,9 @@ impl Game {
             }
         }
         self.remove_body(id);
+        if debris {
+            self.spill(at, 0.2, vol, bm, bv * 0.5);
+        }
     }
 
     /// Hard cap on awake pieces (the governor's piece budget, S2a): over it, the least-watched pieces stop costing.
@@ -1398,6 +1454,7 @@ impl Game {
                 b.bump = now;
                 let vs = b.vs();
                 let mut left = 0usize;
+                let (mut lost, mut mid) = (0usize, V3::ZERO);
                 for k in 0..b.gm.len() {
                     if b.gm[k] == 0 {
                         continue;
@@ -1406,17 +1463,23 @@ impl Game {
                     let c = b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * vs);
                     if (c - p).dot(out) < deep {
                         b.gm[k] = 0;
+                        lost += 1;
+                        mid += c;
                     } else {
                         left += 1;
                     }
                 }
-                // (a stump of a few blocks: that is the rubble thrown above)
+                // what crumpled comes down as rubble (and a stump of a few blocks with it)
+                let cell = b.cell_w() * VS.powi(3) * crate::rubble::SHARE;
+                let n = lost + if left < 4 { left } else { 0 };
+                let (at, bv) = (if lost > 0 { mid / lost as f32 } else { p }, b.v * 0.3);
                 if left < 4 {
                     self.remove_body(id);
                 } else {
                     b.v = b.v * 0.6;
                     self.split_body(id);
                 }
+                self.spill(at, (long * 0.2).min(6.0), n as f32 * cell, m, bv);
                 return true;
             }
             return false;
@@ -2485,6 +2548,10 @@ impl Game {
         if b.scale > 1 {
             return false;
         }
+        if b.debris && b.rad < crate::rubble::JOINS_M && self.join_heap(id) {
+            return true;
+        }
+        let Some(b) = self.body(id) else { return false };
         let out = body_cells(b);
         // rests on the world: some baked cell sits right above solid world that is not part of this piece
         let set: std::collections::HashSet<(i32, i32, i32)> = out.iter().map(|c| (c.0, c.1, c.2)).collect();

@@ -248,6 +248,12 @@ pub struct Terrain {
     /// as air from then on. A falling 100 m chunk is a few thousand keys, not millions of cleared cells.
     voids: std::sync::RwLock<std::collections::HashSet<(u8, [i32; 3])>>,
     void_n: std::sync::atomic::AtomicUsize,
+    /// Mounds of rubble (`rubble.rs`), on top of everything else.
+    heaps: std::sync::RwLock<Vec<crate::rubble::Heap>>,
+    heap_n: std::sync::atomic::AtomicUsize,
+    heap_tiles: std::sync::RwLock<HeapTiles>,
+    /// A bit for every tile (hashed) a heap ever reached: an empty cell anywhere else asks no lock.
+    heap_bits: [std::sync::atomic::AtomicU64; 64],
     /// Water standing in the craters (`Pool`), and a count that moves with them.
     pools: std::sync::RwLock<Vec<Pool>>,
     pool_n: std::sync::atomic::AtomicUsize,
@@ -288,6 +294,16 @@ fn void_in(v: &std::collections::HashSet<(u8, [i32; 3])>, b: [i32; 3]) -> bool {
         let n = crate::coarse::side(l);
         v.contains(&(l, [b[0].div_euclid(n), b[1].div_euclid(n), b[2].div_euclid(n)]))
     })
+}
+
+/// The shaped heaps over each `HEAP_TILE` tile of the land.
+type HeapTiles = std::collections::HashMap<(i32, i32), Vec<crate::rubble::Heap>>;
+/// Cells a tile side.
+const HEAP_TILE: i32 = 64;
+fn heap_bit(t: (i32, i32)) -> (usize, u64) {
+    let h = (t.0.wrapping_mul(73_856_093) ^ t.1.wrapping_mul(19_349_663)) as u32;
+    let h = (h ^ h >> 15) & 4095;
+    ((h >> 6) as usize, 1 << (h & 63))
 }
 
 /// A big event's mark on the land, as coarse as it is big (S2e "big events at their own size"): a bowl-shaped crater
@@ -425,7 +441,7 @@ impl Scar {
 
 impl Terrain {
     pub fn new(d: TerrainDesc) -> Self {
-        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default(), pools: Default::default(), pool_n: Default::default(), patches: Default::default() };
+        let mut t = Terrain { d, structures: Structures::default(), scars: Default::default(), scar_n: Default::default(), voids: Default::default(), void_n: Default::default(), heaps: Default::default(), heap_n: Default::default(), heap_tiles: Default::default(), heap_bits: std::array::from_fn(|_| Default::default()), pools: Default::default(), pool_n: Default::default(), patches: Default::default() };
         t.structures = crate::structures::place(&t, t.d.start);
         t
     }
@@ -835,6 +851,101 @@ impl Terrain {
             last.get().1
         }
     }
+    pub fn heap_count(&self) -> usize {
+        self.heap_n.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn heaps(&self) -> Vec<crate::rubble::Heap> {
+        if self.heap_count() == 0 { Vec::new() } else { self.heaps.read().unwrap().clone() }
+    }
+    pub(crate) fn heap_at(&self, i: usize) -> Option<crate::rubble::Heap> {
+        self.heaps.read().unwrap().get(i).copied()
+    }
+    /// Add heap `h`, or replace the one with its id.
+    pub(crate) fn put_heap(&self, h: crate::rubble::Heap) {
+        let mut v = self.heaps.write().unwrap();
+        let old = v.iter().position(|o| o.id == h.id);
+        self.tile_heap(old.map(|i| v[i]), Some(h));
+        match old {
+            Some(i) => v[i] = h,
+            None => v.push(h),
+        }
+        self.heap_n.store(v.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Could rubble lie at this cell (a heap reaches its tile), or are its cells stored?
+    pub(crate) fn has_page_or_heap(&self, w: &crate::world::World, c: (i32, i32, i32)) -> bool {
+        let (i, b) = heap_bit((c.0.div_euclid(HEAP_TILE), c.2.div_euclid(HEAP_TILE)));
+        self.heap_bits[i].load(std::sync::atomic::Ordering::Relaxed) & b != 0 || w.mat.has_page(crate::world::idx(c.0, c.1, c.2))
+    }
+    /// Keep the tiles in step with a heap that changed.
+    fn tile_heap(&self, old: Option<crate::rubble::Heap>, new: Option<crate::rubble::Heap>) {
+        let over = |h: &crate::rubble::Heap| {
+            let (a, b) = h.cells();
+            let (x0, x1, z0, z1) = (a[0].div_euclid(HEAP_TILE), (b[0] - 1).div_euclid(HEAP_TILE), a[2].div_euclid(HEAP_TILE), (b[2] - 1).div_euclid(HEAP_TILE));
+            (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| (x, z)))
+        };
+        let mut t = self.heap_tiles.write().unwrap();
+        if let Some(h) = old.filter(|h| h.r > 0.0) {
+            for k in over(&h) {
+                if let Some(v) = t.get_mut(&k) {
+                    v.retain(|o| o.id != h.id);
+                }
+            }
+        }
+        if let Some(h) = new.filter(|h| h.r > 0.0) {
+            for k in over(&h) {
+                let (w, b) = heap_bit(k);
+                self.heap_bits[w].fetch_or(b, std::sync::atomic::Ordering::Relaxed);
+                t.entry(k).or_default().push(h);
+            }
+        }
+    }
+    pub(crate) fn take_heap(&self, id: u32) {
+        let mut v = self.heaps.write().unwrap();
+        self.tile_heap(v.iter().find(|h| h.id == id).copied(), None);
+        v.retain(|h| h.id != id);
+        self.heap_n.store(v.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// `vol` m³ landed at `p`: the heap there takes it (`any`: the nearest one does).
+    pub(crate) fn feed_heap(&self, p: crate::math::V3, vol: f32, mat: u8, any: bool, hops: u8, now: f32) -> bool {
+        let mut v = self.heaps.write().unwrap();
+        let d = |h: &crate::rubble::Heap| (h.x - p.x).hypot(h.z - p.z);
+        let near = |h: &crate::rubble::Heap| d(h) < h.r.max(crate::rubble::Heap::new_r(h.more)) * 0.8 + 1.6 && p.y > h.y - 1.0 && p.y < h.y + h.h + 1.0;
+        let Some(h) = v.iter_mut().filter(|h| any || near(h)).min_by(|a, b| (d(a) + (a.y - p.y).abs()).total_cmp(&(d(b) + (b.y - p.y).abs()))) else { return false };
+        if vol > h.vol + h.more {
+            h.mat = mat;
+        }
+        h.more += vol;
+        h.hops = h.hops.max(hops);
+        h.fed = now;
+        true
+    }
+    /// The heap at `p`, if it is `wide` m in radius or more.
+    pub(crate) fn full_heap(&self, p: crate::math::V3, wide: f32) -> Option<crate::rubble::Heap> {
+        self.heaps.read().unwrap().iter().map(|h| h.grown()).find(|h| h.r >= wide && (h.x - p.x).hypot(h.z - p.z) < h.r && p.y > h.y - 1.0 && p.y < h.y + h.h + 1.0)
+    }
+    /// Up to `n` heaps something landed on, but not since `still`, or last shaped before `old`.
+    pub(crate) fn growing(&self, still: f32, old: f32, n: usize) -> Vec<crate::rubble::Heap> {
+        if self.heap_count() == 0 {
+            return Vec::new();
+        }
+        self.heaps.read().unwrap().iter().filter(|h| h.more > h.vol * 0.02 && (h.fed < still || h.at < old)).take(n).copied().collect()
+    }
+    /// The heaps reaching into the cell box `lo..hi`.
+    pub fn heaps_in(&self, lo: [i32; 3], hi: [i32; 3]) -> Vec<crate::rubble::Heap> {
+        if self.heap_count() == 0 {
+            return Vec::new();
+        }
+        self.heaps.read().unwrap().iter().filter(|h| {
+            let (a, b) = h.cells();
+            h.r > 0.0 && (0..3).all(|k| a[k] < hi[k] && b[k] > lo[k])
+        }).copied().collect()
+    }
+    /// Rubble in the empty cells of a generated box at `o`, `n` cells a side.
+    pub fn heap_fill(&self, o: [i32; 3], n: [i32; 3], out: &mut [u8]) {
+        for h in self.heaps_in(o, [0, 1, 2].map(|k| o[k] + n[k])) {
+            h.stamp(o, n, out, |_, _, _| true);
+        }
+    }
     /// Is brick `b` taken out?
     #[inline]
     pub fn is_void(&self, b: [i32; 3]) -> bool {
@@ -987,6 +1098,23 @@ impl Terrain {
 
     /// Material of the 5 cm cell (cx, cy, cz) in global cell coordinates.
     pub fn cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
+        let m = self.bare_cell(cx, cy, cz);
+        if m != 0 { m } else { self.heap_mat(cx, cy, cz) }
+    }
+    /// Rubble at the cell (0 = none).
+    pub(crate) fn heap_mat(&self, cx: i32, cy: i32, cz: i32) -> u8 {
+        if self.heap_count() == 0 {
+            return 0;
+        }
+        let k = (cx.div_euclid(HEAP_TILE), cz.div_euclid(HEAP_TILE));
+        let (w, b) = heap_bit(k);
+        if self.heap_bits[w].load(std::sync::atomic::Ordering::Relaxed) & b == 0 {
+            return 0;
+        }
+        self.heap_tiles.read().unwrap().get(&k).and_then(|v| v.iter().find(|h| h.has(cx, cy, cz))).map_or(0, |h| h.mat)
+    }
+    /// `cell` without the rubble lying about.
+    fn bare_cell(&self, cx: i32, cy: i32, cz: i32) -> u8 {
         let cs = crate::world::CS;
         if self.is_void([cx.div_euclid(cs), cy.div_euclid(cs), cz.div_euclid(cs)]) {
             return 0;

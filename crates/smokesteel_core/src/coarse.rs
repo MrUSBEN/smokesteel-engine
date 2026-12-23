@@ -1114,7 +1114,7 @@ impl Game {
             let cy = y - g;
             if let Some(t) = &t {
                 let b = [x.div_euclid(B), cy.div_euclid(B), z.div_euclid(B)];
-                if self.coarse.occ(&self.world, t, (0, b)) & SOLID == 0 {
+                if self.coarse.occ(&self.world, t, (0, b)) & SOLID == 0 && t.heaps_in(b.map(|v| v * B), b.map(|v| v * B + B)).is_empty() {
                     g += cy - b[1] * B + 1;
                     continue;
                 }
@@ -1289,12 +1289,16 @@ impl Game {
                 (0..3).all(|a| [x, y, z][a] >= lo[a] && [x, y, z][a] < hi[a]) && in_set([x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)])
             })
             .collect();
+        let mut parts = self.weigh_blocks(&t, &voids);
         self.drop_blocks(&t, &voids, &pages, lo, hi);
-        // loose pieces inside the hole go with it
+        // loose pieces inside the hole go to rubble with it
         let gone: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) < r).map(|b| b.id).collect();
         for id in gone {
+            parts.extend(self.body(id).map(|b| (b.pos, b.volume(), b.main_mat())));
             self.remove_body(id);
         }
+        self.heaps_out(c, r);
+        self.spill_parts(parts, c, (3.0 * r.sqrt()).min(25.0));
         drop(_t2);
         // (what it left hanging is the next ticks' work: the hole and the search were up to 120 ms in one)
         self.coarse.shells.push_back((cc, rr, lmin));

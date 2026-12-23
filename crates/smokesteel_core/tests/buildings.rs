@@ -313,7 +313,7 @@ fn a_blast_leaves_the_same_world_with_warm_or_cold_caches() {
 }
 
 /// The plaza tower with the given share of its depth (from the front) cut out of one storey: did its top come down
-/// within four seconds, and which way did it lean (metres the pieces went towards the cut)?
+/// within four seconds, and which way did it lean (metres its top hangs over towards the cut)?
 fn cut_storey(share: f32) -> (bool, f32) {
     let mut g = plaza();
     let s = placed(&g, 0);
@@ -323,7 +323,6 @@ fn cut_storey(share: f32) -> (bool, f32) {
     let ax = if rot == 1 { 0 } else { 2 };
     let deep = ((s.hi[ax] - s.lo[ax]) as f32 * share) as i32;
     let ot = 2 - ax;
-    let mid = (s.hi[ax] + s.lo[ax]) as f32 * 0.5 * VS;
     for k in 0..4 {
         let (mut lo, mut hi) = ([0, fy + 2, 0], [0, fy + 40, 0]);
         lo[ax] = s.lo[ax] - 2;
@@ -341,11 +340,20 @@ fn cut_storey(share: f32) -> (bool, f32) {
             break;
         }
     }
-    let big: Vec<_> = g.bodies.iter().filter(|b| b.m > 5000.0).collect();
-    let m: f32 = big.iter().map(|b| b.m).sum();
-    let at: f32 = big.iter().map(|b| b.m * [b.pos.x, b.pos.y, b.pos.z][ax]).sum::<f32>() / m.max(1.0);
-    eprintln!("{:.0} % cut: used {:.2}, crushed {}, storeys lost {}, {} pieces, lean {:.2} m, worst tick {worst:.0} ms", share * 100.0, g.loads.last_use, g.loads.crushed, g.loads.collapses, g.coarse_made, mid - at);
-    (g.coarse_made > 0, mid - at)
+    // (on the tick it breaks it has not moved yet: which way it goes shows a second later)
+    if g.coarse_made > 0 {
+        for _ in 0..60 {
+            g.step(1.0 / 60.0);
+        }
+    }
+    // how far the top of the biggest piece hangs over its foot towards the cut (its centre says less: it moves with
+    // whatever crumbled off)
+    let lean = g.bodies.iter().filter(|b| b.m > 5000.0).max_by(|a, b| a.m.total_cmp(&b.m)).map_or(0.0, |b| {
+        let u = b.q.rot(smokesteel_core::math::v3(0.0, 1.0, 0.0));
+        -[u.x, u.y, u.z][ax] * b.h as f32 * b.vs()
+    });
+    eprintln!("{:.0} % cut: used {:.2}, crushed {}, storeys lost {}, {} pieces, lean {:.2} m, worst tick {worst:.0} ms", share * 100.0, g.loads.last_use, g.loads.crushed, g.loads.collapses, g.coarse_made, lean);
+    (g.coarse_made > 0, lean)
 }
 
 /// Weight against strength: a tower that lost a strip of one storey stands on the rest; one left on a third of it
@@ -355,7 +363,7 @@ fn a_tower_stands_on_enough_and_falls_towards_what_it_lost() {
     assert!(!cut_storey(0.12).0, "a strip lost: the rest carries it");
     let (fell, lean) = cut_storey(0.66);
     assert!(fell, "a third of a storey cannot carry the tower");
-    assert!(lean > 0.0, "it leans to the side that was cut: {lean} m");
+    assert!(lean > 0.05, "it leans to the side that was cut: {lean} m");
 }
 
 /// Kinds of building, over a spread of seeds (facades, wings, tiers), stand as built: the 5 cm support rule finds

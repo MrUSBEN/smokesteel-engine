@@ -159,15 +159,24 @@ enum Prim {
     OCyl8,
     /// A broken lump (`mesh::rock`).
     Rock,
+    /// A mound of rubble: shape + `rubble::SHAPES` × material (`mesh::heap`).
+    Heap(u8),
     /// A plant (`plants::build`).
     Plant(u8),
 }
 const BASE_PRIMS: [Prim; 8] = [Prim::Cube, Prim::Cyl, Prim::Cone, Prim::Sph86, Prim::Sph108, Prim::OCyl6, Prim::OCyl8, Prim::Rock];
-const PRIMS: [Prim; 8 + crate::plants::MESHES] = {
-    let mut a = [Prim::Plant(0); 8 + crate::plants::MESHES];
+const HEAP_PRIMS: usize = smokesteel_core::rubble::SHAPES as usize * smokesteel_core::rubble::RUBBLE.len();
+const PRIMS: [Prim; 8 + HEAP_PRIMS + crate::plants::MESHES] = {
+    let mut a = [Prim::Plant(0); 8 + HEAP_PRIMS + crate::plants::MESHES];
     let mut i = 0;
     while i < a.len() {
-        a[i] = if i < 8 { BASE_PRIMS[i] } else { Prim::Plant((i - 8) as u8) };
+        a[i] = if i < 8 {
+            BASE_PRIMS[i]
+        } else if i < 8 + HEAP_PRIMS {
+            Prim::Heap((i - 8) as u8)
+        } else {
+            Prim::Plant((i - 8 - HEAP_PRIMS) as u8)
+        };
         i += 1;
     }
     a
@@ -1075,6 +1084,8 @@ pub struct Renderer {
     /// merges and a draw per chunk, 12 ms a frame).
     near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<PoolMesh>, Option<PoolMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
+    /// Rubble that changed, meshed near once it has lain still a moment: box, last change, first change.
+    heap_wait: Vec<([i32; 3], [i32; 3], std::time::Instant, std::time::Instant)>,
     /// Big new pieces still being meshed (centre, reach in metres): near chunk meshes over them wait, so the world
     /// keeps drawing what broke off until the piece draws itself.
     piece_hold: Vec<(Vec3, f32)>,
@@ -1740,6 +1751,7 @@ impl Renderer {
                     Prim::OCyl6 => mesh::cylinder(1.0, 1.0, 1.0, 6, false),
                     Prim::OCyl8 => mesh::cylinder(1.0, 1.0, 1.0, 8, false),
                     Prim::Rock => mesh::rock(),
+                    Prim::Heap(i) => mesh::heap(*i as u32 % smokesteel_core::rubble::SHAPES, smokesteel_core::rubble::RUBBLE[*i as usize / smokesteel_core::rubble::SHAPES as usize]),
                     Prim::Plant(i) => crate::plants::build(*i as usize),
                 })
             })
@@ -1806,6 +1818,7 @@ impl Renderer {
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
+            heap_wait: Vec::new(),
             piece_hold: Vec::new(),
             near_on: std::collections::HashMap::new(),
             near_off: std::collections::HashMap::new(),
@@ -2366,6 +2379,18 @@ impl Renderer {
                 gr.region_changed([lo[0], lo[2]], [hi[0], hi[2]]);
             }
             self.far_force = true;
+        }
+        // rubble: a mound still growing is drawn as one mesh over the voxels; they are meshed again when it lies still
+        let now = std::time::Instant::now();
+        for (lo, hi) in std::mem::take(&mut game.heap_boxes) {
+            match self.heap_wait.iter_mut().find(|w| (0..3).all(|k| w.0[k] < hi[k] && w.1[k] > lo[k])) {
+                Some(w) => *w = ([0, 1, 2].map(|k| w.0[k].min(lo[k])), [0, 1, 2].map(|k| w.1[k].max(hi[k])), now, w.3),
+                None => self.heap_wait.push((lo, hi, now, now)),
+            }
+        }
+        if let Some(i) = self.heap_wait.iter().position(|w| w.2.elapsed().as_secs_f32() > 0.5 || w.3.elapsed().as_secs_f32() > 4.0) {
+            let w = self.heap_wait.swap_remove(i);
+            near.heap_changed(w.0, w.1);
         }
         drop(_tp);
         let _tn = smokesteel_core::bodies::Tdbg::new("lod_near");
@@ -3751,7 +3776,7 @@ impl Renderer {
             let (ft, wi) = (self.precip.0, self.precip.1);
             // open sky over a point: nothing solid in the 20 m above it
             let open = |p: Vec3| {
-                let (x, y, z) = ((p.x / VS).floor() as i32, (p.y / VS).max(0.0) as i32, (p.z / VS).floor() as i32);
+                let (x, y, z) = ((p.x / VS).floor() as i32, (p.y / VS).floor() as i32, (p.z / VS).floor() as i32);
                 (y..y + 400).step_by(2).all(|yy| game.world.get(x, yy, z) == 0)
             };
             let hash = |i: u32, k: u32| {
@@ -3828,6 +3853,74 @@ impl Renderer {
             let n = self.tmp_mats.len() as u32;
             draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
             shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+        }
+        // rubble: lumps coming down (a handful of rocks each), and mounds where they are not drawn as voxels
+        let first = insts.len() as u32;
+        for l in &game.rubble.lumps {
+            let c = hex(smokesteel_core::material::material(l.mat).color);
+            let r = l.r();
+            for k in 0..14u32 {
+                let h = |i: u32| smokesteel_core::world::hash(l.seed as i32, k as i32, i as i32);
+                // (a falling mass strings out behind itself)
+                let back = h(10) * h(10);
+                let o = Vec3::new(h(1) - 0.5, h(2) - 0.5, h(3) - 0.5) * (1.9 * r) - gv(l.v) * (0.1 * back * l.age.min(1.5));
+                let q = GQuat::from_euler(glam::EulerRot::XYZ, h(4) * 6.0 + l.age * (h(5) - 0.5) * 6.0, h(6) * 6.0, l.age * (h(7) - 0.5) * 6.0);
+                let s = r * (0.2 + h(8) * h(8) * 0.75) * (1.0 - back * 0.4);
+                let k = 0.75 + h(9) * 0.35;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s, s * 0.8, s * 0.9), q, gv(l.p) + o), c.map(|v| v * k), 1.0, [0.0; 3], NO_RECV));
+            }
+        }
+        let n = insts.len() as u32 - first;
+        if n > 0 {
+            draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+            shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+        }
+        if let Some(t) = game.outskirts.as_ref().map(|o| &o.store.terrain) {
+            let mut rocks: Vec<Inst> = Vec::new();
+            for h in t.heaps() {
+                let growing = h.more > h.vol * 0.02;
+                let h = h.grown();
+                let (lo, hi) = h.cells();
+                let (a, b) = (lo.map(|v| v.div_euclid(crate::lod::CLC)), hi.map(|v| (v - 1).div_euclid(crate::lod::CLC)));
+                let voxels = !growing && !self.heap_wait.iter().any(|w| (0..3).all(|k| w.0[k] < hi[k] && w.1[k] > lo[k]))
+                    && (a[1]..=b[1]).all(|y| (a[2]..=b[2]).all(|z| (a[0]..=b[0]).all(|x| self.near_on.contains_key(&(x, y, z)))));
+                let (c0, c1) = (Vec3::new(h.x - h.r, h.y - h.skirt, h.z - h.r), Vec3::new(h.x + h.r, h.y + h.h, h.z + h.r));
+                if !fr_cam.sees(c0, c1) {
+                    continue;
+                }
+                // broken blocks half buried in it (where its surface has not been dug away)
+                if (c0 + c1).distance(gv(game.cam_pos) * 2.0) < 160.0 {
+                    let c = hex(smokesteel_core::material::material(h.mat).color);
+                    for k in 0..(4.0 + h.r * 4.0) as i32 {
+                        let q = |i: i32| smokesteel_core::world::hash(h.id as i32, k, i);
+                        let (a, d) = (q(1) * std::f32::consts::TAU, q(2).sqrt() * h.r * 0.9);
+                        let (x, z) = (h.x + a.cos() * d, h.z + a.sin() * d);
+                        let Some(y) = h.top(x, z) else { continue };
+                        let u = smokesteel_core::math::v3(x, y - 0.15, z).cell();
+                        if game.world.get(u.0, u.1, u.2) == 0 {
+                            continue;
+                        }
+                        let s = (0.12 + q(3) * q(3) * 0.09 * h.r).min(1.6);
+                        let r = GQuat::from_euler(glam::EulerRot::XYZ, q(4) * 6.0, q(5) * 6.0, q(6) * 6.0);
+                        rocks.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(s, s * (0.3 + q(7) * 0.6), s * 0.8), r, Vec3::new(x, y, z)), c.map(|v| v * (0.75 + q(8) * 0.4)), 1.0, [0.0; 3], RECV));
+                    }
+                }
+                if voxels {
+                    continue;
+                }
+                let m = smokesteel_core::rubble::RUBBLE.iter().position(|&m| m == h.mat).unwrap_or(0) as u32;
+                let p = Prim::Heap((h.id % smokesteel_core::rubble::SHAPES + m * smokesteel_core::rubble::SHAPES) as u8);
+                let first = insts.len() as u32;
+                insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(h.r, h.h, h.r), GQuat::IDENTITY, Vec3::new(h.x, h.y - VS, h.z)), [1.0; 3], 1.0, [0.0; 3], RECV));
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(p), first, count: 1 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(p), first, count: 1 });
+            }
+            if !rocks.is_empty() {
+                let (first, n) = (insts.len() as u32, rocks.len() as u32);
+                insts.extend(rocks);
+                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(Prim::Rock), first, count: n });
+            }
         }
         // rockets in flight (global metres: drawn wherever they are)
         let om = game.world_origin();

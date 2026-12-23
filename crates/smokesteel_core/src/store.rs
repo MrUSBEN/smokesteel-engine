@@ -450,6 +450,7 @@ pub fn gen_box(t: &Terrain, o: [i32; 3], out: &mut [u8]) {
         }
         cut_scars(t, o, n, out);
         t.void_filter(o, [n, n, n], out);
+        t.heap_fill(o, [n, n, n], out);
         return;
     }
     let (gl, gh, heaped) = t.patch_bounds(k);
@@ -472,6 +473,7 @@ pub fn gen_box(t: &Terrain, o: [i32; 3], out: &mut [u8]) {
     let structs = t.structures.overlapping(lo, hi);
     if structs.is_empty() {
         t.void_filter(o, [n, n, n], out);
+        t.heap_fill(o, [n, n, n], out);
         return;
     }
     for s in structs {
@@ -479,6 +481,7 @@ pub fn gen_box(t: &Terrain, o: [i32; 3], out: &mut [u8]) {
     }
     cut_scars(t, o, n, out);
     t.void_filter(o, [n, n, n], out);
+        t.heap_fill(o, [n, n, n], out);
 }
 
 /// Clear what scars levelled in the world page at `o`.

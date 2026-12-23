@@ -136,7 +136,7 @@ Each step ends with a test, a QA scenario, a shot and its cost in F3.
 
 ## 11. Asked for after play-test 2026-12-22 (night)
 In this order; the user's words in brackets.
-1. **Nothing is lost when it breaks** ("conserve the mass ... with no performance loss"). Mass that does not survive as a chunk
+1. **Nothing is lost when it breaks** — built 2026-12-23 (`[rubble]`) ("conserve the mass ... with no performance loss"). Mass that does not survive as a chunk
    (blast holes, crushed storeys, crumpled ends, pieces a hole swallows, crumbs) becomes rubble: crude falling blocks metres
    across, in the material they came from, that settle as mounds on the first surface they meet, roofs too, and grow as more
    lands. Pieces that survive stay as they are. A fixed budget a tick; over it, rubble merges into fewer and bigger blocks.

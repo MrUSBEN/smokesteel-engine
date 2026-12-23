@@ -474,6 +474,9 @@ impl Game {
             let out = v3(c.x - (lo[0] + hi[0]) as f32 * 0.5 * VS, 0.3, c.z - (lo[2] + hi[2]) as f32 * 0.5 * VS).norm();
             self.fx.feedback(crate::feedback::Act::Break, m, c, out, 3.0);
         }
+        let parts = self.weigh_blocks(&t, &bricks);
         self.take_blocks(&t, &bricks, lo, hi, last.then_some(foot), storey, lean * LEAN);
+        let c = v3((lo[0] + hi[0]) as f32, (lo[1] + hi[1]) as f32, (lo[2] + hi[2]) as f32) * (0.5 * VS);
+        self.spill_parts(parts, c, 3.0);
     }
 }

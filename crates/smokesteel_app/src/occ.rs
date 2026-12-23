@@ -97,6 +97,7 @@ fn build(store: &Store, k: Key) -> OccChunk {
     }
     let (x0, y0, z0) = (k.0 * SC, k.1 * SC, k.2 * SC);
     let structs = store.terrain.structures.overlapping([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]);
+    let heaps = store.terrain.heaps_in([x0, y0, z0], [x0 + SC, y0 + SC, z0 + SC]);
     // the ground: one height per coarse column; structures sampled at 2³ points per coarse cell (a wall is at
     // least 3 cells thick, so two samples across a 4-cell span always find it)
     // (stamped shape by shape, 255 = no structure there)
@@ -133,7 +134,7 @@ fn build(store: &Store, k: Key) -> OccChunk {
                     }
                     n >= 2
                 };
-                if s {
+                if s || heaps.iter().any(|h| h.has(x0 + cx * OC + OC / 2, y0 + cy * OC + OC / 2, z0 + cz * OC + OC / 2)) {
                     b[cy as usize] |= 1 << (cx + 8 * cz);
                 }
             }
