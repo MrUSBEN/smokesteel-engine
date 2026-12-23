@@ -74,7 +74,7 @@ impl SnapSrc {
     /// broken off whatever lost its path to the ground); otherwise it reaches up to the first all-air layer.
     pub fn take(w: &World, b: [i32; 6], bounded: bool) -> Self {
         let m = MAX_SPAN as i32 + 2;
-        let lo = [b[0] - m - 1, (b[4] - m).max(0) - 1, b[2] - m - 1];
+        let lo = [b[0] - m - 1, (b[4] - m).max(w.floor()) - 1, b[2] - m - 1];
         let up = if bounded { m } else { MAX_UP };
         let n = [b[1] - b[0] + 2 * m + 3, b[5] + up + 2 - lo[1], b[3] - b[2] + 2 * m + 3];
         SnapSrc { b, bounded, mat: w.mat.snapshot(lo, n), crack: w.crack.snapshot(lo, n), burn: w.burn.snapshot(lo, n) }
@@ -92,7 +92,7 @@ impl SnapSrc {
     pub fn fill(self) -> Snap {
         let r = if self.bounded {
             let (b, m) = (self.b, MAX_SPAN as i32 + 2);
-            Region { x0: b[0] - m, x1: b[1] + m, z0: b[2] - m, z1: b[3] + m, y0: (b[4] - m).max(0), y1: b[5] + m }
+            Region { x0: b[0] - m, x1: b[1] + m, z0: b[2] - m, z1: b[3] + m, y0: (b[4] - m).max(self.mat.floor()), y1: b[5] + m }
         } else {
             Region::around_in(&self.mat, self.b)
         };
@@ -170,7 +170,7 @@ impl Region {
                 break;
             }
         }
-        Region { x0, x1, z0, z1, y0: (b[4] - m).max(0), y1 }
+        Region { x0, x1, z0, z1, y0: (b[4] - m).max(mat.floor()), y1 }
     }
 }
 

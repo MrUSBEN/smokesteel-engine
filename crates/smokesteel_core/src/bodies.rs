@@ -2435,12 +2435,12 @@ impl Game {
                     // a coarse piece: empty bricks skipped whole (no page made for every cell of a 400 m fall)
                     g = self.drop_gap(x, y - 1, z, gap);
                 } else {
-                    while g < gap && y - 1 - g >= 0 && !self.world.solid(x, y - 1 - g, z) {
+                    while g < gap && y - 1 - g >= self.world.floor() && !self.world.solid(x, y - 1 - g, z) {
                         g += 1;
                     }
                 }
                 g = g.min(gap);
-                if y - 1 - g < 0 {
+                if y - 1 - g < self.world.floor() {
                     continue;
                 }
                 any = true;
@@ -2537,7 +2537,7 @@ fn body_cells(b: &Body) -> Vec<(i32, i32, i32, usize)> {
     let (x0, y0, z0) = lo.cell();
     let (x1, y1, z1) = hi.cell();
     let mut out: Vec<(i32, i32, i32, usize)> = Vec::new();
-    for y in y0.max(0)..=y1 {
+    for y in y0.max(crate::world::Y_MIN)..=y1 {
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let p = v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
@@ -2753,7 +2753,7 @@ fn dbg_bounds(g: &Game, v: &View, out: &mut Vec<Shape>) {
 fn dbg_fmask(g: &Game, v: &View, out: &mut Vec<Shape>) {
     let r = ((v.r.min(3.0)) / VS).ceil() as i32;
     let (cx, cy, cz) = v.c.cell();
-    for y in (cy - r).max(0)..cy + r {
+    for y in (cy - r).max(crate::world::Y_MIN)..cy + r {
         for z in cz - r..cz + r {
             for x in cx - r..cx + r {
                 if g.world.fmask[crate::world::idx(x, y, z)] != 0 && out.len() < 20000 {

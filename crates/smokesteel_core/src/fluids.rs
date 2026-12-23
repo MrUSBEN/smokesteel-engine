@@ -461,6 +461,8 @@ impl Smoke {
 pub const WMAX: usize = 10000;
 /// Pool slots only grains knocked loose may take (see `Water::full`).
 pub const GRAIN_RESERVE: usize = 2000;
+/// A drop lower than this (m) is out of the world (through the floor: a fault).
+const UNDER: f32 = crate::world::Y_MIN as f32 * crate::world::VS - 1.0;
 /// Kernel radius: two particle spacings (particles start one per 5 cm cell).
 const H: f32 = 0.1;
 const H2: f32 = H * H;
@@ -1768,7 +1770,7 @@ impl Water {
         while i > 0 {
             i -= 1;
             let ll = FLUIDS[self.kind[i] as usize].lone_life;
-            if self.p[i].y < -1.0 || !self.p[i].y.is_finite() || (ll > 0.0 && self.lone[i] > ll) || self.mass[i] <= 0.0 {
+            if self.p[i].y < UNDER || !self.p[i].y.is_finite() || (ll > 0.0 && self.lone[i] > ll) || self.mass[i] <= 0.0 {
                 self.del(i);
             }
         }
@@ -2130,7 +2132,7 @@ impl Blood {
                 continue;
             }
             self.p[i] = q;
-            if body_at(q) || q.y < -1.0 || self.life[i] <= 0.0 || !q.y.is_finite() {
+            if body_at(q) || q.y < UNDER || self.life[i] <= 0.0 || !q.y.is_finite() {
                 self.del(i);
                 continue;
             }

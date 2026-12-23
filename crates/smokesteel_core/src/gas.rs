@@ -23,6 +23,8 @@ use crate::world::{idx, in_bounds, NX, NY, NZ, VS};
 
 /// Voxels per gas cell along each axis, and the cell size (m).
 pub const GC: i32 = 4;
+/// Lowest gas cell row of a big world (a room's is 0).
+pub const GMIN: i32 = crate::world::Y_MIN / GC;
 pub const GSIZE: f32 = VS * GC as f32;
 /// The test room's gas volume (gas cells): there the air leaves through its sides and its top at 4 m, as before
 /// the world was global. Big worlds have no box: gas goes where it drifts, and leaves `SKY` cells above where it
@@ -527,7 +529,7 @@ impl Act {
             org.push(s);
             for (dx, dy, dz) in DIRS {
                 let o = (s.0 + dx * PG, s.1 + dy * PG, s.2 + dz * PG);
-                if o.1 >= 0 && meets(o) {
+                if o.1 >= GMIN && meets(o) {
                     org.push(o);
                 }
             }
@@ -537,7 +539,7 @@ impl Act {
         let slot: CellMap<u32> = org.iter().enumerate().map(|(n, o)| (gidx(o.0, o.1, o.2), n as u32)).collect();
         let nb = org
             .iter()
-            .map(|o| DIRS.map(|(dx, dy, dz)| if o.1 + dy * PG < 0 { u32::MAX } else { slot.get(&gidx(o.0 + dx * PG, o.1 + dy * PG, o.2 + dz * PG)).copied().unwrap_or(u32::MAX) }))
+            .map(|o| DIRS.map(|(dx, dy, dz)| if o.1 + dy * PG < GMIN { u32::MAX } else { slot.get(&gidx(o.0 + dx * PG, o.1 + dy * PG, o.2 + dz * PG)).copied().unwrap_or(u32::MAX) }))
             .collect();
         Act { org, nb }
     }
@@ -822,9 +824,10 @@ impl Game {
         let lvl = self.gov.get(crate::governor::knob::GAS_FLOOR);
         let top = if self.gas.bounded || lvl >= 1.0 { self.gas.top(bx.sky) } else { self.gas.top(bx.sky - SKY + (SKY as f32 * lvl.max(0.3)) as i32) };
         let bounded = self.gas.bounded;
+        let floor = if bounded { 0 } else { GMIN };
         // what is above a lowered vent height has left into the sky (cleared once: the box then stays under it)
         if bx.hi.1 > top {
-            for y in (top + 1).max(0)..=bx.hi.1 {
+            for y in (top + 1).max(GMIN)..=bx.hi.1 {
                 for z in bx.lo.2..=bx.hi.2 {
                     for x in bx.lo.0..=bx.hi.0 {
                         let i = gidx(x, y, z);
@@ -840,7 +843,7 @@ impl Game {
         }
         // grow the box by two cells for spreading
         let (lo, hi) = (bx.lo, bx.hi);
-        let lo = if bounded { ((lo.0 - 2).max(0), (lo.1 - 2).max(0), (lo.2 - 2).max(0)) } else { (lo.0 - 2, (lo.1 - 2).max(0), lo.2 - 2) };
+        let lo = if bounded { ((lo.0 - 2).max(0), (lo.1 - 2).max(0), (lo.2 - 2).max(0)) } else { (lo.0 - 2, (lo.1 - 2).max(GMIN), lo.2 - 2) };
         let hi = if bounded { ((hi.0 + 2).min(GX - 1), (hi.1 + 2).min(top), (hi.2 + 2).min(GZ - 1)) } else { (hi.0 + 2, (hi.1 + 2).min(top), hi.2 + 2) };
         // only the pages holding gas or warm air are stepped (and the pages around them, which the gas can reach this
         // tick): a cloud's box grows over a whole burning street while most of it is clean air
@@ -892,7 +895,7 @@ impl Game {
             }
             // the cells below toward -x, -y and -z: looked up when they are not stepped themselves
             for (ax, ay, az, d) in [(x - 1, y, z, 1), (x, y - 1, z, DOWN), (x, y, z - 1, 3)] {
-                if ay < 0 || act.toward(j as usize, d).is_some_and(|k| stepped[k]) {
+                if ay < GMIN || act.toward(j as usize, d).is_some_and(|k| stepped[k]) {
                     continue;
                 }
                 let i = gidx(ax, ay, az);
@@ -957,7 +960,7 @@ impl Game {
                     let (ax, ay, az) = (x + dx, y + dy, z + dz);
                     let inside = gr.has(ax, ay, az) && ay <= top;
                     // the floor of the world is closed; its sides and top are open sky
-                    if !inside && ay < 0 {
+                    if !inside && ay < floor {
                         continue;
                     }
                     let pass = if inside { lpass(j, x, y, z, d) } else { o };
@@ -987,7 +990,7 @@ impl Game {
                 if v != 0.0 {
                     let dy = if v > 0.0 { 1 } else { -1 };
                     let ay = y + dy;
-                    let to_open = if ay > top { o } else if ay < 0 { 0.0 } else { lpass(j, x, y, z, if dy > 0 { UP } else { DOWN }) };
+                    let to_open = if ay > top { o } else if ay < floor { 0.0 } else { lpass(j, x, y, z, if dy > 0 { UP } else { DOWN }) };
                     let r = (v.abs() * tick / h).min(0.5) * to_open;
                     if r > 0.0 {
                         out.vdy = dy as i8;
@@ -1068,7 +1071,7 @@ impl Game {
                 match step(j as u32, d) {
                     // out of the box: vented (or into the box's edge next tick)
                     None => {
-                        if !(y + dy < 0) {
+                        if !(y + dy < floor) {
                             nbs[nn] = (usize::MAX, true);
                             nn += 1;
                         }
@@ -1256,7 +1259,7 @@ impl Game {
         let mut todo: Vec<(usize, i32, i32, i32)> = Vec::new();
         for &c in chunks {
             let (cx, cy, cz) = crate::world::chunk_xyz(c);
-            for y in (cy * PER - 1).max(0)..(cy + 1) * PER {
+            for y in (cy * PER - 1).max(GMIN)..(cy + 1) * PER {
                 for z in cz * PER - 1..(cz + 1) * PER {
                     for x in cx * PER - 1..(cx + 1) * PER {
                         let i = gidx(x, y, z);

@@ -804,3 +804,29 @@ fn falling_towers_smash_what_they_land_on_and_crumple() {
     assert!(crumpled, "a piece past the cap crumples and stays instead of vanishing");
     assert!(smashed, "and one breaks into what it lands on");
 }
+
+/// Missiles into the same spot keep digging: the ground gets lower with each one, hundreds of metres down, and rock
+/// still lies under it (play-test 2026-12-22: a Titan's crater reached the end of the world and nothing dug after it).
+#[test]
+fn missiles_into_a_titan_crater_keep_digging() {
+    use smokesteel_core::game::Game;
+    use smokesteel_core::math::v3;
+    let kind = |n: &str| smokesteel_core::bigevent::BIG.iter().position(|k| k.name == n).unwrap();
+    let mut g = Game::new_outskirts(3);
+    let (x, z) = (576.5, 560.7);
+    let ground = |g: &Game| g.outskirts.as_ref().unwrap().store.terrain.height(x, z);
+    let first = ground(&g);
+    let mut last = first;
+    for n in ["Titan missile", "Mega missile", "Mega missile", "Mega missile", "Titan missile", "Titan missile"] {
+        let t = std::time::Instant::now();
+        g.big_event(kind(n), v3(x, last, z));
+        let now = ground(&g);
+        eprintln!("{n}: ground {:.0} -> {:.0} m, {:.0} ms", last - first, now - first, t.elapsed().as_secs_f32() * 1e3);
+        assert!(now < last - 10.0, "{n} digs");
+        let at = |y: f32| g.world.get((x / VS) as i32, (y / VS).floor() as i32, (z / VS) as i32);
+        assert_eq!(at(now + 1.0), 0, "open above the new ground");
+        assert_eq!(at(now - 5.0), smokesteel_core::material::id::ROCK, "rock under it");
+        last = now;
+    }
+    assert!(first - last > 400.0, "{} m deep", first - last);
+}

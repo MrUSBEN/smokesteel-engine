@@ -1754,6 +1754,6 @@ fn gap_under(g: &smokesteel_core::Game, p: smokesteel_core::V3) -> f32 {
     let vs = smokesteel_core::world::VS;
     let (x, z) = ((p.x / vs).floor() as i32, (p.z / vs).floor() as i32);
     let y0 = (p.y / vs).floor() as i32;
-    let under = (0..y0).rev().find(|&y| g.world.solid(x, y, z)).map_or(0.0, |y| (y + 1) as f32 * vs);
+    let under = (g.world.floor()..y0).rev().find(|&y| g.world.solid(x, y, z)).map_or(0.0, |y| (y + 1) as f32 * vs);
     p.y - under
 }

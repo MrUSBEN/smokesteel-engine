@@ -355,7 +355,7 @@ impl Game {
         vh.comp = comp;
         vh.spin += speed_f * dt / k.wheel_r;
         // fell out of the world: put it back on the ground where it went in
-        if vh.pos.y < -50.0 || !vh.pos.y.is_finite() {
+        if vh.pos.y < crate::world::Y_MIN as f32 * crate::world::VS - 50.0 || !vh.pos.y.is_finite() {
             vh.pos.y = 80.0;
             vh.v = V3::ZERO;
             vh.w = V3::ZERO;

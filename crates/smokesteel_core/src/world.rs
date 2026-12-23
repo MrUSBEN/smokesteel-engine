@@ -38,21 +38,24 @@ const PS3: usize = (CS * CS * CS) as usize;
 pub(crate) const B: u32 = 21;
 const M: usize = (1 << B) - 1;
 const BIAS: i32 = 1 << 20;
+/// Lowest cell row of a big world: bedrock from here down (2457.6 m under height 0; whole blocks of every size,
+/// `coarse.rs`). A room's floor is row 0 (`Layer::floor`).
+pub const Y_MIN: i32 = -49152;
 /// Highest cell row (exclusive).
 pub const Y_MAX: i32 = 1 << 20;
 
 /// Packed id of global cell (x, y, z) (valid when `in_bounds`).
 #[inline]
 pub fn idx(x: i32, y: i32, z: i32) -> usize {
-    ((x + BIAS) as usize & M) | (((z + BIAS) as usize & M) << B) | ((y as usize & M) << (2 * B))
+    ((x + BIAS) as usize & M) | (((z + BIAS) as usize & M) << B) | (((y + BIAS) as usize & M) << (2 * B))
 }
 #[inline]
 pub fn in_bounds(x: i32, y: i32, z: i32) -> bool {
-    y >= 0 && y < Y_MAX && x > -BIAS && x < BIAS && z > -BIAS && z < BIAS
+    y >= Y_MIN && y < Y_MAX && x > -BIAS && x < BIAS && z > -BIAS && z < BIAS
 }
 #[inline]
 pub fn xyz(i: usize) -> (i32, i32, i32) {
-    ((i & M) as i32 - BIAS, ((i >> (2 * B)) & M) as i32, ((i >> B) & M) as i32 - BIAS)
+    ((i & M) as i32 - BIAS, ((i >> (2 * B)) & M) as i32 - BIAS, ((i >> B) & M) as i32 - BIAS)
 }
 /// Render chunk (page) id of the chunk at chunk coordinates (cx, cy, cz): the packed id of its first cell.
 #[inline]
@@ -197,6 +200,8 @@ thread_local! {
 /// the page from the default).
 #[derive(Clone)]
 pub struct Layer {
+    /// Lowest row that is not bedrock (set by `World::with_def`).
+    floor: i32,
     def: Def,
     gen: Arc<GenCache>,
     // open addressing: page key -> slot
@@ -210,10 +215,14 @@ pub struct Layer {
 const EMPTY: u64 = u64::MAX;
 
 impl Layer {
+    #[inline]
+    pub fn floor(&self) -> i32 {
+        self.floor
+    }
     pub fn new(def: Def) -> Layer {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let gen = Arc::new(GenCache::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        Layer { def, gen, keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() }
+        Layer { floor: 0, def, gen, keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() }
     }
     /// The generated page with key `k` (a `Gen` default only), from the cache or made now.
     /// Generated pages this layer's cache holds (full pages, flat ones) and its own written pages (memory report).
@@ -377,13 +386,13 @@ impl Layer {
     /// default and generator (shared cache): reads of the box from it match this layer, on any thread, without the
     /// generator having run here (a support check copies a building this way and generates on its worker).
     pub fn snapshot(&self, lo: [i32; 3], n: [i32; 3]) -> Layer {
-        let mut out = Layer { def: self.def.clone(), gen: self.gen.clone(), keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() };
+        let mut out = Layer { floor: self.floor, def: self.def.clone(), gen: self.gen.clone(), keys: vec![EMPTY; 64], slots: vec![0; 64], used: 0, pages: Vec::new(), page_keys: Vec::new() };
         if self.pages.is_empty() {
             return out;
         }
         let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
         let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
-        for py in p0[1].max(0)..=p1[1] {
+        for py in p0[1].max(self.floor / CS)..=p1[1] {
             for pz in p0[2]..=p1[2] {
                 for px in p0[0]..=p1[0] {
                     let k = page_key(idx(px * CS, py * CS, pz * CS));
@@ -433,13 +442,13 @@ impl Layer {
                 return;
             }
             let mut gen = [0u8; PS3];
-            let have = if py < 0 { None } else { self.page(idx(po[0], po[1], po[2])) };
+            let have = if po[1] < self.floor { None } else { self.page(idx(po[0], po[1], po[2])) };
             if cfill && have.is_none() {
                 return;
             }
             let need_gen = have.is_none() || want_def;
             if need_gen {
-                if py < 0 {
+                if po[1] < self.floor {
                     gen.fill(id::BEDROCK);
                 } else {
                     match &self.def {
@@ -488,7 +497,7 @@ impl Layer {
                     for pz in p0[2]..=p1[2] {
                         for px in p0[0]..=p1[0] {
                             let po = [px * CS, py * CS, pz * CS];
-                            if py < 0 {
+                            if po[1] < self.floor {
                                 tmp.fill(id::BEDROCK);
                             } else {
                                 tmp.copy_from_slice(&self.gen_page(page_key(idx(po[0], po[1], po[2])))[..]);
@@ -515,7 +524,7 @@ impl Layer {
         let p0 = [0, 1, 2].map(|a| lo[a].div_euclid(CS));
         let p1 = [0, 1, 2].map(|a| (lo[a] + n[a] - 1).div_euclid(CS));
         let cdef = if let Def::Const(v) = self.def { Some(v) } else { None };
-        for py in p0[1].max(0)..=p1[1] {
+        for py in p0[1].max(self.floor / CS)..=p1[1] {
             for pz in p0[2]..=p1[2] {
                 for px in p0[0]..=p1[0] {
                     let po = [px * CS, py * CS, pz * CS];
@@ -581,7 +590,7 @@ impl Layer {
         }
         // first the new state, then the pages: one made from the old state is either dropped here or not kept
         self.gen.id.store(Self::next_gen(), std::sync::atomic::Ordering::SeqCst);
-        for y in p0[1].max(0)..=p1[1] {
+        for y in p0[1].max(self.floor / CS)..=p1[1] {
             for z in p0[2]..=p1[2] {
                 for x in p0[0]..=p1[0] {
                     let k = page_key(idx(x * CS, y * CS, z * CS));
@@ -743,7 +752,8 @@ impl World {
     }
     /// A world whose untouched cells come from a generator: `mat` its materials, `shade` their shades.
     pub fn with_def(mat: Def, shade: Def) -> Self {
-        World {
+        let floor = if matches!(mat, Def::Gen { .. }) { Y_MIN } else { 0 };
+        let mut w = World {
             mat: Layer::new(mat),
             shade: Layer::new(shade),
             crack: Layer::new(Def::Const(0)),
@@ -766,7 +776,16 @@ impl World {
             grain_wake: Vec::new(),
             bad_cell: None,
             shade_origin: (0, 0, 0),
+        };
+        for l in [&mut w.mat, &mut w.shade, &mut w.crack, &mut w.burn, &mut w.owner, &mut w.fmask] {
+            l.floor = floor;
         }
+        w
+    }
+    /// Lowest row that is not bedrock.
+    #[inline]
+    pub fn floor(&self) -> i32 {
+        self.mat.floor
     }
     /// Mark the chunk of a cell (and neighbouring chunks when it sits on a chunk border) for remeshing.
     pub fn mark_dirty(&mut self, x: i32, y: i32, z: i32) {
@@ -1061,7 +1080,7 @@ impl World {
         let task = |t: usize| {
             let (px, pz, py) = (p0[0] + (t % pn[0]) as i32, p0[2] + ((t / pn[0]) % pn[2]) as i32, p0[1] + (t / (pn[0] * pn[2])) as i32);
             let po = [px * CS, py * CS, pz * CS];
-            let have = if py < 0 { None } else { self.shade.page(idx(po[0], po[1], po[2])) };
+            let have = if po[1] < self.shade.floor { None } else { self.shade.page(idx(po[0], po[1], po[2])) };
             let a = [0, 1, 2].map(|k| lo[k].max(po[k]));
             let b = [0, 1, 2].map(|k| (lo[k] + n[k]).min(po[k] + CS));
             for y in a[1]..b[1] {
@@ -1089,7 +1108,7 @@ impl World {
     }
 
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
-        if y < 0 {
+        if y < self.mat.floor {
             // under the world: bedrock
             id::BEDROCK
         } else if in_bounds(x, y, z) {
@@ -1110,7 +1129,7 @@ impl World {
     /// `fsolid` through a cache of the pages read (for code reading a small neighbourhood cell by cell).
     #[inline]
     pub fn fsolid_in<'a>(&'a self, c: &mut FsolidCache<'a>, x: i32, y: i32, z: i32) -> bool {
-        if y < 0 {
+        if y < self.mat.floor {
             return true;
         }
         if !in_bounds(x, y, z) {

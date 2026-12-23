@@ -309,7 +309,7 @@ impl Game {
                 went_off = true;
                 continue;
             }
-            if r.p.y < -500.0 {
+            if r.p.y < crate::world::Y_MIN as f32 * crate::world::VS - 50.0 {
                 self.rockets.swap_remove(i);
                 continue;
             }

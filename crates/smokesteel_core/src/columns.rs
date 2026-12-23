@@ -451,7 +451,7 @@ impl<'a> Probe<'a> {
     }
     #[inline]
     pub fn solid(&mut self, x: i32, y: i32, z: i32) -> bool {
-        if y < 0 {
+        if y < self.w.floor() {
             return true;
         }
         let Some(t) = self.t else { return self.w.solid(x, y, z) };
@@ -474,7 +474,7 @@ impl<'a> Probe<'a> {
 /// looks up for air first; `WALL` if there is none within `SCAN_UP` (a column inside a hill or a wall).
 pub fn scan_bed(w: &mut Probe, x: f32, z: f32, ref_y: f32) -> f32 {
     let (cx, cz) = ((x / VS).floor() as i32, (z / VS).floor() as i32);
-    let mut y = ((ref_y / VS).floor() as i32).max(0);
+    let mut y = ((ref_y / VS).floor() as i32).max(w.w.floor());
     if w.solid(cx, y, cz) {
         let mut up = 1;
         while up <= SCAN_UP && w.solid(cx, y + up, cz) {
@@ -486,7 +486,7 @@ pub fn scan_bed(w: &mut Probe, x: f32, z: f32, ref_y: f32) -> f32 {
         return (y + up) as f32 * VS;
     }
     let end = y - SCAN_DOWN;
-    while y > end && y >= 0 && !w.solid(cx, y, cz) {
+    while y > end && y >= w.w.floor() && !w.solid(cx, y, cz) {
         y = w.air_to(cx, y, cz) - 1;
     }
     (y.max(end) + 1) as f32 * VS
@@ -2308,10 +2308,10 @@ impl crate::game::Game {
                         // already there, so ice thickens downward
                         let thick = (ytop - (f.bot / VS).round() as i32).max(1);
                         let mut y = ytop - 1;
-                        while y > ytop - 60 && y > 0 && self.world.solid(x, y, z) {
+                        while y > ytop - 60 && y > self.world.floor() && self.world.solid(x, y, z) {
                             y -= 1;
                         }
-                        for yy in (y - thick + 1).max(0)..=y {
+                        for yy in (y - thick + 1).max(self.world.floor())..=y {
                             if !self.world.solid(x, yy, z) {
                                 self.world.set(x, yy, z, f.mat);
                                 self.world.mark_dirty(x, yy, z);
@@ -2323,10 +2323,10 @@ impl crate::game::Game {
                     }
                     // down from the surface to what it lies on (at most 3 m: a column's bed is its own)
                     let mut y = ytop;
-                    while y > ytop - 60 && y >= 0 && !self.world.solid(x, y, z) {
+                    while y > ytop - 60 && y >= self.world.floor() && !self.world.solid(x, y, z) {
                         y -= 1;
                     }
-                    if y < 0 || !self.world.solid(x, y, z) {
+                    if y < self.world.floor() || !self.world.solid(x, y, z) {
                         continue;
                     }
                     // it fills up from what it lies on, so it is held up: no support check (the 31 ms spike)

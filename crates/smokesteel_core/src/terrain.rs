@@ -419,7 +419,7 @@ impl Scar {
         let r = self.reach();
         let c = |v: f32| (v / VS).floor() as i32;
         let up = self.ball.map_or(60.0, |(y, b)| (y + b - self.y + 1.0).max(60.0));
-        ([c(self.x - r), c(self.y - self.depth - 2.0).max(0), c(self.z - r)], [c(self.x + r) + 1, c(self.y + up + if self.r >= SLUMP_FROM { self.r * SLUMP_R } else { 0.0 }), c(self.z + r) + 1])
+        ([c(self.x - r), c(self.y - self.depth - 2.0).max(crate::world::Y_MIN), c(self.z - r)], [c(self.x + r) + 1, c(self.y + up + if self.r >= SLUMP_FROM { self.r * SLUMP_R } else { 0.0 }), c(self.z + r) + 1])
     }
 }
 

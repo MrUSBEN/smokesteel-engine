@@ -42,7 +42,7 @@ pub fn window_origin(g: V3) -> (i32, i32, i32) {
     let al = |v: f32| (v / CS as f32).floor() as i32 * CS;
     let ox = al(g.x / VS - NX as f32 * 0.5);
     let oz = al(g.z / VS - NZ as f32 * 0.5);
-    let oy = al(g.y / VS - FLOOR_CELLS as f32).max(0);
+    let oy = al(g.y / VS - FLOOR_CELLS as f32).max(crate::world::Y_MIN);
     (ox, oy, oz)
 }
 
@@ -72,8 +72,8 @@ impl Game {
     /// The point on top of the highest solid cell in `p`'s column, searching down from 60 m above it.
     pub fn top_of_column(&self, p: V3) -> V3 {
         let (x, z) = ((p.x / VS).floor() as i32, (p.z / VS).floor() as i32);
-        let y0 = ((p.y + 60.0) / VS) as i32;
-        let top = (0..y0.max(1)).rev().find(|&y| self.world.solid(x, y, z)).map_or(0, |y| y + 1);
+        let y0 = ((p.y + 60.0) / VS).floor() as i32;
+        let top = (self.world.floor()..y0.max(self.world.floor() + 1)).rev().find(|&y| self.world.solid(x, y, z)).map_or(self.world.floor(), |y| y + 1);
         v3(p.x, top as f32 * VS, p.z)
     }
 

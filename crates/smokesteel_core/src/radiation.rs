@@ -139,7 +139,7 @@ impl Game {
             if a > 0.0 {
                 let p = self.water.p[i];
                 let (x, y, z) = gcell(p);
-                if x < 0 || y < 0 || z < 0 {
+                if !crate::gas::gin(x, y, z) {
                     continue;
                 }
                 let e = sums.entry(gidx(x, y, z)).or_insert((V3::ZERO, 0.0));
@@ -192,7 +192,7 @@ fn dbg_dose(g: &Game, v: &View, out: &mut Vec<Mark>) {
     let cost = g.rad.clusters.len().max(1);
     let most = (40_000 / cost).min(v.budget);
     let mut n = 0;
-    for y in (cy - r).max(0)..cy + r {
+    for y in (cy - r).max(crate::world::Y_MIN)..cy + r {
         for z in cz - r..cz + r {
             for x in cx - r..cx + r {
                 if n >= most {

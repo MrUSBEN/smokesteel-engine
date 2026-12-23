@@ -394,7 +394,7 @@ impl Store {
                 for z in 0..SC {
                     for x in 0..SC {
                         let (gx, gy, gz) = (ko.0 + x, ko.1 + y, ko.2 + z);
-                        if gy < 0 {
+                        if gy < world::Y_MIN {
                             continue;
                         }
                         let m = c.get(x, y, z);

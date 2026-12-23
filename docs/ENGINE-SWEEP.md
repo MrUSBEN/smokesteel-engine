@@ -142,7 +142,7 @@ In this order; the user's words in brackets.
    lands. Pieces that survive stay as they are. A fixed budget a tick; over it, rubble merges into fewer and bigger blocks.
    Way: falling blocks as a small list, settled mounds as placed structures (cones), so they are solid, breakable, carried by
    the roof under them and drawn at every distance.
-2. **Bedrock kilometres down** ("deep digging is something i would surely want"). The world ends at height 0, ~33 m under the
+2. **Bedrock kilometres down**: depth built 2026-12-23 (`[bigworld]`), the preset bowls still open ("deep digging is something i would surely want"). The world ends at height 0, ~33 m under the
    fields. A Titan's bowl is worked out to ~-150 m but cut off at 0; the next missile bursts at 0, far above that ground, and
    digs nothing. Also: big missiles write a preset bowl (`BIG`, `Scar`) whatever they hit; small blasts already go by energy
    against strength (`[blast]`). Both should.

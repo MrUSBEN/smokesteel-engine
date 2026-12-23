@@ -21,7 +21,7 @@ use crate::bodies::{Frame, Grids};
 use crate::game::Game;
 use crate::math::{v3, Quat, V3};
 use crate::terrain::Terrain;
-use crate::world::{idx, shade_for, xyz, World, CS, VS};
+use crate::world::{idx, shade_for, xyz, World, CS, VS, Y_MIN};
 
 /// Fx-style hash for small integer keys (bricks, flood nodes): SipHash was half the flood's time.
 #[derive(Default)]
@@ -251,7 +251,7 @@ impl Coarse {
         let mut keys: FxSet<[i32; 3]> = FxSet::default();
         let mut near: Vec<[i32; 6]> = Vec::new();
         for (i, b) in boxes.iter().chain(around).enumerate() {
-            let lo = [(b[0] - reach).div_euclid(B), (b[4] - reach).max(0).div_euclid(B), (b[2] - reach).div_euclid(B)];
+            let lo = [(b[0] - reach).div_euclid(B), (b[4] - reach).max(Y_MIN).div_euclid(B), (b[2] - reach).div_euclid(B)];
             let hi = [(b[1] + reach).div_euclid(B), (b[5] + reach).div_euclid(B), (b[3] + reach).div_euclid(B)];
             near.push([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
             if i >= boxes.len() {
@@ -289,7 +289,7 @@ impl Coarse {
         let lo = [0, 1, 2].map(|a| (c[a] - reach).div_euclid(n));
         let hi = [0, 1, 2].map(|a| (c[a] + reach).div_euclid(n));
         let nb = side(lb);
-        let near = vec![([lo[0] * nb, (lo[1] * nb).max(0), lo[2] * nb, hi[0] * nb + nb - 1, hi[1] * nb + nb - 1, hi[2] * nb + nb - 1], lb)];
+        let near = vec![([lo[0] * nb, (lo[1] * nb).max(Y_MIN / B), lo[2] * nb, hi[0] * nb + nb - 1, hi[1] * nb + nb - 1, hi[2] * nb + nb - 1], lb)];
         // rim candidates: blocks of level lb within the shell that hold a structure or a stored page, found top-down
         // (a 150 m hole's shell is ~80k level-1 blocks, nearly all sky: 135 ms when each was asked)
         let mut seeds = Vec::new();
@@ -297,7 +297,7 @@ impl Coarse {
         let ltop = (lb + 3).min(MAX_L);
         let nt = side(ltop) * B;
         let mut stack: Vec<Blk> = Vec::new();
-        for by in (c[1] - reach).max(0).div_euclid(nt)..=(c[1] + reach).div_euclid(nt) {
+        for by in (c[1] - reach).max(Y_MIN).div_euclid(nt)..=(c[1] + reach).div_euclid(nt) {
             for bz in (c[2] - reach).div_euclid(nt)..=(c[2] + reach).div_euclid(nt) {
                 for bx in (c[0] - reach).div_euclid(nt)..=(c[0] + reach).div_euclid(nt) {
                     stack.push((ltop, [bx, by, bz]));
@@ -559,7 +559,7 @@ impl Coarse {
                 for (f, d) in DIRS.iter().enumerate() {
                     let ax = f / 2;
                     let at = if d[ax] < 0 { lo[ax] - 1 } else { lo[ax] + sz };
-                    if ax == 1 && at < 0 {
+                    if ax == 1 && at < Y_MIN / B {
                         continue;
                     }
                     let (ua, va) = match ax {
@@ -705,7 +705,7 @@ impl Coarse {
         let n = side(l) * B;
         let (cx, cy, cz) = p.cell();
         let (a, b) = ([cx, cy, cz].map(|v| (v - cells).div_euclid(n)), [cx, cy, cz].map(|v| (v + cells).div_euclid(n)));
-        (a[1]..=b[1]).any(|y| (a[2]..=b[2]).any(|z| (a[0]..=b[0]).any(|x| y < 0 || self.occ(w, t, (l, [x, y, z])) & SOLID != 0)))
+        (a[1]..=b[1]).any(|y| (a[2]..=b[2]).any(|z| (a[0]..=b[0]).any(|x| y * n < Y_MIN || self.occ(w, t, (l, [x, y, z])) & SOLID != 0)))
     }
 
     pub(crate) fn occ(&mut self, w: &World, t: &Terrain, b: Blk) -> u8 {
@@ -1110,7 +1110,7 @@ impl Game {
     pub(crate) fn drop_gap(&mut self, x: i32, y: i32, z: i32, max: i32) -> i32 {
         let t = self.outskirts.as_ref().map(|o| o.store.terrain.clone());
         let mut g = 0;
-        while g < max && y - g >= 0 {
+        while g < max && y - g >= self.world.floor() {
             let cy = y - g;
             if let Some(t) = &t {
                 let b = [x.div_euclid(B), cy.div_euclid(B), z.div_euclid(B)];
@@ -1230,7 +1230,7 @@ impl Game {
         let r2 = (rr as f32).powi(2);
         let mut stack: Vec<Blk> = Vec::new();
         let nt = side(ltop) * B;
-        for by in (cc[1] - rr).max(0).div_euclid(nt)..=(cc[1] + rr).div_euclid(nt) {
+        for by in (cc[1] - rr).max(Y_MIN).div_euclid(nt)..=(cc[1] + rr).div_euclid(nt) {
             for bz in (cc[2] - rr).div_euclid(nt)..=(cc[2] + rr).div_euclid(nt) {
                 for bx in (cc[0] - rr).div_euclid(nt)..=(cc[0] + rr).div_euclid(nt) {
                     stack.push((ltop, [bx, by, bz]));
@@ -1274,7 +1274,7 @@ impl Game {
             return 0;
         }
         let _t2 = crate::bodies::Tdbg::new("vs_drop");
-        let (lo, hi) = ([cc[0] - rr, (cc[1] - rr).max(0), cc[2] - rr], [cc[0] + rr + 1, cc[1] + rr + 1, cc[2] + rr + 1]);
+        let (lo, hi) = ([cc[0] - rr, (cc[1] - rr).max(Y_MIN), cc[2] - rr], [cc[0] + rr + 1, cc[1] + rr + 1, cc[2] + rr + 1]);
         let set: FxSet<Blk> = voids.iter().copied().collect();
         let in_set = |b: [i32; 3]| (0..=MAX_L).any(|l| {
             let n = side(l);

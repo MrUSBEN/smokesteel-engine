@@ -112,7 +112,7 @@ fn section(f: &Frame, w: Option<(&World, &Terrain)>, y: i32, out: &mut [u8]) {
     let Some((w, t)) = w else { return };
     let void = t.void_test();
     let by = y.div_euclid(B);
-    if y < 0 {
+    if y < w.floor() {
         return;
     }
     for bz in s.lo[2].div_euclid(B)..=(s.hi[2] - 1).div_euclid(B) {
@@ -399,7 +399,7 @@ impl Game {
         // sections through the change, on every core; the one worst off gives way first
         let f = &self.loads.frames[fi];
         let gap = ((c.hi - c.lo) / LAYERS as i32).max(6);
-        let ys: Vec<i32> = (0..).map(|k| c.lo + 1 + k * gap).take_while(|&y| y <= c.hi.max(c.lo + 1)).take(LAYERS + 1).filter(|&y| y > 0 && y < f.s.hi[1]).collect();
+        let ys: Vec<i32> = (0..).map(|k| c.lo + 1 + k * gap).take_while(|&y| y <= c.hi.max(c.lo + 1)).take(LAYERS + 1).filter(|&y| y > crate::world::Y_MIN && y < f.s.hi[1]).collect();
         let mut vs: Vec<Verdict> = ys.iter().map(|_| Verdict::default()).collect();
         let (w, tr) = (&self.world, &*t);
         crate::pool::par_each(&mut vs, |k, v| *v = f.judge(w, tr, ys[k]));

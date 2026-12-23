@@ -1180,7 +1180,7 @@ fn dbg_char(g: &Game, v: &View, out: &mut Vec<PMark>) {
     let r = (v.r / VS).ceil() as i32;
     let (cx, cy, cz) = v.c.cell();
     let r = r.min(80);
-    for y in (cy - r).max(0)..cy + r {
+    for y in (cy - r).max(crate::world::Y_MIN)..cy + r {
         for z in cz - r..cz + r {
             for x in cx - r..cx + r {
                 let k = idx(x, y, z);

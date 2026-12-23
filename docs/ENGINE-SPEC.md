@@ -773,6 +773,11 @@ one of three states, with converters between them:
   cells).
 
 ## [bigworld] City-scale worlds, terrain, lighting, fog (In progress, M4b)
+- **Depth (Built 2026-12-23).** The big world goes down to `world::Y_MIN` (-2457.6 m, whole blocks of every size), then
+  bedrock; a room's floor stays row 0 (`Layer::floor`, `World::floor()`: ask it, never write `y < 0`). Map heights did not
+  move. Raising the land over height 0 instead was tried and dropped: at 2.4 km `f32` positions are too coarse for gravity
+  over a substep (a body in the lake no longer floated right). Deep holes will meet the same limit. Test
+  `missiles_into_a_titan_crater_keep_digging` (six missiles, 675 m).
 Target: whole-city levels (the user's plan). Dense storage cannot hold them: 5 cm voxels are 8000 per m³, so 1 km² × 20 m of
 ground is ~1.6e11 voxels. Region LOD for the simulation is `[simlod]`; this section is storage, terrain, rendering and light.
 

@@ -176,8 +176,8 @@ impl Game {
         let (gx, _, gz) = x.cell();
         let mut y = ((x.y + 0.5) / VS).floor() as i32;
         let floor = loop {
-            if y < 0 || w.solid(gx, y, gz) {
-                break (y + 1).max(0) as f32 * VS;
+            if y < w.floor() || w.solid(gx, y, gz) {
+                break (y + 1).max(w.floor()) as f32 * VS;
             }
             y -= 1;
         };

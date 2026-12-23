@@ -411,7 +411,7 @@ impl Game {
 
     /// Top solid cell of a column at or below `from` (searching `span` cells down), if any.
     fn top(&self, x: i32, z: i32, from: i32, span: i32) -> Option<i32> {
-        (from - span..=from).rev().find(|&y| y >= 0 && self.world.get(x, y, z) != 0)
+        (from - span..=from).rev().find(|&y| y >= self.world.floor() && self.world.get(x, y, z) != 0)
     }
     /// Top of a column when it is natural ground (ground tools leave walls, roads and floors alone).
     fn ground_top(&self, x: i32, z: i32, from: i32, span: i32) -> Option<i32> {
