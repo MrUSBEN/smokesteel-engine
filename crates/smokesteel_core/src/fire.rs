@@ -86,9 +86,11 @@ pub fn oxygen_factor(b: f32) -> f32 {
 /// scorched in step with how far the flame has burnt, and the layer under a voxel that burnt away is left at this.
 pub const SCORCH_LAYER: u8 = 9;
 /// Most burning voxels stepped per tick (the rest wait their turn).
-const BUDGET: usize = 4000;
+const BUDGET: usize = 2000;
 /// Most block fires started from one per-block count (`burn_world`).
 const BLOCKS_PER_PASS: usize = 6;
+/// Block fires whose surface goes a step darker, or out, in one tick.
+const CHARRED_PER_TICK: usize = 6;
 /// Burning cells past which a fire's smoke goes to plume clouds instead of the gas grid (and back under `OFF`).
 pub const BIG_FIRE_ON: usize = 6000;
 pub const BIG_FIRE_OFF: usize = 4000;
@@ -229,6 +231,7 @@ impl Game {
                 self.light_block(bk);
             }
         }
+        let to = crate::bodies::Tdbg::new("fw_order");
         let n = self.fires.len().saturating_sub(self.fire_far.len());
         let keys: Vec<usize> = if n > BUDGET {
             if self.fire_scan >= self.fire_order.len() {
@@ -245,6 +248,8 @@ impl Game {
             self.fire_scan = 0;
             self.fires.keys().copied().collect()
         };
+        drop(to);
+        let tc = crate::bodies::Tdbg::new("fw_cells");
         let base = (n as f32 / BUDGET as f32).max(1.0);
         let life_scale = if self.bulk { crate::fireclock::BULK_LIFE } else { 1.0 };
         let mut spent: Vec<usize> = Vec::new();
@@ -353,6 +358,8 @@ impl Game {
                 self.fires.insert(k, left);
             }
         }
+        drop(tc);
+        let ta = crate::bodies::Tdbg::new("fw_apply");
         self.resolved.hidden_fires = hidden;
         for k in out {
             self.fires.remove(&k);
@@ -366,6 +373,8 @@ impl Game {
         for (j, ha) in heat {
             self.flame_world(j, FLAME_T, ha, tick);
         }
+        drop(ta);
+        let tb = crate::bodies::Tdbg::new("fw_burn");
         // a block with enough burning cells burns as one from now on (`blockfire`)
         // (a few a tick, in cell order: the rest are counted again next tick; a street catching at once was 44 ms)
         let mut take: Vec<crate::blockfire::BKey> = per_block.into_iter().filter(|&(_, n)| n >= crate::blockfire::TAKE).map(|(k, _)| k).collect();
@@ -374,6 +383,7 @@ impl Game {
             self.light_block(bk);
         }
         self.burn_blocks(tick, flames, &mut exhaust, life_scale);
+        drop(tb);
         // a big fire's smoke rises as plume clouds per column (`Game::clouds`), not through the 20 cm gas grid:
         // the grid is for leaks, rooms and small fires (round 4 step 3: cell size by the event's size)
         // `zone_size` under load: smaller fires count as big, in coarser columns
@@ -555,7 +565,10 @@ impl Game {
             }
             let ph = self.fire_clock.phase(bcentre(k), now, n as f32, life_scale);
             if ph.out {
-                done.push((k, ""));
+                // (it burns no more; the char on its cells is work of its own, some blocks a tick)
+                if done.len() < CHARRED_PER_TICK {
+                    done.push((k, ""));
+                }
                 continue;
             }
             let inv = self.blocks.on[&k].inv;
@@ -572,7 +585,7 @@ impl Game {
             b.burnt += burn;
             let f = (b.burnt / b.layer.max(1e-3)).min(1.0);
             let ch = (((f * 15.0) as u8).max(b.char_lv) / 3 * 3).min(BLOCK_CHAR);
-            if ch > b.char_lv {
+            if ch > b.char_lv && chars.len() < CHARRED_PER_TICK {
                 b.char_lv = ch;
                 chars.push(k);
             }
@@ -1256,6 +1269,9 @@ impl Game {
     /// loose pieces' fire cells, merged per 30 cm bin (a bigger bin of fire is a taller flame), nearest
     /// `FLAME_CARDS`. No sim state: the look only (the plume's flame tongues carry fires past `FLAME_NEAR_M`).
     pub fn flame_spots(&self, out: &mut Vec<FlameSpot>) {
+        /// World fire cells looked at.
+        const FLAME_SAMPLES: usize = 3_000;
+        let _t = crate::bodies::Tdbg::new("flame_spots");
         out.clear();
         let cam = self.cam_pos;
         let far2 = FLAME_NEAR_M * FLAME_NEAR_M;
@@ -1280,7 +1296,14 @@ impl Game {
             crate::blockfire::DIRS[..5].iter().copied().find(|&(dx, dy, dz)| self.world.get(x + dx, y + dy, z + dz) == 0)
         };
         let half = VS * 0.5;
+        // a big fire: a fixed sample of its cells stands for all (the bins only need where)
+        let share = |n: usize| (n / FLAME_SAMPLES).max(1);
+        let pick = |k: usize, step: usize| step == 1 || (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40 as u64 & 0xFFFF < (65_536 / step) as u64;
+        let step = share(self.fires.len());
         for &k in self.fires.keys() {
+            if !pick(k, step) {
+                continue;
+            }
             let (x, y, z) = xyz(k);
             let c = center(x, y, z);
             if c.dist_sq(cam) > far2 {
@@ -1288,7 +1311,7 @@ impl Game {
             }
             if let Some((dx, dy, dz)) = open(x, y, z) {
                 let n = v3(dx as f32, dy as f32, dz as f32);
-                add(c + n * half, n, 1.0, &mut bins);
+                add(c + n * half, n, step as f32, &mut bins);
             }
         }
         let reach = FLAME_NEAR_M + crate::blockfire::B as f32 * VS;
@@ -1317,13 +1340,17 @@ impl Game {
             if b.fire.is_empty() || b.pos.dist_sq(cam) > (FLAME_NEAR_M + b.rad).powi(2) {
                 continue;
             }
+            let step = share(b.fire.len() * 4);
             for &k in b.fire.keys() {
+                if !pick(k as usize, step) {
+                    continue;
+                }
                 let (x, y, z) = b.cell_of(k);
                 let Some(&(dx, dy, dz)) = crate::blockfire::DIRS[..5].iter().find(|&&(dx, dy, dz)| b.get(x + dx, y + dy, z + dz) == 0) else {
                     continue;
                 };
                 let n = b.q.rot(v3(dx as f32, dy as f32, dz as f32));
-                add(b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)) + n * half, n, 1.0, &mut bins);
+                add(b.to_world(v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS)) + n * half, n, step as f32, &mut bins);
             }
         }
         let mut v: Vec<(f32, FlameSpot)> = bins

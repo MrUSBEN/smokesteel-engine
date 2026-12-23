@@ -35,6 +35,8 @@ const BANDS: i32 = 192;
 const LEAN: f32 = 0.10;
 /// Fastest its middle starts sideways (m/s).
 pub(crate) const LEAN_V: f32 = 2.5;
+/// Samples of a structure as built looked at a tick.
+const BUILT_WORK: usize = 6_000_000;
 /// Structures whose weights are kept.
 const KEEP: usize = 24;
 
@@ -49,6 +51,10 @@ struct Frame {
     /// Weight (N), and its centre (cells from `s.lo`), as built.
     built: Vec<[f32; 3]>,
     now: Vec<[f32; 3]>,
+    /// Bands weighed so far, as built (`weigh_built`).
+    done: usize,
+    /// And as it stands now.
+    left: usize,
 }
 
 /// A structure with changes to look at: cells y `lo..hi`.
@@ -186,11 +192,20 @@ impl Frame {
         let st = if w.max(d) < 240 { 2 } else { 4 };
         let bh = ((h + BANDS - 1) / BANDS + B - 1).max(B) / B * B;
         let nb = ((h + bh - 1) / bh).max(1) as usize;
-        let mut f = Frame { s, st, bh, nx: (w + st - 1) / st, nz: (d + st - 1) / st, built: Vec::new(), now: Vec::new() };
-        let mut built = vec![[0.0f32; 3]; nb];
+        Frame { s, st, bh, nx: (w + st - 1) / st, nz: (d + st - 1) / st, built: vec![[0.0; 3]; nb], now: Vec::new(), done: 0, left: 0 }
+    }
+
+    /// Weigh the next bands as built, `BUILT_WORK` samples' worth; true when all are.
+    fn weigh_built(&mut self) -> bool {
+        let f = &*self;
+        let bh = f.bh;
         // sections a slab's thickness apart; taller bands take an odd stride, so storeys never line up with it
         let gap = if bh == B { 4 } else { (bh / 8) | 1 };
+        let cost = (f.nx * f.nz * (bh / gap + 1)) as usize;
+        let from = f.done;
+        let mut built = vec![[0.0f32; 3]; (BUILT_WORK / cost.max(1)).max(8).min(f.built.len() - from)];
         crate::pool::par_each(&mut built, |k, out| {
+            let k = from + k;
             let mut buf = vec![0u8; (f.nx * f.nz) as usize];
             let mut n = 0;
             let mut y = f.s.lo[1] + k as i32 * bh + 1;
@@ -206,9 +221,14 @@ impl Frame {
             let tall = (f.s.hi[1] - (f.s.lo[1] + k as i32 * bh)).min(bh) as f32 * VS;
             out.iter_mut().for_each(|v| *v *= tall / n.max(1) as f32);
         });
-        f.now = built.clone();
-        f.built = built;
-        f
+        let to = from + built.len();
+        self.built[from..to].copy_from_slice(&built);
+        self.done = to;
+        if to < self.built.len() {
+            return false;
+        }
+        self.now = self.built.clone();
+        true
     }
 
     /// Weight per metre of height of a section (N/m) and its moments.
@@ -390,16 +410,31 @@ impl Game {
                 if self.loads.frames.len() >= KEEP {
                     self.loads.frames.remove(0);
                 }
-                let mut f = Frame::new(c.s.clone());
-                let (lo, hi) = (f.s.lo[1], f.s.hi[1]);
-                f.weigh(&self.world, &t, lo, hi);
-                self.loads.frames.push(f);
-                // (weighing a whole tower is a tick's work of its own: judged on the next)
-                self.loads.checks.push(Check { due: tick + 1, ..c });
-                return;
+                self.loads.frames.push(Frame::new(c.s.clone()));
+                self.loads.frames.len() - 1
             }
         };
-        self.loads.frames[fi].weigh(&self.world, &t, c.lo, c.hi);
+        if self.loads.frames[fi].done < self.loads.frames[fi].built.len() {
+            // (weighing a whole tower is ticks of work of its own: judged after)
+            let f = &mut self.loads.frames[fi];
+            if f.weigh_built() {
+                f.left = 0;
+            }
+            self.loads.checks.push(Check { due: tick + 1, ..c });
+            return;
+        }
+        let f = &mut self.loads.frames[fi];
+        if f.left < f.built.len() {
+            // then what is left of it, some bands a tick
+            let n = ((BUILT_WORK / 6) / (f.nx * f.nz).max(1) as usize).clamp(8, 64);
+            let y = |b: usize| f.s.lo[1] + b as i32 * f.bh + 1;
+            let (lo, hi) = (y(f.left), y((f.left + n).min(f.built.len()) - 1));
+            f.weigh(&self.world, &t, lo, hi);
+            f.left += n;
+            self.loads.checks.push(Check { due: tick + 1, ..c });
+            return;
+        }
+        f.weigh(&self.world, &t, c.lo, c.hi);
         // sections through the change, on every core; the one worst off gives way first
         let f = &self.loads.frames[fi];
         let gap = ((c.hi - c.lo) / LAYERS as i32).max(6);

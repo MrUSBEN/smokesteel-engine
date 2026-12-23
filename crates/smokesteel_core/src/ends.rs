@@ -31,7 +31,9 @@ pub const ENDS: [End; 4] = [
 pub const BIG_LIVE: usize = 24;
 pub const BIG_REST: usize = 32;
 /// Most turned to rubble a tick, and lumps one makes.
-const BIG_PER_TICK: usize = 8;
+const BIG_PER_TICK: usize = 24;
+/// Big pieces seated a tick: each looks under all its columns.
+const SEAT_PER_TICK: usize = 2;
 const BIG_LUMPS: f32 = 5.0;
 /// Slower than this (m/s) a piece that touches something is on the ground, faster it still tumbles.
 const DOWN_V: f32 = 3.0;
@@ -55,8 +57,13 @@ impl Game {
                 let k = if eye.in_front(b.pos) { b.rad / d } else { b.rad / d * 0.01 };
                 if b.sleep { rest.push((k, b.id)) } else { live.push((k, b.id)) }
             }
-            if b.sleep || !b.debris || Some(b.id) == held {
+            if !b.debris || Some(b.id) == held {
                 b.landed = 0.0;
+                continue;
+            }
+            if b.sleep {
+                // (its time counts on if a neighbour nudges it: a pile woke itself for as long as it liked)
+                b.landed = b.landed.min(ENDS[PIECE].secs);
                 continue;
             }
             if b.hits > 0 && b.v.len() < DOWN_V {
@@ -82,10 +89,13 @@ impl Game {
                 if self.body(id).is_some_and(|b| b.v.len() < DOWN_V) { self.rest_big(id) } else { self.rubble_big(id) }
             }
         }
-        let mut n = 0;
+        let (mut n, mut seated) = (0, 0);
         for (id, big) in late {
             if big {
-                self.rest_big(id);
+                seated += 1;
+                if seated <= SEAT_PER_TICK {
+                    self.rest_big(id);
+                }
             } else if let Some(bi) = self.body_index(id) {
                 if self.has_support(bi) {
                     let b = &mut self.bodies[bi];
@@ -107,7 +117,7 @@ impl Game {
             }
         }
         // a big piece that came to rest by itself is seated once
-        let loose: Vec<u32> = self.bodies.iter().filter(|b| b.scale > 1 && b.sleep && !b.seated).map(|b| b.id).take(BIG_PER_TICK).collect();
+        let loose: Vec<u32> = self.bodies.iter().filter(|b| b.scale > 1 && b.sleep && !b.seated).map(|b| b.id).take(SEAT_PER_TICK).collect();
         for id in loose {
             self.rest_big(id);
         }
@@ -125,23 +135,28 @@ impl Game {
         let b = &mut self.bodies[bi];
         b.v = V3::ZERO;
         b.wv = V3::ZERO;
-        let Some(&least) = gaps.first() else {
-            // nothing under it at all
+        let Some(&(least, _)) = gaps.first() else {
+            // nothing near under it
             return self.rubble_big(id);
         };
         let deep = (b.vs() * SEAT_CELLS / VS) as i32;
-        let g = gaps[((gaps.len() as f32 * SEAT_SHARE) as usize).min(gaps.len() - 1)].min(least + deep);
+        let g = gaps[((gaps.len() as f32 * SEAT_SHARE) as usize).min(gaps.len() - 1)].0.min(least + deep);
         b.pos.y -= g as f32 * VS;
         b.sleep = true;
         b.seated = true;
+        let at = b.pos;
+        b.feet = gaps.iter().filter(|e| e.0 <= g).step_by(gaps.len() / 16 + 1).map(|e| e.1 - at).collect();
         b.landed = 0.0;
         b.rest = b.rest.max(30);
     }
 
-    /// Air cells under the columns of a coarse piece's underside (sampled), least first; empty if nothing is under it.
-    fn under_gaps(&mut self, id: u32) -> Vec<i32> {
-        const COLS: usize = 96;
-        const FAR: i32 = 40_000;
+    /// Air cells under the columns of a coarse piece's underside (sampled) and the cell they end on, least first; empty
+    /// if nothing is near under it.
+    fn under_gaps(&mut self, id: u32) -> Vec<(i32, V3)> {
+        const COLS: usize = 48;
+        // (higher up than this it does not rest: it is still falling)
+        const FAR: i32 = 200;
+        let _t = Tdbg::new("end_gaps");
         let Some(bi) = self.body_index(id) else { return Vec::new() };
         self.bodies[bi].thaw();
         let b = &self.bodies[bi];
@@ -162,27 +177,29 @@ impl Game {
         let mut v: Vec<((i32, i32), i32)> = low.into_iter().collect();
         v.sort_by_key(|e| (e.1, e.0));
         let step = v.len().div_ceil(COLS).max(1);
-        let mut out: Vec<i32> = Vec::new();
+        let mut out: Vec<(i32, V3)> = Vec::new();
         let floor = self.world.floor();
-        let mut least = FAR;
+        let mut least = i32::MAX;
         for (i, ((x, z), y)) in v.into_iter().enumerate() {
             if i >= 16 && i % step != 0 {
                 continue;
             }
             let (x, z) = (x * n + n / 2, z * n + n / 2);
             // (deeper than the piece may sink past the least gap does not matter)
-            let g = self.drop_gap(x, y - 1, z, least.saturating_add(4 * n).min(FAR));
-            if y - 1 - g >= floor && g < FAR {
+            let most = least.saturating_add(4 * n).min(FAR + 4 * n);
+            let g = self.drop_gap(x, y - 1, z, most);
+            if y - 1 - g >= floor && g < most {
                 least = least.min(g);
-                out.push(g);
+                out.push((g, v3(x as f32 + 0.5, (y - 1 - g) as f32 + 0.5, z as f32 + 0.5) * VS));
             }
         }
-        out.sort_unstable();
+        out.sort_by_key(|e| e.0);
         out
     }
 
     /// Coarse piece `id` is rubble now: lumps of what it weighs, from where it was, moving as it moved.
     pub(crate) fn rubble_big(&mut self, id: u32) {
+        let _t = Tdbg::new("end_rubble");
         let Some(bi) = self.body_index(id) else { return };
         self.bodies[bi].thaw();
         let b = &self.bodies[bi];

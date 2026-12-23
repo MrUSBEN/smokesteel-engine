@@ -16,6 +16,8 @@ pub const LUMPS: usize = 96;
 pub const HEAPS: usize = 256;
 const WRITES: usize = 1;
 const CHECKS: usize = 4;
+/// Lumps that land in one tick.
+const LANDINGS: usize = 4;
 /// Radius (m) of open air a lump asks for at once.
 const CLEAR_M: f32 = 6.4;
 /// Most lumps one break makes, and the least a lump holds (m³): less waits near where it broke for more.
@@ -304,7 +306,7 @@ impl Rubble {
 }
 
 /// Is global cell (x, y, z) solid, without making a page for it?
-fn solid(w: &World, t: &Terrain, c: (i32, i32, i32)) -> bool {
+pub(crate) fn solid(w: &World, t: &Terrain, c: (i32, i32, i32)) -> bool {
     let (x, y, z) = c;
     if y < w.floor() {
         return true;
@@ -482,6 +484,7 @@ impl Game {
                 self.fx.dust(l.p, crate::fx::mat_rgb(l.mat), 1, l.r(), 0.5);
             }
         }
+        let _tf = crate::bodies::Tdbg::new("rubble_fall");
         let mut landed = Vec::new();
         lumps.retain_mut(|l| {
             l.age += dt;
@@ -526,6 +529,11 @@ impl Game {
                         l.v.y = 0.0;
                         break;
                     }
+                    if landed.len() >= LANDINGS {
+                        // (the rest wait where they are)
+                        l.v.y = 0.0;
+                        break;
+                    }
                     landed.push(*l);
                     return false;
                 }
@@ -533,6 +541,7 @@ impl Game {
             }
             true
         });
+        drop(_tf);
         // (what landing pushed over an edge is in the list already)
         lumps.append(&mut self.rubble.lumps);
         self.rubble.lumps = lumps;

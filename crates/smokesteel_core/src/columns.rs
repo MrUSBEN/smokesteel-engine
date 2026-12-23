@@ -912,12 +912,12 @@ impl Columns {
         let wy = t.d.water_y;
         let (k0, k1) = (page_key(lo[0] as f32 * VS, lo[2] as f32 * VS), page_key(hi[0] as f32 * VS, hi[2] as f32 * VS));
         let mut want = Vec::new();
-        let mut made = 0;
-        for kz in k0.1 - 1..=k1.1 + 1 {
-            for kx in k0.0 - 1..=k1.0 + 1 {
-                if self.map.contains_key(&(kx, kz)) || made > 64 {
-                    continue;
-                }
+        let keys: Vec<(i32, i32)> = (k0.1 - 1..=k1.1 + 1).flat_map(|kz| (k0.0 - 1..=k1.0 + 1).map(move |kx| (kx, kz))).filter(|k| !self.map.contains_key(k)).collect();
+        let mut wet = vec![false; keys.len()];
+        // (a Titan's hole is thousands of pages of ground heights: on every core)
+        crate::pool::par_each(&mut wet, |i, out| {
+            let (kx, kz) = keys[i];
+            {
                 // a page that holds both open water and ground the scar cut below the water line
                 let (ox, oz) = (kx as f32 * PAGE_M, kz as f32 * PAGE_M);
                 let mut lake = false;
@@ -930,12 +930,10 @@ impl Columns {
                         low = true;
                     }
                 }
-                if lake && low {
-                    want.push(((kx, kz), wy + 1.0));
-                    made += 1;
-                }
+                *out = lake && low;
             }
-        }
+        });
+        want.extend(keys.iter().zip(&wet).filter(|e| *e.1).take(65).map(|e| (*e.0, wy + 1.0)));
         self.want.append(&mut want);
         let _ = w;
     }

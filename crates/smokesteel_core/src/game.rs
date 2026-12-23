@@ -331,6 +331,10 @@ pub struct Game {
     pub(crate) smash_at: u64,
     /// When the collapse going on began (`ends.rs`).
     pub(crate) chain_at: Option<f32>,
+    /// This tick already holds a heavy job (a stage of a big blast, a huge piece breaking off): the others wait, at
+    /// most `HEAVY_WAIT` ticks (`heavy_wait`: how many they have).
+    pub(crate) heavy: bool,
+    pub(crate) heavy_wait: u8,
     pub(crate) blast_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
     pub(crate) stab_job: Option<StabJob>,
@@ -644,6 +648,8 @@ impl Game {
             blast_stages: Default::default(),
             smash_at: 0,
             chain_at: None,
+            heavy: false,
+            heavy_wait: 0,
             blast_work: 0.0,
             stab_job: None,
             tick: 0,
@@ -1408,7 +1414,11 @@ impl Game {
         self.stab_t += dt;
         self.step_rubble(dt);
         // (a tick breaks off what waits or looks for more, not both)
-        if !self.coarse_q.is_empty() {
+        if self.heavy && self.heavy_wait < HEAVY_WAIT {
+            self.heavy_wait += 1;
+        } else if !self.coarse_q.is_empty() {
+            self.heavy_wait = 0;
+            self.heavy = true;
             self.drain_coarse(crate::coarse::COARSE_WORK);
         } else if !self.coarse.searches.is_empty() {
             self.step_searches();
@@ -1437,7 +1447,7 @@ impl Game {
             }
         }
         // (not on a frame the gas ticked: two heavy passes in one frame are a stutter)
-        if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && !self.is_frozen(sys::STRUCTURE) {
+        if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && (!self.heavy || self.stab_t > gap + 0.1) && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
             self.stab_work = self.launch_stability();
         }
@@ -1807,6 +1817,8 @@ impl Game {
     }
 }
 
+/// Ticks a heavy job waits for another at most (`Game::heavy`).
+const HEAVY_WAIT: u8 = 40;
 /// A support check in a big world takes waiting changes until it covers this many cells (always at least one).
 const STAB_CELLS: i64 = 2_000_000;
 

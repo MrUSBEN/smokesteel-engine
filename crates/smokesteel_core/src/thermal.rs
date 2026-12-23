@@ -50,6 +50,8 @@ pub const THERM_MUL_MAX: u32 = 16;
 pub const AFTER_K: f32 = 40.0;
 /// Thermal ticks between passes letting far warm cells go (`resolve_far_heat`).
 pub const FAR_HEAT_EVERY: u32 = 8;
+/// Warm cells one such pass looks at closely.
+const HEAT_LOOKED: usize = 40_000;
 
 /// How many thermal ticks world cell `k` waits between its steps (1 near the player, or in the test room), and
 /// whether tick `n` is its turn.
@@ -327,10 +329,16 @@ impl Game {
         // of stepping hundreds of thousands of barely warm cells
         let after = self.heat.len() as f32 > self.gov.work_budget[1];
         let hide2 = crate::attention::HIDE_M * crate::attention::HIDE_M;
+        // many warm cells are looked at a share a pass, turn about
+        let share = ((self.heat.len() / HEAT_LOOKED).max(1) as u64).next_power_of_two().min(16);
+        let turn = (self.therm_n / FAR_HEAT_EVERY) as u64 & (share - 1);
         let go: Vec<usize> = self
             .heat
             .iter()
             .filter(|(&k, &e)| {
+                if share > 1 && (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40 & 63 & (share - 1) != turn {
+                    return false;
+                }
                 let (x, y, z) = xyz(k);
                 let p = crate::math::v3((x as f32 + 0.5) * VS, (y as f32 + 0.5) * VS, (z as f32 + 0.5) * VS);
                 // a fire whose time is up leaves no heat to step (2026-12-17): its cells cool at once, unless they

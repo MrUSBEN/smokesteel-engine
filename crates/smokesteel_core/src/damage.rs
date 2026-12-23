@@ -52,6 +52,8 @@ pub struct CarveOpts {
     pub area: bool,
     /// Leave natural ground below this height (m) alone: a big blast's crater is the terrain scar's job.
     pub ground_below: Option<f32>,
+    /// Which level layer of the hole, of how many (0 or 1: all of it at once).
+    pub layer: (u8, u8),
 }
 
 /// Cells per side of an area blast's edge blocks (20 cm) and how far each block's edge wanders (share of the radius).
@@ -87,12 +89,17 @@ pub const BIG_BLAST_R: f32 = 2.5;
 pub(crate) enum Stage {
     /// Panes the rim broke, which shatter whole (finding them on a glass front was half of a 33 ms tick).
     Glass(Vec<usize>),
-    Rim { p: V3, t: usize, r: f32, tier: u8, ground_below: Option<f32> },
+    /// The part of a big blast under the ground, then its inside: each is a tick of its own.
+    Crater(crate::terrain::Scar),
+    Hole { p: V3, r: f32 },
+    Rim { p: V3, t: usize, r: f32, tier: u8, ground_below: Option<f32>, layer: (u8, u8) },
     Metal { p: V3, t: usize, r: f32, cap: f32, tier: u8 },
     Fire { p: V3, t: usize, r: f32 },
 }
 
 pub const BIG_BLAST_RIM: f32 = 1.0;
+/// A big blast's rim is carved in level layers, a tick each: one for this much radius (m).
+const RIM_LAYER_M: f32 = 1.7;
 
 impl Game {
     /// Forget a sheet voxel that something else removed so redraws never bring it back.
@@ -488,10 +495,15 @@ impl Game {
         let r2_out = rr * rr;
         let x0 = ((c.x - rr) / VS).floor() as i32;
         let x1 = ((c.x + rr) / VS).floor() as i32;
-        let y0 = ((c.y - rr) / VS).floor().max(0.0) as i32;
-        let y1 = ((c.y + rr) / VS).floor() as i32;
+        let mut y0 = ((c.y - rr) / VS).floor().max(0.0) as i32;
+        let mut y1 = ((c.y + rr) / VS).floor() as i32;
         let z0 = ((c.z - rr) / VS).floor() as i32;
         let z1 = ((c.z + rr) / VS).floor() as i32;
+        let of = o.layer.1.max(1) as i32;
+        if of > 1 {
+            let (h, k) = (y1 - y0 + 1, o.layer.0 as i32);
+            (y0, y1) = (y0 + h * k / of, y0 + h * (k + 1) / of - 1);
+        }
         let mut res = CarveResult::default();
         if y1 < y0 {
             return res;
@@ -707,7 +719,7 @@ impl Game {
                 self.piece_burst = (self.now, 0);
             }
             let room = crate::bodies::PIECES_PER_EVENT.saturating_sub(self.piece_burst.1) as usize;
-            let want = ((AREA_CHUNKS as f32 * self.gov.get(knob::LIVE_PIECES)).round() as usize).min(room);
+            let want = ((AREA_CHUNKS as f32 / of as f32 * self.gov.get(knob::LIVE_PIECES)).ceil() as usize).min(room);
             for _ in 0..want * 3 {
                 if chunks.len() >= want {
                     break;
@@ -1196,6 +1208,7 @@ impl Game {
     /// A new tick: the next stage of a big blast under way, else waiting blasts within the budget.
     pub(crate) fn blast_tick(&mut self) {
         self.blast_work = 0.0;
+        self.heavy = !self.blast_stages.is_empty();
         if let Some(s) = self.blast_stages.pop_front() {
             self.blast_stage(s);
             // (blasts landing meanwhile wait for the tick after: `explode_with`)
@@ -1213,9 +1226,16 @@ impl Game {
         let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
         match s {
             Stage::Glass(cells) => self.shatter(&cells),
-            Stage::Rim { p, t, r, tier, ground_below } => {
+            Stage::Crater(sc) => {
+                let _t = crate::bodies::Tdbg::new("bn_scar");
+                self.apply_scar(sc);
+            }
+            Stage::Hole { p, r } => {
+                self.void_sphere(p - om, r);
+            }
+            Stage::Rim { p, t, r, tier, ground_below, layer } => {
                 let _t = crate::bodies::Tdbg::new("blast_carve");
-                let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: TOOLS[t].detail > 0, ground_below };
+                let o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: TOOLS[t].detail > 0, ground_below, layer };
                 self.carve_world(p - om, r, t, tier, &o);
                 self.stab_t = 1.0;
             }
@@ -1240,7 +1260,7 @@ impl Game {
         tl.cap = cap;
         tl.p = tier;
         self.events.log(self.now, "Blast", "explode", p, || format!("{} went off (radius {:.2} m)", tl.name, tl.r));
-        let mut o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0, ground_below: None };
+        let mut o = CarveOpts { expl: true, shell: 0.4, burn: 9.0, chunks: 0.22, push: 0.0, keep: false, area: tl.detail > 0, ground_below: None, layer: (0, 1) };
         { let _t = crate::bodies::Tdbg::new("bn_softs"); self.blast_softs(p, tl.r * 3.0, 18.0); }
         let wet = self.splash_look(p, tl.r * 2.0);
         // bodies there before the blast (the rim chunks it throws out are not carved again)
@@ -1254,17 +1274,31 @@ impl Game {
             let h = p.y - y;
             if h < tl.r {
                 let cut = (tl.r * tl.r - h * h).sqrt();
-                { let _t = crate::bodies::Tdbg::new("bn_scar"); self.apply_scar(crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0, ball: Some((p.y, tl.r)) }); }
+                let sc = crate::terrain::Scar { x: p.x, z: p.z, y, r: cut * 0.8, depth: (tl.r - h) * 0.5, level_r: cut, stump: 0.0, ball: Some((p.y, tl.r)) };
+                if primary.is_none() {
+                    self.blast_stages.push_back(Stage::Crater(sc));
+                } else {
+                    self.apply_scar(sc);
+                }
                 o.ground_below = Some(y + 0.1);
             }
-            self.void_sphere(p, tl.r - BIG_BLAST_RIM);
+            let om = self.outskirts.as_ref().map_or(V3::ZERO, |o| o.origin_m());
+            if primary.is_none() {
+                self.blast_stages.push_back(Stage::Hole { p: p + om, r: tl.r - BIG_BLAST_RIM });
+            } else {
+                self.void_sphere(p, tl.r - BIG_BLAST_RIM);
+            }
         }
         // a big one's rim, its fires and its metal are the next ticks' work (a 3.2 m meteor was 35 ms in one tick, up
         // to 60: a shower of a hundred stuttered where a storm of far bigger holes did not)
         let om = self.outskirts.as_ref().map(|os| os.origin_m());
         let staged = om.filter(|_| tl.r >= BIG_BLAST_R && primary.is_none());
         if let Some(om) = staged {
-            self.blast_stages.push_back(Stage::Rim { p: p + om, t, r: tl.r, tier: tl.p, ground_below: o.ground_below });
+            self.heavy = true;
+            let of = (tl.r / RIM_LAYER_M).ceil().clamp(1.0, 6.0) as u8;
+            for k in 0..of {
+                self.blast_stages.push_back(Stage::Rim { p: p + om, t, r: tl.r, tier: tl.p, ground_below: o.ground_below, layer: (k, of) });
+            }
             self.blast_stages.push_back(Stage::Metal { p: p + om, t, r: tl.r, cap: tl.cap, tier: tl.p });
             self.blast_stages.push_back(Stage::Fire { p: p + om, t, r: tl.r });
         } else {

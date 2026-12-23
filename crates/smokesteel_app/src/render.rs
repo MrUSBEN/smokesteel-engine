@@ -58,9 +58,9 @@ const BODY_MESH_N: usize = 16;
 /// Far-terrain column rescans a frame (in parallel on the pool).
 const TOPS_PER_FRAME: usize = 8;
 /// Grid cells per slab task when a big body is meshed in parallel pieces.
-const BODY_SLAB_CELLS: usize = 50_000;
+const BODY_SLAB_CELLS: usize = 12_000;
 /// Grid cells of new pieces (no mesh yet) meshed a frame.
-const BODY_NEW_CELLS: f32 = 1_200_000.0;
+const BODY_NEW_CELLS: f32 = 700_000.0;
 /// Grid cells (a piece's whole box, what its mesh walks) of stale pieces re-meshed per frame.
 const BODY_MESH_CELLS: f32 = 600_000.0;
 /// Edited store columns nearer the camera than this (m) wait to be rescanned for the far terrain.
@@ -128,7 +128,7 @@ struct BodyGroups {
 
 /// Groups a frame for big pieces not yet drawn: a chimney breaking off is ~370 groups, 32 ms meshed in one frame;
 /// it shows when all are done (a few frames on), the world's own mesh of it held until then (`piece_hold`).
-const FRESH_GROUPS: usize = 80;
+const FRESH_GROUPS: usize = 32;
 /// Hash kept for a group not meshed yet (`FRESH_GROUPS`).
 const GROUP_LATER: u64 = 0x5EED_0F_1A7E_u64;
 
@@ -2143,6 +2143,7 @@ impl Renderer {
                 std::thread::Builder::new()
                     .name("smokesteel-far".into())
                     .spawn(move || {
+                        smokesteel_core::pool::behind();
                         let _ = tx.send(crate::far::build_at(&terrain, o, false, &tops));
                     })
                     .expect("spawn far worker");
@@ -2340,6 +2341,7 @@ impl Renderer {
                 std::thread::Builder::new()
                     .name("smokesteel-tops".into())
                     .spawn(move || {
+                        smokesteel_core::pool::behind();
                         let _ = tx.send(batch.into_iter().map(|c| (c, crate::far::column_tops(&store, c.0, c.1))).collect::<Vec<_>>());
                     })
                     .expect("tops worker");
@@ -2359,10 +2361,10 @@ impl Renderer {
         let levelled = |x0: f32, z0: f32, x1: f32, z1: f32| rings.iter().any(|sc| [(x0, z0), (x1, z0), (x0, z1), (x1, z1)].iter().all(|&(x, z)| sc.dist(x, z) < sc.level_r));
         for (lo, hi) in scars {
             // (occupancy is cheap to make again: dropped whole)
-            self.occ.clear();
-            near.region_changed(lo, hi);
-            lod.region_changed(lo, hi);
-            self.standins.get_or_insert_with(|| crate::standin::Standins::new(os.store.terrain.clone())).region_changed(lo, hi);
+            { let _t = smokesteel_core::bodies::Tdbg::new("sc_occ"); self.occ.clear(); }
+            { let _t = smokesteel_core::bodies::Tdbg::new("sc_near"); near.region_changed(lo, hi); }
+            { let _t = smokesteel_core::bodies::Tdbg::new("sc_lod"); lod.region_changed(lo, hi); }
+            { let _t = smokesteel_core::bodies::Tdbg::new("sc_standin"); self.standins.get_or_insert_with(|| crate::standin::Standins::new(os.store.terrain.clone())).region_changed(lo, hi); }
             let cs = crate::lod::CLC as f32 * smokesteel_core::world::VS;
             let gone: Vec<crate::lod::CKey> = self.lod_mesh.keys().chain(self.lod_old.keys()).copied().filter(|c| levelled(c.0 as f32 * cs, c.2 as f32 * cs, (c.0 + 1) as f32 * cs, (c.2 + 1) as f32 * cs)).collect();
             for c in gone {
@@ -2381,7 +2383,7 @@ impl Renderer {
                 }
             });
             if let Some(gr) = self.ground.as_mut() {
-                gr.region_changed([lo[0], lo[2]], [hi[0], hi[2]]);
+                let _t = smokesteel_core::bodies::Tdbg::new("sc_ground"); gr.region_changed([lo[0], lo[2]], [hi[0], hi[2]]);
             }
             self.far_force = true;
         }
@@ -2870,6 +2872,8 @@ impl Renderer {
             // a piece with group meshes costs a hash pass and what changed
             let grouped = self.body_groups.get(&b.id).is_some_and(|e| e.dims == [b.w, b.h, b.d]);
             let m = b.grid_len() as f32 / if grouped { 8.0 } else { 1.0 };
+            // (a coarse piece is all edges: its cells mesh far slower than a wall's)
+            let m = if b.scale > 1 && !grouped { m * 8.0 } else { m };
             // new pieces (no mesh yet) first, under their own larger budget: a collapse that cuts 60 pieces (4.7 M
             // grid cells) at once meshed 110 ms and uploaded 44 ms in one frame; the rest show a frame or two later
             let budget = if had { BODY_MESH_CELLS } else { BODY_NEW_CELLS };
@@ -2979,7 +2983,9 @@ impl Renderer {
             println!("BODY MESH {} tasks ({} groups) over {} pieces, {} grid cells", tasks.len(), ng, pick.len(), cells);
         }
         let mut parts: Vec<Option<(mesh::MeshData, mesh::MeshData)>> = (0..tasks.len()).map(|_| None).collect();
+        let long = std::sync::Mutex::new((0u128, String::new()));
         smokesteel_core::pool::par_each(&mut parts, |t, out| {
+            let tt = std::time::Instant::now();
             let (mut o, mut g) = match tasks[t] {
                 Task::Slab(k, axis, a0, a1) => mesh::mesh_body_slab(&game.bodies[pick[k]], axis, a0, a1),
                 Task::Group(k, g, _) => mesh::mesh_body_group(&game.bodies[pick[k]], g, keeps[k].as_deref()),
@@ -2987,8 +2993,17 @@ impl Renderer {
             // packed here, on the worker: joins and uploads then move 24-byte vertices (and kept groups are smaller)
             o.seal();
             g.seal();
+            let us = tt.elapsed().as_micros();
+            let mut l = long.lock().unwrap();
+            if us > l.0 {
+                let (k, what) = match tasks[t] { Task::Slab(k, a, x, y) => (k, format!("slab {a} {x}..{y}")), Task::Group(k, g, _) => (k, format!("group {g:?}")) };
+                let b = &game.bodies[pick[k]];
+                *l = (us, format!("{what} of {}x{}x{} scale {}", b.w, b.h, b.d, b.scale));
+            }
+            drop(l);
             *out = Some((o, g));
         });
+        if std::env::var_os("SMOKESTEEL_TDBG").is_some() && tasks.len() > 20 { println!("BM LONG {:?}", long.lock().unwrap()); }
         let mut joined: Vec<(Vec<mesh::MeshData>, Vec<mesh::MeshData>)> = (0..pick.len()).map(|_| (Vec::new(), Vec::new())).collect();
         // group results into each piece's kept groups (new or same-size), the hashes with them
         let mut j = 0;

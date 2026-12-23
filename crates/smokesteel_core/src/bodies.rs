@@ -119,6 +119,8 @@ pub struct Body {
     /// Seconds spent on the ground without coming to rest (`ends.rs`), and whether a coarse piece lies seated.
     pub landed: f32,
     pub seated: bool,
+    /// What a seated piece lies on: points just inside it, from the piece's centre. While one is solid, it holds.
+    pub feet: Vec<V3>,
 }
 
 impl Body {
@@ -378,6 +380,12 @@ impl Game {
         if b.samp.is_empty() {
             return true;
         }
+        if b.seated {
+            return b.feet.iter().any(|f| {
+                let (x, y, z) = (b.pos + *f).cell();
+                solid_at(&self.world, self.outskirts.as_deref(), x, y, z)
+            });
+        }
         let pts: Vec<V3> = b.samp.iter().map(|s| b.q.rot(*s) + b.pos).collect();
         let lo = pts.iter().fold(f32::MAX, |a, p| a.min(p.y));
         let low: Vec<V3> = pts.into_iter().filter(|p| p.y < lo + SUPPORT_BAND).collect();
@@ -579,6 +587,7 @@ impl Game {
             scale: f.scale,
             landed: 0.0,
             seated: false,
+            feet: Vec::new(),
         };
         self.bodies.push(b);
         let idx = self.bodies.len() - 1;

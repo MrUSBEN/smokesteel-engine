@@ -79,7 +79,26 @@ thread_local! {
 /// not take the pool from the main thread, whose loops would then run serially).
 pub fn serial_here() {
     SERIAL.with(|s| s.set(true));
+    behind();
 }
+
+/// This thread runs behind the frame's own from now on: with more threads awake than cores, a frame's chunk waited a
+/// whole time slice (9-19 ms) for a background mesher.
+#[cfg(windows)]
+pub fn behind() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    const BELOW_NORMAL: i32 = -1;
+    // SAFETY: both calls only concern the calling thread
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+    }
+}
+#[cfg(not(windows))]
+pub fn behind() {}
 
 /// Run chunks of generation `g` until none are left.
 fn claim(sh: &Shared, g: u64) {

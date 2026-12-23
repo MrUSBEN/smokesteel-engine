@@ -168,7 +168,7 @@ impl Near {
                 })
                 .expect("shell worker");
         }
-        std::thread::Builder::new().name("smokesteel-near".into()).spawn(move || worker(terrain, wrx, wtx)).expect("near worker");
+        std::thread::Builder::new().name("smokesteel-near".into()).spawn(move || { smokesteel_core::pool::behind(); worker(terrain, wrx, wtx) }).expect("near worker");
         Near {
             shells: HashMap::new(),
             shell_want: HashMap::new(),

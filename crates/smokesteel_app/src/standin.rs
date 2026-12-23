@@ -65,7 +65,7 @@ impl Standins {
     pub fn new(terrain: Arc<Terrain>) -> Standins {
         let (tx, wrx) = mpsc::channel::<Req>();
         let (wtx, rx) = mpsc::channel::<Vec<Built>>();
-        std::thread::Builder::new().name("standin".into()).spawn(move || worker(terrain, wrx, wtx)).unwrap();
+        std::thread::Builder::new().name("standin".into()).spawn(move || { smokesteel_core::pool::behind(); worker(terrain, wrx, wtx) }).unwrap();
         Standins { tx, rx, busy: false, planned: None, tall: HashMap::new(), list: HashMap::new(), todo: Vec::new(), queued: HashSet::new() }
     }
 

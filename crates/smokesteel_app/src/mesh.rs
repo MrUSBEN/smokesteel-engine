@@ -948,6 +948,7 @@ mod tests {
             bump: b.bump,
             landed: b.landed,
             seated: b.seated,
+            feet: b.feet.clone(),
             m: b.m,
             rad: b.rad,
             rho: b.rho,

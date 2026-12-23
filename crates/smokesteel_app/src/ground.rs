@@ -132,7 +132,7 @@ impl Ground {
             let (tx, wrx) = mpsc::channel::<Req>();
             let (wtx, rx) = mpsc::channel::<Vec<Built>>();
             let t2 = terrain.clone();
-            std::thread::Builder::new().name(name.into()).spawn(move || worker(t2, wrx, wtx)).expect("ground worker");
+            std::thread::Builder::new().name(name.into()).spawn(move || { smokesteel_core::pool::behind(); worker(t2, wrx, wtx) }).expect("ground worker");
             Lane { tx, rx, busy: false }
         };
         Ground {
@@ -178,6 +178,14 @@ impl Ground {
     fn mark(&mut self, lo: [i32; 2], hi: [i32; 2], urgent: bool) {
         for l in 0..=TOP {
             let t = tile_cells(l);
+            // (a hole hundreds of metres wide covers far more fine tiles than there are: those there are asked instead)
+            let n = ((hi[0] - lo[0]) / t + 2) as usize * ((hi[1] - lo[1]) / t + 2) as usize;
+            if n > self.built.len() + self.wanted.len() {
+                let (a, b) = ([lo[0].div_euclid(t), lo[1].div_euclid(t)], [(hi[0] - 1).div_euclid(t), (hi[1] - 1).div_euclid(t)]);
+                let hit: Vec<TKey> = self.built.keys().chain(self.wanted.iter()).copied().filter(|k| k.0 == l && k.1 >= a[0] && k.1 <= b[0] && k.2 >= a[1] && k.2 <= b[1]).collect();
+                if l == 0 && urgent { self.urgent.extend(hit) } else { self.stale.extend(hit) }
+                continue;
+            }
             for tz in lo[1].div_euclid(t)..=(hi[1] - 1).div_euclid(t) {
                 for tx in lo[0].div_euclid(t)..=(hi[0] - 1).div_euclid(t) {
                     let k = (l, tx, tz);

@@ -177,7 +177,7 @@ impl Lod {
         let for_seg = terrain.clone();
         std::thread::Builder::new()
             .name("smokesteel-lod".into())
-            .spawn(move || worker(terrain, wrx, wtx))
+            .spawn(move || { smokesteel_core::pool::behind(); worker(terrain, wrx, wtx) })
             .expect("lod worker");
         Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }

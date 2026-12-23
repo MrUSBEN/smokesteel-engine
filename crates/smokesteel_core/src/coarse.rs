@@ -70,8 +70,8 @@ pub const MAX_L: u8 = 5;
 /// A block is used whole only this many of its own sizes (Chebyshev) from every change.
 pub const NEAR: i32 = 2;
 /// Neighbours a waiting search (`Search`) looks at a tick, over all of them; one not known yet counts `SEARCH_NEW`.
-const SEARCH_WORK: usize = 24_000;
-const SEARCH_NEW: usize = 12;
+const SEARCH_WORK: usize = 9_000;
+const SEARCH_NEW: usize = 24;
 /// And each building shape looked at to see what goes across a face.
 const SEARCH_LOOK: usize = 12;
 /// At most this many nodes per flood; a bigger structure counts as standing.
@@ -731,6 +731,14 @@ impl Coarse {
     }
 }
 
+/// Does block `b` lie wholly inside the sphere (`cc`, radius² `r2`, cells) and above the ground?
+fn walk_whole(t: &Terrain, cc: [i32; 3], r2: f32, b: Blk) -> bool {
+    let n = side(b.0) * B;
+    let o = b.1.map(|v| v * n);
+    let far = (0..3).map(|a| ((cc[a] - o[a]).abs().max((cc[a] - (o[a] + n - 1)).abs()) as f32).powi(2)).sum::<f32>();
+    far <= r2 && o[1] >= ground_box(t, o[0], o[2], n).1
+}
+
 /// Ground height (cells) under a brick: lowest and highest of its corners and centre.
 fn ground(t: &Terrain, b: [i32; 3]) -> (i32, i32) {
     ground_box(t, b[0] * B, b[2] * B, B)
@@ -886,7 +894,7 @@ fn split(w: &World, t: &Terrain, b: [i32; 3]) -> Fine {
 /// 5 cm path (every cell moved).
 pub const COARSE_FROM: usize = 3_000_000;
 /// Most grid cells a coarse piece's grid box holds: the scale grows until it fits.
-pub const COARSE_GRID: usize = 1_500_000;
+pub const COARSE_GRID: usize = 600_000;
 
 impl Coarse {
     /// Nothing waits to be searched or to break off.
@@ -928,7 +936,8 @@ impl Game {
                 let t = &o.store.terrain;
                 c.blocks.retain(|b| !t.is_void_blk(*b));
             }
-            done += 50 + c.blocks.len() + c.cells.len() / 64;
+            // (a piece costs half a tick's work however small: grids, breaking, meshes)
+            done += COARSE_WORK / 2 + c.blocks.len() + c.cells.len() / 64;
             if c.bound() > 0 {
                 self.detach_coarse(c);
             }
@@ -1103,7 +1112,7 @@ impl Game {
             Some(bi) => {
                 let b = &self.bodies[bi];
                 let long = b.w.max(b.h).max(b.d) as f32 * b.vs();
-                let k = crate::bodies::fracture_max(b.pos.dist(self.pl.p), long);
+                let k = crate::bodies::fracture_max(b.pos.dist(self.pl.p), long).min(crate::ends::BIG_LIVE / 3);
                 self.fracture_body(bi, k).unwrap_or_else(|| vec![id])
             }
             None => Vec::new(),
@@ -1126,7 +1135,12 @@ impl Game {
                     continue;
                 }
             }
-            if self.world.solid(x, cy, z) {
+            // (read without making a page for every cell of a long fall)
+            let hit = match &t {
+                Some(t) => crate::rubble::solid(&self.world, t, (x, cy, z)),
+                None => self.world.solid(x, cy, z),
+            };
+            if hit {
                 break;
             }
             g += 1;
@@ -1155,12 +1169,21 @@ impl Game {
             use crate::store::{Chunk, SC};
             let os = self.outskirts.as_mut().unwrap();
             let keys: Vec<crate::store::Key> = os.store.edited.keys().copied().filter(|k| (0..3).all(|a| [k.0, k.1, k.2][a] * SC < hi[a] && [k.0, k.1, k.2][a] * SC + SC > lo[a])).collect();
-            for k in keys {
-                let mut v = os.store.edited[&k].to_vec();
+            let _t = crate::bodies::Tdbg::new("db_store");
+            let mut done: Vec<Option<Chunk>> = (0..keys.len()).map(|_| None).collect();
+            let edited = &os.store.edited;
+            crate::pool::par_each(&mut done, |q, out| {
+                let k = keys[q];
+                let mut v = edited[&k].to_vec();
                 let before = v.iter().filter(|&&m| m != 0).count();
                 t.void_filter([k.0 * SC, k.1 * SC, k.2 * SC], [SC, SC, SC], &mut v);
                 if v.iter().filter(|&&m| m != 0).count() != before {
-                    os.store.edited.insert(k, Chunk::compact(v));
+                    *out = Some(Chunk::compact(v));
+                }
+            });
+            for (k, c) in keys.into_iter().zip(done) {
+                if let Some(c) = c {
+                    os.store.edited.insert(k, c);
                     os.store.saved.push(k);
                 }
             }
@@ -1244,8 +1267,17 @@ impl Game {
                 }
             }
         }
-        let mut voids: Vec<Blk> = Vec::new();
         let _t1 = crate::bodies::Tdbg::new("vs_decomp");
+        // two levels down first, so there is a job for every core; the order stays that of the blocks
+        let (world, coarse) = (&self.world, &self.coarse);
+        let split = |b: Blk| (0..64).map(move |i| (b.0 - 1, [b.1[0] * 4 + i % 4, b.1[1] * 4 + i / 16, b.1[2] * 4 + (i / 4) % 4]));
+        let reaches = |b: &Blk| {
+            let n = side(b.0) * B;
+            d2([0, 1, 2].map(|a| cc[a].clamp(b.1[a] * n, b.1[a] * n + n - 1))) <= r2
+        };
+        let walk = |start: Blk| -> Vec<Blk> {
+        let mut voids: Vec<Blk> = Vec::new();
+        let mut stack = vec![start];
         while let Some(b) = stack.pop() {
             let n = side(b.0) * B;
             let o = [b.1[0] * n, b.1[1] * n, b.1[2] * n];
@@ -1253,7 +1285,7 @@ impl Game {
             if d2(near) > r2 || t.is_void_blk(b) {
                 continue;
             }
-            let stored = if b.0 == 0 { self.world.mat.has_page(idx(o[0], o[1], o[2])) } else { self.coarse.stored[b.0 as usize].contains(&b.1) };
+            let stored = if b.0 == 0 { world.mat.has_page(idx(o[0], o[1], o[2])) } else { coarse.stored[b.0 as usize].contains(&b.1) };
             if !stored && !shapes_in(&t, o, [o[0] + n, o[1] + n, o[2] + n]) {
                 continue;
             }
@@ -1276,6 +1308,17 @@ impl Game {
                 voids.push(b);
             }
         }
+        voids
+        };
+        for _ in 0..2 {
+            if stack.len() < 256 && stack.iter().all(|b| b.0 > lmin) {
+                // (one that goes whole goes whole)
+                stack = stack.into_iter().flat_map(|b| { let v = walk_whole(&t, cc, r2, b); if v { vec![b] } else { split(b).filter(|c| reaches(c)).collect() } }).collect();
+            }
+        }
+        let mut parts: Vec<Vec<Blk>> = vec![Vec::new(); stack.len()];
+        crate::pool::par_each(&mut parts, |i, out| *out = walk(stack[i]));
+        let voids: Vec<Blk> = parts.concat();
         drop(_t1);
         if voids.is_empty() {
             return 0;
@@ -1296,8 +1339,11 @@ impl Game {
                 (0..3).all(|a| [x, y, z][a] >= lo[a] && [x, y, z][a] < hi[a]) && in_set([x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)])
             })
             .collect();
+        let tw = crate::bodies::Tdbg::new("vs_weigh");
         let mut parts = self.weigh_blocks(&t, &voids);
+        drop(tw);
         self.drop_blocks(&t, &voids, &pages, lo, hi);
+        let _th = crate::bodies::Tdbg::new("vs_heaps");
         // loose pieces inside the hole go to rubble with it
         let gone: Vec<u32> = self.bodies.iter().filter(|b| b.pos.dist(c) < r).map(|b| b.id).collect();
         for id in gone {

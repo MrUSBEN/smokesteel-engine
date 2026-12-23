@@ -4,7 +4,7 @@ Asked for by the user after the v0.10.0 play-test: stop doing optimisation passe
 make coarser, what to add, so this plays like a game. Goal in the user's words: "a very performant and fast core that is
 capable of detail sims up close if needed by a game". Everything we speed up must still reach its end state.
 
-Status: **review done, nothing in sections 3 to 6 is built.**
+Status: **round 1 built (its 2 ms target is not reached yet); round 2 in progress, not tested; round 3 not started.**
 
 ## 1. Verdict
 **The 5 cm voxels are not what makes it slow. Work that never ends is.** Standing still or shooting a house, the whole
