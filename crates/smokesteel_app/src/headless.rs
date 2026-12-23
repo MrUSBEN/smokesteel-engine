@@ -224,6 +224,14 @@ impl Ctx {
             "rooms_made" => self.r.near_rooms().2 as f64,
             "heaps" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.heap_count()) as f64,
             "lumps" => g.rubble.lumps.len() as f64,
+            "awake" => g.bodies.iter().filter(|b| !b.sleep).count() as f64,
+            "unfinished" => {
+                let v = g.unfinished();
+                for l in &v {
+                    println!("unfinished: {l}");
+                }
+                v.len() as f64
+            }
             "rubble" => g.rubble.made as f64,
             "scars" => g.outskirts.as_ref().map_or(0, |o| o.store.terrain.scars().len()) as f64,
             "ground_y" => {

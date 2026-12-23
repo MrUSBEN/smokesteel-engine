@@ -664,8 +664,17 @@ pub fn rock() -> MeshData {
 
 /// A mound of rubble of unit radius and height, the shape its voxels have (`rubble::profile`), with a foot below 0.
 pub fn heap(shape: u32, mat: u8) -> MeshData {
-    const N: u32 = 28;
-    let f = |x: f32, z: f32| smokesteel_core::rubble::profile(x, z, shape);
+    mound(mat, 0.6, 28, |x, z| smokesteel_core::rubble::profile(x, z, shape))
+}
+
+/// The same for a mound whose surface ends within it (`Heap::cut`): its own shape, scaled like the others.
+pub fn heap_cut(h: &smokesteel_core::rubble::Heap) -> MeshData {
+    mound(h.mat, h.h / h.r, 40, |x, z| h.top(h.x + x * h.r, h.z + z * h.r).map_or(0.0, |y| (y - h.y) / h.h))
+}
+
+fn mound(mat: u8, steep: f32, n: u32, f: impl Fn(f32, f32) -> f32) -> MeshData {
+    #[allow(non_snake_case)]
+    let N = n;
     let h = smokesteel_core::material::material(mat).color;
     let col = [16, 8, 0].map(|s| ((h >> s) & 255) as f32 / 255.0);
     let mut m = MeshData::default();
@@ -674,7 +683,7 @@ pub fn heap(shape: u32, mat: u8) -> MeshData {
             let (x, z) = (i as f32 / N as f32 * 2.0 - 1.0, j as f32 / N as f32 * 2.0 - 1.0);
             let y = f(x, z);
             let e = 0.04;
-            let n = norm([f(x - e, z) - f(x + e, z), 2.0 * e / 0.6, f(x, z - e) - f(x, z + e)]);
+            let n = norm([f(x - e, z) - f(x + e, z), 2.0 * e / steep, f(x, z - e) - f(x, z + e)]);
             m.verts.push(Vertex { pos: [x, if y > 0.0 { y } else { -0.35 }, z], nrm: n, col: [col[0], col[1], col[2], 1.0], surf: mat as f32 });
         }
     }
@@ -937,6 +946,8 @@ mod tests {
             age: b.age,
             snd: b.snd,
             bump: b.bump,
+            landed: b.landed,
+            seated: b.seated,
             m: b.m,
             rad: b.rad,
             rho: b.rho,

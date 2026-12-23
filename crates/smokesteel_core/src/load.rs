@@ -377,7 +377,11 @@ impl Game {
             self.crush(part, lean, foot, done, &storey);
             return;
         }
-        let Some(i) = self.loads.checks.iter().position(|c| c.due <= tick) else { return };
+        // (one already weighed first: with more than `KEEP` waiting, each weighing threw out the last one's before it was
+        // judged, and none ever was)
+        let l = &self.loads;
+        let ready = |c: &Check| l.frames.iter().any(|f| Arc::ptr_eq(&f.s, &c.s));
+        let Some(i) = l.checks.iter().position(|c| c.due <= tick && ready(c)).or_else(|| l.checks.iter().position(|c| c.due <= tick)) else { return };
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
         let c = self.loads.checks.remove(i);
         let fi = match self.loads.frames.iter().position(|f| Arc::ptr_eq(&f.s, &c.s)) {
@@ -443,7 +447,8 @@ impl Game {
             bricks.splice(at..at, rest);
             self.loads.collapses += 1;
             self.loads.falls.push(Fall { bricks, at: 0, each: n.div_ceil(STAGES), next: tick, lean: v.lean, foot: (s.lo, s.hi) });
-        } else {
+        } else if self.chain_open() {
+            // (past the deadline of a collapse what still bears stays: it crumbled on a few bricks a tick for ever)
             self.loads.crushed += bricks.len();
             self.crush(bricks, v.lean, (s.lo, s.hi), true, &[]);
         }

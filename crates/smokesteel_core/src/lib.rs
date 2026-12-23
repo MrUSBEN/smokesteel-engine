@@ -27,6 +27,7 @@ pub mod character;
 pub mod damage;
 pub mod debris;
 pub mod edit;
+pub mod ends;
 pub mod demos;
 pub mod feedback;
 pub mod fire;

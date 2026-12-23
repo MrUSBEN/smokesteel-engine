@@ -8,9 +8,10 @@ ready
 grocket 6 835 25 852
 wait 1
 expect lumps > 0
-wait 14
+wait 20
 expect lumps == 0
 expect heaps > 0
 expect rubble > 1000
 expect hovering == 0
+expect unfinished == 0
 expect nonfinite == 0

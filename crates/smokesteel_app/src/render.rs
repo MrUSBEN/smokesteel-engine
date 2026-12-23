@@ -216,6 +216,8 @@ enum MeshRef {
     HingeGlass(usize),
     /// Big-world far terrain (`far.rs`).
     Far,
+    /// A mound cut to the surface it lies on, by id (`mesh::heap_cut`).
+    HeapCut(u32),
     /// A far LOD cluster (`lod.rs`).
     Lod(crate::lod::CKey),
     /// A segment of a tall structure's far stand-in (`standin.rs`): structure key, segment.
@@ -277,7 +279,7 @@ impl MeshRef {
             MeshRef::NearGlass(_) => "near-glass",
             MeshRef::Ground(_) => "ground",
             MeshRef::Quad => "quad",
-            MeshRef::Prim(_) => "prim",
+            MeshRef::Prim(_) | MeshRef::HeapCut(_) => "prim",
         }
     }
 }
@@ -1085,6 +1087,8 @@ pub struct Renderer {
     near_mesh: std::collections::HashMap<smokesteel_core::store::Key, (Option<PoolMesh>, Option<PoolMesh>)>,
     near_todo: Vec<crate::near::NearMesh>,
     /// Rubble that changed, meshed near once it has lain still a moment: box, last change, first change.
+    /// Meshes of mounds cut to their surface: radius, `reach` they were made for.
+    heap_cut: HashMap<u32, (f32, [u16; smokesteel_core::rubble::RAYS], GpuMesh)>,
     heap_wait: Vec<([i32; 3], [i32; 3], std::time::Instant, std::time::Instant)>,
     /// Big new pieces still being meshed (centre, reach in metres): near chunk meshes over them wait, so the world
     /// keeps drawing what broke off until the piece draws itself.
@@ -1818,6 +1822,7 @@ impl Renderer {
             near: None,
             near_mesh: std::collections::HashMap::new(),
             near_todo: Vec::new(),
+            heap_cut: HashMap::new(),
             heap_wait: Vec::new(),
             piece_hold: Vec::new(),
             near_on: std::collections::HashMap::new(),
@@ -3132,6 +3137,7 @@ impl Renderer {
             MeshRef::HingeOpaque(k) => self.hinges.get(&k).and_then(|b| b.opaque.as_ref()),
             MeshRef::HingeGlass(k) => self.hinges.get(&k).and_then(|b| b.glass.as_ref()),
             MeshRef::Far => self.far.as_ref(),
+            MeshRef::HeapCut(id) => self.heap_cut.get(&id).map(|m| &m.2),
             MeshRef::Lod(_) | MeshRef::LodOld(_) | MeshRef::Ground(_) | MeshRef::Standin(_) | MeshRef::Slice(_) | MeshRef::SliceOld(_) | MeshRef::Near(_) | MeshRef::NearGlass(_) => None,
             MeshRef::Quad => Some(&self.quad),
             MeshRef::Tool(t) => self.vms.get(t),
@@ -3893,7 +3899,9 @@ impl Renderer {
         }
         if let Some(t) = game.outskirts.as_ref().map(|o| &o.store.terrain) {
             let mut rocks: Vec<Inst> = Vec::new();
-            for h in t.heaps() {
+            let heaps = t.heaps();
+            self.heap_cut.retain(|id, _| heaps.iter().any(|h| h.id == *id));
+            for h in heaps {
                 let growing = h.more > h.vol * 0.02;
                 let h = h.grown();
                 let (lo, hi) = h.cells();
@@ -3928,8 +3936,18 @@ impl Renderer {
                 let p = Prim::Heap((h.id % smokesteel_core::rubble::SHAPES + m * smokesteel_core::rubble::SHAPES) as u8);
                 let first = insts.len() as u32;
                 insts.push(inst(Mat4::from_scale_rotation_translation(Vec3::new(h.r, h.h, h.r), GQuat::IDENTITY, Vec3::new(h.x, h.y - VS, h.z)), [1.0; 3], 1.0, [0.0; 3], RECV));
-                draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(p), first, count: 1 });
-                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh: MeshRef::Prim(p), first, count: 1 });
+                let mut mesh = MeshRef::Prim(p);
+                if h.cut() {
+                    // (made anew when it has grown enough to see)
+                    if self.heap_cut.get(&h.id).is_none_or(|m| m.1 != h.reach || h.r > m.0 * 1.06 || h.r < m.0) {
+                        if let Some(m) = self.upload(&mesh::heap_cut(&h)) {
+                            self.heap_cut.insert(h.id, (h.r, h.reach, m));
+                        }
+                    }
+                    mesh = MeshRef::HeapCut(h.id);
+                }
+                draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
+                shadow_draws.push(Draw { pipe: Pipe::Lit, mesh, first, count: 1 });
             }
             if !rocks.is_empty() {
                 let (first, n) = (insts.len() as u32, rocks.len() as u32);

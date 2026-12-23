@@ -921,7 +921,7 @@ impl Terrain {
     }
     /// The heap at `p`, if it is `wide` m in radius or more.
     pub(crate) fn full_heap(&self, p: crate::math::V3, wide: f32) -> Option<crate::rubble::Heap> {
-        self.heaps.read().unwrap().iter().map(|h| h.grown()).find(|h| h.r >= wide && (h.x - p.x).hypot(h.z - p.z) < h.r && p.y > h.y - 1.0 && p.y < h.y + h.h + 1.0)
+        self.heaps.read().unwrap().iter().filter(|h| crate::rubble::Heap::new_r(h.vol + h.more) * 1.8 >= wide && (h.x - p.x).hypot(h.z - p.z) < crate::rubble::Heap::new_r(h.vol + h.more) * 1.8).map(|h| h.grown()).find(|h| h.r >= wide && (h.x - p.x).hypot(h.z - p.z) < h.r && p.y > h.y - 1.0 && p.y < h.y + h.h + 1.0)
     }
     /// Up to `n` heaps something landed on, but not since `still`, or last shaped before `old`.
     pub(crate) fn growing(&self, still: f32, old: f32, n: usize) -> Vec<crate::rubble::Heap> {

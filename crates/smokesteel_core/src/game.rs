@@ -329,6 +329,8 @@ pub struct Game {
     pub(crate) blast_stages: std::collections::VecDeque<crate::damage::Stage>,
     /// Tick a falling piece last smashed into a building (`smash_built`).
     pub(crate) smash_at: u64,
+    /// When the collapse going on began (`ends.rs`).
+    pub(crate) chain_at: Option<f32>,
     pub(crate) blast_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
     pub(crate) stab_job: Option<StabJob>,
@@ -641,6 +643,7 @@ impl Game {
             blast_q: Default::default(),
             blast_stages: Default::default(),
             smash_at: 0,
+            chain_at: None,
             blast_work: 0.0,
             stab_job: None,
             tick: 0,
@@ -1296,6 +1299,7 @@ impl Game {
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {
             self.update_bodies(dt);
+            self.end_pieces(dt);
             self.resolve_far_pieces();
             self.cap_awake_pieces();
             self.carry_apply(dt);

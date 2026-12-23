@@ -116,6 +116,9 @@ pub struct Body {
     /// makes (`coarse.rs`, batch 14 step 3): 2, 4, 8 or 16 (0.8 m), so a 100 m chunk is thousands of cells, not
     /// tens of millions. Grid space is metres either way (`vs()` per cell); mass `m` counts world cells.
     pub scale: i32,
+    /// Seconds spent on the ground without coming to rest (`ends.rs`), and whether a coarse piece lies seated.
+    pub landed: f32,
+    pub seated: bool,
 }
 
 impl Body {
@@ -259,6 +262,7 @@ impl Body {
     pub fn wake(&mut self) {
         self.thaw();
         self.sleep = false;
+        self.seated = false;
         self.rest = 0;
     }
     /// sRGB colour of a local cell.
@@ -447,7 +451,8 @@ impl Game {
     /// otherwise never sleep.
     pub fn wake_near(&mut self, p: V3, r: f32) {
         for b in &mut self.bodies {
-            if !b.sleep || b.pos.dist(p) >= b.rad + r {
+            // (a big piece that lies seated only gets up when nothing holds it: `wake_unsupported`)
+            if !b.sleep || b.seated || b.pos.dist(p) >= b.rad + r {
                 continue;
             }
             if r <= WAKE_TOUCH_M && !b.touches(p, r) {
@@ -572,6 +577,8 @@ impl Game {
             blk_rev: 0,
             cold: None,
             scale: f.scale,
+            landed: 0.0,
+            seated: false,
         };
         self.bodies.push(b);
         let idx = self.bodies.len() - 1;
@@ -583,9 +590,11 @@ impl Game {
         while self.bodies.len() > MAX_BODIES {
             self.gov.pools[crate::governor::pool::BODIES].dropped += 1;
             let held = self.held.as_ref().map(|h| h.body);
-            let s = self.bodies.iter().filter(|o| o.sleep && Some(o.id) != held).min_by(|a, b| a.m.partial_cmp(&b.m).unwrap()).map(|b| b.id);
+            // the lightest rubble (at rest before moving) goes to the mounds: nothing just disappears
+            let s = self.bodies.iter().filter(|o| Some(o.id) != held && (o.debris || o.sleep) && o.id != id).min_by(|a, b| (!a.debris, !a.sleep).cmp(&(!b.debris, !b.sleep)).then(a.m.total_cmp(&b.m))).map(|b| (b.id, b.scale > 1));
             match s {
-                Some(s) => self.dissolve(s),
+                Some((s, true)) => self.rubble_big(s),
+                Some((s, false)) => self.crumble_body(s),
                 None => break,
             }
         }
@@ -840,16 +849,6 @@ impl Game {
         }
     }
 
-    fn dissolve(&mut self, id: u32) {
-        if let Some(b) = self.body(id) {
-            let pts: Vec<V3> = b.samp.iter().take(30).map(|s| b.q.rot(*s) + b.pos).collect();
-            for p in pts {
-                self.fx.dust(p, [0.6, 0.6, 0.6], 1, 0.05, 0.0);
-            }
-        }
-        self.remove_body(id);
-    }
-
     /// Split a carved body into its connected pieces (metal also connects across edges).
     pub fn split_body(&mut self, id: u32) {
         let _tdbg = crate::bodies::Tdbg::new("split");
@@ -1050,6 +1049,10 @@ impl Game {
                 break;
             }
             let Some(b) = self.body(id) else { continue };
+            if b.scale > 1 {
+                // (`end_pieces` counts those)
+                continue;
+            }
             let (debris, m, v) = (b.debris, b.m, b.v.len());
             if vis == 0 && debris {
                 self.drop_and_settle(id);
@@ -1335,6 +1338,10 @@ impl Game {
         if self.impact_fracture(bi, e, p, n) {
             return;
         }
+        // (a coarse piece breaks things by the block, `smash_built`: single 5 cm cells under it are nothing to it)
+        if self.bodies[bi].scale > 1 {
+            return;
+        }
         let d = -n;
         // the weakest thing either side could give
         let id = self.bodies[bi].id;
@@ -1371,7 +1378,7 @@ impl Game {
     /// through are gone and what stood on them follows by the support rule. One every `SMASH_GAP`; the ground is not its job.
     fn smash_built(&mut self, bi: usize, p: V3, e: f32) {
         let b = &self.bodies[bi];
-        if b.scale < 2 || self.tick < self.smash_at + SMASH_GAP {
+        if b.scale < 2 || self.tick < self.smash_at + SMASH_GAP || !self.chain_open() {
             return;
         }
         let Some(os) = self.outskirts.as_ref() else { return };
@@ -2417,7 +2424,7 @@ impl Game {
         let mut cand: Vec<(f32, u32)> = self
             .bodies
             .iter()
-            .filter(|b| Some(b.id) != held && !b.is_shell())
+            .filter(|b| Some(b.id) != held && !b.is_shell() && !(b.scale > 1 && b.sleep))
             .filter_map(|b| match eye.class(b.pos) {
                 // a far piece in view keeps falling under the full rules (what you can see, you can bring down:
                 // a chimney cut 240 m off was dropped 0 cm and written back standing); the awake-piece cap
@@ -2445,6 +2452,10 @@ impl Game {
         let Some(bi) = self.bodies.iter().position(|b| b.id == id) else {
             return;
         };
+        if self.bodies[bi].scale > 1 {
+            self.resolved.pieces += 1;
+            return self.rest_big(id);
+        }
         self.bodies[bi].thaw();
         {
             let b = &mut self.bodies[bi];
@@ -2464,33 +2475,10 @@ impl Game {
         const DROP_MAX: i32 = 600;
         let mut low: HashMap<(i32, i32), i32> = HashMap::new();
         let b = &self.bodies[bi];
-        if b.scale == 1 {
-            for (x, y, z, _) in body_cells(b) {
-                let e = low.entry((x, z)).or_insert(y);
-                *e = (*e).min(y);
-            }
-        } else {
-            // a coarse piece: one point per grid cell, at the bottom of it (its world cells are millions)
-            let (vs, hs) = (b.vs(), b.vs() * 0.5);
-            for k in 0..b.grid_len() {
-                if b.gm[k] == 0 {
-                    continue;
-                }
-                let (x, y, z) = b.cell_of(k);
-                let p = b.to_world(v3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * vs) - v3(0.0, hs, 0.0);
-                let (cx, cy, cz) = p.cell();
-                let e = low.entry((cx, cz)).or_insert(cy);
-                *e = (*e).min(cy);
-            }
-            // at most 64 columns, the lowest first (behind the camera: a coarse landing need not be exact)
-            if low.len() > 64 {
-                let mut v: Vec<((i32, i32), i32)> = low.into_iter().collect();
-                v.sort_by_key(|e| (e.1, e.0));
-                let step = v.len() / 64;
-                low = v.into_iter().enumerate().filter(|(i, _)| *i < 16 || i % step == 0).map(|(_, e)| e).collect();
-            }
+        for (x, y, z, _) in body_cells(b) {
+            let e = low.entry((x, z)).or_insert(y);
+            *e = (*e).min(y);
         }
-        let stride = self.bodies[bi].scale;
         // (a piece high up — a tower's top half — searches on down in `DROP_MAX` steps: it must not be left hanging)
         let mut total = 0;
         for _ in 0..64 {
@@ -2499,13 +2487,8 @@ impl Game {
             for (&(x, z), &y) in &low {
                 let y = y - total;
                 let mut g = 0;
-                if stride > 1 {
-                    // a coarse piece: empty bricks skipped whole (no page made for every cell of a 400 m fall)
-                    g = self.drop_gap(x, y - 1, z, gap);
-                } else {
-                    while g < gap && y - 1 - g >= self.world.floor() && !self.world.solid(x, y - 1 - g, z) {
-                        g += 1;
-                    }
+                while g < gap && y - 1 - g >= self.world.floor() && !self.world.solid(x, y - 1 - g, z) {
+                    g += 1;
                 }
                 g = g.min(gap);
                 if y - 1 - g < self.world.floor() {
@@ -2531,13 +2514,14 @@ impl Game {
             self.resolved.pieces += 1;
             return;
         }
+        if debris && !shell && self.outskirts.is_some() {
+            // nothing there it could be written onto: it is rubble (tried again and again it never ended)
+            self.crumble_body(id);
+            return;
+        }
         if let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
             b.sleep = true;
             b.rest = b.rest.max(30);
-            if debris && !shell {
-                // nothing under it to settle on (a very long fall): try again next pass
-                b.still = 0.0;
-            }
         }
     }
 

@@ -1,0 +1,13 @@
+# Everything ends (ENGINE-SPEC [ends]): 25 s after a tower breaker downtown nothing falls, hangs, waits for its shape or
+# sticks out over nothing, and hardly anything still moves.
+outskirts
+god
+geye 560 190 2420
+gaim 681 110 2599
+ready
+grocket 7 681 150 2599
+wait 25
+expect unfinished == 0
+expect awake <= 5
+expect heaps > 0
+expect nonfinite == 0

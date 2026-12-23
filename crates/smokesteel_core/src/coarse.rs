@@ -371,7 +371,7 @@ impl Coarse {
     }
 
     /// Drop caches the generator or the stored pages outdated.
-    fn refresh(&mut self, w: &World, t: &Terrain) {
+    pub(crate) fn refresh(&mut self, w: &World, t: &Terrain) {
         let ver = t.structures.version() + t.version();
         if ver != self.gen {
             self.cache.clear();
@@ -887,6 +887,13 @@ fn split(w: &World, t: &Terrain, b: [i32; 3]) -> Fine {
 pub const COARSE_FROM: usize = 3_000_000;
 /// Most grid cells a coarse piece's grid box holds: the scale grows until it fits.
 pub const COARSE_GRID: usize = 1_500_000;
+
+impl Coarse {
+    /// Nothing waits to be searched or to break off.
+    pub(crate) fn idle(&self) -> bool {
+        self.shells.is_empty() && self.searches.is_empty()
+    }
+}
 
 impl Game {
     /// Break off what `Coarse::find` left unsupported: small components cell by cell (`detach_q`), huge ones as coarse

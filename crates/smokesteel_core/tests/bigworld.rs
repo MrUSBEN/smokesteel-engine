@@ -864,6 +864,77 @@ fn broken_mass_lies_there_as_rubble() {
     for h in heaps.iter().filter(|h| h.r > 0.5) {
         let c = v3(h.x, h.y + h.h * 0.3, h.z).cell();
         standing += (t.cell(c.0, c.1, c.2) != 0) as usize;
+        if t.cell(c.0, c.1, c.2) == 0 {
+            let lim: Vec<f32> = h.reach.iter().map(|&v| 1e4 / v as f32).collect();
+            eprintln!("not solid: {:.1} {:.1} {:.1} r {:.1} h {:.1} vol {:.1} hops {} skirt {:.1} reach {lim:.1?}", h.x, h.y, h.z, h.r, h.h, h.vol, h.hops, h.skirt);
+        }
     }
     assert!(standing > 0 && standing == heaps.iter().filter(|h| h.r > 0.5).count(), "heaps are solid");
+}
+
+/// Everything ends (`ends.rs`): some time after a big hit nothing falls, hangs, waits or sticks out over nothing.
+fn all_ends(name: &str, at: V3Arg, secs: usize) {
+    use smokesteel_core::math::v3;
+    let kind = smokesteel_core::bigevent::BIG.iter().position(|k| k.name == name).unwrap();
+    let mut g = smokesteel_core::game::Game::new_outskirts(3);
+    let ground = g.outskirts.as_ref().unwrap().store.terrain.height(at.0, at.2);
+    g.pl.p = v3(at.0, ground + 1.0, at.2 - 90.0);
+    g.god = true;
+    for _ in 0..30 {
+        g.step(1.0 / 60.0);
+    }
+    g.events.on = true;
+    g.big_event(kind, v3(at.0, ground + at.1, at.2));
+    for s in 0..secs {
+        for _ in 0..60 {
+            g.step(1.0 / 60.0);
+        }
+        if s % 5 == 4 {
+            eprintln!("{name} {} s: {} pieces, {} awake, {} lumps, {} heaps, {} unfinished", s + 1, g.bodies.len(), g.bodies.iter().filter(|b| !b.sleep).count(), g.rubble.lumps.len(), g.outskirts.as_ref().unwrap().store.terrain.heap_count(), g.unfinished().len());
+            for e in g.events.buf.iter().rev().filter(|e| s > 12 && e.t > g.now - 5.0).take(14) {
+                eprintln!("   {:.1} {} {} {:?} {} x{}", e.t, e.sys, e.kind, e.p, e.msg, e.n);
+            }
+        }
+    }
+    let left = g.unfinished();
+    assert!(left.is_empty(), "{} unfinished:\n{}", left.len(), left.join("\n"));
+    let awake = g.bodies.iter().filter(|b| !b.sleep).count();
+    assert!(awake <= 5, "{awake} pieces still move {secs} s after");
+}
+type V3Arg = (f32, f32, f32);
+#[test]
+fn a_mega_missile_into_a_tower_ends() {
+    all_ends("Mega missile", (835.0, 60.0, 852.0), 30);
+}
+#[test]
+fn a_tower_breaker_downtown_ends() {
+    all_ends("Tower breaker", (681.4, 160.0, 2598.9), 30);
+}
+
+/// Rubble on the corner of a roof lies on the roof; what has no room there falls to the street (play-test v0.10.0: the
+/// mound's foot stuck out over the edge).
+#[test]
+fn a_mound_on_a_roof_corner_stays_on_the_roof() {
+    use smokesteel_core::math::v3;
+    let mut g = smokesteel_core::game::Game::new_outskirts(3);
+    let t = g.outskirts.as_ref().unwrap().store.terrain.clone();
+    let s = t.structures.overlapping([800 * 20, 0, 830 * 20], [870 * 20, 4000, 880 * 20]).into_iter().max_by_key(|s| s.hi[1]).unwrap();
+    g.pl.p = v3(s.lo[0] as f32 * VS, 40.0, s.lo[2] as f32 * VS - 60.0);
+    g.god = true;
+    let c = |k: usize, far: bool, m: f32| if far { s.hi[k] as f32 * VS - m } else { s.lo[k] as f32 * VS + m };
+    for (i, vol) in [2.0f32, 12.0, 40.0, 150.0].into_iter().enumerate() {
+        let (x, z) = (c(0, i & 1 != 0, 2.5), c(2, i & 2 != 0, 2.5));
+        g.spill(v3(x, s.hi[1] as f32 * VS + 2.0, z), 0.3, vol, smokesteel_core::material::id::CONCRETE, v3(0.0, 0.0, 0.0));
+    }
+    for _ in 0..60 * 20 {
+        g.step(1.0 / 60.0);
+    }
+    let heaps = t.heaps();
+    let high = heaps.iter().filter(|h| h.y > 60.0).count();
+    let lying: f32 = heaps.iter().map(|h| h.vol + h.more).sum();
+    eprintln!("{} heaps, {high} up there, {lying:.0} of {:.0} m3 lying", heaps.len(), g.rubble.made);
+    assert!(high > 0, "some of it stays on the roof");
+    assert!((lying + g.rubble.waiting() - g.rubble.made).abs() < g.rubble.made * 0.02, "nothing lost");
+    let left = g.unfinished();
+    assert!(left.is_empty(), "{}", left.join("\n"));
 }

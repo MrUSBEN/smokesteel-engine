@@ -126,6 +126,7 @@ impl Game {
         }
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
+        self.chain_at = None;
         self.heaps_out(g, k.crater_r.max(k.level_r).max(k.air_r));
         let stood = self.weigh_ring(at.x, y, at.z, k.level_r.max(if k.air_r > g.y - y { k.air_r } else { 0.0 }));
         if self.outskirts.is_some() && k.air_r > 0.0 {

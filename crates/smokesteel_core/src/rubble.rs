@@ -16,6 +16,8 @@ pub const LUMPS: usize = 96;
 pub const HEAPS: usize = 256;
 const WRITES: usize = 1;
 const CHECKS: usize = 4;
+/// Radius (m) of open air a lump asks for at once.
+const CLEAR_M: f32 = 6.4;
 /// Most lumps one break makes, and the least a lump holds (m³): less waits near where it broke for more.
 const PER_BREAK: usize = 24;
 const LEAST: f32 = 0.6;
@@ -23,10 +25,9 @@ const LEAST: f32 = 0.6;
 pub const SHARE: f32 = 0.1;
 /// Loose rubble takes more room than what it was.
 const BULK: f32 = 1.3;
-/// A heap's height against its radius, its widest radius (m), seconds nothing must land on it before it turns solid (each
+/// A heap's height against its radius, seconds nothing must land on it before it turns solid (each
 /// time its cells are written, meshed and lit anew), and the most it waits for that.
 const STEEP: f32 = 0.6;
-const WIDEST: f32 = 12.0;
 const STILL_S: f32 = 0.8;
 const GROW_S: f32 = 5.0;
 /// Debris smaller than this (m) lying on a heap becomes part of it instead of settling into the world as an edit.
@@ -34,6 +35,12 @@ pub const JOINS_M: f32 = 0.8;
 /// A heap this wide (radius, m) is full: what lands on it rolls down to its foot, at most `ROLLS` heaps in a row.
 const FULL_M: f32 = 45.0;
 const ROLLS: u8 = 8;
+/// Ways round a heap its surface is followed along (an even share of a square standing on its corner: `Heap::reach`),
+/// how steep it stands towards the nearest edges of that surface at most, and how much steeper than `STEEP` a hemmed in
+/// heap gets.
+pub const RAYS: usize = 32;
+const EDGE_STEEP: f32 = 1.8;
+const PILED: f32 = 1.6;
 /// Edges a lump runs over before it lies down whatever the room.
 const HOPS: u8 = 3;
 /// Blocks sampled to weigh what a hole took, and points a side in each.
@@ -61,6 +68,8 @@ pub struct Lump {
     pub hops: u8,
     pub age: f32,
     pub seed: u32,
+    /// How far (m) it can go before it needs to look again: nothing was near.
+    pub clear: f32,
 }
 
 impl Lump {
@@ -89,6 +98,88 @@ pub struct Heap {
     pub fed: f32,
     /// Most edges anything in it has run over: past `HOPS` it keeps what lands.
     pub hops: u8,
+    /// How far the surface under it goes each way (`RAYS`), as 1 / (|dx| + |dz|) in 1/10000 per metre (in that measure a
+    /// straight edge between two rays is met exactly), 0: on and on. The heap ends there.
+    pub reach: [u16; RAYS],
+    /// Shaped a second time because its footing changed (`check_heaps`).
+    pub again: bool,
+}
+
+/// The share `t` of the way to its edge (`reach`) at (`dx`, `dz`) m from a heap's middle.
+#[inline]
+fn edge_share(reach: &[u16; RAYS], dx: f32, dz: f32) -> f32 {
+    let l = dx.abs() + dz.abs();
+    if l < 1e-4 {
+        return 0.0;
+    }
+    // where on the square: 0..4
+    let (u, w) = (dx / l, dz / l);
+    let a = if w >= 0.0 { 1.0 - u } else { 3.0 + u } * (RAYS as f32 / 4.0);
+    let i = a as usize;
+    let f = a - i as f32;
+    l * 1e-4 * (reach[i % RAYS] as f32 * (1.0 - f) + reach[(i + 1) % RAYS] as f32 * f)
+}
+
+/// The way of ray `k`, its |x| + |z| being 1.
+fn ray(k: usize) -> (f32, f32) {
+    let a = k as f32 * 4.0 / RAYS as f32;
+    if a <= 2.0 { (1.0 - a, 1.0 - (a - 1.0).abs()) } else { (a - 3.0, (a - 3.0).abs() - 1.0) }
+}
+
+/// Volume (m³) of a heap of radius `r`, height `h`, inside `reach`.
+fn held_vol(r: f32, h: f32, reach: &[u16; RAYS]) -> f32 {
+    const RINGS: usize = 16;
+    if reach.iter().all(|&v| v == 0) {
+        return heap_vol(r) * h / (r * STEEP).max(1e-6);
+    }
+    let mut v = 0.0;
+    for k in 0..RAYS {
+        let (x, z) = ray(k);
+        // (the angle a ray stands for: even steps along the square are not even steps round)
+        let da = 4.0 / RAYS as f32 / (x * x + z * z);
+        // how far it goes, and the slope to there
+        let far = ray_m(reach, k);
+        let slope = (1.0 / r).max(1.0 / far);
+        let step = r.min(far) / RINGS as f32;
+        for i in 0..RINGS {
+            let d = (i as f32 + 0.5) * step;
+            v += (1.0 - d * slope) * d * step * da;
+        }
+    }
+    v * h * 0.68
+}
+
+/// Metres ray `k` goes.
+fn ray_m(reach: &[u16; RAYS], k: usize) -> f32 {
+    let (x, z) = ray(k);
+    if reach[k] == 0 { 1e6 } else { 1e4 / reach[k] as f32 * x.hypot(z) }
+}
+
+/// Radius and height of a heap of `vol` m³ inside `reach`: a cone, piled up steeper where its surface hems it in; and what
+/// of it finds no room.
+fn fit(vol: f32, reach: &[u16; RAYS]) -> (f32, f32, f32) {
+    let r0 = Heap::new_r(vol);
+    if held_vol(r0, r0 * STEEP, reach) > vol * 0.97 {
+        return (r0, r0 * STEEP, 0.0);
+    }
+    // (no higher than the nearest edges carry: the mean of the closest quarter)
+    let mut l: [f32; RAYS] = std::array::from_fn(|k| ray_m(reach, k));
+    l.sort_unstable_by(f32::total_cmp);
+    let high = l[..RAYS / 4].iter().sum::<f32>() / (RAYS / 4) as f32 * EDGE_STEEP;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let at = |k: f32| (r0 * (1.0 + 0.8 * k), (r0 * STEEP * (1.0 + 0.8 * k) * (1.0 + (PILED - 1.0) * k)).min(high));
+    let (r, h) = at(1.0);
+    let most = held_vol(r, h, reach);
+    if most <= vol {
+        return (r, h, vol - most);
+    }
+    for _ in 0..10 {
+        let k = (lo + hi) * 0.5;
+        let (r, h) = at(k);
+        if held_vol(r, h, reach) < vol { lo = k } else { hi = k }
+    }
+    let (r, h) = at(hi);
+    (r, h, 0.0)
 }
 
 /// Height (0..1) of a heap at (`u`, `w`) of its radius (0 past its foot): the same function shapes the cells and the
@@ -137,13 +228,27 @@ impl Heap {
         if u * u + w * w >= 1.0 {
             return None;
         }
-        let k = profile(u, w, self.id % SHAPES);
-        (k > 0.0).then(|| self.y + self.h * k)
+        let (dx, dz) = (x - self.x, z - self.z);
+        let t = edge_share(&self.reach, dx, dz);
+        if t >= 1.0 {
+            return None;
+        }
+        // (hemmed in it has the same shape, drawn in to the edge)
+        let s = (t / u.hypot(w).max(1e-6)).max(1.0);
+        let k = self.h * profile(u * s, w * s, self.id % SHAPES);
+        (k > 0.0).then(|| self.y + k)
     }
     /// The heap as it looks now, with what has landed since it was last shaped.
     pub fn grown(&self) -> Heap {
-        let r = Heap::new_r(self.vol + self.more).max(self.r);
-        Heap { r, h: r * STEEP, ..*self }
+        if self.r > 0.0 && self.more <= self.vol * 0.02 {
+            return *self;
+        }
+        let (r, h, _) = fit(self.vol + self.more, &self.reach);
+        Heap { r: r.max(self.r), h: h.max(self.h), ..*self }
+    }
+    /// Does its surface end anywhere within it?
+    pub fn cut(&self) -> bool {
+        self.reach.iter().enumerate().any(|(k, &v)| { let (x, z) = ray(k); v as f32 * 1e-4 * self.r > x.hypot(z) })
     }
     /// Global cells it can fill (`hi` exclusive).
     pub fn cells(&self) -> ([i32; 3], [i32; 3]) {
@@ -207,6 +312,11 @@ fn solid(w: &World, t: &Terrain, c: (i32, i32, i32)) -> bool {
     if w.mat.has_page(idx(x, y, z)) { w.get(x, y, z) != 0 } else { t.cell(x, y, z) != 0 }
 }
 
+/// The material at global cell `c`, without making a page for it.
+fn rubble_at(w: &World, t: &Terrain, c: (i32, i32, i32)) -> u8 {
+    if w.mat.has_page(idx(c.0, c.1, c.2)) { w.get(c.0, c.1, c.2) } else { t.cell(c.0, c.1, c.2) }
+}
+
 /// Stored chunks reaching into the cell box `lo..hi`.
 fn keys_in(m: &std::collections::HashMap<crate::store::Key, crate::store::Chunk>, lo: [i32; 3], hi: [i32; 3]) -> Vec<crate::store::Key> {
     let s = crate::store::SC;
@@ -233,18 +343,24 @@ impl Game {
                 return;
             }
             let (p, vol, mat) = self.rubble.crumbs.remove(&k).unwrap();
-            return self.add_lump(Lump { p, v, vol, mat, hops: 0, age: 0.0, seed: 0 });
+            return self.add_lump(Lump { p, v, vol, mat, hops: 0, age: 0.0, seed: 0, clear: 0.0 });
         }
         let n = ((vol / 3.0).powf(0.6).ceil() as usize).clamp(1, PER_BREAK);
         for _ in 0..n {
             let g = &mut self.fx.rng;
             let o = v3(g.r(1.0), g.r(0.6), g.r(1.0)) * r;
             let s = v3(g.r(1.0), g.f() * 0.5, g.r(1.0)) * (1.0 + r.sqrt());
-            self.add_lump(Lump { p: p + o, v: v + s, vol: vol / n as f32, mat, hops: 0, age: 0.0, seed: 0 });
+            self.add_lump(Lump { p: p + o, v: v + s, vol: vol / n as f32, mat, hops: 0, age: 0.0, seed: 0, clear: 0.0 });
         }
     }
 
-    fn add_lump(&mut self, mut l: Lump) {
+    /// `vol` m³ of building is rubble now: how much room that takes, noted in the books.
+    pub(crate) fn rubble_made(&mut self, vol: f32) -> f32 {
+        self.rubble.made += vol * BULK;
+        vol * BULK
+    }
+
+    pub(crate) fn add_lump(&mut self, mut l: Lump) {
         if self.rubble.lumps.len() >= LUMPS {
             // no room: it joins the nearest one
             if let Some(o) = self.rubble.lumps.iter_mut().min_by(|a, b| a.p.dist_sq(l.p).total_cmp(&b.p.dist_sq(l.p))) {
@@ -357,6 +473,9 @@ impl Game {
             return;
         }
         let _t = crate::bodies::Tdbg::new("rubble");
+        if !self.rubble.lumps.is_empty() {
+            self.coarse.refresh(&self.world, &t);
+        }
         let mut lumps = std::mem::take(&mut self.rubble.lumps);
         for l in &lumps {
             if self.fx.rng.f() < dt * 8.0 {
@@ -369,8 +488,20 @@ impl Game {
             l.v.y -= 9.81 * dt;
             l.v = l.v * (1.0 - 0.08 * dt);
             let step = l.v * dt;
-            // (a floor is thicker than that)
-            let n = (step.len() / 0.15).ceil().clamp(1.0, 24.0) as i32;
+            // open air: blocks known empty all round it, asked for once every few metres
+            l.clear -= step.len();
+            if l.clear <= 0.0 {
+                let (a, b) = [l.p.x, l.p.y, l.p.z].iter().map(|v| (((v - CLEAR_M) / VS) as i32 - 1, ((v + CLEAR_M) / VS) as i32 + 1)).unzip::<i32, i32, Vec<i32>, Vec<i32>>();
+                if !self.coarse.maybe_near(&self.world, &t, l.p, CLEAR_M) && t.heaps_in([a[0], a[1], a[2]], [b[0], b[1], b[2]]).is_empty() {
+                    l.clear = CLEAR_M - step.len();
+                }
+            }
+            if l.clear > 0.0 {
+                l.p += step;
+                return true;
+            }
+            // (a floor is thicker than that; a big one need not be found to the hand)
+            let n = (step.len() / (l.r() * 0.2).clamp(0.15, 0.4)).ceil().clamp(1.0, 24.0) as i32;
             // empty bricks, known from the support search, ask no more
             let coarse = &mut self.coarse;
             let world = &self.world;
@@ -405,8 +536,11 @@ impl Game {
         // (what landing pushed over an edge is in the list already)
         lumps.append(&mut self.rubble.lumps);
         self.rubble.lumps = lumps;
-        for l in landed {
-            self.land_lump(&t, l);
+        {
+            let _t = crate::bodies::Tdbg::new("rubble_land");
+            for l in landed {
+                self.land_lump(&t, l);
+            }
         }
         {
             let _t = crate::bodies::Tdbg::new("rubble_shape");
@@ -452,7 +586,7 @@ impl Game {
             }
         }
         let full = t.heap_count() >= HEAPS;
-        if let Some(h) = t.full_heap(p, FULL_M).filter(|_| !full && l.hops < ROLLS) {
+        if let Some(h) = t.full_heap(p, FULL_M).filter(|_| !full && l.hops < HOPS) {
             let a = self.fx.rng.f() * std::f32::consts::TAU;
             let d = v3(p.x - h.x, 0.0, p.z - h.z);
             let d = if d.len() > 1.0 { (d.norm() + v3(a.cos(), 0.0, a.sin()) * 0.5).norm() } else { v3(a.cos(), 0.0, a.sin()) };
@@ -463,54 +597,176 @@ impl Game {
         if t.feed_heap(p, l.vol, l.mat, full, l.hops, self.now) {
             return;
         }
-        let (room, open, drop) = self.room(t, p);
-        let hold = if l.hops >= HOPS && !drop || open.is_none() { f32::MAX } else { heap_vol(room) };
-        let (vol, over) = if l.vol > hold { (hold, l.vol - hold) } else { (l.vol, 0.0) };
-        if let (true, Some(open)) = (over > 0.0, open) {
-            self.run_on(p, open, room, over, l.mat, l.hops);
+        let far = Heap::new_r(l.vol) * 1.8 + 1.0;
+        let (mut reach, mut open, mut low) = self.reach_of(t, p, far, None);
+        let (mut r, _, mut over) = fit(l.vol, &reach);
+        let mut p = p;
+        if over > 0.0 {
+            // it came down near an edge: the middle of the surface holds more
+            if let Some(q) = self.middle(t, p, &reach) {
+                let (a, b, c) = self.reach_of(t, q, far, None);
+                let (r1, _, over1) = fit(l.vol, &a);
+                if over1 < over {
+                    (p, reach, open, low, r, over) = (q, a, b, c, r1, over1);
+                }
+            }
         }
+        let over = self.run_over(p, open, r, over, l.vol, l.mat, l.hops);
         self.rubble.next += 1;
-        t.put_heap(Heap { id: self.rubble.next, x: p.x, y: p.y, z: p.z, r: 0.0, h: 0.0, skirt: 0.0, mat: l.mat, vol: 0.0, more: vol, at: self.now, fed: self.now, hops: l.hops });
+        t.put_heap(Heap { id: self.rubble.next, x: p.x, y: p.y, z: p.z, r: 0.0, h: 0.0, skirt: low, mat: l.mat, vol: 0.0, more: l.vol - over, at: self.now, fed: self.now, hops: l.hops, reach, again: false });
+    }
+
+    /// `over` m³ of `vol` find no room on the surface at `p`: they run over its edge towards `open` (the way, how far). Returns
+    /// what went; walled in, or handed on too often, it stays and packs down.
+    fn run_over(&mut self, p: V3, open: Option<(V3, f32, bool)>, r: f32, over: f32, vol: f32, mat: u8, hops: u8) -> f32 {
+        if over < vol * 0.05 || over < 0.02 {
+            return 0.0;
+        }
+        let much = over > vol * 0.25 && over > 0.5;
+        if much && (open.is_none() || hops >= ROLLS) {
+            // no room for it anywhere in there: it comes down outside, at the foot of the building
+            return if self.pour_out(p, over, mat, hops) { over } else { 0.0 };
+        }
+        let Some((way, far, drop)) = open else { return 0.0 };
+        if hops >= HOPS && !drop && !much || hops >= ROLLS {
+            return 0.0;
+        }
+        self.run_on(p, way, far.min(r * 1.8), over, mat, hops);
+        over
     }
 
     /// `vol` m³ more than a surface of `room` m holds runs over its edge towards `open`.
     fn run_on(&mut self, p: V3, open: V3, room: f32, vol: f32, mat: u8, hops: u8) {
         let q = p + open * (room + 0.4) + v3(0.0, 0.5 + room * 0.2, 0.0);
-        self.add_lump(Lump { p: q, v: open * 2.5 + v3(0.0, 1.0, 0.0), vol, mat, hops: hops.saturating_add(1), age: 0.0, seed: 0 });
+        self.add_lump(Lump { p: q, v: open * 2.5 + v3(0.0, 1.0, 0.0), vol, mat, hops: hops.saturating_add(1), age: 0.0, seed: 0, clear: 0.0 });
     }
 
-    /// How far (m) the surface at `p` carries a heap on every side, and the way it ends first (over an edge before
-    /// against a wall), and whether it drops off steeply there (what runs over cannot come back).
-    fn room(&self, t: &Terrain, p: V3) -> (f32, Option<V3>, bool) {
-        let s = |q: V3| solid(&self.world, t, q.cell());
-        let mut best = (WIDEST, None, false);
-        let mut edge = f32::MAX;
-        for k in 0..8 {
-            let (sn, cs) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-            let d = v3(cs, 0.0, sn);
-            let mut at = 0.4;
-            while at < best.0.max(4.0).min(WIDEST) {
-                let q = p + d * at;
-                let slope = 0.35 * at;
-                let wall = s(q + v3(0.0, 0.7 + slope, 0.0));
-                let held = wall || (0..).map(|i| 0.4 + slope - i as f32 * 0.2).take_while(|h| *h > -0.5 - slope).any(|h| s(q + v3(0.0, h, 0.0)));
-                if wall || !held {
-                    if at < best.0 {
-                        best.0 = at;
-                    }
-                    if !held && at < edge {
-                        edge = at;
-                        best.1 = Some(d);
-                        let q = p + d * (at + 0.6);
-                        best.2 = (0..20).all(|i| !s(q + v3(0.0, 0.4 - i as f32 * 0.2, 0.0)));
-                    }
-                    break;
-                }
-                at += if at < 2.0 { 0.4 } else { 0.8 };
-            }
+    /// `vol` m³ that a building at `p` has no room for falls outside it, on the nearest side. False if nothing is built there.
+    fn pour_out(&mut self, p: V3, vol: f32, mat: u8, hops: u8) -> bool {
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return false };
+        let c = p.cell();
+        let near = t.structures.overlapping([c.0 - 20, c.1 - 20, c.2 - 20], [c.0 + 20, c.1 + 20, c.2 + 20]);
+        let Some(s) = near.iter().max_by_key(|s| s.hi[1]) else { return false };
+        let r = Lump { p, v: V3::ZERO, vol, mat, hops, age: 0.0, seed: 0, clear: 0.0 }.r() + 1.0;
+        let (lo, hi) = (s.lo.map(|v| v as f32 * VS), s.hi.map(|v| v as f32 * VS));
+        // (as often as it was handed on already picks another side: a street between towers fills from both)
+        let mut ways = [(p.x - lo[0], v3(lo[0] - r, p.y, p.z)), (hi[0] - p.x, v3(hi[0] + r, p.y, p.z)), (p.z - lo[2], v3(p.x, p.y, lo[2] - r)), (hi[2] - p.z, v3(p.x, p.y, hi[2] + r))];
+        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let tries = hops.saturating_sub(ROLLS) as usize;
+        if tries >= ways.len() {
+            return false;
         }
-        best.0 = best.0.max(0.6);
-        best
+        let q = ways[tries].1;
+        // (under a roof it would come down on that again)
+        let y = q.y.min(t.height(q.x, q.z) + 12.0);
+        self.add_lump(Lump { p: v3(q.x, y, q.z), v: V3::ZERO, vol, mat, hops: hops.max(ROLLS) + 1, age: 0.0, seed: 0, clear: 0.0 });
+        true
+    }
+
+    /// The middle of the surface `reach` tells of round `p`, if it is solid there.
+    fn middle(&self, t: &Terrain, p: V3, reach: &[u16; RAYS]) -> Option<V3> {
+        let (mut at, mut all) = (V3::ZERO, 0.0f32);
+        for (k, &v) in reach.iter().enumerate() {
+            let (x, z) = ray(k);
+            let l = if v == 0 { continue } else { 1e4 / v as f32 };
+            // (a slice as long as the ray: its middle two thirds out)
+            let a = l * l;
+            at += v3(x, 0.0, z) * (l * a * 0.6667);
+            all += a;
+        }
+        let q = p + at / all.max(1e-6);
+        let y = (0..24).map(|i| p.y + 0.6 - i as f32 * 0.05).find(|y| solid(&self.world, t, v3(q.x, y - 0.025, q.z).cell()))?;
+        (y < p.y + 0.55).then(|| v3(q.x, y, q.z))
+    }
+
+    /// Follow the surface at `p` out to `far` m along every ray, looking through heap `own`: where it ends (`Heap::reach`), the
+    /// nearest edge it drops off at (the way, how far, whether deep), and how far down it goes meanwhile (m).
+    fn reach_of(&self, t: &Terrain, p: V3, far: f32, own: Option<&Heap>) -> ([u16; RAYS], Option<(V3, f32, bool)>, f32) {
+        let _t = crate::bodies::Tdbg::new("rubble_reach");
+        let world = &self.world;
+        let s = |q: V3| {
+            let c = q.cell();
+            solid(world, t, c) && !own.is_some_and(|h| h.r > 0.0 && h.has(c.0, c.1, c.2) && rubble_at(world, t, c) == h.mat)
+        };
+        // each way: where it ends, whether over an edge (and a deep one), how far down it went
+        let mut rays = [(0.0f32, None::<bool>, 0.0f32); RAYS];
+        crate::pool::par_each(&mut rays, |k, out| {
+            let (x, z) = ray(k);
+            let n = x.hypot(z);
+            let d = v3(x / n, 0.0, z / n);
+            // the last place the surface was found, and its height there
+            let (mut y, mut held, mut low) = (p.y, 0.0f32, 0.0f32);
+            let mut fine = f32::MAX;
+            *out = loop {
+                if held >= far {
+                    break (far, None, low);
+                }
+                let step = (held * 0.12).clamp(0.15, 3.0).min(fine);
+                let at = held + step;
+                let q = v3(p.x + d.x * at, 0.0, p.z + d.z * at);
+                // a wall as high as a knee over what the ground may rise
+                let wall = s(v3(q.x, y + 0.6 + step * 0.7, q.z));
+                // (a slope steeper than the heap itself is an edge to it)
+                let (top, bottom) = (y + 0.5 + step * 0.7, (y - 0.35 - step * 0.7).max(p.y - 0.5 - 0.35 * at));
+                let mut h = top;
+                let down = (step * 0.1).max(0.05);
+                while !wall && h > bottom && !s(v3(q.x, h - 0.025, q.z)) {
+                    h -= down;
+                }
+                if !wall && h > bottom {
+                    (y, held) = (h, at);
+                    low = low.max(p.y - h);
+                    continue;
+                }
+                if step > 0.2 {
+                    // closer
+                    fine = (step * 0.3).max(0.15);
+                    continue;
+                }
+                if wall {
+                    break (held, None, low);
+                }
+                let e = v3(q.x + d.x * 0.6, y, q.z + d.z * 0.6);
+                break (held, Some((0..20).all(|i| !s(e + v3(0.0, 0.4 - i as f32 * 0.2, 0.0)))), low);
+            };
+        });
+        let mut reach = [0u16; RAYS];
+        let mut open: Option<(V3, f32, bool)> = None;
+        let mut low = 0.0f32;
+        for (k, &(end, edge, down)) in rays.iter().enumerate() {
+            let (x, z) = ray(k);
+            let n = x.hypot(z);
+            if let Some(deep) = edge.filter(|_| open.is_none_or(|o| end < o.1)) {
+                open = Some((v3(x / n, 0.0, z / n), end, deep));
+            }
+            low = low.max(down);
+            // (a cell short of it, rounded inwards; nothing is known past `far`: it ends there till looked at again)
+            reach[k] = (1e4 / ((end - 0.06).max(0.05) / n)).ceil().min(65535.0) as u16;
+        }
+        (reach, open, low + 0.1)
+    }
+
+    /// Points of heap `h` (of a grid over it) that stick out over nothing.
+    pub(crate) fn overhang(&self, t: &Terrain, h: &Heap) -> usize {
+        const N: i32 = 12;
+        let mut n = 0;
+        for i in 0..N * N {
+            let (x, z) = (h.x + ((i % N) as f32 + 0.5) / N as f32 * 2.0 * h.r - h.r, h.z + ((i / N) as f32 + 0.5) / N as f32 * 2.0 * h.r - h.r);
+            if h.r <= 0.0 || h.top(x, z).is_none_or(|y| y < h.y + 0.1) {
+                continue;
+            }
+            let c = v3(x, h.y + 0.03, z).cell();
+            if rubble_at(&self.world, t, c) != h.mat {
+                continue;
+            }
+            // what is under it, down to a hand below its foot?
+            let deep = ((h.skirt + 0.15) / 0.1).ceil() as i32;
+            n += (0..=deep).all(|k| {
+                let q = v3(x, h.y - k as f32 * 0.1, z).cell();
+                !solid(&self.world, t, q) || rubble_at(&self.world, t, q) == h.mat && h.has(q.0, q.1, q.2)
+            }) as usize;
+        }
+        n
     }
 
     /// Give heaps their size for what has landed on them, a few a tick.
@@ -520,34 +776,25 @@ impl Game {
             let mut h = old;
             let all = h.vol + h.more;
             let p = v3(h.x, h.y, h.z);
-            let (room, open, drop) = self.room(t, p + v3(0.0, 0.05, 0.0));
-            // (over the heaps there may be, one holds whatever comes)
-            let hold = heap_vol(room).max(h.vol);
-            h.vol = all;
-            if let Some(open) = open.filter(|_| all > hold * 1.02 && (h.hops < HOPS || drop)) {
-                self.run_on(p, open, room, all - hold, h.mat, h.hops);
-                h.vol = hold;
+            let own = old.grown();
+            let (reach, open, low) = self.reach_of(t, p + v3(0.0, 0.02, 0.0), Heap::new_r(all) * 1.8 + 1.0, Some(&own));
+            let mut reach = reach;
+            if h.again {
+                // (as far in as `check_heaps` found it has to be)
+                reach = std::array::from_fn(|k| reach[k].max(h.reach[k]));
             }
+            let (r, _, over) = fit(all, &reach);
+            // (over the heaps there may be, one holds whatever comes; it never gives back what lies there already)
+            let over = self.run_over(p, open, r, over.min(h.more), all, h.mat, h.hops);
+            h.vol = all - over;
             h.more = 0.0;
             h.at = now;
-            let r = Heap::new_r(h.vol);
+            let (r, high, _) = fit(h.vol, &reach);
+            h.reach = reach;
             h.r = r;
-            h.h = r * STEEP;
+            h.h = high;
             // the foot reaches down as far as the ground falls away under it
-            let mut low = 0.0f32;
-            for k in 0..8 {
-                let (sn, cs) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                for d in [r * 0.5, r * 0.9] {
-                    let mut g = 0.0;
-                    while g < 0.35 * d + 0.5 && !solid(&self.world, t, v3(p.x + cs * d, p.y - g - 0.03, p.z + sn * d).cell()) {
-                        g += 0.1;
-                    }
-                    if g < 0.35 * d + 0.5 {
-                        low = low.max(g);
-                    }
-                }
-            }
-            h.skirt = (low + 0.1).max(old.skirt);
+            h.skirt = low.max(old.skirt);
             t.put_heap(h);
             self.show_heap(t, Some(&old), &h);
             // (its bumps lie elsewhere now: what rested on them looks again)
@@ -582,6 +829,7 @@ impl Game {
     fn show_heap(&mut self, t: &Terrain, old: Option<&Heap>, new: &Heap) {
         use crate::store::{Chunk, SC};
         let (lo, hi) = new.cells();
+        let _t = crate::bodies::Tdbg::new("rs_pages");
         // stored pages hold their own cells: the new ones are filled in (not what was dug out of the old heap)
         let fresh = |x: i32, y: i32, z: i32| !old.is_some_and(|o| o.r > 0.0 && o.has(x, y, z));
         let mut buf = vec![0u8; (CS * CS * CS) as usize];
@@ -593,6 +841,8 @@ impl Game {
                 self.world.mark_shown(x, y, z);
             }
         }
+        drop(_t);
+        let _t = crate::bodies::Tdbg::new("rs_store");
         let os = self.outskirts.as_mut().unwrap();
         for k in keys_in(&os.store.edited, lo, hi) {
             let mut v = os.store.edited[&k].to_vec();
@@ -601,9 +851,12 @@ impl Game {
                 os.store.edited.insert(k, Chunk::compact(v));
             }
         }
+        drop(_t);
+        let _t = crate::bodies::Tdbg::new("rs_regen");
         self.world.mat.regen_box(lo, hi);
         self.world.shade.regen_box(lo, hi);
         self.cols.region_changed(lo, hi);
+        drop(_t);
         self.heap_boxes.push((lo, hi));
         // loose rubble it buries is part of it now; who stands in it is lifted onto it
         let top = |p: V3| new.top(p.x, p.z).filter(|t| p.y < *t && p.y > new.y - new.skirt - 0.5);
@@ -641,9 +894,13 @@ impl Game {
     /// Look under a few heaps: one whose footing is gone comes down as lumps again, what is left of it.
     fn check_heaps(&mut self, t: &Terrain) {
         let n = t.heap_count();
-        for _ in 0..CHECKS.min(n) {
-            self.rubble.turn = (self.rubble.turn + 1) % n.max(1);
-            let Some(h) = t.heap_at(self.rubble.turn) else { continue };
+        for i in 0..CHECKS.min(n) + 1 {
+            // (the last one's edges are looked at too, on a round of its own)
+            let edges = i == CHECKS.min(n);
+            if !edges {
+                self.rubble.turn = (self.rubble.turn + 1) % n.max(1);
+            }
+            let Some(h) = t.heap_at(if edges { self.tick as usize % n.max(1) } else { self.rubble.turn }) else { continue };
             if h.r <= 0.0 {
                 continue;
             }
@@ -657,6 +914,15 @@ impl Game {
             });
             if held.count() < 2 {
                 self.lift_heap(t, h, V3::ZERO, 0.0);
+            } else if edges && self.overhang(t, &h) > 2 {
+                // part of what it lies on is gone (or was never seen between two rays): shaped anew, and
+                // drawn in further every time after that, till it fits
+                self.remove_heap(t, h);
+                let (mut reach, _, low) = self.reach_of(t, v3(h.x, h.y + 0.02, h.z), Heap::new_r(h.vol + h.more) * 1.8 + 1.0, None);
+                if h.again {
+                    reach = std::array::from_fn(|k| reach[k].max((h.reach[k] as f32 * 1.3).min(65535.0) as u16));
+                }
+                t.put_heap(Heap { r: 0.0, h: 0.0, vol: 0.0, more: h.vol + h.more, skirt: low, reach, again: true, ..h });
             }
         }
     }
