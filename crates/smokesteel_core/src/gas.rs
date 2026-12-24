@@ -78,6 +78,12 @@ const CW_M: f32 = GSIZE * CW as f32;
 /// Coarse warmth under this (K) is gone; sideways share per face per tick (scaled by how open it is).
 const CW_MIN: f32 = 0.3;
 const CW_SIDE: f32 = 0.04;
+/// Gas is gone this long (s) after its source stopped, thinning over the last `THIN_S`.
+const GONE_S: f32 = crate::ends::ENDS[crate::ends::GAS].secs;
+const THIN_S: f32 = 5.0;
+/// How long (s) it holds that a page of gas is shut in a room, and pages looked at a tick.
+const SEAL_S: f32 = 3.0;
+const SEAL_LOOKS: usize = 24;
 /// Coarse cells' open faces are looked at again every this many gas ticks (the world under a plume changes slowly).
 const CW_OPEN_EVERY: u32 = 20;
 
@@ -87,6 +93,8 @@ pub struct CoarseWarm {
     pub w: f32,
     open: [f32; 6],
     seen: u32,
+    /// When something last warmed it (`ENDS[GAS]`).
+    fed: f32,
 }
 
 /// The coarse cell holding gas cell (x, y, z).
@@ -204,6 +212,8 @@ pub struct GasBox {
     pub lo: (i32, i32, i32),
     pub hi: (i32, i32, i32),
     pub sky: i32,
+    /// When gas last came in (`ENDS[GAS]`).
+    pub fed: f32,
 }
 
 /// The gas grid: sparse pages over global gas cells, stepped box by box where there is gas.
@@ -213,13 +223,16 @@ pub struct GasGrid {
     /// Air temperature above the world's (K), where there is gas (warm air with no gas in it is `coarse`).
     pub warm: Paged<f32>,
     /// Warm air with no gas in it, on 1.6 m cells (`CW`).
-    pub coarse: std::collections::HashMap<(i32, i32, i32), CoarseWarm>,
+    pub coarse: crate::thermal::FixMap<(i32, i32, i32), CoarseWarm>,
     /// Open (air) fraction of each cell's voxels: solid cells hold no gas.
     pub open: Paged<f32>,
     /// How open each cell's +x, +y and +z faces are: the share of straight voxel lines from its centre to the next
     /// cell's centre that are all air (a 5 cm wall anywhere between them closes the face).
     pub face: Paged<[f32; 3]>,
     known: Paged<bool>,
+    /// Game time (s), and which pages of a cloud past its time are shut in a room (when that was found).
+    now: f32,
+    sealed: crate::coarse::FxMap<(i32, i32, i32), (bool, f32)>,
     /// Every cloud being stepped; `lo`..`hi` bounds them all (debug and tests).
     pub boxes: Vec<GasBox>,
     pub lo: (i32, i32, i32),
@@ -252,6 +265,8 @@ impl Default for GasGrid {
             open: Paged::new(1.0),
             face: Paged::new([1.0; 3]),
             known: Paged::new(false),
+            now: 0.0,
+            sealed: Default::default(),
             boxes: Vec::new(),
             lo: (0, 0, 0),
             hi: (0, 0, 0),
@@ -316,7 +331,9 @@ impl GasGrid {
         if k <= 0.0 {
             return;
         }
-        let e = self.coarse.entry(ckey(x, y, z)).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX });
+        let fed = self.now;
+        let e = self.coarse.entry(ckey(x, y, z)).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX, fed });
+        e.fed = fed;
         e.w = (e.w + k / CW3).min(WARM_MAX);
     }
     /// Whether gas cell `i` holds any gas.
@@ -351,9 +368,47 @@ impl GasGrid {
             }
         }
         if hit.is_none() {
-            self.boxes.push(GasBox { lo: (x, y, z), hi: (x, y, z), sky: y + SKY });
+            self.boxes.push(GasBox { lo: (x, y, z), hi: (x, y, z), sky: y + SKY, fed: self.now });
         }
         self.bound();
+    }
+    /// Gas comes into cell (x, y, z): its cloud's time starts anew.
+    fn feed(&mut self, x: i32, y: i32, z: i32) {
+        self.grow(x, y, z);
+        let now = self.now;
+        for b in &mut self.boxes {
+            if x >= b.lo.0 && x <= b.hi.0 && y >= b.lo.1 && y <= b.hi.1 && z >= b.lo.2 && z <= b.hi.2 {
+                b.fed = now;
+            }
+        }
+    }
+    /// Clouds past their time that are not shut in a room, a line each (`Game::unfinished`).
+    pub(crate) fn unfinished(&self, now: f32) -> Vec<String> {
+        let late = |fed: f32| now - fed > GONE_S + 1.0;
+        let mut out = Vec::new();
+        for b in self.boxes.iter().filter(|b| late(b.fed)) {
+            let (mut n, mut at) = (0, (0, 0, 0));
+            for o in self.c.page_origins() {
+                if self.sealed.get(&o).is_some_and(|s| s.0) || o.0 + PG <= b.lo.0 || o.0 > b.hi.0 || o.1 + PG <= b.lo.1 || o.1 > b.hi.1 || o.2 + PG <= b.lo.2 || o.2 > b.hi.2 {
+                    continue;
+                }
+                let mut c = vec![[0.0f32; NGAS]; PG3];
+                self.c.copy_page(gidx(o.0, o.1, o.2), &mut c);
+                let k = c.iter().filter(|c| c.iter().any(|&v| v > 0.0)).count();
+                if k > 0 {
+                    (n, at) = (n + k, o);
+                }
+            }
+            if n > 0 {
+                let p = gcentre(at.0, at.1, at.2);
+                out.push(format!("gas at {:.0} {:.0} {:.0}: {n} cells {:.0} s after its source", p.x, p.y, p.z, now - b.fed));
+            }
+        }
+        let warm = self.coarse.values().filter(|c| late(c.fed)).count();
+        if warm > 0 {
+            out.push(format!("warm air: {warm} cells after its source"));
+        }
+        out
     }
     /// `lo`..`hi` and `active` from the boxes.
     fn bound(&mut self) {
@@ -378,7 +433,7 @@ impl GasGrid {
                 let (a, b) = (self.boxes[i], self.boxes[j]);
                 let near = a.lo.0 <= b.hi.0 + 2 && b.lo.0 <= a.hi.0 + 2 && a.lo.1 <= b.hi.1 + 2 && b.lo.1 <= a.hi.1 + 2 && a.lo.2 <= b.hi.2 + 2 && b.lo.2 <= a.hi.2 + 2;
                 if near {
-                    self.boxes[i] = GasBox { lo: (a.lo.0.min(b.lo.0), a.lo.1.min(b.lo.1), a.lo.2.min(b.lo.2)), hi: (a.hi.0.max(b.hi.0), a.hi.1.max(b.hi.1), a.hi.2.max(b.hi.2)), sky: a.sky.max(b.sky) };
+                    self.boxes[i] = GasBox { lo: (a.lo.0.min(b.lo.0), a.lo.1.min(b.lo.1), a.lo.2.min(b.lo.2)), hi: (a.hi.0.max(b.hi.0), a.hi.1.max(b.hi.1), a.hi.2.max(b.hi.2)), sky: a.sky.max(b.sky), fed: a.fed.max(b.fed) };
                     self.boxes.swap_remove(j);
                     merged = true;
                 } else {
@@ -415,7 +470,7 @@ impl GasGrid {
         if k <= 0.0 || self.open[j] <= 0.0 {
             return;
         }
-        self.grow(nx, ny, nz);
+        self.feed(nx, ny, nz);
         for q in 0..NGAS {
             let m = self.c[i][q] * k;
             self.c[i][q] -= m;
@@ -436,7 +491,7 @@ impl GasGrid {
         if !self.has(x, y, z) || f <= 0.0 {
             return;
         }
-        self.grow(x, y, z);
+        self.feed(x, y, z);
         let i = gidx(x, y, z);
         self.c[i][s] = (self.c[i][s] + f).min(1.0);
     }
@@ -445,6 +500,7 @@ impl GasGrid {
         self.c.clear();
         self.warm.clear();
         self.coarse.clear();
+        self.sealed.clear();
         self.known.clear();
         self.boxes.clear();
         self.active = false;
@@ -593,7 +649,7 @@ impl Game {
             return;
         }
         let gr = &mut self.gas;
-        gr.grow(x, y, z);
+        gr.feed(x, y, z);
         let i = gidx(x, y, z);
         let f = litres / CELL_L;
         let old: f32 = gr.c[i].iter().sum();
@@ -697,6 +753,7 @@ impl Game {
     }
 
     pub(crate) fn update_gas(&mut self, dt: f32) {
+        self.gas.now = self.now;
         self.gas.t += dt;
         self.gas.open_t -= dt;
         self.gas.ticked = false;
@@ -859,6 +916,7 @@ impl Game {
             self.gas.c.copy_page(i, &mut lc[r.clone()]);
             self.gas.warm.copy_page(i, &mut lw[r]);
         }
+        let thin = self.thin_old_gas(&bx, tick, &act, &lc);
         // the cells stepped, as (local index, x, y, z): those holding something and their neighbours (an empty cell
         // with empty neighbours stays empty, and most of the padding pages are that)
         let full = |k: usize| lw[k] != 0.0 || lc[k].iter().any(|&v| v != 0.0);
@@ -1115,7 +1173,7 @@ impl Game {
             let mut sum = 0.0;
             // traces under 0.02 % are dropped, so a spread-out cloud's box shrinks back instead of keeping the whole
             // room stepping
-            let v = nc[j].map(|v| if v < trace { 0.0 } else { v });
+            let v = nc[j].map(|v| v * thin[j / PG3]).map(|v| if v < trace { 0.0 } else { v });
             for s in 0..NGAS {
                 total[s] += v[s];
                 sum += v[s];
@@ -1156,8 +1214,48 @@ impl Game {
         if !any || (sum_all < EMPTY && bhi.0 == i32::MIN) {
             None
         } else {
-            Some(GasBox { lo: blo, hi: bhi, sky: bx.sky })
+            Some(GasBox { lo: blo, hi: bhi, sky: bx.sky, fed: bx.fed })
         }
+    }
+
+    /// What each stepped page of a cloud keeps this tick: all, until near the end of its time (`ENDS[GAS]`); then it
+    /// thins to nothing by the deadline. Gas shut in a room (`roomair`: walls all round, no way to the open) stays.
+    fn thin_old_gas(&mut self, bx: &GasBox, tick: f32, act: &Act, lc: &[[f32; NGAS]]) -> Vec<f32> {
+        let mut keep = vec![1.0; act.len()];
+        let (now, age) = (self.now, self.now - bx.fed);
+        if self.gas.bounded || age < GONE_S - THIN_S {
+            return keep;
+        }
+        // (from pure gas to a trace in `THIN_S`)
+        let k = if age > GONE_S { 0.0 } else { (-8.5 * tick / THIN_S).exp() };
+        let mut looks = SEAL_LOOKS;
+        for (p, o) in act.org.iter().enumerate() {
+            let cells = &lc[p * PG3..(p + 1) * PG3];
+            let (at, most) = cells.iter().enumerate().map(|(l, c)| (l, c.iter().sum::<f32>())).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            if most <= 0.0 {
+                continue;
+            }
+            let shut = match self.gas.sealed.get(o) {
+                Some(&(s, t)) if now - t < SEAL_S => Some(s),
+                old if looks == 0 => old.map(|s| s.0),
+                _ => {
+                    looks -= 1;
+                    let s = self.rooms.room_of(&self.world, act.xyz(p * PG3 + at), now).map(|id| self.rooms.rooms.contains_key(&id));
+                    if let Some(s) = s {
+                        self.gas.sealed.insert(*o, (s, now));
+                    }
+                    s
+                }
+            };
+            // (not looked at yet: next tick)
+            if shut == Some(false) {
+                keep[p] = k;
+            }
+        }
+        if self.gas.sealed.len() > 4096 {
+            self.gas.sealed.retain(|_, s| now - s.1 < SEAL_S);
+        }
+        keep
     }
 
     /// One tick of the coarse warm air: it rises by its warmth, spreads a little sideways, cools, and leaves through
@@ -1202,7 +1300,7 @@ impl Game {
         }
         let top = if bounded { (GY - 1).div_euclid(CW) } else { i32::MAX };
         let old: Vec<((i32, i32, i32), CoarseWarm)> = self.gas.coarse.iter().map(|(&k, &v)| (k, v)).collect();
-        let mut add: Vec<((i32, i32, i32), f32)> = Vec::with_capacity(old.len() * 2);
+        let mut add: Vec<((i32, i32, i32), f32, f32)> = Vec::with_capacity(old.len() * 2);
         let cool = (1.0 - COOL * tick).max(0.0);
         for &((cx, cy, cz), c) in &old {
             let mut w = c.w;
@@ -1211,7 +1309,7 @@ impl Game {
             let up = w * r;
             w -= up;
             if cy + 1 <= top {
-                add.push(((cx, cy + 1, cz), up));
+                add.push(((cx, cy + 1, cz), up, c.fed));
             }
             // a little sideways, toward cooler neighbours
             for d in 0..4 {
@@ -1221,17 +1319,20 @@ impl Game {
                 if wn < w {
                     let m = (w - wn) * CW_SIDE * c.open[d];
                     w -= m;
-                    add.push((k, m));
+                    add.push((k, m, c.fed));
                 }
             }
             self.gas.coarse.get_mut(&(cx, cy, cz)).unwrap().w = w * cool;
         }
-        for (k, m) in add {
+        for (k, m, fed) in add {
             if m > 0.0 {
-                self.gas.coarse.entry(k).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX }).w += m * cool;
+                let c = self.gas.coarse.entry(k).or_insert(CoarseWarm { w: 0.0, open: [1.0; 6], seen: u32::MAX, fed });
+                c.w += m * cool;
+                c.fed = c.fed.max(fed);
             }
         }
-        self.gas.coarse.retain(|_, c| c.w >= CW_MIN);
+        let now = self.now;
+        self.gas.coarse.retain(|_, c| c.w >= CW_MIN && (bounded || now - c.fed < GONE_S));
     }
 
     /// Work out what is open for gas cells (index, x, y, z), on the pool.

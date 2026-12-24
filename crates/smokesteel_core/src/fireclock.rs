@@ -9,7 +9,7 @@
 //! Nothing per material: fuel, ignition and spread stay the fire rule's own numbers (`fire.rs`); only the time the
 //! fire may take is capped.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::math::V3;
 
@@ -55,7 +55,7 @@ impl Phase {
 
 #[derive(Default)]
 pub struct FireClock {
-    pub zones: HashMap<(i32, i32, i32), FireZone>,
+    pub zones: FixMap<(i32, i32, i32), FireZone>,
     gc_t: f32,
 }
 

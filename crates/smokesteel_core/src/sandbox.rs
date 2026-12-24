@@ -662,7 +662,7 @@ impl Game {
         if w.n == 0 {
             return;
         }
-        let mut bins: std::collections::HashMap<(i32, i32, i32), (V3, f32, u8)> = Default::default();
+        let mut bins: crate::thermal::FixMap<(i32, i32, i32), (V3, f32, u8)> = Default::default();
         for i in 0..w.n {
             let k = w.kind[i];
             if FLUIDS[k as usize].look.emit <= 0.0 {
@@ -756,7 +756,7 @@ impl Game {
         let scan = self.water.scan2;
         // loose bodies by the 0.5 m cells their bounds cover, so a hot or cold particle finds what it touches in one
         // lookup (only built when something in this slice is far from the world temperature)
-        let mut bins: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
+        let mut bins: crate::thermal::FixMap<(i32, i32, i32), Vec<usize>> = crate::thermal::FixMap::default();
         let off_any = (0..budget).any(|s| (self.water.temp_of((scan + s) % n) - amb).abs() > 30.0);
         // reactive fluids (acid) work on the loose bodies they touch whatever their temperature
         let mut reactive = [false; 32];
@@ -994,7 +994,7 @@ impl Game {
                 let mt = material(self.world.mat[k]);
                 q = q.min(((mt.melt - self.cell_e(k)) * mt.therm.c()).max(0.0));
             }
-            self.add_heat_world(k, q);
+            self.trade_heat_world(k, q);
         }
         for k in lit {
             let mt = material(self.world.mat[k]);
@@ -1031,7 +1031,7 @@ impl Game {
                 let e = self.bodies[bi].heat.get(&k).copied().unwrap_or(amb);
                 q = q.min(((mt.melt - e) * mt.therm.c()).max(0.0));
             }
-            if self.add_heat_body(bi, k, q) == crate::heat::Heated::Changed {
+            if self.trade_heat_body(bi, k, q) == crate::heat::Heated::Changed {
                 split.push(self.bodies[bi].id);
             }
         }

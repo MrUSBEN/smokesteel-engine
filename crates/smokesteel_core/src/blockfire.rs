@@ -7,7 +7,7 @@
 //! beams char), flame points for the flame sprites, lights and the heat people and loose pieces feel. A house fire
 //! is a few hundred blocks instead of half a million burning cells.
 
-use std::collections::{HashMap, HashSet};
+use crate::thermal::{FixMap, FixSet};
 
 use crate::material::material;
 use crate::math::{v3, V3};
@@ -61,11 +61,11 @@ pub struct BlockFire {
 
 #[derive(Default)]
 pub struct BlockFires {
-    pub on: HashMap<BKey, BlockFire>,
+    pub on: FixMap<BKey, BlockFire>,
     /// Spread progress toward blocks not burning yet (lights at 1).
-    pub pre: HashMap<BKey, f32>,
+    pub pre: FixMap<BKey, f32>,
     /// Blocks found to hold nothing that burns (until an edit).
-    pub barren: HashSet<BKey>,
+    pub barren: FixSet<BKey>,
     /// Blocks lit (debug, tests).
     pub lit: u64,
     /// Fire ticks since the last full count of burning cells per block.

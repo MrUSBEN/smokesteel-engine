@@ -22,7 +22,7 @@
 //! Cost: one pass over the awake pages' faces on the worker pool (interior faces), then a short serial pass over the
 //! page borders. Measured in F3 (`cols` row).
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 use std::sync::Arc;
 
 use crate::fluids::{FluidDef, FLUIDS};
@@ -92,8 +92,23 @@ pub const SKIN: f32 = VS;
 /// How fast (1/s) a column's skin mixes into the rest of it. Slow: a pour on a lake chills or heats its top long
 /// before the whole lake (a nitrogen jet freezes a crust on a deep crater lake; the lake as a whole hardly cools).
 const SKIN_MIX: f32 = 0.05;
+/// Seconds (`Columns::clock`) before anything.
+const LONG_AGO: f32 = -1.0e6;
+/// Flow (m³/s) through one face from open water that counts as a source still running.
+const INFLOW: f32 = 0.005;
+/// Bringing flows to rest (`ENDS[FLOW]`): looked at every `LOOK` steps; the surface moves to where it ends over the last
+/// `REST_S` of its time; at most `RESTS` waters at once and `REST_WORK` steps of the search a tick.
+const LOOK: u32 = 20;
+const REST_S: f32 = 2.5;
+const RESTS: usize = 4;
+const REST_WORK: usize = 20_000;
+/// Time (s) the search has before the surface moves, and pages down the slope it asks for at once.
+const REST_FIND: f32 = 1.5;
+const REST_AHEAD: usize = 12;
 /// Voxels written per step at most by setting liquid (the rest waits for the next step).
-pub const FREEZE_CELLS_PER_STEP: usize = 120_000;
+pub const FREEZE_CELLS_PER_STEP: usize = 6_000;
+/// Widest square of it (voxels) written at once: a coarser column is set a quarter at a time.
+const FREEZE_SIDE: i32 = 10;
 
 /// Can this fluid kind live in columns? Grains (sand, snow: they set the moment they rest) stay particles.
 pub fn col_ok(k: u8) -> bool {
@@ -197,6 +212,13 @@ pub struct Page {
     /// keeps its fine columns when the player leaves: made coarser, each coarse column's water spread back to one
     /// level on return set a settled lake running again (2026-12-17, play-test 7). Sleeping costs nothing either way.
     settled: bool,
+    /// When something last set liquid moving in it (`Columns::clock`): a pour, a drop, inflow from open water, ground
+    /// that changed under it. Past `ENDS[FLOW]` after that it is brought to rest (`Columns::end_flows`).
+    fed: f32,
+    /// Being brought to rest: not rebuilt, not dropped.
+    held: bool,
+    /// At rest and past its time: what sets there (lava) sets now, a share a step.
+    setting: bool,
 }
 
 impl Page {
@@ -233,7 +255,20 @@ impl Page {
             speed: vec![0.0; c],
             sk: vec![0.0; c],
             settled: false,
+            fed: LONG_AGO,
+            held: false,
+            setting: false,
         }
+    }
+    /// The column over (x, z) (global m).
+    fn col_at(&self, x: f32, z: f32) -> usize {
+        let (ox, oz) = self.origin();
+        let at = |v: f32| ((v / self.s).floor() as i32).clamp(0, self.n as i32 - 1) as usize;
+        at(x - ox) + self.n * at(z - oz)
+    }
+    /// Only open water, asleep: it takes what runs into it.
+    fn open_only(&self) -> bool {
+        !self.awake && self.d.iter().enumerate().all(|(c, &d)| d <= FILM || self.lake[c])
     }
     /// Global metres of the page's corner.
     pub fn origin(&self) -> (f32, f32) {
@@ -258,6 +293,24 @@ impl Page {
     /// water), so an edge on flat ground thins to nothing instead of ending in a 1 m step. The renderer's surface and
     /// liquid setting into voxels both use it.
     pub fn corners(&self, c: usize) -> [f32; 4] {
+        self.corners_by(c, |k| self.bed[k])
+    }
+    /// The same for liquid that sets there: against a thin wall it stands as high as it did, it only tapers down to dry
+    /// ground it could run on to (by the ground behind the wall a third of a walled pool was lost as it set).
+    fn set_corners(&self, c: usize) -> [f32; 4] {
+        let n = self.n;
+        let sill = |a: usize, b: usize| {
+            let (a, b) = (a.min(b), a.max(b));
+            if b == a + n { self.sz[a] } else { self.sx[a] }
+        };
+        self.corners_by(c, |k| {
+            let (k0, c0) = (k % n + n * (c / n), c % n + n * (k / n));
+            let over = |m: usize| (if m == c { f32::MIN } else { sill(c, m) }).max(if m == k { f32::MIN } else { sill(m, k) });
+            self.bed[k].max(over(k0).min(over(c0)))
+        })
+    }
+    /// `ground`: how high dry column `k` beside column `c` counts.
+    fn corners_by(&self, c: usize, ground: impl Fn(usize) -> f32) -> [f32; 4] {
         let n = self.n;
         let (i, j) = ((c % n) as i32, (c / n) as i32);
         let own = self.level(c);
@@ -272,14 +325,13 @@ impl Page {
                     sum += self.level(k);
                     cnt += 1.0;
                 } else if self.bed[k] < WALL {
-                    dry = dry.max(self.bed[k]);
+                    dry = dry.max(ground(k));
                 }
             }
             let l = if cnt > 0.0 { sum / cnt } else { own };
             if dry > f32::MIN { l.min(dry.max(self.bed[c])) } else { l }
         })
     }
-    #[allow(dead_code)]
     fn wet(&self) -> bool {
         self.d.iter().any(|&d| d > FILM)
     }
@@ -370,11 +422,35 @@ pub struct ColStats {
     pub splashed: usize,
 }
 
+/// A water (pages that touch) being brought to rest: where it ends is found in shares, then its surface moves there.
+struct Rest {
+    keys: Vec<(i32, i32)>,
+    /// Kinds of liquid still to do, one after the other (the others stand like walls).
+    kinds: Vec<u8>,
+    stage: RestStage,
+    /// It still runs as it did while the search goes on (until its deadline; what may set meanwhile is held at once).
+    runs: bool,
+    fed: f32,
+    /// How far the last search came before it needed more ground: depths by page, and what runs on (x, z, m³).
+    plan: crate::coarse::FxMap<(i32, i32), Vec<f32>>,
+    on: Vec<(f32, f32, f64)>,
+}
+/// Ground beside a water with no page yet: its node, its page, how high the liquid passes, and where (x, z).
+type Beyond = (usize, (i32, i32), f32, (f32, f32));
+enum RestStage {
+    /// Pages it runs on to are being made: then it is looked at again.
+    Wait(Vec<(i32, i32)>),
+    /// Searching; ground not known yet at the end of the nodes, with the page it is on.
+    Find(Box<crate::ends::Still>, Vec<Beyond>, Vec<usize>),
+    /// Seconds left, depth each column ends with.
+    Move(f32, Vec<Vec<f32>>),
+}
+
 /// Every liquid column in the world.
 #[derive(Default)]
 pub struct Columns {
     pub pages: Vec<Page>,
-    map: HashMap<(i32, i32), usize>,
+    map: FixMap<(i32, i32), usize>,
     /// The big world's generator (open water) and its water line; none in a room level.
     pub terrain: Option<Arc<Terrain>>,
     /// Pages to make: key, the level their bed scans start from.
@@ -396,7 +472,13 @@ pub struct Columns {
     /// ripples), the newest `RIPPLES`.
     pub ripples: Vec<[f32; 4]>,
     /// Where liquid comes off an edge and falls free, by the face it crosses (`find_falls`): drawn as falling sheets.
-    pub falls: HashMap<(i32, i32, u8), Fall>,
+    pub falls: FixMap<(i32, i32, u8), Fall>,
+    /// Seconds stepped, and waters being brought to rest (`end_flows`).
+    clock: f32,
+    rests: Vec<Rest>,
+    /// Liquid (m³) that soaked into the ground as a thin sheet, and that ran into open water, where flows ended.
+    pub soaked: f32,
+    pub to_open: f32,
     /// Page the next bed refresh starts from (`REFRESH_PER_STEP`).
     geom_at: usize,
 }
@@ -416,17 +498,17 @@ pub struct Probe<'a> {
     w: &'a World,
     t: Option<&'a Terrain>,
     /// Ground height per 25 cm cell (x, z in 5-cell units), filled as asked.
-    h: HashMap<(i32, i32), f32>,
+    h: FixMap<(i32, i32), f32>,
     /// Whether structures stand anywhere in the probed box.
     structs: bool,
     /// Blocks of one storage page asked about so far: nothing stored and nothing built there.
-    bare: HashMap<(i32, i32, i32), bool>,
+    bare: FixMap<(i32, i32, i32), bool>,
 }
 
 impl<'a> Probe<'a> {
     pub fn new(w: &'a World, t: Option<&'a Terrain>, lo: [i32; 3], hi: [i32; 3]) -> Self {
         let structs = t.is_some_and(|t| !t.structures.overlapping(lo, hi).is_empty());
-        Probe { w, t, h: HashMap::new(), structs, bare: HashMap::new() }
+        Probe { w, t, h: FixMap::default(), structs, bare: FixMap::default() }
     }
     /// The lowest cell of (x, z) that is surely air going straight down from the air cell `y` (`y` itself if nothing is
     /// known): whole blocks nobody built in or changed are passed at once (cell by cell down the side of a tower, a
@@ -595,6 +677,7 @@ impl Columns {
         let a = pg.s * pg.s;
         let got = (pg.d[c] * a).min(vol).max(0.0);
         pg.d[c] -= got / a;
+        pg.fed = self.clock;
         pg.awake = true;
         pg.still = 0;
         pg.settled = false;
@@ -721,7 +804,7 @@ impl Columns {
         self.pages.push(pg);
         self.map.insert(key, i);
         self.stats.made += 1;
-        self.neighbours_changed(key);
+        self.neighbours_changed(key, true);
         i
     }
 
@@ -775,6 +858,7 @@ impl Columns {
                 }
             }
             if up {
+                pg.fed = self.clock;
                 pg.ver = pg.ver.wrapping_add(1);
                 pg.awake = true;
                 pg.still = 0;
@@ -793,12 +877,12 @@ impl Columns {
     }
 
     /// The pages around `key` gained or lost a neighbour: their borders are worked out again.
-    fn neighbours_changed(&mut self, key: (i32, i32)) {
+    fn neighbours_changed(&mut self, key: (i32, i32), wake: bool) {
         for (dx, dz) in SIDES {
             if let Some(&j) = self.map.get(&(key.0 + dx, key.1 + dz)) {
                 self.pages[j].geom = true;
                 self.pages[j].geom_rect = None;
-                self.pages[j].awake = true;
+                self.pages[j].awake |= wake;
             }
         }
     }
@@ -832,6 +916,8 @@ impl Columns {
         let a = pg.s * pg.s;
         let mut out = Events::default();
         receive(pg, ci, kind, vol / a, e, self.ambient, &mut out);
+        pg.fed = self.clock;
+        pg.setting = false;
         pg.awake = true;
         pg.still = 0;
         pg.settled = false;
@@ -855,6 +941,7 @@ impl Columns {
             return false;
         }
         pg.sk[ci] += mj / (pg.s * pg.s);
+        pg.fed = self.clock;
         pg.awake = true;
         pg.still = 0;
         pg.settled = false;
@@ -954,6 +1041,8 @@ impl Columns {
     pub fn step(&mut self, w: &World, dt: f32) {
         let t0 = std::time::Instant::now();
         self.tick = self.tick.wrapping_add(1);
+        self.clock += dt;
+        self.end_flows(dt);
         // pages to make (spills over an edge, lake edges a scar opened), a few per step
         if !self.want.is_empty() {
             let mut want = std::mem::take(&mut self.want);
@@ -974,7 +1063,7 @@ impl Columns {
                 self.pages.push(pg);
                 self.map.insert(key, i);
                 self.stats.made += 1;
-                self.neighbours_changed(key);
+                self.neighbours_changed(key, true);
             }
             self.want = rest;
         }
@@ -992,7 +1081,14 @@ impl Columns {
             let tg = std::time::Instant::now();
             let terrain = self.terrain.clone();
             for &i in &need {
-                refresh_geometry(w, terrain.as_deref(), &mut self.pages[i]);
+                let pg = &mut self.pages[i];
+                let was = (pg.bed.clone(), pg.sx.clone(), pg.sz.clone());
+                refresh_geometry(w, terrain.as_deref(), pg);
+                // (only where the ground gives way: what sets, or falls in, raises it)
+                let less = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(a, b)| *b < *a - 0.02);
+                if less(&was.0, &pg.bed) || less(&was.1, &pg.sx) || less(&was.2, &pg.sz) {
+                    pg.fed = self.clock;
+                }
             }
             self.borders(w, &need);
             self.stats.geom_ms = tg.elapsed().as_secs_f32() * 1e3;
@@ -1026,7 +1122,7 @@ impl Columns {
         // sleep, drop
         let mut drop: Vec<usize> = Vec::new();
         for (i, pg) in self.pages.iter_mut().enumerate() {
-            if !pg.awake {
+            if !pg.awake && !pg.held {
                 pg.idle_t += dt;
                 let lake_only = pg.d.iter().enumerate().all(|(c, &d)| d <= FILM || (pg.lake[c] && (pg.level(c) - pg.wl[c]).abs() < 0.05));
                 if pg.idle_t > DROP_AFTER && lake_only && pg.virt.iter().flatten().all(|v| v.q.abs() < 1e-4) {
@@ -1052,6 +1148,426 @@ impl Columns {
         self.stats.ms = t0.elapsed().as_secs_f32() * 1e3;
     }
 
+    /// Waters with something awake: their pages, and when one of them was last fed. Dry pages count (they are run into),
+    /// sleeping open water ends them.
+    fn waters(&self) -> Vec<(Vec<usize>, f32)> {
+        let mut seen = vec![false; self.pages.len()];
+        let mut out = Vec::new();
+        for i in 0..self.pages.len() {
+            if seen[i] || !self.pages[i].awake && !self.pages[i].held {
+                continue;
+            }
+            out.push(self.water_of(i, &mut seen));
+        }
+        out
+    }
+
+    fn water_of(&self, i: usize, seen: &mut [bool]) -> (Vec<usize>, f32) {
+        let mut of = vec![i];
+        seen[i] = true;
+        let (mut k, mut fed) = (0, LONG_AGO);
+        while k < of.len() {
+            let pg = &self.pages[of[k]];
+            k += 1;
+            if pg.d.iter().any(|&d| d > FILM) {
+                fed = fed.max(pg.fed);
+            }
+            if k > 1 && pg.open_only() && pg.wet() {
+                continue;
+            }
+            for (dx, dz) in SIDES {
+                if let Some(&j) = self.map.get(&(pg.key.0 + dx, pg.key.1 + dz)) {
+                    if !seen[j] {
+                        seen[j] = true;
+                        of.push(j);
+                    }
+                }
+            }
+        }
+        (of, fed)
+    }
+
+    /// Flows past their time (`ENDS[FLOW]` after their source stopped; big world): where each water comes to
+    /// rest is worked out from its beds and sills (`ends::Still`), and its surface moves there: level pools in the
+    /// hollows, the volume it had. A sheet too thin to lie (`SHEET`) soaks in, as it would by itself; lava then sets.
+    fn end_flows(&mut self, dt: f32) {
+        if self.terrain.is_none() {
+            return;
+        }
+        let secs = crate::ends::ENDS[crate::ends::FLOW].secs;
+        if self.tick % LOOK == 0 {
+            let heat = self.clock - crate::ends::ENDS[crate::ends::HEAT].secs;
+            let ambient = self.ambient;
+            for pg in self.pages.iter_mut().filter(|p| p.fed < heat) {
+                rest_heat(pg, ambient);
+            }
+            if self.rests.len() < RESTS && self.want.is_empty() {
+                for (of, fed) in self.waters() {
+                    // (dry pages fall asleep by themselves, and one that only sets is at rest already)
+                    if fed == LONG_AGO || self.clock - fed < secs - REST_S - REST_FIND || of.iter().any(|&i| self.pages[i].held) || of.iter().all(|&i| !self.pages[i].awake || self.pages[i].setting) {
+                        continue;
+                    }
+                    self.rest(&of, fed);
+                    if self.rests.len() >= RESTS {
+                        break;
+                    }
+                }
+            }
+        }
+        self.set_old();
+        let mut work = REST_WORK;
+        for mut r in std::mem::take(&mut self.rests) {
+            if self.rest_step(&mut r, dt, &mut work) {
+                self.rests.push(r);
+            }
+        }
+    }
+
+    /// Hold the pages `of` one water and begin bringing it to rest.
+    fn rest(&mut self, of: &[usize], fed: f32) {
+        let mut vol = [0.0f32; 256];
+        for &i in of {
+            let pg = &mut self.pages[i];
+            (pg.held, pg.setting) = (true, false);
+            for c in 0..pg.d.len() {
+                vol[pg.kind[c] as usize] += pg.d[c] * pg.s * pg.s;
+            }
+        }
+        let mut kinds: Vec<u8> = (0..=255u8).filter(|&k| vol[k as usize] > 0.0).collect();
+        // (the most of it last: `pop`)
+        kinds.sort_by(|&a, &b| vol[a as usize].total_cmp(&vol[b as usize]));
+        let runs = !kinds.iter().any(|&k| sets(k, self.ambient));
+        self.rests.push(Rest { runs, fed, keys: of.iter().map(|&i| self.pages[i].key).collect(), kinds, plan: Default::default(), on: Vec::new(), stage: RestStage::Wait(Vec::new()) });
+    }
+
+    /// One tick of bringing a water to rest; false once it lies still, or something moved it again.
+    fn rest_step(&mut self, r: &mut Rest, dt: f32, work: &mut usize) -> bool {
+        let of: Vec<usize> = r.keys.iter().filter_map(|k| self.map.get(k).copied()).collect();
+        let waiting = matches!(r.stage, RestStage::Wait(_));
+        r.runs &= self.clock - r.fed < crate::ends::ENDS[crate::ends::FLOW].secs;
+        if waiting && !r.runs {
+            of.iter().for_each(|&i| self.pages[i].awake = false);
+        }
+        let still = matches!(r.stage, RestStage::Move(..));
+        if of.len() < r.keys.len() || of.iter().any(|&i| self.pages[i].fed > r.fed && self.pages[i].wet() || still && self.pages[i].awake) {
+            return self.let_go(&of);
+        }
+        // (its ground or what lies beside it changed: looked at again)
+        if !waiting && of.iter().any(|&i| self.pages[i].geom) {
+            (r.plan, r.on) = Default::default();
+            r.stage = RestStage::Wait(Vec::new());
+            return true;
+        }
+        match &mut r.stage {
+            RestStage::Wait(made) => {
+                if made.iter().any(|k| !self.map.contains_key(k)) {
+                    return true;
+                }
+                // with the pages made since, and all it touches now
+                let mut seen = vec![false; self.pages.len()];
+                let (now, fed) = self.water_of(of[0], &mut seen);
+                if self.clock - fed < crate::ends::ENDS[crate::ends::FLOW].secs - REST_S - REST_FIND || now.iter().any(|&i| self.pages[i].held && !of.contains(&i)) {
+                    return self.let_go(&of);
+                }
+                // (all of it anew if other water joined that moves, or the ground it goes on to is no way after all)
+                let good = |i: usize| r.plan.get(&self.pages[i].key).map_or(!self.pages[i].awake || !self.pages[i].wet(), |p| p.len() == self.pages[i].d.len());
+                let lands = |o: &(f32, f32, f64)| self.map.get(&page_key(o.0, o.1)).is_some_and(|&i| {
+                    let (pg, c) = (&self.pages[i], self.pages[i].col_at(o.0, o.1));
+                    pg.bed[c] < WALL && (pg.d[c] <= 0.0 || r.kinds.last() == Some(&pg.kind[c]))
+                });
+                if !now.iter().all(|&i| good(i)) || !r.on.iter().all(lands) {
+                    r.plan.clear();
+                    r.on.clear();
+                }
+                r.keys = now.iter().map(|&i| self.pages[i].key).collect();
+                for &i in &now {
+                    self.pages[i].held = true;
+                    self.pages[i].awake &= r.runs;
+                }
+                r.fed = fed;
+                if now.iter().any(|&i| self.pages[i].geom) {
+                    return true;
+                }
+                let Some(&kind) = r.kinds.last() else {
+                    self.at_rest(&now);
+                    return false;
+                };
+                let (s, out, first) = self.still_of(&now, kind, &r.plan, &r.on);
+                r.stage = RestStage::Find(Box::new(s), out, first);
+            }
+            RestStage::Find(s, out, first) => {
+                if !s.run(work) {
+                    return true;
+                }
+                // over the edge of what there is: those pages first
+                let mut made: Vec<(i32, i32)> = out.iter().filter(|e| s.took[e.0] > 1e-6).map(|e| e.1).collect();
+                if !made.is_empty() {
+                    made.sort_unstable();
+                    made.dedup();
+                    let over = |k: (i32, i32)| out.iter().filter(|e| e.1 == k).map(|e| e.2).fold(f32::MIN, f32::max) + 1.0;
+                    let mut want: Vec<((i32, i32), f32)> = made.iter().map(|&k| (k, over(k))).collect();
+                    // (and the way down from there: page by page it was looked at anew for each)
+                    if let Some(t) = &self.terrain {
+                        let y = |k: (i32, i32)| t.height((k.0 as f32 + 0.5) * PAGE_M, (k.1 as f32 + 0.5) * PAGE_M);
+                        for i in 0..made.len() {
+                            let (mut k, mut r) = want[i];
+                            for _ in 0..REST_AHEAD {
+                                let Some(low) = SIDES.iter().map(|d| (k.0 + d.0, k.1 + d.1)).min_by(|a, b| y(*a).total_cmp(&y(*b))) else { break };
+                                if y(low) >= y(k) {
+                                    break;
+                                }
+                                r = r.min(y(k) + 1.0);
+                                k = low;
+                                want.push((k, r));
+                            }
+                        }
+                    }
+                    want.retain(|w| !self.map.contains_key(&w.0));
+                    made.extend(want.iter().map(|w| w.0));
+                    made.sort_unstable();
+                    made.dedup();
+                    self.want.append(&mut want);
+                    // (within its time it is searched anew with that ground: what went over an edge not known yet went
+                    // all that one way. Past it, it goes on from here)
+                    if !r.runs {
+                        r.on = out.iter().filter(|e| s.took[e.0] > 0.0).map(|e| (e.3 .0, e.3 .1, s.took[e.0])).collect();
+                        let deep = s.depths();
+                        r.plan = of.iter().zip(first.iter()).map(|(&i, &o)| (self.pages[i].key, deep[o..o + self.pages[i].d.len()].to_vec())).collect();
+                        self.to_open += (0..s.sink.len()).filter(|&i| s.sink[i] && !out.iter().any(|e| e.0 == i)).map(|i| s.took[i]).sum::<f64>() as f32;
+                    }
+                    r.stage = RestStage::Wait(made);
+                    return true;
+                }
+                // (it ran on to other pages meanwhile: with those)
+                if of.iter().any(|&i| self.pages[i].awake) {
+                    let mut seen = vec![false; self.pages.len()];
+                    if self.water_of(of[0], &mut seen).0.iter().any(|&i| !self.pages[i].held && self.pages[i].wet()) {
+                        (r.plan, r.on) = Default::default();
+                        r.stage = RestStage::Wait(Vec::new());
+                        return true;
+                    }
+                }
+                let kind = r.kinds.pop().unwrap_or(0);
+                r.runs = false;
+                (r.plan, r.on) = Default::default();
+                let (deep, water) = (s.depths(), kind == crate::fluids::fluid::WATER);
+                self.to_open += s.took.iter().sum::<f64>() as f32;
+                let (mut to, mut heat, mut vol) = (Vec::new(), 0.0, 0.0);
+                for (&i, &o) in of.iter().zip(first.iter()) {
+                    let pg = &self.pages[i];
+                    let mut t: Vec<f32> = (0..pg.d.len()).map(|c| if pg.kind[c] != kind && pg.d[c] > 0.0 { pg.d[c] } else { deep[o + c] }).collect();
+                    let sheets = water && (0..t.len()).all(|c| t[c] < SHEET_PAGE);
+                    for c in 0..t.len() {
+                        if pg.kind[c] == kind {
+                            heat += pg.d[c] * pg.s * pg.s * pg.e[c];
+                            vol += pg.d[c] * pg.s * pg.s;
+                        }
+                        if pg.lake[c] && pg.d[c] > FILM && pg.kind[c] == kind {
+                            t[c] = (pg.wl[c] - pg.bed[c]).max(0.0);
+                        } else if sheets && t[c] < SHEET && (pg.kind[c] == kind || pg.d[c] <= 0.0) {
+                            self.soaked += t[c] * pg.s * pg.s;
+                            t[c] = 0.0;
+                        }
+                    }
+                    to.push(t);
+                }
+                for &i in &of {
+                    let pg = &mut self.pages[i];
+                    pg.awake = false;
+                    pg.qx.fill(0.0);
+                    pg.qz.fill(0.0);
+                    pg.bq.iter_mut().for_each(|q| q.fill(0.0));
+                    pg.virt.iter_mut().flatten().for_each(|v| v.q = 0.0);
+                    // (dry columns take the kind of what comes)
+                    for c in 0..pg.d.len() {
+                        if pg.d[c] <= 0.0 {
+                            (pg.kind[c], pg.e[c]) = (kind, heat / f32::max(vol, 1e-6));
+                        }
+                    }
+                }
+                r.stage = RestStage::Move(REST_S, to);
+            }
+            RestStage::Move(left, to) => {
+                let k = (dt / *left).min(1.0);
+                *left -= dt;
+                let end = *left < 1e-4;
+                for (&i, to) in of.iter().zip(to.iter()) {
+                    let pg = &mut self.pages[i];
+                    for c in 0..to.len() {
+                        // (every column goes its share of the way, so the volume stays)
+                        pg.d[c] = if end { to[c] } else { pg.d[c] + (to[c] - pg.d[c]) * k };
+                        pg.speed[c] *= 0.95;
+                    }
+                    pg.ver = pg.ver.wrapping_add(1);
+                }
+                if end {
+                    r.stage = RestStage::Wait(Vec::new());
+                }
+            }
+        }
+        true
+    }
+
+    /// Pages held for a water something moved again: they run on.
+    fn let_go(&mut self, of: &[usize]) -> bool {
+        for &i in of {
+            let pg = &mut self.pages[i];
+            (pg.held, pg.awake, pg.still) = (false, true, 0);
+        }
+        false
+    }
+
+    /// The water on pages `of` lies still: they sleep, and what sets there does.
+    fn at_rest(&mut self, of: &[usize]) {
+        for &i in of {
+            let ambient = self.ambient;
+            let pg = &mut self.pages[i];
+            rest_heat(pg, ambient);
+            pg.sk.fill(0.0);
+            pg.speed.fill(0.0);
+            (pg.held, pg.awake, pg.settled, pg.still) = (false, false, true, SLEEP_STEPS);
+            pg.ver = pg.ver.wrapping_add(1);
+            pg.setting = (0..pg.d.len()).any(|c| pg.d[c] > FILM && sets(pg.kind[c], ambient));
+            pg.awake = pg.setting;
+        }
+    }
+
+    /// Liquid at rest past its time gives up its heat, a page a step: it sets (`interior`).
+    fn set_old(&mut self) {
+        // (the ones before have to be in the world first)
+        if !self.freeze_q.is_empty() {
+            return;
+        }
+        let ambient = self.ambient;
+        let Some(pg) = self.pages.iter_mut().find(|p| p.setting && !p.geom) else { return };
+        let mut more = false;
+        for c in 0..pg.d.len() {
+            if pg.d[c] > FILM && sets(pg.kind[c], ambient) {
+                pg.e[c] = pg.e[c].min(FLUIDS[pg.kind[c] as usize].melt);
+                more = true;
+            }
+        }
+        (pg.awake, pg.setting) = (true, more);
+    }
+
+    /// The columns of pages `of` as nodes for liquid `kind`: other liquids stand like walls, open water and ground
+    /// without a page take what reaches them (the latter listed: node, page, height).
+    /// Goes on from `plan` and `on` (`Rest`) if there are any.
+    fn still_of(&self, of: &[usize], kind: u8, plan: &crate::coarse::FxMap<(i32, i32), Vec<f32>>, on: &[(f32, f32, f64)]) -> (crate::ends::Still, Vec<Beyond>, Vec<usize>) {
+        let mut s = crate::ends::Still::default();
+        let (mut vol, mut edges, mut out, mut first) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut node: FixMap<(i32, i32), usize> = FixMap::default();
+        for &i in of {
+            let pg = &self.pages[i];
+            node.insert(pg.key, first.len());
+            first.push(s.bed.len());
+            for c in 0..pg.d.len() {
+                let open = pg.lake[c] && pg.d[c] > FILM && pg.kind[c] == kind;
+                s.bed.push(if open { pg.wl[c] } else { pg.bed[c] } as f64);
+                s.area.push((pg.s * pg.s) as f64);
+                s.sink.push(open);
+                let d = match plan.get(&pg.key) {
+                    Some(p) => p[c],
+                    // (new since: what ran in meanwhile is in the plan already)
+                    None if !plan.is_empty() && pg.awake => 0.0,
+                    None => pg.d[c],
+                };
+                vol.push(if pg.kind[c] == kind && !open || plan.contains_key(&pg.key) { (d * pg.s * pg.s) as f64 } else { 0.0 });
+            }
+        }
+        // (a column of another liquid, or filled in: no way through)
+        let free = |pg: &Page, c: usize| pg.bed[c] < WALL && (pg.kind[c] == kind || pg.d[c] <= 0.0);
+        for (at, &i) in of.iter().enumerate() {
+            let (pg, o) = (&self.pages[i], first[at]);
+            let n = pg.n;
+            for c in 0..n * n {
+                for (d, sill, inside) in [(1, pg.sx[c], c % n + 1 < n), (n, pg.sz[c], c / n + 1 < n)] {
+                    if inside && sill < WALL && free(pg, c) && free(pg, c + d) {
+                        edges.push(((o + c) as u32, (o + c + d) as u32, sill.max(pg.bed[c]).max(pg.bed[c + d]) as f64));
+                    }
+                }
+            }
+            for b in 0..2 {
+                let Some(&k) = node.get(&(pg.key.0 + (b == 0) as i32, pg.key.1 + (b == 1) as i32)) else { continue };
+                let (q, m) = (&self.pages[of[k]], pg.bs[b].len());
+                for (f, &sill) in pg.bs[b].iter().enumerate() {
+                    let ca = edge_col(n, if b == 0 { 1 } else { 3 }, f * n / m);
+                    let cb = edge_col(q.n, if b == 0 { 0 } else { 2 }, f * q.n / m);
+                    if sill < WALL && free(pg, ca) && free(q, cb) {
+                        edges.push(((o + ca) as u32, (first[k] + cb) as u32, sill.max(pg.bed[ca]).max(q.bed[cb]) as f64));
+                    }
+                }
+            }
+            for (side, (dx, dz)) in SIDES.into_iter().enumerate() {
+                let key = (pg.key.0 + dx, pg.key.1 + dz);
+                if self.map.contains_key(&key) {
+                    continue;
+                }
+                for k in 0..pg.virt[side].len() {
+                    let (c, v) = (edge_col(n, side, k), pg.virt[side][k]);
+                    if v.sill >= WALL || v.bed >= WALL || !free(pg, c) {
+                        continue;
+                    }
+                    let p = pg.centre(c % n, c / n);
+                    // (a far crater's own water already counts what runs in: `border_step`)
+                    let open = v.lake && v.bed < v.wl || pg.lvl > 1 && self.terrain.as_ref().is_some_and(|t| t.in_pool(p.0 + dx as f32 * pg.s, p.1 + dz as f32 * pg.s));
+                    let at = s.bed.len();
+                    // (ground without a page is dry: it is run on to from `EDGE` over it, as any other)
+                    let y = if !open { v.bed + crate::ends::EDGE as f32 } else if v.lake { v.wl } else { v.bed };
+                    s.bed.push(y as f64);
+                    s.area.push((pg.s * pg.s) as f64);
+                    s.sink.push(true);
+                    vol.push(0.0);
+                    edges.push(((o + c) as u32, at as u32, v.sill.max(pg.bed[c]).max(v.bed) as f64));
+                    if !open {
+                        out.push((at, key, v.sill.max(pg.bed[c]), (p.0 + dx as f32 * pg.s, p.1 + dz as f32 * pg.s)));
+                    }
+                }
+            }
+        }
+        for &(x, z, v) in on {
+            let key = page_key(x, z);
+            if let Some(&k) = node.get(&key) {
+                vol[first[k] + self.pages[of[k]].col_at(x, z)] += v;
+            }
+        }
+        s.start(&vol, &edges);
+        (s, out, first)
+    }
+
+    /// Waters that still run past their time, and ones asleep that are not level, a line each (`Game::unfinished`).
+    pub(crate) fn unfinished(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.terrain.is_none() {
+            return out;
+        }
+        let at = |i: usize| self.pages[i].centre(self.pages[i].n / 2, self.pages[i].n / 2);
+        for (of, fed) in self.waters() {
+            let age = self.clock - fed;
+            if fed > LONG_AGO && age > crate::ends::ENDS[crate::ends::FLOW].secs + 2.0 {
+                let ((x, z), v) = (at(of[0]), of.iter().map(|&i| self.pages[i].volume()).sum::<f32>());
+                let what = if of.iter().any(|&i| self.pages[i].setting) { "sets" } else { "moves" };
+                out.push(format!("liquid at {x:.0} {z:.0} ({v:.1} m3 on {} pages) still {what} {age:.0} s after its source", of.len()));
+            }
+        }
+        for (i, pg) in self.pages.iter().enumerate().filter(|p| !p.1.awake && !p.1.held) {
+            let n = pg.n;
+            let worst = (0..n * n)
+                .flat_map(|c| [(c, 1, pg.sx[c], c % n + 1 < n), (c, n, pg.sz[c], c / n + 1 < n)])
+                .filter(|e| e.3 && e.2 < WALL)
+                .map(|(c, d, sill, _)| {
+                    let (a, b) = if pg.level(c) > pg.level(c + d) { (c, c + d) } else { (c + d, c) };
+                    if pg.d[a] <= FILM || pg.bed[b] >= WALL { 0.0 } else { (pg.level(a) - pg.level(b).max(sill)).min(pg.level(a) - pg.level(b) - 0.01) }
+                })
+                .fold(0.0, f32::max);
+            if worst > crate::ends::EDGE as f32 {
+                let (x, z) = at(i);
+                out.push(format!("liquid at {x:.0} {z:.0} lies {worst:.2} m over the way down"));
+            }
+        }
+        out
+    }
+
     fn drop_pages(&mut self, idx: &[usize]) {
         let mut keys: Vec<(i32, i32)> = idx.iter().map(|&i| self.pages[i].key).collect();
         let mut sorted = idx.to_vec();
@@ -1065,7 +1581,7 @@ impl Columns {
         }
         self.stats.dropped += keys.len();
         for k in keys.drain(..) {
-            self.neighbours_changed(k);
+            self.neighbours_changed(k, false);
         }
     }
 
@@ -1085,7 +1601,7 @@ impl Columns {
             let dist = (cx - self.focus.x).hypot(cz - self.focus.z);
             let want = LEVEL_M.iter().position(|&m| dist < m).unwrap_or(LEVEL_M.len());
             let fits = if want < pg.lvl { dist < LEVEL_M[want] - LEVEL_HYST.min(LEVEL_M[want] * 0.25) } else if want > pg.lvl { dist > LEVEL_M[want - 1] + LEVEL_HYST.min(LEVEL_M[want - 1] * 0.25) } else { true };
-            if want == pg.lvl || !fits || want > pg.lvl && pg.settled {
+            if want == pg.lvl || !fits || pg.held || want > pg.lvl && pg.settled {
                 continue;
             }
             if RES[want] == RES[pg.lvl] {
@@ -1096,9 +1612,10 @@ impl Columns {
             let mut pg = Page::new(old.key, want, old.ref_y);
             geometry_of(w, self.terrain.as_deref(), &mut pg);
             resample(&old, &mut pg, self.ambient);
+            (pg.fed, pg.setting) = (old.fed, old.setting);
             self.pages[i] = pg;
             let key = self.pages[i].key;
-            self.neighbours_changed(key);
+            self.neighbours_changed(key, true);
             done += 1;
             if done >= 2 {
                 break;
@@ -1242,6 +1759,9 @@ impl Columns {
                     if tv > 0.0 {
                         pg.d[c] -= tv / a;
                     } else if tv < 0.0 {
+                        if -tv / dt > INFLOW {
+                            pg.fed = self.clock;
+                        }
                         receive(pg, c, crate::fluids::fluid::WATER, -tv / a, ambient, ambient, &mut ev);
                     }
                     // by the depth it moves, as the page's own sleep test (a fixed 1e-5 m³ kept a crater lake's 4 m
@@ -1547,6 +2067,21 @@ fn kind_damp(k: u8, e: f32) -> f32 {
     d
 }
 
+/// Does liquid `k` set at the world temperature (lava does, water in the warm does not)?
+fn sets(k: u8, ambient: f32) -> bool {
+    let fd = &FLUIDS[k as usize];
+    fd.freeze != 0 && fd.melt.is_finite() && fd.melt > ambient
+}
+
+/// Liquid that stays liquid at the world temperature is at it.
+fn rest_heat(pg: &mut Page, ambient: f32) {
+    for c in 0..pg.d.len() {
+        if pg.d[c] > 0.0 && !sets(pg.kind[c], ambient) {
+            pg.e[c] = liquid_e(&FLUIDS[pg.kind[c] as usize], ambient);
+        }
+    }
+}
+
 /// Column `c`'s skin (`Page::sk`): set into a crust once it has given up its latent heat, boiled off once it has
 /// taken its heat of boiling, otherwise mixed into the column a little. Nothing here knows the kinds: the column's
 /// `FluidDef` row decides (water sets to ice, boils to steam; lava's skin sets to basalt).
@@ -1602,6 +2137,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
     let mut inflow: Vec<(f32, f32, u8, f32, f32)> = vec![(0.0, 0.0, 255, 0.0, 0.0); cells];
     let share = 0.24;
     let mut maxmove = 0.0f32;
+    let mut set: Vec<usize> = Vec::new();
     for c in 0..cells {
         pg.speed[c] *= 0.9;
     }
@@ -1691,10 +2227,7 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
             }
             // set: it has given up its latent heat
             if fd.freeze != 0 && fd.melt.is_finite() && pg.e[c] <= fd.melt {
-                let (i, j) = (c % n, c / n);
-                let (ox, oz) = pg.origin();
-                ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.corners(c), mat: fd.freeze, bot: f32::MIN });
-                pg.d[c] = 0.0;
+                set.push(c);
             } else if hot_sample && t > 400.0 && ev.hot_edges.len() < 6 {
                 // hot liquid against something: a dry neighbour or a face it cannot pass
                 let (i, j) = (c % n, c / n);
@@ -1716,6 +2249,19 @@ fn interior(pg: &mut Page, dt: f32, ambient: f32, hot_sample: bool, ev: &mut Eve
         // less the float noise of a deep column (a 25 m crater lake jittered by ~1e-5 m a step and never slept: 18
         // pages at ~7 ms a step for good, play-test 7)
         maxmove = maxmove.max((pg.d[c] - old).abs() - pg.d[c] * 4.0e-6);
+    }
+    // (all of them by the surface they had together: one gone first, the next tapered down to its empty bed and most of a
+    // lava pool was lost as it set)
+    for &c in &set {
+        let (i, j) = (c % n, c / n);
+        let (ox, oz) = pg.origin();
+        ev.freeze.push(Freeze { x0: ox + i as f32 * s, z0: oz + j as f32 * s, s, top: pg.set_corners(c), mat: FLUIDS[pg.kind[c] as usize].freeze, bot: f32::MIN });
+    }
+    for &c in &set {
+        maxmove = maxmove.max(pg.d[c]);
+        // (its ground is that high from now on: what sets beside it next does not taper down to the old bed)
+        pg.bed[c] = pg.level(c);
+        pg.d[c] = 0.0;
     }
     if maxmove > SLEEP_EPS * 0.5 {
         pg.ver = pg.ver.wrapping_add(1);
@@ -2294,6 +2840,19 @@ impl crate::game::Game {
             let Some(f) = self.cols.freeze_q.first().copied() else { break };
             let (x0, z0) = ((f.x0 / VS).round() as i32, (f.z0 / VS).round() as i32);
             let side = ((f.s / VS).round() as i32).max(1);
+            if side > FREEZE_SIDE {
+                let (h, t) = (f.s * 0.5, f.top);
+                let mid = |a: usize, b: usize| (t[a] + t[b]) * 0.5;
+                let all = (mid(0, 2) + mid(1, 3)) * 0.5;
+                let q = [
+                    Freeze { s: h, top: [t[0], mid(0, 1), all, mid(0, 3)], ..f },
+                    Freeze { z0: f.z0 + h, s: h, top: [mid(0, 1), t[1], mid(1, 2), all], ..f },
+                    Freeze { x0: f.x0 + h, z0: f.z0 + h, s: h, top: [all, mid(1, 2), t[2], mid(2, 3)], ..f },
+                    Freeze { x0: f.x0 + h, s: h, top: [mid(0, 3), all, mid(2, 3), t[3]], ..f },
+                ];
+                self.cols.freeze_q.splice(0..1, q);
+                continue;
+            }
             for z in z0..z0 + side {
                 for x in x0..x0 + side {
                     // the surface over this cell, between the corner heights

@@ -217,6 +217,7 @@ impl Game {
         let lk = mt.therm.lk();
         let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
         let was = self.cell_e(k);
+        self.heat_fed(crate::probe::cell_pos(k));
         if was >= e_max {
             return Heated::Nothing;
         }
@@ -229,6 +230,7 @@ impl Game {
     pub fn flame_world(&mut self, k: usize, tf: f32, ha: f32, dt: f32) -> Heated {
         let t = self.cell_temp(k);
         if t >= tf {
+            self.heat_fed(crate::probe::cell_pos(k));
             return Heated::Nothing;
         }
         self.heat_world(k, ha * (tf - t) * THERM_SPEED * dt, tf)
@@ -237,6 +239,13 @@ impl Game {
     /// Give world cell `k` `j` joules (negative takes them away): a hot fluid warming what it lies on, a cold one
     /// chilling it. Same fire and melting rules as `heat_world`.
     pub fn add_heat_world(&mut self, k: usize, j: f32) -> Heated {
+        self.heat_fed(crate::probe::cell_pos(k));
+        self.trade_heat_world(k, j)
+    }
+
+    /// `add_heat_world` between things that only even out their heat (a puddle and the floor): no source, so the time
+    /// heat has left (`ends`) does not start anew.
+    pub(crate) fn trade_heat_world(&mut self, k: usize, j: f32) -> Heated {
         let m = self.world.mat[k];
         let mt = material(m);
         if m == 0 || mt.class & (class::LOOT | class::FIXED) != 0 {
@@ -293,6 +302,7 @@ impl Game {
         let lk = mt.therm.lk();
         let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
         let was = b.heat.get(&k).copied().unwrap_or(amb);
+        self.body_heat_fed(bi);
         if was >= e_max {
             return Heated::Nothing;
         }
@@ -304,6 +314,7 @@ impl Game {
     pub fn flame_body(&mut self, bi: usize, k: usize, tf: f32, ha: f32, dt: f32) -> Heated {
         let t = self.body_temp(bi, k);
         if t >= tf {
+            self.body_heat_fed(bi);
             return Heated::Nothing;
         }
         self.heat_body(bi, k, ha * (tf - t) * THERM_SPEED * dt, tf)
@@ -311,6 +322,14 @@ impl Game {
 
     /// `add_heat_world` for cell `k` of body `bi`.
     pub fn add_heat_body(&mut self, bi: usize, k: usize, j: f32) -> Heated {
+        if j != 0.0 {
+            self.body_heat_fed(bi);
+        }
+        self.trade_heat_body(bi, k, j)
+    }
+
+    /// `add_heat_body` with no source behind it (`trade_heat_world`).
+    pub(crate) fn trade_heat_body(&mut self, bi: usize, k: usize, j: f32) -> Heated {
         self.bodies[bi].thaw();
         let b = &self.bodies[bi];
         let m = b.gm[k];

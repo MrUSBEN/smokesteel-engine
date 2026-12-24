@@ -145,6 +145,8 @@ impl Smoke {
             i = (i + 1) % SMAX;
         }
         self.head = (i + 1) % SMAX;
+        // (smoke has its time: `ENDS`; the clouds of big events set their own)
+        let life = life.min(crate::ends::ENDS[crate::ends::GAS].secs);
         self.sky[i] = false;
         self.p[i] = p;
         self.v[i] = v;
@@ -260,6 +262,7 @@ impl Smoke {
     pub fn spawn_show(&mut self, p: V3, v: V3, c: [f32; 3], a: f32, s0: f32, s1: f32, life: f32, drag: f32) {
         let i = self.spawn(p, v, c, a, s0, s1, life, drag.clamp(0.0, 0.99));
         self.motion[i] = Motion::Show;
+        (self.life[i], self.life0[i]) = (life, life);
         self.sky[i] = true;
     }
 
@@ -1912,7 +1915,7 @@ impl Game {
         // across it masked every cell of 170 pieces each substep: 9-10 ms a tick)
         let mut buckets: Vec<(V3, V3)> = Vec::new();
         {
-            let mut at: std::collections::HashMap<(i32, i32, i32), usize> = std::collections::HashMap::new();
+            let mut at: crate::thermal::FixMap<(i32, i32, i32), usize> = crate::thermal::FixMap::default();
             for p in &self.water.p[..n] {
                 let key = ((p.x * 0.5).floor() as i32, (p.y * 0.5).floor() as i32, (p.z * 0.5).floor() as i32);
                 let i = *at.entry(key).or_insert_with(|| {

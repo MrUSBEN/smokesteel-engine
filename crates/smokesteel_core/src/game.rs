@@ -415,6 +415,7 @@ pub struct Game {
     pub fire_cols: Vec<crate::fire::FireCol>,
     /// Every fire ends 10–20 s after it started (`fireclock.rs`).
     pub fire_clock: crate::fireclock::FireClock,
+    pub(crate) ends: crate::ends::Clocks,
     /// Air of enclosed rooms (fire oxygen; see `roomair`).
     pub rooms: crate::roomair::RoomAir,
     /// Fires burning as 1 m blocks (see `blockfire`).
@@ -707,6 +708,7 @@ impl Game {
             plumes: Vec::new(),
             fire_cols: Vec::new(),
             fire_clock: Default::default(),
+            ends: Default::default(),
             rooms: Default::default(),
             blocks: Default::default(),
             vapour_l: 0.0,

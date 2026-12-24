@@ -5,7 +5,7 @@
 //! objects, people and the world cells it licks. Fluids with `douse` put it out. A voxel whose fuel is spent is gone,
 //! and the structure rule decides what falls.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::attention::{Att, Eye, Plume, FAR_FIRES_PER_TICK, PLUME_CELL_M, PLUME_S};
 use crate::game::{Game, Light};
@@ -87,6 +87,8 @@ pub fn oxygen_factor(b: f32) -> f32 {
 pub const SCORCH_LAYER: u8 = 9;
 /// Most burning voxels stepped per tick (the rest wait their turn).
 const BUDGET: usize = 2000;
+/// Cells put out for the work of one that burns.
+const SPENT_PER_CELL: usize = 2;
 /// Most block fires started from one per-block count (`burn_world`).
 const BLOCKS_PER_PASS: usize = 6;
 /// A cell's place in a fixed sample of cells.
@@ -252,7 +254,12 @@ impl Game {
                 self.fire_order.sort_unstable();
                 self.fire_scan = 0;
             }
-            let end = (self.fire_scan + BUDGET).min(self.fire_order.len());
+            // (a cell whose time is up costs little: more of them a tick, so a big fire is out when it should be)
+            let (mut end, mut work) = (self.fire_scan, 0);
+            while end < self.fire_order.len() && work < BUDGET * SPENT_PER_CELL {
+                work += if self.fire_clock.spent(cell_pos_of(self.fire_order[end]), self.now, 1.0) { 1 } else { SPENT_PER_CELL };
+                end += 1;
+            }
             let ks: Vec<usize> = self.fire_order[self.fire_scan..end].iter().copied().filter(|k| self.fires.contains_key(k)).collect();
             self.fire_scan = end;
             ks
@@ -272,7 +279,7 @@ impl Game {
         let mut scorch: Vec<(usize, u8)> = Vec::new();
         let mut exhaust: Vec<(V3, u8, f32)> = Vec::new();
         let mut smothered: Vec<usize> = Vec::new();
-        let mut per_block: HashMap<crate::blockfire::BKey, u32> = HashMap::new();
+        let mut per_block: FixMap<crate::blockfire::BKey, u32> = FixMap::default();
         for k in keys {
             let m = self.world.mat[k];
             let mt = material(m);
@@ -406,7 +413,7 @@ impl Game {
         let big = if self.fire_big { burning > off } else { burning > on };
         self.fire_big = big;
         if big {
-            let mut cols: HashMap<(i32, i32), (V3, f32, f32)> = HashMap::new();
+            let mut cols: FixMap<(i32, i32), (V3, f32, f32)> = FixMap::default();
             for (p, s, l) in exhaust {
                 if s == crate::gas::gas::SMOKE {
                     let k = ((p.x / col).floor() as i32, (p.z / col).floor() as i32);
@@ -480,6 +487,7 @@ impl Game {
             return;
         }
         let mut ps = std::mem::take(&mut self.plumes);
+        // (`PLUME_S` is the life of the fire it stands for and `ENDS[GAS]` after it)
         for q in &mut ps {
             q.t -= dt;
             // drawn as a cloud (`Game::clouds`), no puffs
@@ -539,7 +547,9 @@ impl Game {
             self.blocks.pre.clear();
             return;
         }
-        let keys: Vec<crate::blockfire::BKey> = self.blocks.on.keys().copied().collect();
+        let mut keys: Vec<crate::blockfire::BKey> = self.blocks.on.keys().copied().collect();
+        // (some have to wait a tick: the same ones every run)
+        keys.sort_unstable();
         let now = self.now;
         let rot = (now * 2.0) as usize;
         let mut done: Vec<(crate::blockfire::BKey, &'static str)> = Vec::new();
@@ -759,7 +769,9 @@ impl Game {
             // the fire clock of where the piece is (a piece falling off a burning house shares the house's clock)
             let life_scale = if self.bulk { crate::fireclock::BULK_LIFE } else { 1.0 };
             let ph = self.fire_clock.phase(self.bodies[bi].pos, now, self.bodies[bi].fire.len() as f32, life_scale);
-            if ph.out {
+            let since = self.body_burns_since(self.bodies[bi].id, self.bodies[bi].pos);
+            if ph.out || now - since > crate::ends::ENDS[crate::ends::FIRE].secs {
+                let big = self.outskirts.is_some();
                 let b = &mut self.bodies[bi];
                 for k in b.fire.keys().copied().collect::<Vec<_>>() {
                     if b.gb[k] < 12 {
@@ -767,6 +779,10 @@ impl Game {
                     }
                 }
                 b.fire.clear();
+                if big {
+                    // (as in the world: what no longer glows cools at once)
+                    b.heat.retain(|_, e| *e >= crate::heat::GLOW_FROM);
+                }
                 b.zones = None;
                 b.rev = b.rev.wrapping_add(1);
                 continue;
@@ -911,7 +927,7 @@ impl Game {
             return;
         }
         // bodies: bin flames at 0.5 m so each body only looks at flames near it
-        let mut bins: HashMap<(i32, i32, i32), Vec<V3>> = HashMap::new();
+        let mut bins: FixMap<(i32, i32, i32), Vec<V3>> = FixMap::default();
         for &p in flames {
             bins.entry(((p.x * 2.0).floor() as i32, (p.y * 2.0).floor() as i32, (p.z * 2.0).floor() as i32)).or_default().push(p);
         }
@@ -1009,7 +1025,7 @@ impl Game {
             }
         }
         // lights: 0.6 m bins, biggest first
-        let mut bins: HashMap<(i32, i32, i32), (V3, f32)> = HashMap::new();
+        let mut bins: FixMap<(i32, i32, i32), (V3, f32)> = FixMap::default();
         for &p in flames {
             let e = bins.entry(((p.x / 0.6).floor() as i32, (p.y / 0.6).floor() as i32, (p.z / 0.6).floor() as i32)).or_insert((V3::ZERO, 0.0));
             e.0 += p;
@@ -1289,8 +1305,8 @@ impl Game {
         let cam = self.cam_pos;
         let far2 = FLAME_NEAR_M * FLAME_NEAR_M;
         // (sum of positions, sum of normals, weight) per bin and facing (up / ±x / ±z)
-        type Bins = HashMap<(i32, i32, i32, u8), (V3, V3, f32)>;
-        let mut bins: Bins = HashMap::new();
+        type Bins = FixMap<(i32, i32, i32, u8), (V3, V3, f32)>;
+        let mut bins: Bins = FixMap::default();
         let add = |p: V3, n: V3, k: f32, bins: &mut Bins| {
             if p.dist_sq(cam) > far2 {
                 return;
