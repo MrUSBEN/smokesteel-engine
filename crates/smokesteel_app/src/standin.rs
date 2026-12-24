@@ -2,7 +2,7 @@
 //! instead of thousands of far LOD clusters (ENGINE-SPEC `[standin]`). A stand-in is the structure's shapes rasterised
 //! on a grid of `CELL` cells (3.2 m): every solid shape fills the grid cells it touches, openings are left out (a
 //! closed shell), voided bricks (`Terrain::voids`, a mega missile's hole) are air. Built on a worker, kept
-//! per structure, rebuilt when a change box touches it. Beyond `STANDIN_M` the stand-in is drawn and the structure's
+//! per structure, rebuilt when a change box touches it. Beyond `Lod::tall_m` (`budget::MEMORY`) the stand-in is drawn and the structure's
 //! LOD clusters are neither built nor drawn (`lod.rs` `tall`).
 use crate::mesh::{mesh_grid_ex, MeshData};
 use smokesteel_core::material::color_of;
@@ -13,8 +13,6 @@ use std::sync::{mpsc, Arc};
 
 /// Structures at least this tall (m) get a stand-in.
 pub const TALL_M: f32 = 40.0;
-/// Beyond this distance (m, camera to a segment's box) the stand-in segment is drawn instead of LOD clusters.
-pub const STANDIN_M: f32 = 450.0;
 /// Grid cell of a stand-in (world cells a side: 1.6 m).
 pub const CELL: i32 = 32;
 /// A stand-in is cut into segments this many grid cells tall (51 m), each drawn by its own distance: the floors of

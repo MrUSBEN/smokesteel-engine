@@ -21,15 +21,14 @@ use std::time::{Duration, Instant};
 const AHEAD: f32 = 14.0;
 /// Clusters this far past `FINE_REACH` drop their near meshes.
 const DROP: f32 = 26.0;
+/// The least part of those two margins kept, at the least reach and still over the memory limit.
+const LEAST_MARGIN: f32 = 0.3;
 /// A cluster shown near stops being shown this far past `FINE_REACH` (hysteresis against flicker on the line).
 const LEAVE: f32 = 6.0;
-/// Chunks with something in them the clusters inside the reach may hold before the reach shrinks, and the least it
-/// shrinks to (m).
-const MAX_CHUNKS: usize = 1200;
+/// The least the reach shrinks to (m) when the clusters inside hold too many chunks (`budget::NEAR_CHUNKS`) or their
+/// meshes weigh too much (`budget::NEAR_MB`: rooms full of walls weigh three times what a street does per chunk, 3 GB
+/// beside a tower). Not under `ROOMS`: panes nearer than that show the real room.
 const MIN_REACH: f32 = 10.0;
-/// Mesh memory (MB) the near meshes may hold before the reach shrinks too (rooms full of walls weigh three times what
-/// a street does per chunk: 3 GB beside a tower).
-const NEAR_MB: f32 = 900.0;
 /// How often a shrunk reach is tried again while the camera stands still.
 const REACH_AGAIN: Duration = Duration::from_millis(500);
 /// Closed rooms this near the camera (m) are made, and let go this much further off. (`voxel.wgsl` `ROOM_NEAR`: panes
@@ -135,9 +134,14 @@ pub struct Near {
     known: HashMap<CKey, Vec<Key>>,
     /// Camera where the clusters were last tracked (tracking again only after it moved a little).
     tracked_at: Option<[f32; 3]>,
-    /// The reach in use (m): `FINE_REACH`, shrunk where the clusters inside hold more than `MAX_CHUNKS` chunks
+    /// Most chunks inside the reach, and MB of meshes (`budget::MEMORY`, by preset).
+    pub max_chunks: usize,
+    pub max_mb: f32,
+    /// The reach in use (m): `FINE_REACH`, shrunk where the clusters inside hold more than `max_chunks` chunks
     /// with something in them (a downtown: 5,600 chunks, 1.4 GB of 5 cm meshes at the full reach).
     pub reach: f32,
+    /// Part of the margins round the reach kept (1; down to `LEAST_MARGIN`).
+    margin: f32,
     /// What a chunk's mesh weighs here on average (MB; measured by the renderer): times the chunks tracked, the
     /// memory the reach costs, known before the meshes are made or freed.
     pub chunk_mb: f32,
@@ -149,7 +153,7 @@ pub struct Near {
 }
 
 impl Near {
-    pub fn new(terrain: Arc<Terrain>) -> Near {
+    pub fn new(terrain: Arc<Terrain>, limits: &crate::budget::Limits) -> Near {
         let (tx, wrx) = mpsc::channel::<Req>();
         let (wtx, rx) = mpsc::channel::<Vec<NearMesh>>();
         let (shell_tx, srx) = mpsc::channel::<ShellId>();
@@ -190,7 +194,10 @@ impl Near {
             dropped: Vec::new(),
             known: HashMap::new(),
             tracked_at: None,
+            max_chunks: limits[crate::budget::NEAR_CHUNKS] as usize,
+            max_mb: limits[crate::budget::NEAR_MB],
             reach: FINE_REACH,
+            margin: 1.0,
             chunk_mb: 0.25,
             limit: None,
             grow_at: Instant::now(),
@@ -476,7 +483,7 @@ impl Near {
         }
         self.work_out();
         // (the reach may have room to grow back, or too much in it, though the camera stands still)
-        let look = self.reach < FINE_REACH && self.grow_at.elapsed() > REACH_AGAIN || self.weight() > NEAR_MB && self.reach > MIN_REACH;
+        let look = self.reach < FINE_REACH && self.grow_at.elapsed() > REACH_AGAIN || self.weight() > self.max_mb && (self.reach > MIN_REACH || self.margin > LEAST_MARGIN);
         if look {
             self.grow_at = Instant::now();
         }
@@ -542,7 +549,7 @@ impl Near {
             let s = CLC as f32 * VS;
             let reach = self.reach;
             // (the margins shrink with the reach)
-            let (ahead, drop) = (AHEAD * reach / FINE_REACH, DROP * reach / FINE_REACH);
+            let (ahead, drop) = (AHEAD * reach / FINE_REACH * self.margin, DROP * reach / FINE_REACH * self.margin);
             let r = ((reach + ahead) / s).ceil() as i32 + 1;
             let c0 = [0, 1, 2].map(|k| (cam[k] / s).floor() as i32);
             let mut new_c: Vec<(f32, CKey)> = Vec::new();
@@ -595,7 +602,7 @@ impl Near {
             self.wake(store, cam);
         }
         let done = &self.done;
-        let reach = self.reach;
+        let (reach, leave) = (self.reach, LEAVE * self.margin);
         let mut inside_n = 0;
         for (&c, cl) in self.clusters.iter_mut() {
             if cl.keys.is_empty() && cl.rooms.is_empty() {
@@ -604,7 +611,7 @@ impl Near {
             let d = dist(c, cam);
             if d < reach {
                 cl.inside = true;
-            } else if d > reach + LEAVE {
+            } else if d > reach + leave {
                 cl.inside = false;
             }
             if cl.inside {
@@ -620,20 +627,28 @@ impl Near {
         // the reach breathes with density: in by 2 m while over the budget, out again well under it (a new scan
         // follows the change)
         if scan {
-            let old = self.reach;
+            let (old, old_margin) = (self.reach, self.margin);
             let mb = self.weight();
             let tried = self.limit.is_some_and(|(p, r)| old + 2.0 >= r && (0..3).map(|k| (p[k] - cam[k]).powi(2)).sum::<f32>() < 64.0);
-            if inside_n > MAX_CHUNKS || mb > NEAR_MB {
+            if inside_n > self.max_chunks || mb > self.max_mb {
                 self.limit = Some((cam, old));
-                self.reach = (self.reach - 2.0).max(MIN_REACH);
-            } else if inside_n < MAX_CHUNKS * 2 / 3 && mb < NEAR_MB * 0.6 && (!tried || {
+                if old > MIN_REACH {
+                    self.reach = (old - 2.0).max(MIN_REACH);
+                } else if mb > self.max_mb {
+                    self.margin = (old_margin - 0.1).max(LEAST_MARGIN);
+                }
+            } else if inside_n < self.max_chunks * 2 / 3 && mb < self.max_mb * 0.6 && (!tried || {
                 // (tried while the camera was still arriving: there is clearly room for the next step now)
                 let more = ((old + 2.0) / old).powi(2);
-                inside_n as f32 * more < MAX_CHUNKS as f32 * 0.8 && mb * more < NEAR_MB * 0.8
+                inside_n as f32 * more < self.max_chunks as f32 * 0.8 && mb * more < self.max_mb * 0.8
             }) {
-                self.reach = (self.reach + 2.0).min(FINE_REACH);
+                if old_margin < 1.0 {
+                    self.margin = (old_margin + 0.1).min(1.0);
+                } else {
+                    self.reach = (old + 2.0).min(FINE_REACH);
+                }
             }
-            if self.reach != old {
+            if self.reach != old || self.margin != old_margin {
                 self.tracked_at = None;
             }
         }
@@ -987,7 +1002,7 @@ mod shell_tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        let mut near = Near::new(t.clone());
+        let mut near = Near::new(t.clone(), &crate::budget::limits(crate::settings::HIGH));
         near.reach = 12.0;
         let out = [m(tall.lo[0]) - 14.0, mid(1), mid(2)];
         settle(&mut near, out);

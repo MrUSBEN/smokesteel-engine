@@ -511,6 +511,8 @@ struct Post {
     bg_bv: wgpu::BindGroup,
     bg_comp: wgpu::BindGroup,
     bg_up: wgpu::BindGroup,
+    /// What all of them hold on the GPU.
+    bytes: u64,
 }
 
 struct PostShared {
@@ -681,6 +683,11 @@ impl Post {
     fn new(device: &wgpu::Device, ps: &PostShared, w: u32, h: u32, format: wgpu::TextureFormat) -> Self {
         use wgpu::{TextureFormat as F, TextureUsages as U};
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
+        let bytes = std::cell::Cell::new(0u64);
+        let tex2 = |device: &wgpu::Device, w: u32, h: u32, samples: u32, f: F, usage: U| {
+            bytes.set(bytes.get() + w as u64 * h as u64 * samples as u64 * f.block_copy_size(None).unwrap_or(4) as u64);
+            tex2(device, w, h, samples, f, usage)
+        };
         let msaa = tex2(device, w, h, MSAA, format, U::RENDER_ATTACHMENT);
         let depth = tex2(device, w, h, MSAA, DEPTH, rt);
         let scene = tex2(device, w, h, 1, format, rt);
@@ -734,6 +741,7 @@ impl Post {
             thick,
             fa,
             fb,
+            bytes: bytes.get(),
         }
     }
 }
@@ -951,6 +959,13 @@ pub struct Renderer {
     pub adapter_name: String,
     /// Adapter, backend and driver (developer log).
     pub adapter_info: String,
+    pub adapter_kind: wgpu::DeviceType,
+    /// Share of the window (each side) the 3D scene is drawn at, and what steps it (`set_render_share`); its size.
+    share: f32,
+    auto_share: Option<crate::budget::Auto>,
+    scene_size: (u32, u32),
+    /// Memory limits of the preset in use (`budget::MEMORY`).
+    pub limits: crate::budget::Limits,
     pub window: Option<Arc<Window>>,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     /// Headless render target (read back after each frame).
@@ -1214,13 +1229,16 @@ impl Renderer {
         let format = crate::post::HDR;
         let info = adapter.get_info();
         let adapter_name = info.name.clone();
+        let adapter_kind = info.device_type;
         let adapter_info = format!("{} · {:?} · {:?} · driver {} {}", info.name, info.backend, info.device_type, info.driver, info.driver_info);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("smokesteel"),
                 required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::INDIRECT_FIRST_INSTANCE),
                 required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
+                // (small blocks: with the big ones a third of a gigabyte was held and never used; the meshes have their
+                // own pools anyway)
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         ))
@@ -1852,6 +1870,11 @@ impl Renderer {
             height: h.max(1),
             adapter_name,
             adapter_info,
+            adapter_kind,
+            share: 1.0,
+            auto_share: None,
+            scene_size: (w.max(1), h.max(1)),
+            limits: crate::budget::limits(crate::settings::HIGH),
             window: None,
             surface: None,
             target: None,
@@ -1950,8 +1973,38 @@ impl Renderer {
         if self.target.is_some() {
             self.target = Some(color_tex(&self.device, w, h, 1, self.format, wgpu::TextureUsages::COPY_SRC));
         }
+        self.size_scene();
+    }
+
+    /// Make the scene's targets for the window and the share in use (the HUD draws on the window itself).
+    fn size_scene(&mut self) {
+        let px = |v: u32| ((v as f32 * self.share).round() as u32).max(1);
+        let (w, h) = (px(self.width), px(self.height));
+        self.scene_size = (w, h);
         self.post = Post::new(&self.device, &self.post_shared, w, h, crate::post::HDR);
-        self.postfx.resize(&self.device, w, h);
+        self.postfx.resize(&self.device, w, h, self.share < 1.0);
+    }
+
+    /// Draw the scene at `share` of the window's width and height (`budget::AUTO`: stepped by the GPU's time).
+    pub fn set_render_share(&mut self, share: f32) {
+        if share == crate::budget::AUTO {
+            self.auto_share.get_or_insert_with(Default::default);
+        } else {
+            self.auto_share = None;
+            self.use_share(share.clamp(0.25, 1.0));
+        }
+    }
+
+    fn use_share(&mut self, share: f32) {
+        if share != self.share {
+            self.share = share;
+            self.size_scene();
+        }
+    }
+
+    /// The share in use, whether it is stepped, and the scene's size in pixels.
+    pub fn render_share(&self) -> (f32, bool, (u32, u32)) {
+        (self.share, self.auto_share.is_some(), self.scene_size)
     }
 
     /// Resize the sun's shadow map (pixels per side) and rebuild what samples it.
@@ -2186,24 +2239,64 @@ impl Renderer {
     }
 
 
-    /// Memory held by the renderer's meshes (MB): CPU copies (near chunks, piece groups) and GPU buffers by kind.
-    pub fn mem_report(&self) -> String {
+    /// Use the memory limits of a preset; what is over them gives way over the next frames.
+    pub fn set_limits(&mut self, limits: crate::budget::Limits) {
+        use crate::budget::{FAR_DETAIL, FAR_LEAST_M, FAR_MB, FAR_MOST_M, NEAR_CHUNKS, NEAR_MB};
+        self.limits = limits;
+        if let Some(n) = &mut self.near {
+            (n.max_mb, n.max_chunks) = (limits[NEAR_MB], limits[NEAR_CHUNKS] as usize);
+        }
+        if let Some(l) = &mut self.lod {
+            if l.detail != limits[FAR_DETAIL] {
+                l.rescan();
+            }
+            (l.max_mb, l.tall_min, l.tall_most, l.detail) = (limits[FAR_MB], limits[FAR_LEAST_M], limits[FAR_MOST_M], limits[FAR_DETAIL]);
+            l.tall_m = l.tall_m.min(l.tall_most);
+        }
+    }
+
+    /// What the renderer holds (name, MB): the GPU's parts first, then what is inside the mesh pools (part of their
+    /// row, marked `in pools`) and the main-memory copies.
+    pub fn mem_rows(&self) -> Vec<(&'static str, f64)> {
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let cpu = |m: &MeshData| (m.verts.len() * std::mem::size_of::<mesh::Vertex>() + m.packed.len() * std::mem::size_of::<mesh::GpuVertex>() + m.idx.len() * 4) as u64;
         let gpu = |m: &GpuMesh| m.vbuf.size() + m.ibuf.size();
         let gpu2 = |m: &(Option<GpuMesh>, Option<GpuMesh>)| m.0.as_ref().map_or(0, gpu) + m.1.as_ref().map_or(0, gpu);
-        let groups: u64 = self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum();
         let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
-        let near: u64 = self.near_mesh.values().flat_map(|m| [&m.0, &m.1]).flatten().map(|m| m.slot.bytes(vs)).sum();
-        let lod: u64 = self.lod_mesh.values().map(|m| m.slot.bytes(vs)).sum::<u64>() + self.lod_old.values().map(|m| m.0.slot.bytes(vs)).sum::<u64>();
-        let ground: u64 = self.ground_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
-        let standin: u64 = self.standin_mesh.values().map(|m| m.0.slot.bytes(vs)).sum();
-        let (pools, pused, pres) = self.pool.report();
-        let bodies: u64 = self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum();
-        let chunks: u64 = self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum();
+        let own = |m: &PoolMesh| m.slot.bytes(vs);
+        let (_, used, held) = self.pool.report();
+        let (w, h) = (self.width as u64, self.height as u64);
+        vec![
+            ("scene targets", mb(self.post.bytes + self.postfx.bytes())),
+            ("window image", mb(w * h * 4)),
+            ("shadow maps", mb((self.shadow_res as u64).pow(2) * 4 + (SHADOW2_SIZE as u64).pow(2) * 4)),
+            ("light, fog and smoke volumes", mb(crate::gi::BYTES + crate::fog::BYTES + crate::lshadow::BYTES + crate::smoke_vol::BYTES)),
+            ("mesh pools", held),
+            ("window chunks", mb(self.chunks.iter().map(|c| c.opaque.as_ref().map_or(0, gpu) + c.glass.as_ref().map_or(0, gpu) + c.bed.as_ref().map_or(0, gpu)).sum())),
+            ("pieces", mb(self.bodies.values().map(|b| b.opaque.as_ref().map_or(0, gpu) + b.glass.as_ref().map_or(0, gpu) + b.pages.iter().map(gpu2).sum::<u64>()).sum())),
+            ("far land and lakes", mb(self.far.iter().chain(self.lake.iter()).map(gpu).sum())),
+            ("in pools: near", mb(self.near_mesh.values().flat_map(|m| [&m.0, &m.1]).flatten().map(own).sum())),
+            ("in pools: far", mb(self.lod_mesh.values().map(own).sum::<u64>() + self.lod_old.values().map(|m| own(&m.0)).sum::<u64>() + self.slice_mesh.values().chain(self.slice_old.values()).map(|m| own(&m.mesh)).sum::<u64>())),
+            ("in pools: stand-ins", mb(self.standin_mesh.values().map(|m| own(&m.0)).sum())),
+            ("in pools: ground", mb(self.ground_mesh.values().map(|m| own(&m.0)).sum())),
+            ("in pools: free", held - used),
+            ("cpu: piece groups", mb(self.body_groups.values().flat_map(|e| e.mesh.iter()).map(|m| cpu(&m.0) + cpu(&m.1)).sum())),
+        ]
+    }
+
+    /// The same as counts: pools, meshes and reaches.
+    pub fn mem_report(&self) -> String {
         format!(
-            "renderer cpu: piece groups {:.0} MB · gpu meshes: near {:.0} ({} chunks, {:.0} m), lod {:.0} ({}), stand-ins {:.0} ({}, {} to build), ground {:.0} ({}), pieces {:.0}, window chunks {:.0} MB · pools {} ({:.0} of {:.0} MB)",
-            mb(groups), mb(near), self.near_mesh.len(), self.near.as_ref().map_or(0.0, |n| n.reach), mb(lod), self.lod_mesh.len(), mb(standin), self.standin_mesh.len(), self.standins.as_ref().map_or(0, |s| s.pending()), mb(ground), self.ground_mesh.len(), mb(bodies), mb(chunks), pools, pused, pres
+            "pools {} · near {} chunks, reach {:.0} m · far {} clusters, {} slices, tall to {:.0} m · stand-ins {} ({} to build) · ground {}",
+            self.pool.report().0,
+            self.near_mesh.len(),
+            self.near.as_ref().map_or(0.0, |n| n.reach),
+            self.lod_mesh.len(),
+            self.slice_mesh.len(),
+            self.lod.as_ref().map_or(0.0, |l| l.tall_m),
+            self.standin_mesh.len(),
+            self.standins.as_ref().map_or(0, |s| s.pending()),
+            self.ground_mesh.len()
         )
     }
 
@@ -2291,7 +2384,7 @@ impl Renderer {
 
     fn lod_step_inner(&mut self, game: &mut Game) {
         let Some(os) = game.outskirts.as_mut() else { return };
-        let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone()));
+        let lod = self.lod.get_or_insert_with(|| crate::lod::Lod::new(os.store.terrain.clone(), &self.limits));
         let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
         // edited store chunks: their occupancy is stale
         self.occ.forget(&os.store.saved);
@@ -2350,7 +2443,7 @@ impl Renderer {
             self.tops_todo = keep;
         }
         // the near mesher: what the store changed (edits far from the window too), then its own step
-        let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone()));
+        let near = self.near.get_or_insert_with(|| crate::near::Near::new(os.store.terrain.clone(), &self.limits));
         // big-event scars (`terrain::Scar`): the generator changed over a whole area: everything built from it there
         // is rebuilt (near meshes, far LOD clusters, ground tiles, the far terrain)
         let _ta = smokesteel_core::bodies::Tdbg::new("lod_scars");
@@ -2405,6 +2498,18 @@ impl Renderer {
         if self.frame_no % 240 == 0 {
             self.pool.trim(&self.device);
         }
+        let slots = self
+            .near_mesh
+            .values_mut()
+            .flat_map(|m| [&mut m.0, &mut m.1])
+            .flatten()
+            .chain(self.lod_mesh.values_mut())
+            .chain(self.lod_old.values_mut().map(|m| &mut m.0))
+            .chain(self.ground_mesh.values_mut().map(|m| &mut m.0))
+            .chain(self.standin_mesh.values_mut().map(|m| &mut m.0))
+            .chain(self.slice_mesh.values_mut().chain(self.slice_old.values_mut()).map(|m| &mut m.mesh))
+            .map(|m| &mut m.slot);
+        self.pool.compact(&self.device, &self.queue, self.limits[crate::budget::SLACK_MB] as f64, slots);
         if self.frame_no % 15 == 0 {
             let vs = std::mem::size_of::<mesh::GpuVertex>() as u64;
             if self.near_mesh.len() > 100 {
@@ -2693,7 +2798,7 @@ impl Renderer {
         if let Some(os) = game.outskirts.as_ref() {
             // everything near is meshed before the first frame
             let cam = [game.cam_pos.x, game.cam_pos.y, game.cam_pos.z];
-            let mut near = crate::near::Near::new(os.store.terrain.clone());
+            let mut near = crate::near::Near::new(os.store.terrain.clone(), &self.limits);
             let ms = near.prime(&os.store, cam, (0, 0, 0));
             for m in ms {
                 self.near_take(m);
@@ -3289,6 +3394,10 @@ impl Renderer {
     pub fn render(&mut self, game: &Game, overlay: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView)) {
         let t_rec = std::time::Instant::now();
         self.poll_gpu_timer();
+        if let Some(a) = &mut self.auto_share {
+            let share = a.step(self.stats.gpu.map(|g| g.busy));
+            self.use_share(share);
+        }
         self.postfx.update();
         // ---------- globals ----------
         let vp = self.view_proj(game);
@@ -3374,7 +3483,7 @@ impl Renderer {
             fog_far: [Self::view_range(game).2, self.reflections as f32, if self.fog_quality == 0 { 0.11 } else { 0.06 }, Self::view_range(game).0],
             misc: [rows.len() as f32, if self.gi.on { 1.0 } else { 0.0 }, self.gi.strength, self.gi.eye_update()],
             cam_fwd: { let f = cq * Vec3::NEG_Z; [f.x, f.y, f.z, 0.0] },
-            proj: [proj_x, proj_y, self.width as f32, self.height as f32],
+            proj: [proj_x, proj_y, self.scene_size.0 as f32, self.scene_size.1 as f32],
             smoke_min: smoke_box.map_or([0.0; 4], |(a, _)| [a.x, a.y, a.z, 1.0]),
             smoke_max: smoke_box.map_or([0.0, 0.0, 0.0, game.now], |(_, b)| [b.x, b.y, b.z, game.now]),
             sun_vp2: sun_vp2.to_cols_array_2d(),
@@ -4442,7 +4551,7 @@ impl Renderer {
             }
         }
         // 1-pixel-ish lines become thin boxes sized to the screen
-        let pix = 2.0 * (game.fov.to_radians() * 0.5).tan() / self.height as f32;
+        let pix = 2.0 * (game.fov.to_radians() * 0.5).tan() / self.scene_size.1 as f32;
         let cam = gv(game.cam_pos);
         let line = |a: Vec3, b: Vec3, px: f32| -> Option<Mat4> {
             let d = b - a;

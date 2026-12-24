@@ -6,13 +6,19 @@ use crate::audio::Audio;
 use crate::render::Renderer;
 use smokesteel_core::Game;
 
-/// Graphics quality presets, lowest first.
-pub const PRESETS: [&str; 4] = ["Low", "Medium", "High", "Ultra"];
+/// Graphics quality presets. (The number is what `settings.txt` keeps: `Weak`, below `Low`, came last.)
+pub const PRESETS: [&str; 5] = ["Low", "Medium", "High", "Ultra", "Weak"];
+pub const HIGH: usize = 2;
+pub const WEAK: usize = 4;
+/// The same as the menu lists them, lowest first.
+pub const PRESET_ORDER: [usize; 5] = [WEAK, 0, 1, HIGH, 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     /// Index into `PRESETS` the options came from (they may have been changed since).
     pub preset: usize,
+    /// Share of the window (each side) the 3D scene is drawn at (`budget::SHARES`), or `budget::AUTO`.
+    pub render: f32,
     pub shadows: bool,
     /// Dynamic lights stopped by walls (per-light shadow grids).
     pub light_shadows: bool,
@@ -45,7 +51,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let mut s = Settings {
-            preset: 2,
+            preset: HIGH,
+            render: 1.0,
             shadows: true,
             light_shadows: true,
             shadow_res: 3072,
@@ -66,7 +73,7 @@ impl Default for Settings {
             mouse: 1.0,
             world_temp: 20.0,
         };
-        s.set_preset(2);
+        s.set_preset(HIGH);
         s
     }
 }
@@ -75,29 +82,45 @@ impl Settings {
     /// Set every graphics option from a preset (image and sound settings stay).
     pub fn set_preset(&mut self, p: usize) {
         self.preset = p.min(PRESETS.len() - 1);
-        let (shadows, res, gi, refl, fog, half, bloom) = match self.preset {
-            0 => (true, 1024, 1, 0, 0, true, 0.0),
-            1 => (true, 2048, 1, 1, 0, true, 0.04),
-            2 => (true, 3072, 2, 2, 1, true, 0.05),
-            _ => (true, 4096, 2, 2, 1, false, 0.06),
+        let (shadows, res, gi, refl, fog, half, bloom, render) = match self.preset {
+            0 => (true, 1024, 1, 0, 0, true, 0.0, 1.0),
+            1 => (true, 2048, 1, 1, 0, true, 0.04, 1.0),
+            HIGH => (true, 3072, 2, 2, 1, true, 0.05, 1.0),
+            WEAK => (true, 1024, 1, 0, 0, true, 0.0, crate::budget::AUTO),
+            _ => (true, 4096, 2, 2, 1, false, 0.06, 1.0),
         };
         self.shadows = shadows;
-        self.light_shadows = self.preset > 0;
+        self.light_shadows = !matches!(self.preset, 0 | WEAK);
         self.shadow_res = res;
         self.gi = gi;
         self.reflections = refl;
         self.fog = fog;
         self.smoke_half = half;
         self.bloom = bloom;
+        self.render = render;
     }
 
     fn path() -> std::path::PathBuf {
         std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("settings.txt"))).unwrap_or_else(|| "settings.txt".into())
     }
 
-    pub fn load() -> Self {
+    /// The saved settings; on the first start a preset that suits the GPU.
+    pub fn load_or_pick(r: &Renderer) -> Self {
+        if let Some(s) = Self::load() {
+            return s;
+        }
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else { return s };
+        let mb = crate::budget::process().gpu_budget;
+        if crate::budget::weak_gpu(r.adapter_kind, mb) {
+            s.set_preset(WEAK);
+        }
+        crate::devlog::line("WIN", format!("first start: {:?}, {mb:.0} MB on the GPU: preset {}", r.adapter_kind, PRESETS[s.preset]));
+        s
+    }
+
+    fn load() -> Option<Self> {
+        let mut s = Settings::default();
+        let text = std::fs::read_to_string(Self::path()).ok()?;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -105,6 +128,7 @@ impl Settings {
             let b = matches!(v, "true" | "on" | "1");
             match k {
                 "preset" => s.preset = f.map_or(2, |x| (x as usize).min(PRESETS.len() - 1)),
+                "render" => s.render = f.map_or(1.0, |x| if x <= 0.0 { crate::budget::AUTO } else { x.clamp(0.25, 1.0) }),
                 "shadows" => s.shadows = b,
                 "light_shadows" => s.light_shadows = b,
                 "shadow_res" => s.shadow_res = f.map_or(3072, |x| (x as u32).clamp(512, 8192)),
@@ -127,14 +151,14 @@ impl Settings {
                 _ => {}
             }
         }
-        s
+        Some(s)
     }
 
     pub fn save(&self) {
         let s = self;
         let text = format!(
-            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nshadows = {}\nlight_shadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\nworld_temp = {}\n",
-            s.preset, s.shadows, s.light_shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse, s.world_temp
+            "# Smokesteel settings (edited in the pause menu)\npreset = {}\nrender = {}\nshadows = {}\nlight_shadows = {}\nshadow_res = {}\ngi = {}\nreflections = {}\nfog = {}\nsmoke_half = {}\nbloom = {}\nauto_exposure = {}\nview_metering = {}\nvignette = {}\nvsync = {}\nfov = {}\nbrightness = {}\nvol_master = {}\nvol_effects = {}\nvol_tools = {}\nmouse = {}\nworld_temp = {}\n",
+            s.preset, s.render, s.shadows, s.light_shadows, s.shadow_res, s.gi, s.reflections, s.fog, s.smoke_half, s.bloom, s.auto_exposure, s.view_metering, s.vignette, s.vsync, s.fov, s.brightness, s.vol_master, s.vol_effects, s.vol_tools, s.mouse, s.world_temp
         );
         let _ = std::fs::write(Self::path(), text);
     }
@@ -143,8 +167,11 @@ impl Settings {
     pub fn apply(&self, r: &mut Renderer, audio: Option<&Audio>, game: &mut Game) {
         // detail governor: the preset sets its frame and work budgets; the frame drive runs only in the real app
         // (headless runs pass no audio and keep effects at full, so views stay deterministic)
-        game.gov.set_preset(self.preset);
+        game.gov.set_preset(if self.preset == WEAK { 0 } else { self.preset });
         game.gov.frame_on = audio.is_some();
+        // (the same for stepping the resolution: headless it stays full unless a script says otherwise)
+        r.set_render_share(if audio.is_none() && self.render == crate::budget::AUTO { 1.0 } else { self.render });
+        r.set_limits(crate::budget::limits(self.preset));
         r.shadows = self.shadows;
         r.lshadow.on = self.light_shadows;
         r.set_shadow_res(self.shadow_res);
