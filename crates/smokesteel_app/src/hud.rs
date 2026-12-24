@@ -11,7 +11,7 @@ use smokesteel_core::tools::{Kind, AP_PRICE, AP_SHOP, TOOLS};
 use smokesteel_core::world::VS;
 use smokesteel_core::Game;
 
-use crate::settings::{Settings, PRESETS};
+use crate::settings::{Settings, PRESETS, PRESET_ORDER};
 
 const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 18, 23, 209); // rgba(16,22,28,.82)
 const LINE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31); // rgba(255,255,255,.12)
@@ -780,9 +780,13 @@ fn settings_card(ctx: &egui::Context, st: &mut Settings, actions: &mut Vec<Actio
         egui::ScrollArea::vertical().max_height(avail.max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
             section(ui, "Graphics");
             let mut p = st.preset;
-            if choice(ui, "Quality preset", &mut p, &[(0, PRESETS[0]), (1, PRESETS[1]), (2, PRESETS[2]), (3, PRESETS[3])]) {
+            if choice(ui, "Quality preset", &mut p, &PRESET_ORDER.map(|k| (k, PRESETS[k]))) {
                 st.set_preset(p);
             }
+            let names = crate::budget::SHARES.map(|s| format!("{:.0}%", s * 100.0));
+            let mut opts = vec![(crate::budget::AUTO, "Auto")];
+            opts.extend(crate::budget::SHARES.iter().zip(&names).map(|(&s, n)| (s, n.as_str())));
+            choice(ui, "3D resolution", &mut st.render, &opts);
             choice(ui, "Sun shadows", &mut st.shadows, &[(false, "Off"), (true, "On")]);
             choice(ui, "Shadow detail", &mut st.shadow_res, &[(1024, "1K"), (2048, "2K"), (3072, "3K"), (4096, "4K")]);
             choice(ui, "Lamp shadows", &mut st.light_shadows, &[(false, "Off"), (true, "On")]);

@@ -11,6 +11,8 @@ use smokesteel_core::world::{CS, NX, NY, NZ, VS};
 pub const LD: u32 = 64;
 /// Grids kept (lights beyond this many in view are unshadowed).
 pub const SLOTS: usize = 24;
+/// What the grids hold on the GPU.
+pub const BYTES: u64 = LD as u64 * LD as u64 * LD as u64 * SLOTS as u64;
 /// Grids re-traced per frame.
 pub const PER_FRAME: usize = 4;
 /// Of those, grids of lights already shadowed (moved or edited) a frame, and of new lights.

@@ -59,6 +59,9 @@ pub struct PostFx {
     p_down: wgpu::RenderPipeline,
     p_up: wgpu::RenderPipeline,
     p_tone: wgpu::RenderPipeline,
+    /// The tone pass for a scene smaller than the window.
+    p_tone_up: wgpu::RenderPipeline,
+    upscale: bool,
     p_meter: wgpu::ComputePipeline,
     /// Uniform slots: tone, then one per down/up pass.
     params: wgpu::Buffer,
@@ -161,6 +164,7 @@ impl PostFx {
         let p_down = make("fs_down", HDR, None);
         let p_up = make("fs_up", HDR, Some(add));
         let p_tone = make("fs_tone", out_fmt, None);
+        let p_tone_up = make("fs_tone_up", out_fmt, None);
         let mshader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("meter"), source: wgpu::ShaderSource::Wgsl(include_str!("meter.wgsl").into()) });
         let mlayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("meter"), bind_group_layouts: &[&bgl_meter], push_constant_ranges: &[] });
         let p_meter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -196,6 +200,8 @@ impl PostFx {
             p_down,
             p_up,
             p_tone,
+            p_tone_up,
+            upscale: false,
             p_meter,
             params,
             meter_buf,
@@ -268,13 +274,21 @@ impl PostFx {
         Targets { hdr, hdr_view, mips, bg_tone, bg_down, bg_up, bg_meter }
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    /// New targets for a scene of `w` x `h`; `upscale`: the window is bigger than that.
+    pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32, upscale: bool) {
+        self.upscale = upscale;
         self.t = Self::targets(device, &self.bgl, &self.bgl_meter, &self.smp, &self.params, &self.meter_buf, w, h);
     }
 
     /// The float target the scene resolves into.
     pub fn hdr(&self) -> &wgpu::TextureView {
         &self.t.hdr_view
+    }
+
+    /// What the targets hold on the GPU.
+    pub fn bytes(&self) -> u64 {
+        let (w, h) = self.hdr_size();
+        (w as u64 * h as u64 + self.t.mips.iter().map(|m| m.1 as u64 * m.2 as u64).sum::<u64>()) * 8
     }
 
     pub fn hdr_size(&self) -> (u32, u32) {
@@ -400,7 +414,7 @@ impl PostFx {
                 pass(enc, "bloom up", &self.t.mips[k].0, &self.p_up, &self.t.bg_up[k], 1 + MIPS + k, false);
             }
         }
-        pass(enc, "tone", out, &self.p_tone, &self.t.bg_tone, 0, true);
+        pass(enc, "tone", out, if self.upscale { &self.p_tone_up } else { &self.p_tone }, &self.t.bg_tone, 0, true);
     }
 
     /// Map the readback queued this frame (after submit).

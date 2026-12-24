@@ -22,6 +22,8 @@ pub const SIGMA_MAX: f32 = 60.0;
 const BRICK: usize = 8;
 /// More separate boxes than this and they are worked as one (each box is its own upload).
 const MAX_BOXES: usize = 12;
+/// What the volume and its tint hold on the GPU.
+pub const BYTES: u64 = GX as u64 * GY as u64 * GZ as u64 * 4 * 2;
 /// Most voxels made again a frame (splat, sun and upload; ~1.2 ms per 100k on 16 threads). A bigger cloud is made in
 /// slabs of `SLAB` voxels across the level axis the sun lies least along, over a few frames; each slab splats the
 /// smoke on its sun side too, as far as the march reaches along that axis (`SUN_STEPS` × `SUN_STEP` = 4 m times the

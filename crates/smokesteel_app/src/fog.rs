@@ -12,6 +12,8 @@ use smokesteel_core::world::{World, CS, CX, CY, NX, NY, NZ, VS};
 /// In-scatter cells per box and boxes (stacked along z in one texture).
 pub const FD: [u32; 3] = [64, 48, 64];
 pub const MAX_BOXES: usize = 4;
+/// What the occupancy, its shift copy and the light volumes hold on the GPU.
+pub const BYTES: u64 = NX as u64 * NY as u64 * NZ as u64 * 2 + FD[0] as u64 * FD[1] as u64 * FD[2] as u64 * MAX_BOXES as u64 * 8;
 pub const MAX_LASERS: usize = 8;
 /// Dynamic lights (nearest the camera) that light the fog.
 const FOG_LIGHTS: f32 = 16.0;

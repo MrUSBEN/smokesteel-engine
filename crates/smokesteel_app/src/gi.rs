@@ -107,6 +107,9 @@ pub struct Gi {
     pub probes: u32,
 }
 
+/// What the grids hold on the GPU.
+pub const BYTES: u64 = GX as u64 * GY as u64 * GZ as u64 * (3 * 16 + 2 * 7 * 8);
+
 fn tex3(device: &wgpu::Device, label: &str, w: u32, h: u32, d: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),

@@ -7,9 +7,10 @@
 //! a range rewritten under it.
 use std::sync::{Arc, Mutex};
 
-/// Vertices per pool (24-byte vertices: 48 MB) and indices per pool (24 MB).
+/// Vertices per pool (24-byte vertices: 48 MB) and indices per pool (13 MB: voxel meshes have 1.2 to 1.5 indices a
+/// vertex; with room for three, half of every index buffer stayed empty).
 const POOL_V: u32 = 2 << 20;
-const POOL_I: u32 = 6 << 20;
+const POOL_I: u32 = 13 << 18;
 
 type Freed = Arc<Mutex<Vec<(u16, (u32, u32), (u32, u32))>>>;
 
@@ -79,12 +80,12 @@ pub struct Pool {
     pub ibuf: wgpu::Buffer,
     vfree: Free,
     ifree: Free,
-    /// Has its full buffers (false: given back by `trim`).
+    /// Has its full buffers (false: given back by `trim` or `compact`).
     live: bool,
 }
 
 fn buffers(device: &wgpu::Device, label: &'static str, vsize: u64, isize: u64) -> (wgpu::Buffer, wgpu::Buffer) {
-    let mk = |usage, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mk = |usage, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
     (mk(wgpu::BufferUsages::VERTEX, vsize), mk(wgpu::BufferUsages::INDEX, isize))
 }
 
@@ -93,11 +94,19 @@ pub struct Arena {
     vsize: u64,
     freed: Freed,
     label: &'static str,
+    /// The pool `compact` is emptying: nothing new goes in.
+    emptying: Option<usize>,
+    /// Calls of `compact` to sit out (new meshes needed the room, or the last one gained nothing).
+    rest: u32,
 }
+
+/// Bytes `compact` moves a call, and the calls it waits when it cannot go on.
+const MOVE: u64 = 16 << 20;
+const REST: u32 = 60;
 
 impl Arena {
     pub fn new(label: &'static str, vsize: u64) -> Self {
-        Arena { pools: Vec::new(), vsize, freed: Arc::new(Mutex::new(Vec::new())), label }
+        Arena { pools: Vec::new(), vsize, freed: Arc::new(Mutex::new(Vec::new())), label, emptying: None, rest: 0 }
     }
 
     fn drain(&mut self) {
@@ -128,6 +137,93 @@ impl Arena {
         }
     }
 
+    /// Meshes of long-gone places leave their pools a third full each (34 pools for 780 MB after a flight through
+    /// downtown). With more than `slack` MB free, empty the emptiest pool into the others, a bounded copy a call, and
+    /// give its buffers back. `slots`: every slot there is. A frame already sent draws from the old place, which stays
+    /// untouched until the pool is emptied; the next one finds the mesh at its new place.
+    pub fn compact<'a>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slack: f64, slots: impl Iterator<Item = &'a mut Slot>) {
+        self.drain();
+        self.rest = self.rest.saturating_sub(1);
+        if self.emptying.is_none() {
+            let (n, used, held) = self.report();
+            if self.rest > 0 || n < 2 || held - used <= slack {
+                return;
+            }
+            let load = |p: &Pool| p.vfree.used(POOL_V) as u64 * self.vsize + p.ifree.used(POOL_I) as u64 * 4;
+            let Some(k) = (0..self.pools.len()).filter(|&k| self.pools[k].live).min_by_key(|&k| load(&self.pools[k])) else { return };
+            self.emptying = Some(k);
+        }
+        let Some(k) = self.emptying else { return };
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("compact") });
+        let mut moved = 0;
+        for s in slots.filter(|s| s.pool as usize == k) {
+            if moved >= MOVE {
+                break;
+            }
+            // (the free room is in pieces and none is big enough: one new pool makes it whole, and the ones emptied
+            // after this pay for it)
+            let (to, v, i) = self.find(s.v.1, s.i.1, false).unwrap_or_else(|| {
+                self.rest = REST;
+                self.grow(device, s.v.1, s.i.1)
+            });
+            let (a, b) = (&self.pools[k], &self.pools[to]);
+            enc.copy_buffer_to_buffer(&a.vbuf, s.v.0 as u64 * self.vsize, &b.vbuf, v as u64 * self.vsize, s.v.1 as u64 * self.vsize);
+            enc.copy_buffer_to_buffer(&a.ibuf, s.i.0 as u64 * 4, &b.ibuf, i as u64 * 4, s.i.1 as u64 * 4);
+            moved += s.bytes(self.vsize);
+            self.pools[k].vfree.give(s.v);
+            self.pools[k].ifree.give(s.i);
+            (s.pool, s.base, s.first, s.v.0, s.i.0) = (to as u16, v, i, v, i);
+        }
+        if moved > 0 {
+            // (sent now, so writes made before go first and writes made later, into freed room, come after)
+            queue.submit(Some(enc.finish()));
+        }
+        let p = &mut self.pools[k];
+        if p.vfree.used(POOL_V) == 0 && p.ifree.used(POOL_I) == 0 {
+            (p.vbuf, p.ibuf) = buffers(device, self.label, 24, 4);
+            p.live = false;
+            self.emptying = None;
+        } else if moved == 0 {
+            self.emptying = None;
+            self.rest = REST;
+        }
+    }
+
+    /// Room for `vn` vertices and `inn` indices in one of the pools (not in the one being emptied).
+    fn find(&mut self, vn: u32, inn: u32, back: bool) -> Option<(usize, u32, u32)> {
+        let n = self.pools.len();
+        for k in (0..n).map(|k| if back { n - 1 - k } else { k }) {
+            let p = &mut self.pools[k];
+            if !p.live || self.emptying == Some(k) {
+                continue;
+            }
+            if let Some(v) = p.vfree.take(vn) {
+                match p.ifree.take(inn) {
+                    Some(i) => return Some((k, v, i)),
+                    None => p.vfree.give((v, vn)),
+                }
+            }
+        }
+        None
+    }
+
+    /// A new pool with a first mesh of that size.
+    fn grow(&mut self, device: &wgpu::Device, vn: u32, inn: u32) -> (usize, u32, u32) {
+        let (vbuf, ibuf) = buffers(device, self.label, POOL_V as u64 * self.vsize, POOL_I as u64 * 4);
+        let mut p = Pool { vbuf, ibuf, vfree: Free(vec![(0, POOL_V)]), ifree: Free(vec![(0, POOL_I)]), live: true };
+        let (v, i) = (p.vfree.take(vn).unwrap(), p.ifree.take(inn).unwrap());
+        match self.pools.iter().position(|p| !p.live) {
+            Some(k) => {
+                self.pools[k] = p;
+                (k, v, i)
+            }
+            None => {
+                self.pools.push(p);
+                (self.pools.len() - 1, v, i)
+            }
+        }
+    }
+
     /// Copy a mesh in; None if it is empty or bigger than a pool.
     pub fn put(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[u8], idx: &[u32]) -> Option<Slot> {
         self.place(device, queue, verts, idx, false)
@@ -145,40 +241,15 @@ impl Arena {
             return None;
         }
         self.drain();
-        let mut at = None;
-        let n = self.pools.len();
-        for k in (0..n).map(|k| if back { n - 1 - k } else { k }) {
-            let p = &mut self.pools[k];
-            if !p.live {
-                continue;
-            }
-            if let Some(v) = p.vfree.take(vn) {
-                match p.ifree.take(inn) {
-                    Some(i) => {
-                        at = Some((k, v, i));
-                        break;
-                    }
-                    None => p.vfree.give((v, vn)),
-                }
-            }
+        let mut at = self.find(vn, inn, back);
+        if at.is_none() && self.emptying.take().is_some() {
+            // (full again: the pool being emptied is needed after all)
+            self.rest = REST;
+            at = self.find(vn, inn, back);
         }
         let (k, v, i) = match at {
             Some(a) => a,
-            None => {
-                let (vbuf, ibuf) = buffers(device, self.label, POOL_V as u64 * self.vsize, POOL_I as u64 * 4);
-                let mut p = Pool { vbuf, ibuf, vfree: Free(vec![(0, POOL_V)]), ifree: Free(vec![(0, POOL_I)]), live: true };
-                let (v, i) = (p.vfree.take(vn).unwrap(), p.ifree.take(inn).unwrap());
-                match self.pools.iter().position(|p| !p.live) {
-                    Some(k) => {
-                        self.pools[k] = p;
-                        (k, v, i)
-                    }
-                    None => {
-                        self.pools.push(p);
-                        (self.pools.len() - 1, v, i)
-                    }
-                }
-            }
+            None => self.grow(device, vn, inn),
         };
         let p = &self.pools[k];
         queue.write_buffer(&p.vbuf, v as u64 * self.vsize, verts);

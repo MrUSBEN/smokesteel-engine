@@ -29,11 +29,9 @@ pub type CKey = (i32, i32, i32);
 
 /// Distance (m) out to which the near mesher draws full 5 cm voxels.
 pub const FINE_REACH: f32 = 40.0;
-/// Memory the far clusters' meshes may hold (MB). Over it the distance at which tall structures turn into stand-ins
-/// comes in (`Lod::tall_m`, down to `TALL_MIN`), and out again under `TALL_BACK` of it: a denser city costs detail,
-/// never memory or frame time.
-pub const LOD_MB: f32 = 500.0;
-pub const TALL_MIN: f32 = 60.0;
+/// The far clusters' meshes may hold `budget::FAR_MB`. Over it the distance at which tall structures turn into
+/// stand-ins comes in (`Lod::tall_m`, down to `budget::FAR_LEAST_M`), and out again under this part of it: a denser
+/// city costs detail, never memory or frame time.
 const TALL_BACK: f32 = 0.75;
 /// Steps between two changes of that reach.
 const TALL_SETTLE: u32 = 30;
@@ -47,9 +45,9 @@ const LEVEL_BATCH: usize = 32;
 const STALE_MARGIN_M: f32 = 10.0;
 
 /// Far detail level for a cluster `d` m from the camera: 1 = 20 cm (also inside `FINE_REACH`, where the near mesher
-/// draws instead), 2 = 40 cm, 3 = 80 cm. `cur` adds hysteresis so a cluster on a boundary does not flip every frame.
-pub fn level_for(d: f32, cur: Option<u8>) -> u8 {
-    let edge = [170.0f32, 520.0];
+/// draws instead), 2 = 40 cm, 3 = 80 cm. `detail` scales the distances (`budget::FAR_DETAIL`). `cur` adds hysteresis so a cluster on a boundary does not flip every frame.
+pub fn level_for(d: f32, cur: Option<u8>, detail: f32) -> u8 {
+    let edge = [170.0 * detail, 520.0 * detail];
     let mut l = 1u8;
     for (k, &e) in edge.iter().enumerate() {
         let h = 12.0;
@@ -93,9 +91,10 @@ const SEG_FIRST: u8 = 3;
 const SEG_LEAVE: usize = 6;
 
 /// Detail of a slice `d` m away (cells of 20, 40, 80 cm), with hysteresis.
-fn seg_level(d: f32, cur: Option<u8>) -> u8 {
+fn seg_level(d: f32, cur: Option<u8>, detail: f32) -> u8 {
     let mut l = 1;
-    for (k, e) in [60.0f32, 450.0].into_iter().enumerate() {
+    // (the first stays past the near reach: only 20 cm slices come as clusters, which the near mesher takes over)
+    for (k, e) in [60.0, 450.0 * detail].into_iter().enumerate() {
         let slack = match cur {
             Some(c) if c as usize > k + 1 => -10.0,
             Some(_) => 10.0,
@@ -138,7 +137,7 @@ pub struct Lod {
     /// Chunks to drop from the worker's cache with the next request.
     forget: Vec<Key>,
     forget_cl: HashSet<CKey>,
-    /// Stand-in segments nearer than this (m) are drawn as clusters (`STANDIN_M`, less when over `LOD_MB`).
+    /// Stand-in segments nearer than this (m) are drawn as clusters (`tall_most`, less when over `max_mb`).
     pub tall_m: f32,
     /// Box-shaped buildings, a slice at a time (`segments.rs`).
     work: crate::segments::Workers,
@@ -162,6 +161,11 @@ pub struct Lod {
     pub near: HashSet<CKey>,
     /// MB the clusters' meshes hold now (told by the renderer each frame).
     pub used_mb: f32,
+    /// Most of that, the least and the most `tall_m`, and `level_for`'s scale (`budget::MEMORY`, by preset).
+    pub max_mb: f32,
+    pub tall_min: f32,
+    pub tall_most: f32,
+    pub detail: f32,
     tall_wait: u32,
     /// Camera at the last full scan, and that scan's clusters still to build (nearest last); `todo_full` when the
     /// scan had more than it kept.
@@ -173,7 +177,7 @@ pub struct Lod {
 }
 
 impl Lod {
-    pub fn new(terrain: Arc<Terrain>) -> Lod {
+    pub fn new(terrain: Arc<Terrain>, limits: &crate::budget::Limits) -> Lod {
         let (tx, wrx) = mpsc::channel::<Req>();
         let (wtx, rx) = mpsc::channel::<Vec<Built>>();
         let for_seg = terrain.clone();
@@ -181,7 +185,12 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || { smokesteel_core::pool::behind(); worker(terrain, wrx, wtx) })
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), seg_wait: 0, dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: limits[crate::budget::FAR_MOST_M], tall_most: limits[crate::budget::FAR_MOST_M], work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), seg_wait: 0, dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, max_mb: limits[crate::budget::FAR_MB], tall_min: limits[crate::budget::FAR_LEAST_M], detail: limits[crate::budget::FAR_DETAIL], tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+    }
+
+    /// Look at every cluster's level again (the detail distances changed).
+    pub fn rescan(&mut self) {
+        self.tall_at = None;
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
@@ -354,7 +363,7 @@ impl Lod {
             // (where nothing stands yet, first a coarse shape: built sharp at once, the near ones kept whole districts
             // empty for ten seconds. A tall one has its stand-in, which looks better than the coarse shape)
             let bare = s.level.is_none() && !s.tall;
-            let l = if bare { SEG_FIRST } else { seg_level(d, s.level) };
+            let l = if bare { SEG_FIRST } else { seg_level(d, s.level, self.detail) };
             let due = s.dirty.is_some_and(|t| t <= now);
             if s.level == Some(l) && !due {
                 continue;
@@ -456,13 +465,13 @@ impl Lod {
             // (one step, then wait until what it lets go is gone and measured: stepping on meanwhile threw away and
             // built again a hundred megabytes of downtown, round and round)
             self.tall_wait = self.tall_wait.saturating_sub(1);
-            if self.used_mb > LOD_MB && self.tall_m > TALL_MIN && self.tall_wait == 0 {
+            if self.used_mb > self.max_mb && self.tall_m > self.tall_min && self.tall_wait == 0 {
                 // (what is held goes by the area in reach)
-                self.tall_m = (self.tall_m * (LOD_MB / self.used_mb).sqrt()).min(self.tall_m - 8.0).max(TALL_MIN);
+                self.tall_m = (self.tall_m * (self.max_mb / self.used_mb).sqrt()).min(self.tall_m - 8.0).max(self.tall_min);
                 self.tall_wait = TALL_SETTLE;
                 self.tall_at = None;
-            } else if self.used_mb < LOD_MB * TALL_BACK && self.tall_m < crate::standin::STANDIN_M && self.todo.is_empty() && self.seg_pending() == 0 && self.tall_wait == 0 {
-                self.tall_m = (self.tall_m + 8.0).min(crate::standin::STANDIN_M);
+            } else if self.used_mb < self.max_mb * TALL_BACK && self.tall_m < self.tall_most && self.todo.is_empty() && self.seg_pending() == 0 && self.tall_wait == 0 {
+                self.tall_m = (self.tall_m + 8.0).min(self.tall_most);
                 self.tall_at = None;
             }
             // nearest clusters whose level is wrong, or that changed. Levels follow the camera, so the full scan runs
@@ -479,7 +488,7 @@ impl Lod {
                         continue;
                     }
                     let cur = self.level.get(&c).copied();
-                    let l = level_for(d, cur);
+                    let l = level_for(d, cur, self.detail);
                     if cur != Some(l) {
                         list.push((d, c, l));
                     }
@@ -504,7 +513,7 @@ impl Lod {
                 }
                 let cur = self.level.get(&c).copied();
                 if cur.is_none() || !self.near.contains(&c) || d > FINE_REACH - STALE_MARGIN_M {
-                    want.push((d - 1e5, c, level_for(d, cur)));
+                    want.push((d - 1e5, c, level_for(d, cur, self.detail)));
                 }
             }
             if want.is_empty() {

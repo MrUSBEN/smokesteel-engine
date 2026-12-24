@@ -1436,6 +1436,15 @@ impl Ctx {
                 let mb = crate::devlog::process_mb();
                 self.log.push(format!("METRIC mem_mb {mb:.1}"));
                 self.log.push(format!("mem: process {mb:.0} MB · {}", self.game.gov.report().last().cloned().unwrap_or_default().trim()));
+                let b = crate::budget::process();
+                let rows = self.r.mem_rows();
+                let gpu: f64 = rows.iter().filter(|r| !r.0.starts_with("in pools") && !r.0.starts_with("cpu")).map(|r| r.1).sum();
+                let list = |f: &dyn Fn(&str) -> bool| rows.iter().filter(|r| f(r.0) && r.1 >= 0.5).map(|r| format!("{} {:.0}", r.0, r.1)).collect::<Vec<_>>().join(" · ");
+                self.log.push(format!("METRIC gpu_mb {:.1}", b.gpu));
+                self.log.push(format!("mem adds up: on the GPU {:.0} + for the GPU in main memory {:.0} + heap {:.0} + program, stacks, driver {:.0} = {mb:.0} MB", b.gpu, b.gpu_shared, b.heap, mb - b.gpu - b.gpu_shared - b.heap));
+                self.log.push(format!("mem gpu: {} · driver and rest {:.0} MB", list(&|n| !n.starts_with("in pools") && !n.starts_with("cpu")), b.gpu as f64 - gpu));
+                self.log.push(format!("mem pools: {} MB", list(&|n| n.starts_with("in pools")).replace("in pools: ", "")));
+                self.log.push(format!("mem heap: big blocks in use {:.0} · small ones and blocks kept for reuse {:.0} MB", b.big, b.heap - b.big));
                 let w = &self.game.world;
                 let ps = (smokesteel_core::world::CS * smokesteel_core::world::CS * smokesteel_core::world::CS) as f64 / (1024.0 * 1024.0);
                 let mut line = String::from("mem parts: world layers (gen full/flat/own pages)");
@@ -1449,6 +1458,17 @@ impl Ctx {
                 line += &format!(" · pieces warm {:.0} MB cold {:.0} MB", self.game.bodies.iter().map(|b| b.gm.len() * 4).sum::<usize>() as f64 / (1024.0 * 1024.0), self.game.bodies.iter().filter_map(|b| b.cold.as_ref()).map(|c| c.bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0));
                 self.log.push(line);
                 self.log.push(format!("mem parts: {}", self.r.mem_report()));
+                for (row, v) in crate::budget::MEMORY.iter().zip(self.r.limits) {
+                    self.log.push(format!("mem limit: {} {v} {}{}{}", row.name, row.unit, if row.gives.is_empty() { "" } else { " · over it: " }, row.gives));
+                }
+            }
+            // `renderscale SHARE|auto`: draw the scene at that share of the size (1 = full), or stepped by GPU time
+            "renderscale" => {
+                match parts.get(1).copied() {
+                    Some("auto") => self.r.set_render_share(crate::budget::AUTO),
+                    _ => self.r.set_render_share(f(1)?),
+                }
+                self.log.push(format!("renderscale {:?}", self.r.render_share()));
             }
             "tune" => {
                 let (n, bad) = smokesteel_core::live::apply(&parts[1..].join(" "));

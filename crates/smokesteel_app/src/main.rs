@@ -4,10 +4,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[global_allocator]
-static ALLOC: smokesteel_core::bigalloc::BigAlloc = smokesteel_core::bigalloc::BigAlloc::new();
+static ALLOC: budget::Counted = budget::Counted(smokesteel_core::bigalloc::BigAlloc::new());
 
 mod arena;
 mod audio;
+mod budget;
 mod cascade;
 mod cols;
 mod dbgview;
@@ -603,7 +604,7 @@ impl ApplicationHandler for App {
         devlog::line("WIN", format!("{}x{} · scale {:.2}", renderer.width, renderer.height, window.scale_factor()));
         let mut hud = hud::Hud::new();
         let audio = audio::Audio::new();
-        hud.settings = settings::Settings::load();
+        hud.settings = settings::Settings::load_or_pick(&renderer);
         hud.settings.apply(&mut renderer, Some(&audio), &mut game);
         let egui_state = egui_winit::State::new(hud.ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
         let egui = hud::EguiPainter::new(&renderer.device, renderer.format);
