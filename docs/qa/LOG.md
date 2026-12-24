@@ -12,7 +12,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (103 s)
 - 2026-12-12 — qa quick: 20 passed, 0 failed, 0 notes (82 s)
 - 2026-12-12 — qa quick: 20 passed, 1 failed, 2 notes (96 s)
-  - scenario outskirts-weather: error: unknown command `the`
+  - scenario outskirts-weather: error: unknown command `the` (a `;` in its comment; fixed, passes)
 - 2026-12-12 — qa quick: 23 passed, 0 failed, 0 notes (96 s)
 - 2026-12-12 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
 - 2026-12-12 — qa quick: 25 passed, 0 failed, 0 notes (106 s)
@@ -54,7 +54,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view fog-shed: mean diff 4.11, changed 4.3 % (diff-fog-shed.png; `--qa accept` if intended)
 - 2026-12-14 — qa quick: 28 passed, 0 failed, 0 notes (197 s)
 - 2026-12-14 — qa quick: 27 passed, 2 failed, 0 notes (264 s)
-  - scenario outskirts-rpg-chunks: error: unknown command `the`
+  - scenario outskirts-rpg-chunks: error: unknown command `the` (a `;` in its comment; fixed, passes)
   - scenario outskirts-rubble-settles: FAIL expect bodies < 6 (got 23)
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (203 s)
 - 2026-12-14 — qa quick: 29 passed, 0 failed, 0 notes (177 s)
@@ -152,7 +152,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-18 — qa quick: 41 passed, 0 failed, 0 notes (155 s)
 - 2026-12-18 — qa quick: 42 passed, 0 failed, 0 notes (186 s)
 - 2026-12-18 — qa quick: 42 passed, 1 failed, 0 notes (186 s)
-  - scenario outskirts-flamethrower: error: unknown command `the`
+  - scenario outskirts-flamethrower: error: unknown command `the` (a `;` in its comment; fixed, passes)
 - 2026-12-18 — qa quick: 43 passed, 0 failed, 0 notes (189 s)
 - 2026-12-18 — qa quick: 38 passed, 7 failed, 0 notes (472 s)
   - scenario outskirts-jeep: error: unknown command `E`
@@ -191,7 +191,7 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
   - view weather-storm: mean diff 7.31, changed 4.8 % (diff-weather-storm.png; `--qa accept` if intended)
 - 2026-12-22 — qa quick: 45 passed, 2 failed, 0 notes (193 s)
   - scenario outskirts-chain-nuke-river: FAIL expect cols_volume > 50 (got 0)
-  - scenario outskirts-titan-lake: error: unknown command `the`
+  - scenario outskirts-titan-lake: error: unknown command `the` (a `;` in its comment; fixed, passes)
 - 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (205 s)
 - 2026-12-22 — qa quick: 47 passed, 0 failed, 0 notes (203 s)
 - 2026-12-22 — qa quick: 48 passed, 0 failed, 0 notes (207 s)
@@ -243,3 +243,6 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-24 — qa quick: 50 passed, 1 failed, 0 notes (264 s)
   - perf museum: avg 17.44 ms, worst 20.84 ms (baseline 12.96 / 16.45) (other load on the PC: v0.10.0 was as slow)
 - 2026-12-24 — qa quick: 51 passed, 0 failed, 0 notes (257 s)
+- 2026-12-24 — qa quick: 51 passed, 2 failed, 0 notes (273 s)
+  - scenario outskirts-detail-off: error: unknown command `the` (a `;` in its comment; fixed, passes)
+  - view settings: mean diff 20.12, changed 14.3 % (intended: new row and preset; reference replaced)

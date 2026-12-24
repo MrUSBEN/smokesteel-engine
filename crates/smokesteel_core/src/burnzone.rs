@@ -8,7 +8,7 @@
 //! surface cells per lit zone stay in the piece's `fire` map as its flames (so flames, lights, dousing, sleep and
 //! splitting work as before), and a burnt-out zone drops its flammable cells as ash in one batch.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::bodies::Body;
 use crate::fire::{oxygen_factor, ASH, FLAME_T, SMOULDER};
@@ -56,7 +56,7 @@ pub struct Zone {
 /// A piece's zones, keyed by zone index `zx + nx * (zz + nz * zy)`.
 #[derive(Clone, Debug, Default)]
 pub struct Zones {
-    pub z: HashMap<u32, Zone>,
+    pub z: FixMap<u32, Zone>,
     pub n: [i32; 3],
 }
 
@@ -86,7 +86,7 @@ fn air_face(b: &Body, x: i32, y: i32, z: i32) -> Option<V3> {
 /// becomes the lit zones' flame cells and its per-cell heat is dropped (a burning zone's temperature is the flame's).
 pub fn zone_body(b: &mut Body, amb: f32) {
     let n = [(b.w + ZS - 1) / ZS, (b.h + ZS - 1) / ZS, (b.d + ZS - 1) / ZS];
-    let mut zs = Zones { z: HashMap::new(), n };
+    let mut zs = Zones { z: FixMap::default(), n };
     for y in 0..b.h {
         for z in 0..b.d {
             for x in 0..b.w {
@@ -176,7 +176,7 @@ pub fn tick_zones(b: &mut Body, tick: f32, amb: f32, o2_at: &dyn Fn(V3) -> f32) 
     let Some(mut zs) = b.zones.take() else { return out };
     // cells lit from outside since (a torch, a neighbour's flames: `add_heat_body`) light their zone
     {
-        let known: std::collections::HashSet<usize> = zs.z.values().flat_map(|z| z.samp.iter().copied()).collect();
+        let known: crate::thermal::FixSet<usize> = zs.z.values().flat_map(|z| z.samp.iter().copied()).collect();
         let new: Vec<usize> = b.fire.keys().copied().filter(|k| !known.contains(k)).collect();
         for k in new {
             let (x, y, z) = b.cell_of(k);

@@ -2,7 +2,6 @@
 //! economy and the feel ("juice") values the renderer reads. A 1:1 port of the prototype's frame loop.
 //! Everything is headless: the app feeds input in and draws what is here.
 
-use std::collections::HashMap;
 
 use crate::bodies::Body;
 use crate::fluids::{Smoke, Water};
@@ -348,7 +347,7 @@ pub struct Game {
     pub recording: Option<crate::input::Recording>,
     /// Commands for players this game does not hold yet (dropped).
     pub foreign_cmds: u32,
-    pub wear: HashMap<usize, f32>,
+    pub wear: crate::thermal::FixMap<usize, f32>,
     pub fx: Fx,
     pub smoke: Smoke,
     pub water: Water,
@@ -397,7 +396,7 @@ pub struct Game {
     /// Burning world voxels (cell -> fuel seconds left), see `fire.rs`.
     pub fires: crate::thermal::CellMap<f32>,
     /// World cells formed by a process (see `cast.rs`) and when.
-    pub cast: std::collections::HashMap<usize, f32>,
+    pub cast: crate::thermal::FixMap<usize, f32>,
     pub cast_t: f32,
     pub fire_t: f32,
     pub fire_scan: usize,
@@ -415,6 +414,7 @@ pub struct Game {
     pub fire_cols: Vec<crate::fire::FireCol>,
     /// Every fire ends 10–20 s after it started (`fireclock.rs`).
     pub fire_clock: crate::fireclock::FireClock,
+    pub(crate) ends: crate::ends::Clocks,
     /// Air of enclosed rooms (fire oxygen; see `roomair`).
     pub rooms: crate::roomair::RoomAir,
     /// Fires burning as 1 m blocks (see `blockfire`).
@@ -667,7 +667,7 @@ impl Game {
             recording: None,
             prev: None,
             foreign_cmds: 0,
-            wear: HashMap::new(),
+            wear: Default::default(),
             fx: Fx::new(seed),
             smoke: Smoke::new(),
             water: Water::new(),
@@ -702,7 +702,7 @@ impl Game {
             debug_fires: Vec::new(),
             fires: Default::default(),
             fire_t: crate::fire::FIRE_TICK * crate::thermal::TICK_PHASE[1],
-            cast: std::collections::HashMap::new(),
+            cast: Default::default(),
             cast_t: 0.0,
             fire_scan: 0,
             fire_order: Vec::new(),
@@ -713,6 +713,7 @@ impl Game {
             plumes: Vec::new(),
             fire_cols: Vec::new(),
             fire_clock: Default::default(),
+            ends: Default::default(),
             rooms: Default::default(),
             blocks: Default::default(),
             vapour_l: 0.0,
@@ -1330,6 +1331,7 @@ impl Game {
         let mut th = std::time::Instant::now();
         if !self.detail_on(detail::HEAT) {
             // (whatever still writes a temperature: nothing cools it)
+            self.prune_clocks();
             if !self.heat.is_empty() {
                 self.heat.clear();
             }

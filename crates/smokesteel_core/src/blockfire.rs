@@ -7,7 +7,7 @@
 //! beams char), flame points for the flame sprites, lights and the heat people and loose pieces feel. A house fire
 //! is a few hundred blocks instead of half a million burning cells.
 
-use std::collections::{HashMap, HashSet};
+use crate::thermal::{FixMap, FixSet};
 
 use crate::material::material;
 use crate::math::{v3, V3};
@@ -61,15 +61,22 @@ pub struct BlockFire {
 
 #[derive(Default)]
 pub struct BlockFires {
-    pub on: HashMap<BKey, BlockFire>,
+    pub on: FixMap<BKey, BlockFire>,
     /// Spread progress toward blocks not burning yet (lights at 1).
-    pub pre: HashMap<BKey, f32>,
+    pub pre: FixMap<BKey, f32>,
     /// Blocks found to hold nothing that burns (until an edit).
-    pub barren: HashSet<BKey>,
+    pub barren: FixSet<BKey>,
     /// Blocks lit (debug, tests).
     pub lit: u64,
     /// Fire ticks since the last full count of burning cells per block.
     pub count_n: u32,
+    /// The rest of this fire tick's turn (`Game::block_share`): blocks still to step (last first), blocks to light, shares
+    /// done; and the flame points and smoke of those stepped, taken over by the next fire tick.
+    pub(crate) turn: Vec<BKey>,
+    pub(crate) take: Vec<BKey>,
+    pub(crate) share: usize,
+    pub(crate) flames: Vec<crate::math::V3>,
+    pub(crate) exhaust: Vec<(crate::math::V3, u8, f32)>,
 }
 
 pub const DIRS: [(i32, i32, i32); 6] = [(0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0)];
@@ -79,6 +86,10 @@ impl BlockFires {
         self.on.clear();
         self.pre.clear();
         self.barren.clear();
+        self.turn.clear();
+        self.take.clear();
+        self.flames.clear();
+        self.exhaust.clear();
     }
 
     /// Is the cell at (x, y, z) in a burning block?

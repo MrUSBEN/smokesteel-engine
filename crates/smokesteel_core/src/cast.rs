@@ -6,7 +6,7 @@
 //! lift, lava a basalt slab, and sand fused by a torch a glass nugget pulled out of the heap. Whatever process or
 //! material is added later only has to name what it forms; this rule does the rest.
 
-use std::collections::{HashMap, HashSet};
+use crate::thermal::{FixMap, FixSet};
 
 use crate::bodies::{Cell, WORLD_FRAME};
 use crate::fluids::FLUIDS;
@@ -54,7 +54,7 @@ impl Game {
         });
         // fluid that is setting (at its setting point, giving up its latent heat) or drying: a cast it touches is
         // still forming. Fluid well above its setting point (water in a warm room by a block of ice) does not count.
-        let mut wet: HashSet<usize> = HashSet::new();
+        let mut wet: FixSet<usize> = FixSet::default();
         for i in 0..self.water.n {
             let fd = &FLUIDS[self.water.kind[i] as usize];
             if fd.freeze == 0 || material(fd.freeze).class & class::GRAIN != 0 {
@@ -71,7 +71,7 @@ impl Game {
         }
         let mut keys: Vec<usize> = self.cast.keys().copied().collect();
         keys.sort_unstable();
-        let mut done: HashSet<usize> = HashSet::new();
+        let mut done: FixSet<usize> = FixSet::default();
         let mut ready: Vec<Vec<usize>> = Vec::new();
         for k in keys {
             if done.contains(&k) {
@@ -79,7 +79,7 @@ impl Game {
             }
             let comp = cast_component(&self.cast, k, &mut done);
             let cured = comp.iter().all(|c| self.now - self.cast[c] >= CURE_T);
-            let near = |set: &HashSet<usize>| {
+            let near = |set: &FixSet<usize>| {
                 comp.iter().any(|&c| {
                     let (x, y, z) = xyz(c);
                     set.contains(&c) || NB6.iter().any(|&(a, b, d)| in_bounds(x + a, y + b, z + d) && set.contains(&idx(x + a, y + b, z + d)))
@@ -117,10 +117,10 @@ impl Game {
             self.events.log(self.now, "Casts", "loose", crate::probe::cell_pos(k0), || format!("{n} cells of {name} came loose as a body"));
         }
         let mut cells = Vec::with_capacity(comp.len());
-        let inside: HashSet<usize> = comp.iter().copied().collect();
+        let inside: FixSet<usize> = comp.iter().copied().collect();
         let mut taken: Vec<u32> = Vec::new();
         let mut extra: Vec<Cell> = Vec::new();
-        let mut used: HashSet<usize> = inside.clone();
+        let mut used: FixSet<usize> = inside.clone();
         let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
         for &i in &comp {
             let (x, y, z) = xyz(i);
@@ -158,7 +158,7 @@ impl Game {
                 }
                 mine.push((idx(wx, wy, wz), wx, wy, wz, k));
             }
-            let own: HashSet<usize> = mine.iter().map(|m| m.0).collect();
+            let own: FixSet<usize> = mine.iter().map(|m| m.0).collect();
             let (mut cast_f, mut other_f) = (0usize, 0usize);
             for &(_, wx, wy, wz, _) in &mine {
                 for &(a, bb, d) in &NB6 {
@@ -212,7 +212,7 @@ impl Game {
 }
 
 /// The cast cells connected to `k` (6-neighbours), marking them in `done`.
-fn cast_component(cast: &HashMap<usize, f32>, k: usize, done: &mut HashSet<usize>) -> Vec<usize> {
+fn cast_component(cast: &FixMap<usize, f32>, k: usize, done: &mut FixSet<usize>) -> Vec<usize> {
     let mut out = vec![k];
     done.insert(k);
     let mut s = 0;

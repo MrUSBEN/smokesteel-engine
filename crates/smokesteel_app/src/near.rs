@@ -1026,10 +1026,18 @@ mod shell_tests {
         // back out, and a hole in a closed room's cluster: it is made though the camera is far
         settle(&mut near, out);
         assert_eq!(near.rooms().1, 0, "the rooms sleep again");
-        let (&c, k) = near.clusters.iter().find(|(_, cl)| !cl.rooms.is_empty()).map(|(c, cl)| (c, cl.rooms[0])).unwrap();
-        near.changed(&[k], true);
-        settle(&mut near, out);
-        assert!(near.done.contains(&k) && near.clusters[&c].rooms.is_empty(), "damage opens the rooms there");
+        let mut asleep: Vec<(CKey, Key)> = near.clusters.iter().filter(|(_, cl)| !cl.rooms.is_empty()).map(|(c, cl)| (*c, cl.rooms[0])).collect();
+        asleep.sort_unstable();
+        let mut kept = 0;
+        for (c, k) in asleep {
+            near.changed(&[k], true);
+            settle(&mut near, out);
+            // (one ahead of the reach may be let go meanwhile: it is not drawn near)
+            let Some(cl) = near.clusters.get(&c) else { continue };
+            kept += 1;
+            assert!(near.done.contains(&k) && cl.rooms.is_empty(), "damage opens the rooms in {c:?}: {k:?}, {} still asleep", cl.rooms.len());
+        }
+        assert!(kept > 5, "{kept} looked at");
     }
 
     /// What rooms no outside air reaches cost the near mesher (measuring only).

@@ -7,7 +7,7 @@
 //! 100 °C until its water has boiled off as steam (`gas`), so wet wood has to dry before it can catch fire, and
 //! water evaporates slowly into dry air at any temperature. Electricity will read it as conductivity.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::game::Game;
 use crate::material::material;
@@ -35,7 +35,7 @@ const MOIST_BUDGET: usize = 15_000;
 /// Wet cells.
 #[derive(Default)]
 pub struct Moisture {
-    pub wet: HashMap<usize, f32>,
+    pub wet: FixMap<usize, f32>,
     pub t: f32,
     /// Water boiled off and evaporated (kg) since start.
     pub boiled: f32,

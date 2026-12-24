@@ -6,7 +6,9 @@
 //! leaks. Rooms nobody asked about for `ROOM_KEEP` seconds are forgotten once aired, and any world edit inside one forgets it
 //! (a blown-out wall opens the room). Smoke is drawn by the fire's puffs and clouds; no gas cells are made.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+
+use crate::thermal::FixMap;
 
 use crate::gas::{gcell, GC};
 use crate::math::V3;
@@ -45,8 +47,8 @@ const OPEN: u32 = 0;
 
 #[derive(Default)]
 pub struct RoomAir {
-    pub rooms: HashMap<u32, Room>,
-    cell: HashMap<(i32, i32, i32), u32>,
+    pub rooms: FixMap<u32, Room>,
+    cell: FixMap<(i32, i32, i32), u32>,
     next: u32,
     /// Rooms an edit made stale: (box, air, when): a room found again inside one keeps its spent air (a fire burning
     /// its own walls edits the room every tick).
@@ -108,7 +110,7 @@ impl RoomAir {
             return OPEN;
         }
         let mut seen: Vec<(i32, i32, i32)> = vec![c];
-        let mut set: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::from([c]);
+        let mut set: crate::thermal::FixSet<(i32, i32, i32)> = crate::thermal::FixSet::from_iter([c]);
         let mut q = VecDeque::from([c]);
         let mut open = false;
         'f: while let Some(a) = q.pop_front() {

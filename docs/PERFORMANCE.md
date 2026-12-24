@@ -535,3 +535,7 @@ Ideas to weigh: solve support on a coarse grid (1 m bricks, 8,000× fewer cells)
 component over N cells break into big blocks straight from the generator's prims instead of per cell; detach big
 components in slices over frames (hide the tower's cells as the pieces appear).
 
+## Architecture rounds 1-3 (2026-12-24)
+Frame times and memory before and after: ENGINE-SPEC `[ends]` and `[drawbudget]`. From here the stop rule of
+ARCHITECTURE-REVIEW.md holds: performance work only when the level itself misses its budget. Test programs run five at a
+time at most: with nine, `a_crater_away_from_the_lake_*` measured 53 ms steps that are 6 ms alone.

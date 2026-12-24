@@ -90,6 +90,10 @@ pub fn heat_stride_m(k: usize, me: (f32, f32), big: bool, n: u32, near: f32, mul
 
 /// A map keyed by voxel index.
 pub type CellMap<V> = HashMap<usize, V, BuildHasherDefault<CellHash>>;
+/// Maps and sets walked in the same order every run: std's own start from a random seed, and where the order matters
+/// (budgets, sums, what goes first) a replay went its own way.
+pub type FixMap<K, V> = HashMap<K, V, BuildHasherDefault<crate::coarse::Fx>>;
+pub type FixSet<K> = std::collections::HashSet<K, BuildHasherDefault<crate::coarse::Fx>>;
 /// A set hashed the same way.
 pub type CellSet<K> = std::collections::HashSet<K, BuildHasherDefault<CellHash>>;
 
@@ -124,7 +128,7 @@ struct WorldStep {
     /// How far through melting it is (0..1), or below 0 when not melting.
     part: f32,
     state: Settle,
-    out: [(u32, f32); 6],
+    out: [(usize, f32); 6],
     n: u8,
 }
 
@@ -308,6 +312,9 @@ impl Game {
         if self.therm_n % FAR_HEAT_EVERY == 0 {
             self.resolve_far_heat();
         }
+        if self.outskirts.is_some() && self.therm_n % (FAR_HEAT_EVERY / crate::ends::HEAT_TURNS) == 0 {
+            self.end_heat();
+        }
         self.thermal_world(dt);
         self.thermal_bodies(dt);
         self.contact_due = true;
@@ -436,7 +443,7 @@ impl Game {
         // kiln's 20-38 ms heat ticks). Hot things are filed by 1 m block; a huge world heat list counts as near all.
         const BLK: i32 = 20;
         let all_near = self.heat.len() > 60_000;
-        let mut blocks: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
+        let mut blocks: FixSet<(i32, i32, i32)> = FixSet::default();
         for &wi in hot.keys() {
             let (x, y, z) = xyz(wi);
             blocks.insert((x.div_euclid(BLK), y.div_euclid(BLK), z.div_euclid(BLK)));
@@ -663,7 +670,7 @@ impl Game {
                 let f = limit_g(cond_between(&th, &mtj.therm), th.c(), mtj.therm.c(), dt) * (tj - t);
                 q += f;
                 if listed.is_none() && f != 0.0 {
-                    r.out[r.n as usize] = (j as u32, -f * dt);
+                    r.out[r.n as usize] = (j, -f * dt);
                     r.n += 1;
                 }
             }
@@ -709,7 +716,7 @@ impl Game {
             self.heat.remove(k);
         }
         // what the listed cells gave their unlisted neighbours (summed per neighbour: several may touch one)
-        let mut out: Vec<(u32, f32)> = Vec::with_capacity(res.iter().map(|r| r.n as usize).sum());
+        let mut out: Vec<(usize, f32)> = Vec::with_capacity(res.iter().map(|r| r.n as usize).sum());
         for r in &res {
             out.extend_from_slice(&r.out[..r.n as usize]);
         }
@@ -722,7 +729,6 @@ impl Game {
                 d += out[i].1;
                 i += 1;
             }
-            let k = k as usize;
             let m = self.world.mat[k];
             if m == 0 {
                 continue;
@@ -787,7 +793,7 @@ impl Game {
         crate::pool::par_each(&mut jobs, |_, (_, b, dt, melted)| {
             let dt = *dt;
             let b: &mut crate::bodies::Body = b;
-            let mut de: HashMap<usize, f32> = HashMap::with_capacity(b.heat.len() * 2);
+            let mut de: CellMap<f32> = CellMap::with_capacity_and_hasher(b.heat.len() * 2, Default::default());
             for (&k, &e) in b.heat.iter() {
                 let m = b.gm[k];
                 if m == 0 {

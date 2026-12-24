@@ -45,7 +45,7 @@ pub(crate) struct Grids {
     pub gc: Vec<u8>,
     pub gb: Vec<u8>,
     pub heat: crate::thermal::CellMap<f32>,
-    pub fire: HashMap<usize, f32>,
+    pub fire: crate::thermal::CellMap<f32>,
 }
 /// No part (an empty cell) in `cut_parts`.
 pub(crate) const NO_PART: u32 = u32::MAX;
@@ -86,7 +86,7 @@ pub struct Body {
     pub bsamp: Vec<V3>,
     pub heat: crate::thermal::CellMap<f32>,
     /// Burning cells (cell -> fuel seconds left), by the same fire rule as the world's.
-    pub fire: HashMap<usize, f32>,
+    pub fire: crate::thermal::CellMap<f32>,
     /// A big burning piece burns by zones (`burnzone`): `fire` then holds only its lit zones' flame cells.
     pub zones: Option<Box<crate::burnzone::Zones>>,
     /// Cells burnt out (fully charred, no fuel left) waiting to drop off together, and when the first of them burnt
@@ -513,7 +513,7 @@ impl Game {
         }
         let (bw, bh, bd) = (i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1);
         let sz3 = (bw * bh * bd) as usize;
-        let mut g = Grids { w: bw, h: bh, d: bd, gm: vec![0; sz3], gs: vec![0; sz3], gc: vec![0; sz3], gb: vec![0; sz3], heat: Default::default(), fire: HashMap::new() };
+        let mut g = Grids { w: bw, h: bh, d: bd, gm: vec![0; sz3], gs: vec![0; sz3], gc: vec![0; sz3], gb: vec![0; sz3], heat: Default::default(), fire: Default::default() };
         g.heat.reserve(cells.iter().filter(|c| !c.heat.is_nan()).count());
         g.fire.reserve(cells.iter().filter(|c| c.fire > 0.0).count());
         for c in cells {
@@ -661,7 +661,7 @@ impl Game {
                 }
                 let (w, h, d) = (hi[p][0] - lo[p][0] + 1, hi[p][1] - lo[p][1] + 1, hi[p][2] - lo[p][2] + 1);
                 let sz = (w * h * d) as usize;
-                Some(Grids { w, h, d, gm: vec![0; sz], gs: vec![0; sz], gc: vec![0; sz], gb: vec![0; sz], heat: Default::default(), fire: HashMap::new() })
+                Some(Grids { w, h, d, gm: vec![0; sz], gs: vec![0; sz], gc: vec![0; sz], gb: vec![0; sz], heat: Default::default(), fire: Default::default() })
             })
             .collect();
         {
@@ -2160,7 +2160,7 @@ impl Game {
         }
         // heat and fire of the cells taken: each map's keys looked up in the (page, index)-sorted component
         let mut heat: crate::thermal::CellMap<f32> = Default::default();
-        let mut fire: HashMap<usize, f32> = HashMap::new();
+        let mut fire: crate::thermal::CellMap<f32> = Default::default();
         let mut heat_gone: Vec<usize> = Vec::new();
         {
             let key = |i: usize| (crate::world::page_of(i), i);

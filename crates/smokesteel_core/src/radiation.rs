@@ -7,7 +7,7 @@
 //! Sources are summed per gas-grid cell (20 cm) and each sum is traced to where the dose is wanted, so a puddle of
 //! goo costs a handful of rays, not thousands.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::game::Game;
 use crate::gas::{gcell, gcentre, gidx, GSIZE};
@@ -33,7 +33,7 @@ pub struct Radiation {
     pub sources: Vec<usize>,
     scanned: bool,
     /// Remaining share of each decaying world source's activity.
-    pub left: HashMap<usize, f32>,
+    pub left: FixMap<usize, f32>,
     /// Summed sources: centre of activity, total (mSv/h at 1 m).
     pub clusters: Vec<(V3, f32)>,
     pub t: f32,
@@ -113,7 +113,7 @@ impl Game {
             self.rad.sources.extend(found);
         }
         // sum the sources per 20 cm cell; decay what decays and warm it
-        let mut sums: HashMap<usize, (V3, f32)> = HashMap::new();
+        let mut sums: FixMap<usize, (V3, f32)> = FixMap::default();
         let mut gone: Vec<usize> = Vec::new();
         let mut heat: Vec<(usize, f32)> = Vec::new();
         let srcs = std::mem::take(&mut self.rad.sources);

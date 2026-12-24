@@ -7,7 +7,7 @@
 //! can hold melts it by the ordinary heat rules (iron in an oxygen jet runs off as melt long before it has all
 //! burnt); a cell that reaches full progress becomes the row's product.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::game::Game;
 use crate::fluids::fluid;
@@ -99,7 +99,7 @@ pub enum Cell {
 /// reacting so a cell that changed since starts over.
 #[derive(Default)]
 pub struct Progress {
-    pub map: HashMap<(u32, usize), (u8, f32)>,
+    pub map: FixMap<(u32, usize), (u8, f32)>,
     /// Cells reacted (fractions summed) since start, for the debug counters.
     pub total: f32,
 }

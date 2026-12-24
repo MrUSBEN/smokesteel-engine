@@ -1,0 +1,16 @@
+# Fire, water and heat have an end like broken pieces do (`ENDS`, 2026-12-24): a house burns out and cools down, a flood
+# comes to rest, and nothing past its deadline is left.
+outskirts
+god
+gpos 826 985
+gaim 826.5 36 1013.8
+ready
+ignite 826.5 33 1013.8 8
+call water M 800 960
+wait 2
+expect fires > 50
+wait 55
+expect fires == 0
+expect blocks == 0
+expect unfinished == 0
+expect nonfinite == 0

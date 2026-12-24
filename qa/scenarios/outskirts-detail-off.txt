@@ -1,0 +1,22 @@
+# The coarse core runs alone (`detail none`, 2026-12-24): switched off in the middle of a fire and a flood, the detail sims
+# hand over what they had. The house burns out as blocks and nothing is left in a sim that is off.
+outskirts
+god
+gpos 826 985
+gaim 826.5 36 1013.8
+ready
+ignite 826.5 33 1013.8 8
+call water M 800 960
+wait 2
+detail none
+wait 1
+expect detail_left == 0
+wait 50
+expect detail_left == 0
+expect fires == 0
+expect blocks == 0
+expect unfinished == 0
+expect nonfinite == 0
+detail all
+wait 1
+expect nonfinite == 0

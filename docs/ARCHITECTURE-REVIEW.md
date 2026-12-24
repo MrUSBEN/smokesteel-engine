@@ -4,7 +4,9 @@ Asked for by the user after the v0.10.0 play-test: stop doing optimisation passe
 make coarser, what to add, so this plays like a game. Goal in the user's words: "a very performant and fast core that is
 capable of detail sims up close if needed by a game". Everything we speed up must still reach its end state.
 
-Status: **rounds 1 and 2 built and tested (2026-12-24, numbers in ENGINE-SPEC `[ends]`); round 3 not started.** Not fully
+Status: **rounds 1 and 2 built and tested (2026-12-24, numbers in ENGINE-SPEC `[ends]`); round 3 built and tested
+(2026-12-24, ENGINE-SPEC `[ends]`, `[detail]`, `[drawbudget]`).** The stop rule below holds from here. Round 3 left: a house fire
+averages 9 ms but its worst frames are 18-22, not under 16.7; nothing was measured on a weak machine (we have none). Not fully
 reached: round 1's 2 ms sim after a Titan hit; round 2's "no frame over 33 ms" (0 in a fire, 1-3 a run in Titan and charges,
 about 1 frame in 100 in a meteor storm).
 

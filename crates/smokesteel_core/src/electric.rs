@@ -12,7 +12,7 @@
 //! - a high enough voltage arcs across air (`BREAKDOWN` volts per metre) to the nearest grounded thing, heating both
 //!   ends like a flame.
 
-use std::collections::HashMap;
+use crate::thermal::FixMap;
 
 use crate::game::Game;
 use crate::material::material;
@@ -54,7 +54,7 @@ pub struct Electric {
     scanned: bool,
     /// The network: node cells, their conductances to each neighbour node (index, S), to their source and to earth.
     pub cells: Vec<usize>,
-    pub node: HashMap<usize, u32>,
+    pub node: FixMap<usize, u32>,
     links: Vec<Vec<(u32, f32)>>,
     src: Vec<(f32, f32)>,
     earth: Vec<f32>,
@@ -68,7 +68,7 @@ pub struct Electric {
     /// Heat (W) each node dissipated in the last tick, and the current (A) through it.
     pub power: Vec<f32>,
     pub amps: Vec<f32>,
-    pub last_v: HashMap<usize, f64>,
+    pub last_v: FixMap<usize, f64>,
     pub t: f32,
     rebuild_t: f32,
     dirty: bool,

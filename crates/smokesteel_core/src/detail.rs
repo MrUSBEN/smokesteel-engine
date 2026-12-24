@@ -69,7 +69,7 @@ pub static DETAILS: [Detail; 10] = [
         bit: sys::THERMAL,
         off: "a flame lights or melts a cell at once, as often as its heat would have; nothing stays warm",
         live: |g| g.heat.len() + g.bodies.iter().map(|b| b.heat.len()).sum::<usize>(),
-        end: Game::end_heat,
+        end: Game::heat_off,
         begin: Game::begin_heat,
     },
     Detail {
@@ -255,7 +255,7 @@ impl Game {
     }
 
     /// Cells more than half molten melt, the rest are at the world's temperature.
-    fn end_heat(&mut self) {
+    fn heat_off(&mut self) {
         let half = |m: u8, e: f32| {
             let mt = material(m);
             m != 0 && mt.melts() && mt.hold_t <= 0.0 && e > mt.melt + mt.therm.lk() * 0.5
@@ -555,7 +555,7 @@ impl Game {
     }
 
     /// Liquid into the column under `p`, or the nearest beside it where that one is a wall.
-    fn pour(&mut self, p: V3, vol: f32, kind: u8, e: f32) {
+    pub(crate) fn pour(&mut self, p: V3, vol: f32, kind: u8, e: f32) {
         for r in 0..4i32 {
             for dz in -r..=r {
                 for dx in -r..=r {

@@ -402,7 +402,7 @@ front layer (`fs_glass`) samples that copy, so it bends and blurs the panes behi
 the second without being bent by it. Water behind glass still sees the opaque scene. Museum exhibit "Glass behind
 glass" (rolled pane in front of the frosted and opal windows). ~1.9 ms GPU at 1080p there (measured under load). Quality 0 = probes only. ~0.4 ms GPU at 1440p (quality 2).
 
-## [settings] Settings (Built)
+## [settings] Settings (Built; 3D resolution and the Weak preset: `[drawbudget]`)
 `settings.rs`, pause menu card in `hud.rs`. Presets Low/Medium/High/Ultra set shadows, shadow size (1–4K), GI (off/low/high:
 rays 24/16 vs full), reflections (0–2), fog steps, smoke res, bloom; then per option. Image: bloom, eye adaptation, view metering,
 vignette, brightness, FOV. Sound: master/effects/tools (`Audio::set_volumes`). Controls: mouse. World: world temperature −40..60 °C (`Game::ambient`). Saved to `settings.txt` beside
@@ -2076,3 +2076,66 @@ Edits remesh only touched chunks; stability runs regionally.
 ## [prototype-map] Where things live in the prototype
 `MAT` materials · `TOOLS`, `AMMO` · `build()` level · `stab()` support · `deformSheet`, `rasterSheet` · `chipAt`/`wear` · heat (`heatAt`, glow) ·
 bodies (`Body`, contacts, grab) · water (`RHO0 … WVMAX`, line ~787) · smoke · player (`PW, STAND, CROUCH, STEP` line ~844).
+
+### Fire, gas, water and heat end too (Built 2026-12-24, round 3; big world only)
+The test room keeps its sealed gas, slow melts and forge. A clock starts when the source stops: embers, fuel fires, taps,
+open-water inflow and tools in use hold theirs at zero. Budgets count work, never time.
+- **Fire**: a place burns 10-20 s (`fireclock`), a loose piece 20 s at most however far it rolls; then charred and out.
+- **Gas**: gone 20 s after its last inflow, thinning over the last 5 s. Gas shut in a room (`roomair`) stays.
+- **Flowing liquid**: 15 s after its last source it is brought to rest. `ends::Still` finds the level pools by fill and spill
+  over beds and sills, a fixed number of steps a tick; the surface moves there in 2.5 s with its volume. Puddle edges stand up
+  to 5 cm. Thin sheets soak in (`cols.soaked`), what reaches open water is `cols.to_open`. Lava then sets, 6,000 cells a tick.
+- **Heat**: 30 s after its last source, world temperature. Clocks are per 2 m zone and loose piece; heat creeping from a fed
+  place counts as fed. Trades that only even out heat (a puddle and the floor) use `trade_heat_*` and are no source.
+- **Ice** that sets on water in the warm is on the heat list and thaws back into that water (it used to stay for ever).
+- Found on the way: `thermal_world` cut 63-bit cell ids to 32 bits, so heat passed to a new neighbour warmed a cell deep in the
+  rock instead. World cells really conduct now. A walled lava pool lost a third of its volume as it set; now none.
+- **Replays**: fire, gas, wetness, casts, reactions and the like walked std maps in random order. Maps whose order matters use
+  `thermal::FixMap` / `FixSet` / `CellMap`. Tests `everything_at_once_replays_the_same_*`.
+- **The fire's step is spread out**: cells on the fire tick, block fires in 4 shares on the ticks after it (`block_share`), a long list
+  of burning cells is made one fire tick and sorted the next, the warm cells' pass comes in turns by ground column. It all landed
+  on one frame in six.
+- **Measured** (as above, final build; other load on the PC moved the storm on both builds alike, compared back to back):
+
+| Scene | Round 2 build | Round 3 build |
+|---|---|---|
+| Titan, 1500 frames | worst 41-44, 1-2 over | 42-43, 1-2 over |
+| 5 charges, 720 frames | 37-43, 3 over | 35-54, 1 over |
+| House fire, 600 frames | 25-26, average 8.8 | 18-22, average 9.0 |
+| Meteor storm, 1800 frames | 60-78, 31-49 over | 65-97, 41-48 over |
+
+- Not reached: a house fire wholly under 16.7 ms (its worst frames are the first half second after lighting).
+- Tests `ends.rs`; QA `outskirts-sims-end`. Known: on a long slope the search can run past 15 s (`unfinished` allows 2 s for flow, 4 for heat,
+  1 for fire and gas); lava rock still queued to be written and far fires' stand-in plumes (40 s) are not reported.
+
+## [detail] The coarse core and optional detail sims (Built 2026-12-24; `detail.rs`, round 3 of ARCHITECTURE-REVIEW.md)
+- The core always runs and is coarse. What is finer is a row of `DETAILS`: chemistry, heat, soft, electricity, radiation,
+  moisture, fire-cells, casting, gas, particles. A row holds its name, what it does, what the core does without it (`off`),
+  how much it has going (`live`), how it hands over (`end`) and starts (`begin`).
+- **A project lists the ones it uses**: `detail = gas, heat` in project.txt (`all`, `none`; no such line = core only; read
+  again while the game runs). Without a project folder all run. Smokesteel lists all ten.
+- One that is off gets no update and no scan; what would feed it takes the core's result. Turned off in the middle, it hands
+  over with its mass: drops join the columns, burning cells become block fires or char, ropes become stiff pieces, gas drifts
+  off as puffs. Rows hand over in table order, so a later one takes what an earlier one leaves.
+- `Game::fires` and `Game::water` are only trays when their sim is off, emptied into the core each tick (6 blocks, 1,500
+  drops), so no caller asks which sim runs. Without heat a flame lights a cell with the odds of its share of the heat needed.
+- `Cmd::Detail` is a command, so it is in recordings. The debug layer's freeze bits are something else: they hold a sim still.
+- **To add a sim**: a row, a `detail_on` check where it is fed and updated, and an `end`.
+- Script `detail all|none|NAMES`, metric `detail_left` (counted by `unfinished`), F3 Systems tab. Tests `detail.rs`, QA
+  `outskirts-detail-off`. Known: liquid walled in on every side goes off as steam; no visible jet from a tap without particles.
+
+## [drawbudget] Drawing size and memory (Built 2026-12-24; app `budget.rs`, round 3)
+- **3D resolution**: the scene is drawn at 100/85/75/67/50 % of the window and scaled up in the tone pass by a 12-tap filter
+  that follows edges; HUD and menus stay full size; 100 % takes the old path. `Auto` steps by the median GPU time of 31 frames
+  against 13 ms, two steps down when far over, up only when the larger size should fit, waiting longer each time that fails.
+  Drawing only; the simulation never reads it. Headless runs use 100 % unless a script says `renderscale SHARE|auto`.
+- **`MEMORY`**: one row per limit, one number per preset, and what gives way: near meshes (900 MB, Weak 350; their reach comes in
+  from 40 m, never under 10, so a dense place can exceed it), far meshes (500 / 300; tall buildings become stand-ins nearer),
+  free room in mesh pools (220 / 110). What is let go is drawn coarser and built again on approach.
+- **Mesh pools** are 61 MB. Over their free room the emptiest pool's meshes move out, 16 MB a call, and it is freed. They
+  used to grow to 34 pools (2.4 GB) with a third in use: that was most of the memory.
+- **Weak preset**: Auto resolution, the smaller column, 1K sun shadows, no lamp shadows, low GI and fog, no bloom. Picked on
+  first start for integrated GPUs or under 6.5 GB of GPU budget; an existing settings file wins.
+- `mem` splits the process into GPU, shared, heap and rest, with parts, pools and limits.
+- Process MB at 2560x1369, before / High / Weak at 67 %: downtown 4200-4650 / 3050-3500 / 2450-2750, village 4384 / 2393 / 2037, Titan
+  ~2200 / 1830 / 1425. **Not measured on a GTX 1060 or Steam Deck: we have none.**
