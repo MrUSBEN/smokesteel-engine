@@ -989,23 +989,24 @@ impl Game {
             let r = b.rad + VS;
             let (x0, y0, z0) = (((b.pos.x - r) * 2.0).floor() as i32, ((b.pos.y - r) * 2.0).floor() as i32, ((b.pos.z - r) * 2.0).floor() as i32);
             let (x1, y1, z1) = (((b.pos.x + r) * 2.0).floor() as i32, ((b.pos.y + r) * 2.0).floor() as i32, ((b.pos.z + r) * 2.0).floor() as i32);
-            for by in y0..=y1 {
-                for bz in z0..=z1 {
-                    for bx in x0..=x1 {
-                        let Some(list) = bins.get(&(bx, by, bz)) else { continue };
-                        for &p in list {
-                            if p.dist_sq(b.pos) > r * r {
-                                continue;
-                            }
-                            // the cells around the flame point in the body's grid
-                            let l = b.to_grid(p);
-                            let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
-                            for &(dx, dy, dz) in NB6.iter().chain(std::iter::once(&(0, 0, 0))) {
-                                if b.get(cx + dx, cy + dy, cz + dz) != 0 {
-                                    hits.push((bi, b.idx(cx + dx, cy + dy, cz + dz)));
-                                }
-                            }
-                        }
+            // (a tower's top has a box of a billion bins, a fire a few hundred: whichever is less is gone through. Any fire
+            // anywhere while one fell froze the game for seconds)
+            let boxed = (x1 - x0 + 1) as i64 * (y1 - y0 + 1) as i64 * (z1 - z0 + 1) as i64;
+            let near: Vec<&Vec<V3>> = if boxed > bins.len() as i64 {
+                bins.iter().filter(|(k, _)| k.0 >= x0 && k.0 <= x1 && k.1 >= y0 && k.1 <= y1 && k.2 >= z0 && k.2 <= z1).map(|(_, l)| l).collect()
+            } else {
+                (y0..=y1).flat_map(|y| (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| (x, y, z)))).filter_map(|k| bins.get(&k)).collect()
+            };
+            for &p in near.into_iter().flatten() {
+                if p.dist_sq(b.pos) > r * r {
+                    continue;
+                }
+                // the cells around the flame point in the body's grid
+                let l = b.to_grid(p);
+                let (cx, cy, cz) = ((l.x / VS).floor() as i32, (l.y / VS).floor() as i32, (l.z / VS).floor() as i32);
+                for &(dx, dy, dz) in NB6.iter().chain(std::iter::once(&(0, 0, 0))) {
+                    if b.get(cx + dx, cy + dy, cz + dz) != 0 {
+                        hits.push((bi, b.idx(cx + dx, cy + dy, cz + dz)));
                     }
                 }
             }

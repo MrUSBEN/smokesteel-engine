@@ -13,7 +13,8 @@ never a new code path. Tables so far: `MATERIALS` (material.rs), `FLUIDS` (fluid
 only those stats, document the table here.
 
 ## [overview] What Smokesteel is
-A custom Rust voxel engine and editor for small, fully destructible worlds, and the heist game built in it. Physics
+A custom Rust voxel engine and editor for fully destructible worlds, from one room to a city (a coarse core that is always on,
+and fine sims a game switches on: `[detail]`), and the heist game built in it. Physics
 of materials is the point: masonry crumbles, wood splinters and burns, metal **dents, fatigues and tears** instead
 of breaking like clay, thermal tools melt, loose pieces stay rigid bodies with their shape, water and smoke move.
 Game loop: break into buildings, loot, sell, buy stronger tools, end with a reinforced bank vault.
@@ -39,6 +40,10 @@ Dependency-light by rule: the simulation core has **no** dependencies so it buil
   the `FLUIDS` table, taps, drains, blood drops and decals, smoke), `character` (tissues, bones, clips, roles, voxel parts, AI), `ragdoll`
   (XPBD), `gore` (wounds, bleeding, tearing, weapon hits on people), `player`, `actions`, `math`, `game` (`Game::step`, per-system `Prof`
   timers), `pool` (worker pool).
+- Added since: `detail` (which fine sims run), `ends` (deadlines), `coarse`, `load`, `blast`, `rubble` (breaking), `columns`
+  (water), `blockfire`, `fireclock`, `roomair` (fire), `terrain`, `store`, `structures`, `buildings` (big world); app `budget.rs`, `arena.rs`,
+  `near.rs`, `lod.rs`, `segments.rs`, `standin.rs` (what is drawn at which size), `editor.rs`, `project.rs`. The current list: HANDOFF code map.
+- Release exe: `sh tools/release.sh` (own target folder; takes this machine's paths out of the exe and fails if any is left).
 - Planned splits once they grow: `smokesteel_render`, `smokesteel_game` (tools, economy, player), `levels/` data.
 
 ## [voxel] World grid (Built)
@@ -2095,6 +2100,8 @@ open-water inflow and tools in use hold theirs at zero. Budgets count work, neve
 - **The fire's step is spread out**: cells on the fire tick, block fires in 4 shares on the ticks after it (`block_share`), a long list
   of burning cells is made one fire tick and sorted the next, the warm cells' pass comes in turns by ground column. It all landed
   on one frame in six.
+- **Never walk a piece's whole box**: it can be hundreds of metres. `flames_heat` looked in every half metre round each piece: 3.8 s a
+  fire tick while a tower's top fell with anything burning anywhere (found by a QA run of 347 s; test `a_fire_beside_a_huge_piece_*`).
 - **Measured** (as above, final build; other load on the PC moved the storm on both builds alike, compared back to back):
 
 | Scene | Round 2 build | Round 3 build |

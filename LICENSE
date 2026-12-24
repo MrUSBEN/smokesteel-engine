@@ -1,0 +1,12 @@
+Copyright (c) 2026 MrUSBEN. All rights reserved.
+
+The source code, documentation, images and builds in this repository are published so that people can look at them and
+try the demo. You may view them and download and run the released builds for personal use.
+
+No permission is given to copy, modify, redistribute or sell any part of them, or to use them in other projects, without
+written permission from the copyright holder.
+
+The software is provided "as is", without warranty of any kind. The copyright holder is not liable for any damage that
+comes from using it.
+
+Third-party libraries listed in Cargo.lock are under their own licences.

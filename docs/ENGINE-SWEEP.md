@@ -1,5 +1,7 @@
 # Engine sweep (2026-12-22)
 
+> Status (2026-12-24): most of it is built (marked below). The direction from here is `docs/ARCHITECTURE-REVIEW.md`.
+
 What stands between the engine and the game the user wants, after the play-test of `fa3b4d7`. Goal: anything can be
 broken in any way, it comes down like the real thing and looks spectacular, and the player never waits for it.
 Status words as in ROADMAP. "Now" describes the code; "Build" is the plan and is not built unless marked.

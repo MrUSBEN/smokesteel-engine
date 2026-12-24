@@ -46,7 +46,7 @@ out sand keeps its mass as grains; lasers visible in clean air; wound stages (li
 
 Next demo (planned): blacksmith — forge, anvil, quench, pour into moulds, built on the real-unit heat model (`[thermo]`).
 
-## [M4b] Big world — In progress (phases 1–5 built 2026-12-05: commands/replay, sparse store + terrain, Outskirts start with a streaming window and far terrain, carry-over on moves, mountains, sky, shifted GPU data; async moves with no stutter, far LOD for structures and edits, villages and landmarks, flight, aerial perspective, open-air smoke; phase 6: world-side rockets and far blasts, gravity outside the window, full-detail LOD ring, edits in the far terrain, dev run log; phase 7: smoothed natural ground and no window seams, far shadow cascade; phase 8 in progress: hybrid terrain — one world-space ground texture and one surface-nets ground mesh at every distance built; bodies collide with the stored world past the window; coarse fire layer built: fires left behind keep burning and spreading, smoke from afar)
+## [M4b] Big world — Built (base for the first level reached 2026-12-24, v0.11.0; history: phases 1–5 built 2026-12-05: commands/replay, sparse store + terrain, Outskirts start with a streaming window and far terrain, carry-over on moves, mountains, sky, shifted GPU data; async moves with no stutter, far LOD for structures and edits, villages and landmarks, flight, aerial perspective, open-air smoke; phase 6: world-side rockets and far blasts, gravity outside the window, full-detail LOD ring, edits in the far terrain, dev run log; phase 7: smoothed natural ground and no window seams, far shadow cascade; phase 8 in progress: hybrid terrain — one world-space ground texture and one surface-nets ground mesh at every distance built; bodies collide with the stored world past the window; coarse fire layer built: fires left behind keep burning and spreading, smoke from afar)
 City-scale levels are the target, so this comes before the first level. Sparse chunked storage, procedural terrain + strata
 table, streaming detail rings, `.vox` prefabs, cascaded shadows, GI cascades, atmosphere + time of day, aerial-perspective/height fog,
 region LOD for fire/heat first, basic editor tools (in-world face: fly, place, voxel/terrain brushes, undo) and a
@@ -59,7 +59,10 @@ Next batch (2026-12-18, user agreed): draw-call merging, data tables into projec
 v1 (house, 20–30 floor apartment tower, shop, bank), flamethrower + remote charges + jeep, vegetation, city blocks, NPC
 routines (50 in a block) — ENGINE-SPEC `[batch13]`, `[density]`. Steps 1–4 built 2026-12-18.
 
-## [M5] First level — Planned
+2026-12-24: architecture rounds 1–3 built (everything ends, optional detail sims, memory and resolution budget:
+`docs/ARCHITECTURE-REVIEW.md`). The user calls it a decent base. Repo public and v0.11.0 released as a tech demo.
+
+## [M5] First level — Planned, next (round 4 of `docs/ARCHITECTURE-REVIEW.md`)
 A city block on the M4b big-world base, van + shop, saves of progress, the first real heist.
 
 ## [MP] Co-op multiplayer — Idea (after the first single-player game)

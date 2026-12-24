@@ -382,3 +382,25 @@ fn a_crust_of_ice_thaws_in_the_warm() {
     assert_eq!(ice(&g), 0, "the ice is gone");
     all_ended(&g);
 }
+
+/// A fire while a piece hundreds of metres big is in the world: a fire tick went through every half metre of its box
+/// (3.8 s a tick after a tower breaker downtown).
+#[test]
+fn a_fire_beside_a_huge_piece_does_not_freeze() {
+    let mut g = world();
+    let at = g.top_of_column(g.pl.p + v3(8.0, 0.0, 0.0));
+    let [x, y, z, x1, y1, z1] = cells(at + v3(-1.0, 0.0, -1.0), at + v3(1.0, 1.0, 1.0));
+    g.world.fill(x, y, z, x1, y1, z1, id::WOOD, None);
+    let id = g.spawn_object(&smokesteel_core::sandbox::OBJECTS[3], at + v3(4.0, 0.1, 0.0), 0.0, None).expect("crate");
+    assert!(g.ignite_area(at + v3(0.0, 1.0, 0.0), 0.8) > 0);
+    let t = std::time::Instant::now();
+    for _ in 0..60 {
+        if let Some(b) = g.bodies.iter_mut().find(|b| b.id == id) {
+            b.rad = 300.0;
+        }
+        g.step(1.0 / 60.0);
+    }
+    assert!(g.any_fire(), "it burns");
+    let s = t.elapsed().as_secs_f32();
+    assert!(s < 8.0, "a second took {s:.1} s");
+}

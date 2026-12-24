@@ -3,6 +3,6 @@ name = "smokesteel_core"
 description = "Smokesteel simulation core: voxel world, materials, sheet metal and structural support. No graphics, no dependencies."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 
 [dependencies]

@@ -3,7 +3,7 @@ name = "smokesteel_app"
 description = "Smokesteel desktop app: window, renderer and (later) the editor."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "smokesteel"

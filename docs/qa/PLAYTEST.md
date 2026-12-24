@@ -1,4 +1,13 @@
-# Play-test list — Phase A (2026-12-12)
+# Play-test list
+
+## v0.11.0 (2026-12-24)
+Checked headlessly only; needs eyes and hands. Outskirts, sandbox.
+1. **Endings**: burn a house, flood a street, pour lava: each comes to its end and nothing is left that vanishes as you walk up.
+2. **Settings**: 3D resolution at 67 %, 50 % and Auto; the Weak preset. Is Auto calm, or does the picture keep changing?
+3. **Detail sims**: F3, Systems tab: switch some off in the middle of a fire or flood, and on again.
+4. **Long session**: fly through downtown for ten minutes, blast, leave, come back: no holes, no missing walls.
+
+# Phase A (2026-12-12) and later rounds, kept for reference
 
 Each item was checked headlessly (tests, QA scenarios, shots); these need eyes and hands. Console: ` or F1.
 

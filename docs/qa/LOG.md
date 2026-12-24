@@ -246,3 +246,4 @@ One line per `tools/qa.sh` run (newest last). Failures are listed under their ru
 - 2026-12-24 — qa quick: 51 passed, 2 failed, 0 notes (273 s)
   - scenario outskirts-detail-off: error: unknown command `the` (a `;` in its comment; fixed, passes)
   - view settings: mean diff 20.12, changed 14.3 % (intended: new row and preset; reference replaced)
+- 2026-12-24 — qa quick: 53 passed, 0 failed, 0 notes (245 s)

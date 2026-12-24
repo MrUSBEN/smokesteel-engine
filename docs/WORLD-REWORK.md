@@ -1,5 +1,7 @@
 # World rework: no active box (design, 2026-12-12)
 
+> Status (2026-12-24): built. This is the design it was built from; how it works now is in ENGINE-SPEC `[bigworld]`, `[ends]`, `[detail]`.
+
 ## Why
 The big world is a dense 24 × 4 × 25.6 m voxel **window** (480 × 80 × 512 cells, 5 cm) that follows the player.
 Everything else is different: stored chunks drawn as far LOD (`lod.rs`, 20/40/80 cm), lit by open-sky ambient instead
