@@ -16,8 +16,10 @@ pub const LUMPS: usize = 96;
 pub const HEAPS: usize = 256;
 const WRITES: usize = 1;
 const CHECKS: usize = 4;
+/// Mounds a tick whose edges are looked at.
+const EDGES: usize = 10;
 /// Lumps that land in one tick.
-const LANDINGS: usize = 4;
+const LANDINGS: usize = 2;
 /// Radius (m) of open air a lump asks for at once.
 const CLEAR_M: f32 = 6.4;
 /// Most lumps one break makes, and the least a lump holds (m³): less waits near where it broke for more.
@@ -295,6 +297,8 @@ pub struct Rubble {
     crumbs: std::collections::BTreeMap<(i32, i32, i32), (V3, f32, u8)>,
     next: u32,
     turn: usize,
+    /// Heaps found sticking out over nothing: looked at again as soon as they have their new shape.
+    edge: Vec<u32>,
     /// Rubble made so far (m³), for the books: all of it is in the air, in heaps or waiting as crumbs.
     pub made: f32,
 }
@@ -437,14 +441,20 @@ impl Game {
             }
             let each = (POINTS_ALL * size(s) / all).ceil().max(4.0);
             let vol = size(s) / each;
-            for k in 0..each as i32 {
-                let h = |j: i32| (hash(k, i as i32 * 3 + j, 911) * n[j as usize] as f32) as i32;
-                let (px, py, pz) = (a[0] + h(0), a[1] + h(1), a[2] + h(2));
-                let m = t.structures.cell(px, py, pz).unwrap_or(0);
-                if m != 0 && !crate::edit::natural(m) && t.cell(px, py, pz) != 0 {
-                    out.push((v3(px as f32, py as f32, pz as f32) * VS, vol, m));
+            const SHARE: i32 = 128;
+            let each = each as i32;
+            let mut parts: Vec<Vec<(V3, f32, u8)>> = vec![Vec::new(); (each as usize).div_ceil(SHARE as usize)];
+            crate::pool::par_each(&mut parts, |q, out| {
+                for k in q as i32 * SHARE..((q as i32 + 1) * SHARE).min(each) {
+                    let h = |j: i32| (hash(k, i as i32 * 3 + j, 911) * n[j as usize] as f32) as i32;
+                    let (px, py, pz) = (a[0] + h(0), a[1] + h(1), a[2] + h(2));
+                    let m = t.structures.cell(px, py, pz).unwrap_or(0);
+                    if m != 0 && !crate::edit::natural(m) && t.cell(px, py, pz) != 0 {
+                        out.push((v3(px as f32, py as f32, pz as f32) * VS, vol, m));
+                    }
                 }
-            }
+            });
+            out.extend(parts.into_iter().flatten());
         }
         out
     }
@@ -529,7 +539,7 @@ impl Game {
                         l.v.y = 0.0;
                         break;
                     }
-                    if landed.len() >= LANDINGS {
+                    if landed.len() >= LANDINGS - (self.tick % 2 == 0) as usize {
                         // (the rest wait where they are)
                         l.v.y = 0.0;
                         break;
@@ -545,6 +555,7 @@ impl Game {
         // (what landing pushed over an edge is in the list already)
         lumps.append(&mut self.rubble.lumps);
         self.rubble.lumps = lumps;
+        let quiet = landed.is_empty();
         {
             let _t = crate::bodies::Tdbg::new("rubble_land");
             for l in landed {
@@ -553,7 +564,10 @@ impl Game {
         }
         {
             let _t = crate::bodies::Tdbg::new("rubble_shape");
-            self.shape_heaps(&t);
+            // (in turn with landings: each looks round a whole mound)
+            if self.tick % 2 == 0 || quiet {
+                self.shape_heaps(&t);
+            }
         }
         let _t = crate::bodies::Tdbg::new("rubble_check");
         self.check_heaps(&t);
@@ -756,7 +770,7 @@ impl Game {
     }
 
     /// Points of heap `h` (of a grid over it) that stick out over nothing.
-    pub(crate) fn overhang(&self, t: &Terrain, h: &Heap) -> usize {
+    pub(crate) fn overhang(world: &World, t: &Terrain, h: &Heap) -> usize {
         const N: i32 = 12;
         let mut n = 0;
         for i in 0..N * N {
@@ -765,14 +779,14 @@ impl Game {
                 continue;
             }
             let c = v3(x, h.y + 0.03, z).cell();
-            if rubble_at(&self.world, t, c) != h.mat {
+            if rubble_at(world, t, c) != h.mat {
                 continue;
             }
             // what is under it, down to a hand below its foot?
             let deep = ((h.skirt + 0.15) / 0.1).ceil() as i32;
             n += (0..=deep).all(|k| {
                 let q = v3(x, h.y - k as f32 * 0.1, z).cell();
-                !solid(&self.world, t, q) || rubble_at(&self.world, t, q) == h.mat && h.has(q.0, q.1, q.2)
+                !solid(world, t, q) || rubble_at(world, t, q) == h.mat && h.has(q.0, q.1, q.2)
             }) as usize;
         }
         n
@@ -841,23 +855,39 @@ impl Game {
         let _t = crate::bodies::Tdbg::new("rs_pages");
         // stored pages hold their own cells: the new ones are filled in (not what was dug out of the old heap)
         let fresh = |x: i32, y: i32, z: i32| !old.is_some_and(|o| o.r > 0.0 && o.has(x, y, z));
-        let mut buf = vec![0u8; (CS * CS * CS) as usize];
-        for [x, y, z] in self.stored_pages(lo, hi) {
-            let o = [x * CS, y * CS, z * CS];
-            self.world.mat.read_box(o, [CS; 3], &mut buf);
-            if new.stamp(o, [CS; 3], &mut buf, fresh) > 0 {
-                self.world.mat.write_box(o, [CS; 3], &buf);
+        // (worked out on every core, written in order)
+        let pages = self.stored_pages(lo, hi);
+        let mut bufs: Vec<Option<Vec<u8>>> = vec![None; pages.len()];
+        let mat = &self.world.mat;
+        crate::pool::par_each(&mut bufs, |q, out| {
+            let o = pages[q].map(|v| v * CS);
+            let mut buf = vec![0u8; (CS * CS * CS) as usize];
+            mat.read_box(o, [CS; 3], &mut buf);
+            *out = (new.stamp(o, [CS; 3], &mut buf, fresh) > 0).then_some(buf);
+        });
+        for ([x, y, z], buf) in pages.into_iter().zip(bufs) {
+            if let Some(buf) = buf {
+                self.world.mat.write_box([x * CS, y * CS, z * CS], [CS; 3], &buf);
                 self.world.mark_shown(x, y, z);
             }
         }
         drop(_t);
         let _t = crate::bodies::Tdbg::new("rs_store");
         let os = self.outskirts.as_mut().unwrap();
-        for k in keys_in(&os.store.edited, lo, hi) {
-            let mut v = os.store.edited[&k].to_vec();
+        let keys: Vec<_> = keys_in(&os.store.edited, lo, hi).into_iter().collect();
+        let mut done: Vec<Option<Chunk>> = (0..keys.len()).map(|_| None).collect();
+        let edited = &os.store.edited;
+        crate::pool::par_each(&mut done, |q, out| {
+            let k = keys[q];
+            let mut v = edited[&k].to_vec();
             if new.stamp([k.0 * SC, k.1 * SC, k.2 * SC], [SC; 3], &mut v, fresh) > 0 {
-                // (`heap_boxes` has it meshed: not `saved`, which makes the building's far slices anew)
-                os.store.edited.insert(k, Chunk::compact(v));
+                *out = Some(Chunk::compact(v));
+            }
+        });
+        for (k, c) in keys.into_iter().zip(done) {
+            // (`heap_boxes` has it meshed: not `saved`, which makes the building's far slices anew)
+            if let Some(c) = c {
+                os.store.edited.insert(k, c);
             }
         }
         drop(_t);
@@ -903,13 +933,35 @@ impl Game {
     /// Look under a few heaps: one whose footing is gone comes down as lumps again, what is left of it.
     fn check_heaps(&mut self, t: &Terrain) {
         let n = t.heap_count();
+        // whose edges hang over nothing: some looked at every tick, on every core, all of them twice a second. (One a tick
+        // left a roof's mounds sticking out for 5-10 s after a storm.)
+        let mut some: Vec<(Option<Heap>, usize)> = (0..EDGES.min(n)).map(|i| (t.heap_at((self.tick as usize * EDGES + i) % n), 0)).collect();
+        let world = &self.world;
+        crate::pool::par_each(&mut some, |_, (h, over)| *over = h.as_ref().filter(|h| h.r > 0.0).map_or(0, |h| Game::overhang(world, t, h)));
+        for h in some.into_iter().filter(|e| e.1 > 2).filter_map(|e| e.0) {
+            if !self.rubble.edge.contains(&h.id) {
+                self.rubble.edge.push(h.id);
+            }
+        }
         for i in 0..CHECKS.min(n) + 1 {
-            // (the last one's edges are looked at too, on a round of its own)
+            // (the last one is of those: shaped anew)
             let edges = i == CHECKS.min(n);
             if !edges {
                 self.rubble.turn = (self.rubble.turn + 1) % n.max(1);
             }
-            let Some(h) = t.heap_at(if edges { self.tick as usize % n.max(1) } else { self.rubble.turn }) else { continue };
+            let h = if !edges {
+                t.heap_at(self.rubble.turn)
+            } else if self.tick % 2 == 1 && !self.rubble.edge.is_empty() {
+                // (one that is gone is forgotten, one not shaped yet waits)
+                let all = t.heaps();
+                self.rubble.edge.retain(|id| all.iter().any(|h| h.id == *id));
+                let ready = |id: &u32| all.iter().find(|h| h.id == *id && h.r > 0.0 && h.more <= h.vol * 0.02).copied();
+                let at = self.rubble.edge.iter().position(|id| ready(id).is_some());
+                at.and_then(|k| ready(&self.rubble.edge.remove(k)))
+            } else {
+                None
+            };
+            let Some(h) = h else { continue };
             if h.r <= 0.0 {
                 continue;
             }
@@ -923,7 +975,10 @@ impl Game {
             });
             if held.count() < 2 {
                 self.lift_heap(t, h, V3::ZERO, 0.0);
-            } else if edges && self.overhang(t, &h) > 2 {
+            } else if edges && Game::overhang(&self.world, t, &h) > 2 {
+                if !self.rubble.edge.contains(&h.id) {
+                    self.rubble.edge.push(h.id);
+                }
                 // part of what it lies on is gone (or was never seen between two rays): shaped anew, and
                 // drawn in further every time after that, till it fits
                 self.remove_heap(t, h);

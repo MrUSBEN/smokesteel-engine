@@ -1542,8 +1542,9 @@ Every jagged edge had one cause: water ended where a mesh cell ended. Now sheets
   `coarse.rs Search`: `SEARCH_WORK` neighbours a tick, the rest on the next ones (one search was up to 450 ms); a hole and its
   rim are separate ticks, a tower is weighed the tick before it is judged, falling pieces punch a hole at most every
   `SMASH_GAP` ticks. A hole forgets the occupancy known around it only (`Coarse::forget`), not the whole city's.
-  `meteor-storm`: 24-35 ms average (66 before), worst 57-105 (281). **Still over the 33 ms target**, as is `titan-downtown`
-  (one 80-100 ms frame).
+  (Its timings and today's: `[ends]`.)
+- **A tall check over ticks (Built 2026-12-24).** A 600 m tower judged at once was 104 ms: weighing goes `BANDS_PER_TICK`
+  bands a tick, then `JUDGE_WORK` samples a tick, the worst section kept (`Going`). Changes made meanwhile are their own check.
 - **What a search calls joined (Built 2026-12-22, night).** Chimney tops and tower parts stayed in the air because the search
   thought they stood. Now: a block is taken whole only if nothing in it is edited or voided and it reaches into one structure
   (`Coarse::mixed`, `shared`); between blocks above bricks something solid must go across the face, cell against cell
@@ -1585,6 +1586,41 @@ first surface (roofs too) and pile up as more lands; pieces that survive stay as
 - Open: stress `titan-downtown` reports `hovering` 1: a big coarse piece lying in a pile of others, woken by the audit and
   at rest again in the same place (it does not float or move). `has_support` and the pair contacts still disagree there.
 - Not yet: heaps are not saved with a project; digging one does not make the rest slide.
+
+## [ends] Everything ends, nothing stalls (Built 2026-12-24; `ends.rs`, rounds 1 and 2 of ARCHITECTURE-REVIEW.md)
+- **Every process has a deadline and an end** (`ENDS` rows: piece 3 s on the ground, collapse 14 s, rubble in the air 20 s,
+  mound 7 s). A big piece lies down on what is under it (`rest_big`: seated so that a quarter of its underside touches) or
+  is rubble (`rubble_big`). At most 24 big pieces move and 32 lie about; past it the ones that show least are rubble.
+- A collapse's deadline starts with the first big piece that falls or storey that goes, and is over after 3 s of quiet
+  (`CHAIN_QUIET`). Started by any load check, it stopped later collapses upright.
+- **`unfinished`** (script metric, `Game::unfinished`): what hangs, is not seated, does not come to rest or sticks out over
+  nothing. 0 is expected after an event; right after one a small piece in a jostling pile may show for some seconds. A mound
+  counts only 1 s after it was shaped and 2 s after it was last fed (it is being corrected until then).
+- Mounds: `EDGES` 10 a tick are looked at for overhang, those that do are shaped anew, longest waiting first. One a tick left
+  them sticking out of roofs for 5-10 s after a storm; now under half a second. Shaping and landing take turns.
+- **One heavy job a tick** (`Game::heavy`): a blast stage, a big event, a big piece breaking off, a support check wait for
+  each other (`HEAVY_WAIT` 40 ticks at most). A blast is stages: crater, hole, then its rim in layers of 1.2 m (`RIM_LAYER_M`).
+  Huge pieces leave the world one tick and are built the next (`Lifted`); smaller ones are found one tick, detached the next.
+- **Searches carry on**: the support check's own search does `FIND_WORK`, then waits its turn like the others.
+- **Ask in bulk**: `Coarse::solids` asks what blocks hold on every core. One by one, after a hole emptied the cache, a
+  tower's bricks were 40-230 ms. Rasterising a piece, mounds' cells and `weigh_ring` also run on every core.
+- **Effects never make the world**: particles land on pages at hand and may have `FX_PAGES` made a tick. A crater drops
+  the generated pages in its own box only (it dropped all of them).
+- Big fires count a fixed sample of their cells (`cell_mix`); `BUDGET` 2000 cells a tick.
+- Background threads run below normal priority (`pool::behind`), so workers do not take the frame's core. Not the support
+  worker where the tick waits for it (rooms, tests): beside other busy programs it starved, 14 s instead of 0.4 s.
+- **Measured** (RTX 4070, 2560x1369, headless, CPU and GPU overlapping; worst frame, frames over 33.3 ms):
+
+| Scene | Before round 2 | Now |
+|---|---|---|
+| Titan missile downtown, 1500 frames | worst 218 (v0.10.0) | 41-44, 1-2 over |
+| 5 charges at once, 720 frames | worst 57, 8 over | 37-43, 3 over |
+| House fire, 600 frames | worst 52 (v0.10.0, three houses) | 21-25, 0 over |
+| Meteor storm (40), 1800 frames | worst 237, 45 over | 43-86, 17-22 over |
+
+- Runs differ (support results land when ready): judge by several. Tools: `SMOKESTEEL_TDBG=1` prints jobs over 2 ms and a
+  `SLOWFRAME` line for frames over 25 ms.
+- Left: ticks where meteors land together (`ub_world`, `be_*`), a charge's crater with its store writes in one frame.
 
 ## [blast] Energy against hold (Built 2026-12-22; `blast.rs`)
 One rule for what any blast breaks: every material has a `hold` (by tier: 0.5, 2, 10, 30, 90, 300; rows override: soil,

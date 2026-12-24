@@ -232,6 +232,7 @@ impl Debris {
             return;
         }
         let (eye, wind) = (self.eye, self.wind);
+        let mut makes = crate::fx::FX_PAGES;
         let mut puffs: Vec<(V3, V3, f32, f32, f32, f32, [f32; 3])> = Vec::new();
         self.shards.retain_mut(|s| {
             s.age += dt;
@@ -245,7 +246,7 @@ impl Debris {
             let long = s.s.x.max(s.s.y);
             let hit = n.y - long * 0.25 < s.ground && s.v.y < 0.0 || n.dist_sq(eye) < TOUCH_M * TOUCH_M && s.age > 0.05 && {
                 let (x, y, z) = n.cell();
-                w.solid(x, y, z)
+                w.solid_seen(x, y, z, &mut makes)
             };
             let sp = s.v.len();
             if hit {

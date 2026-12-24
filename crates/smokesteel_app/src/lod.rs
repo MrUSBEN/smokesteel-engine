@@ -148,6 +148,8 @@ pub struct Lod {
     /// Edited chunks the slice workers have not seen yet, oldest first.
     seg_edits: std::collections::VecDeque<Key>,
     seg_queued: HashSet<Key>,
+    /// Frames the slices have waited for a heavy tick.
+    seg_wait: u8,
     /// Clusters whose slice left the reach: the renderer drops their meshes.
     pub dropped: Vec<CKey>,
     /// Slices for the renderer: one mesh for the slice (its corner and cell box), or None: it is drawn as clusters or
@@ -179,7 +181,7 @@ impl Lod {
             .name("smokesteel-lod".into())
             .spawn(move || { smokesteel_core::pool::behind(); worker(terrain, wrx, wtx) })
             .expect("lod worker");
-        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
+        Lod { tx, rx, busy: false, level: HashMap::new(), content: HashSet::new(), stale: HashSet::new(), forget: Vec::new(), forget_cl: HashSet::new(), tall_m: crate::standin::STANDIN_M, work: crate::segments::Workers::new(for_seg), segs: HashMap::new(), seg_cl: HashSet::new(), seg_edits: Default::default(), seg_queued: HashSet::new(), seg_wait: 0, dropped: Vec::new(), whole: Vec::new(), seg_ms: 0.0, seg_todo: 0, near: HashSet::new(), used_mb: 0.0, tall_wait: 0, tall_at: None, todo: Vec::new(), todo_full: false, planned: None }
     }
 
     /// The generator changed over global cell box `lo..hi` (a big-event scar): clusters with content there are
@@ -382,7 +384,7 @@ impl Lod {
 
     /// One step: note chunks the store saved, send a batch of clusters to (re)build if the worker is free, and take
     /// back what it finished. `cam` is the camera in global metres, `dir` the way it looks.
-    pub fn step(&mut self, store: &mut Store, cam: [f32; 3], dir: [f32; 3]) -> Vec<Built> {
+    pub fn step(&mut self, store: &mut Store, cam: [f32; 3], dir: [f32; 3], busy_frame: bool) -> Vec<Built> {
         // (placed buildings bump the version: plan again with them)
         let plan_key = store.terrain.structures.list.len() + (store.terrain.structures.version() << 32);
         if self.planned != Some(plan_key) {
@@ -431,7 +433,11 @@ impl Lod {
         }
         {
             let _t = smokesteel_core::bodies::Tdbg::new("lod_segs");
-            self.seg_step(store, cam, dir, &mut out);
+            // (a frame with a heavy tick leaves the building slices for the next, a few times at most)
+            self.seg_wait = if busy_frame && self.seg_wait < 6 { self.seg_wait + 1 } else { 0 };
+            if self.seg_wait == 0 {
+                self.seg_step(store, cam, dir, &mut out);
+            }
         }
         // note what arrived before choosing the next batch (else the same clusters were asked for twice)
         let now = Instant::now();

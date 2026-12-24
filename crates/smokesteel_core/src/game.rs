@@ -308,6 +308,7 @@ pub struct Game {
     pub detach_q: std::collections::VecDeque<Vec<usize>>,
     /// Huge ones (`Game::drain_coarse`).
     pub coarse_q: std::collections::VecDeque<crate::coarse::Comp>,
+    pub(crate) lifted: std::collections::VecDeque<crate::coarse::Lifted>,
     /// Resting pieces found hanging and woken (`wake_unsupported`), since the start.
     pub prof_hover: u64,
     /// Support on bricks (`coarse.rs`): big unsupported components found without the 5 cm solve.
@@ -331,9 +332,10 @@ pub struct Game {
     pub(crate) smash_at: u64,
     /// When the collapse going on began (`ends.rs`).
     pub(crate) chain_at: Option<f32>,
+    pub(crate) chain_quiet: f32,
     /// This tick already holds a heavy job (a stage of a big blast, a huge piece breaking off): the others wait, at
     /// most `HEAVY_WAIT` ticks (`heavy_wait`: how many they have).
-    pub(crate) heavy: bool,
+    pub heavy: bool,
     pub(crate) heavy_wait: u8,
     pub(crate) blast_work: f32,
     /// The support check in flight (`self.stab` is with it until it lands).
@@ -405,6 +407,7 @@ pub struct Game {
     /// Far burning cells waiting to be resolved (attention `Far`), rebuilt every `fire::CLASS_EVERY` fire ticks.
     pub fire_far: Vec<usize>,
     pub fire_class_n: u32,
+    pub(crate) fire_turn: u64,
     /// What the far queues finished (F3 budget panel) and the stand-in plumes of far fires.
     pub resolved: crate::attention::Resolved,
     pub plumes: Vec<crate::attention::Plume>,
@@ -648,6 +651,7 @@ impl Game {
             blast_stages: Default::default(),
             smash_at: 0,
             chain_at: None,
+            chain_quiet: 0.0,
             heavy: false,
             heavy_wait: 0,
             blast_work: 0.0,
@@ -698,6 +702,7 @@ impl Game {
             fire_order: Vec::new(),
             fire_far: Vec::new(),
             fire_class_n: 0,
+            fire_turn: 0,
             resolved: Default::default(),
             plumes: Vec::new(),
             fire_cols: Vec::new(),
@@ -707,6 +712,7 @@ impl Game {
             vapour_l: 0.0,
             detach_q: Default::default(),
             coarse_q: Default::default(),
+            lifted: Default::default(),
             prof_hover: 0,
             coarse: Default::default(),
             loads: Default::default(),
@@ -1414,9 +1420,10 @@ impl Game {
         self.stab_t += dt;
         self.step_rubble(dt);
         // (a tick breaks off what waits or looks for more, not both)
+        let waiting = !self.detach_q.is_empty();
         if self.heavy && self.heavy_wait < HEAVY_WAIT {
             self.heavy_wait += 1;
-        } else if !self.coarse_q.is_empty() {
+        } else if !self.coarse_q.is_empty() || !self.lifted.is_empty() {
             self.heavy_wait = 0;
             self.heavy = true;
             self.drain_coarse(crate::coarse::COARSE_WORK);
@@ -1427,7 +1434,7 @@ impl Game {
         } else if !self.is_frozen(sys::STRUCTURE) {
             self.step_load();
         }
-        if !self.detach_q.is_empty() {
+        if waiting {
             self.drain_detach();
         }
         // a support check that cost a lot (a whole burning room) waits longer before the next: what collapses still
@@ -1447,7 +1454,7 @@ impl Game {
             }
         }
         // (not on a frame the gas ticked: two heavy passes in one frame are a stutter)
-        if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && (!self.heavy || self.stab_t > gap + 0.1) && !self.is_frozen(sys::STRUCTURE) {
+        if self.stab_job.is_none() && !self.world.stab_boxes.is_empty() && self.stab_t > gap && !self.gas.ticked && (!self.heavy || self.stab_t > gap + 0.5) && !self.is_frozen(sys::STRUCTURE) {
             self.stab_t = 0.0;
             self.stab_work = self.launch_stability();
         }
@@ -1721,11 +1728,16 @@ impl Game {
             })
             .collect();
         let mut stab = std::mem::take(&mut self.stab);
+        let waits_not = bounded && STAB_LATE_OK.load(std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("smokesteel-stability".into())
             .spawn(move || {
                 crate::pool::serial_here();
+                // (where the tick waits for it - rooms, tests - it must not starve behind other programs)
+                if waits_not {
+                    crate::pool::behind();
+                }
                 let comps: Vec<Vec<usize>> = snaps
                     .into_iter()
                     .flat_map(|s| {
@@ -1802,6 +1814,13 @@ impl Game {
         }
     }
 
+    /// Run what big blasts still have to do now, on this thread (tests, tools).
+    pub fn run_blasts(&mut self) {
+        while !self.blast_stages.is_empty() || !self.blast_q.is_empty() {
+            self.blast_tick();
+        }
+    }
+
     /// Run the queued support checks now, on this thread (tests, tools); returns how many columns they covered.
     pub fn run_stability(&mut self) -> f32 {
         self.land_stability();
@@ -1812,7 +1831,11 @@ impl Game {
             work += self.launch_stability();
             self.land_stability();
         }
-        self.drain_coarse(usize::MAX);
+        while !self.coarse_q.is_empty() || !self.lifted.is_empty() || !self.coarse.searches.is_empty() || !self.detach_q.is_empty() {
+            self.step_searches();
+            self.drain_detach();
+            self.drain_coarse(usize::MAX);
+        }
         work
     }
 }

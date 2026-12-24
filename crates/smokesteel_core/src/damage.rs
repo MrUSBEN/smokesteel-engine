@@ -99,7 +99,7 @@ pub(crate) enum Stage {
 
 pub const BIG_BLAST_RIM: f32 = 1.0;
 /// A big blast's rim is carved in level layers, a tick each: one for this much radius (m).
-const RIM_LAYER_M: f32 = 1.7;
+const RIM_LAYER_M: f32 = 1.2;
 
 impl Game {
     /// Forget a sheet voxel that something else removed so redraws never bring it back.

@@ -89,6 +89,10 @@ pub const SCORCH_LAYER: u8 = 9;
 const BUDGET: usize = 2000;
 /// Most block fires started from one per-block count (`burn_world`).
 const BLOCKS_PER_PASS: usize = 6;
+/// A cell's place in a fixed sample of cells.
+fn cell_mix(k: usize) -> u64 {
+    (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40
+}
 /// Block fires whose surface goes a step darker, or out, in one tick.
 const CHARRED_PER_TICK: usize = 6;
 /// Burning cells past which a fire's smoke goes to plume clouds instead of the gas grid (and back under `OFF`).
@@ -204,7 +208,12 @@ impl Game {
             self.fire_class_n += 1;
             if self.fire_class_n >= CLASS_EVERY || self.fire_far.is_empty() && self.fire_class_n == 1 {
                 self.fire_class_n = 0;
-                self.fire_far = self.fires.keys().copied().filter(|&k| eye.class(cell_pos_of(k)) == Att::Far).collect();
+                let _t = crate::bodies::Tdbg::new("fw_far");
+                // (many cells: a share a pass, turn about)
+                let share = ((self.fires.len() / 20_000).max(1) as u64).next_power_of_two().min(16);
+                self.fire_turn = self.fire_turn.wrapping_add(1);
+                let turn = self.fire_turn & (share - 1);
+                self.fire_far = self.fires.keys().copied().filter(|&k| cell_mix(k) & (share - 1) == turn && eye.class(cell_pos_of(k)) == Att::Far).collect();
                 self.fire_far.sort_unstable();
             }
             self.resolve_far_fires(&eye);
@@ -217,11 +226,15 @@ impl Game {
         self.blocks.count_n += 1;
         if self.fires.len() > BUDGET && self.blocks.count_n >= 5 {
             self.blocks.count_n = 0;
-            let mut per: HashMap<crate::blockfire::BKey, u32> = HashMap::new();
-            for &k in self.fires.keys() {
+            let tn = crate::bodies::Tdbg::new("fw_count");
+            // (a fixed sample of a big fire's cells: counting them all was up to 20 ms)
+            let step = ((self.fires.len() / 20_000).max(1) as u64).next_power_of_two().min(16);
+            let mut per: crate::coarse::FxMap<crate::blockfire::BKey, u32> = Default::default();
+            for &k in self.fires.keys().filter(|&&k| cell_mix(k) & (step - 1) == 0) {
                 let (x, y, z) = xyz(k);
-                *per.entry(crate::blockfire::bkey(x, y, z)).or_insert(0) += 1;
+                *per.entry(crate::blockfire::bkey(x, y, z)).or_insert(0) += step as u32;
             }
+            drop(tn);
             let mut take: Vec<crate::blockfire::BKey> = per.into_iter().filter(|&(_, n)| n >= crate::blockfire::TAKE).map(|(k, _)| k).collect();
             take.sort_unstable();
             // at most `BLOCKS_PER_PASS` a pass (the rest are counted again in half a second): a village fire took ~50

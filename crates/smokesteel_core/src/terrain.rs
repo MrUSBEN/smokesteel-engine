@@ -928,7 +928,11 @@ impl Terrain {
         if self.heap_count() == 0 {
             return Vec::new();
         }
-        self.heaps.read().unwrap().iter().filter(|h| h.more > h.vol * 0.02 && (h.fed < still || h.at < old)).take(n).copied().collect()
+        // (the one shaped longest ago first: in list order the last ones waited for as long as the first kept growing)
+        let mut v: Vec<_> = self.heaps.read().unwrap().iter().filter(|h| h.more > h.vol * 0.02 && (h.fed < still || h.at < old)).copied().collect();
+        v.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.id.cmp(&b.id)));
+        v.truncate(n);
+        v
     }
     /// The heaps reaching into the cell box `lo..hi`.
     pub fn heaps_in(&self, lo: [i32; 3], hi: [i32; 3]) -> Vec<crate::rubble::Heap> {

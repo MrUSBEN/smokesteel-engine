@@ -92,6 +92,7 @@ impl Particles {
     }
     pub fn update(&mut self, dt: f32, w: &World) {
         self.live = 0;
+        let mut makes = FX_PAGES;
         for i in 0..self.max {
             if self.life[i] <= 0.0 {
                 continue;
@@ -106,7 +107,7 @@ impl Particles {
             self.vel[i] *= f;
             let n = self.pos[i] + self.vel[i] * dt;
             let (cx, cy, cz) = n.cell();
-            if self.bounce[i] && w.solid(cx, cy, cz) {
+            if self.bounce[i] && w.solid_seen(cx, cy, cz, &mut makes) {
                 self.vel[i].y *= -0.3;
                 self.vel[i].x *= 0.5;
                 self.vel[i].z *= 0.5;
@@ -150,6 +151,8 @@ impl Particles {
     }
 }
 
+/// World pages a tick of particles may have made to land on.
+pub(crate) const FX_PAGES: u32 = 8;
 /// Seconds of flight a spark's streak covers.
 const STREAK_S: f32 = 0.022;
 
@@ -252,6 +255,7 @@ impl Fx {
         Fx { ear: V3::ZERO, gain: 1.0, chunks: Particles::new(3500), glow: Particles { streak: true, ..Particles::new(2400) }, debris: crate::debris::Debris::new(seed), flares: Vec::new(), sounds: Vec::new(), rng: Rng::new(seed), erng: Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15), detail: 1.0, puff_detail: 1.0 }
     }
     pub fn update(&mut self, dt: f32, w: &World) {
+        let _t = crate::bodies::Tdbg::new("fx_update");
         self.chunks.update(dt, w);
         self.glow.update(dt, w);
         self.debris.eye = self.ear;

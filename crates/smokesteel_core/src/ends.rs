@@ -33,8 +33,10 @@ pub const BIG_REST: usize = 32;
 /// Most turned to rubble a tick, and lumps one makes.
 const BIG_PER_TICK: usize = 24;
 /// Big pieces seated a tick: each looks under all its columns.
-const SEAT_PER_TICK: usize = 2;
+const SEAT_PER_TICK: usize = 1;
 const BIG_LUMPS: f32 = 5.0;
+/// No big piece falling and no storey going for this long (s): the collapse is over.
+const CHAIN_QUIET: f32 = 3.0;
 /// Slower than this (m/s) a piece that touches something is on the ground, faster it still tumbles.
 const DOWN_V: f32 = 3.0;
 /// A big piece is seated so deep that this share of its underside touches, at most `SEAT_CELLS` of its cells deep.
@@ -75,25 +77,35 @@ impl Game {
                 late.push((b.id, b.scale > 1));
             }
         }
-        // a chain of collapses starts with the first big piece that falls and ends when none does
-        if live.is_empty() && self.coarse.idle() && !self.loads.busy() {
-            self.chain_at = None;
-        } else if self.chain_at.is_none() {
-            self.chain_at = Some(self.now);
+        // a chain of collapses starts with the first big piece that falls (never with a mere look at the loads: a house
+        // shot at for a while had its deadline behind it before anything fell) and ends once none has for `CHAIN_QUIET`
+        if !live.is_empty() || self.loads.falling() {
+            self.chain_quiet = 0.0;
+            self.chain_at = self.chain_at.or(Some(self.now));
+        } else {
+            self.chain_quiet += dt;
+            if self.chain_quiet > CHAIN_QUIET {
+                self.chain_at = None;
+            }
         }
+        let (mut n, mut seated) = (0, 0);
         if !self.chain_open() {
             let down = self.bodies.iter().filter(|b| b.scale > 1 && !b.sleep && b.hits > 0 && b.debris);
             let down: Vec<u32> = down.map(|b| b.id).take(BIG_PER_TICK).collect();
             for id in down {
                 // (one that hardly moves lies down as it is)
-                if self.body(id).is_some_and(|b| b.v.len() < DOWN_V) { self.rest_big(id) } else { self.rubble_big(id) }
+                if !self.body(id).is_some_and(|b| b.v.len() < DOWN_V) {
+                    self.rubble_big(id);
+                } else if seated < SEAT_PER_TICK {
+                    seated += 1;
+                    self.rest_big(id);
+                }
             }
         }
-        let (mut n, mut seated) = (0, 0);
         for (id, big) in late {
             if big {
-                seated += 1;
-                if seated <= SEAT_PER_TICK {
+                if seated < SEAT_PER_TICK {
+                    seated += 1;
                     self.rest_big(id);
                 }
             } else if let Some(bi) = self.body_index(id) {
@@ -117,7 +129,7 @@ impl Game {
             }
         }
         // a big piece that came to rest by itself is seated once
-        let loose: Vec<u32> = self.bodies.iter().filter(|b| b.scale > 1 && b.sleep && !b.seated).map(|b| b.id).take(SEAT_PER_TICK).collect();
+        let loose: Vec<u32> = self.bodies.iter().filter(|b| b.scale > 1 && b.sleep && !b.seated).map(|b| b.id).take(SEAT_PER_TICK - seated).collect();
         for id in loose {
             self.rest_big(id);
         }
@@ -162,7 +174,7 @@ impl Game {
         let b = &self.bodies[bi];
         let (vs, n) = (b.vs(), b.scale);
         // the lowest point of the piece over each square of its cell size
-        let mut low: std::collections::BTreeMap<(i32, i32), i32> = Default::default();
+        let mut low: crate::coarse::FxMap<(i32, i32), i32> = Default::default();
         for k in 0..b.grid_len() {
             if b.gm[k] == 0 {
                 continue;
@@ -177,20 +189,24 @@ impl Game {
         let mut v: Vec<((i32, i32), i32)> = low.into_iter().collect();
         v.sort_by_key(|e| (e.1, e.0));
         let step = v.len().div_ceil(COLS).max(1);
-        let mut out: Vec<(i32, V3)> = Vec::new();
         let floor = self.world.floor();
+        // every column on a core of its own (one by one this was up to 38 ms a piece)
+        let mut cols: Vec<((i32, i32, i32), i32)> =
+            v.into_iter().enumerate().filter(|(i, _)| *i < 16 || i % step == 0).map(|(_, ((x, z), y))| ((x * n + n / 2, y - 1, z * n + n / 2), 0)).collect();
+        let t = self.outskirts.as_ref().map(|o| o.store.terrain.clone());
+        if let Some(t) = &t {
+            self.coarse.refresh(&self.world, t);
+        }
+        let (w, coarse) = (&self.world, &self.coarse);
+        crate::pool::par_each(&mut cols, |_, (at, g)| *g = Game::drop_gap(w, coarse, t.as_deref(), *at, FAR + 4 * n));
+        let mut out: Vec<(i32, V3)> = Vec::new();
         let mut least = i32::MAX;
-        for (i, ((x, z), y)) in v.into_iter().enumerate() {
-            if i >= 16 && i % step != 0 {
-                continue;
-            }
-            let (x, z) = (x * n + n / 2, z * n + n / 2);
+        for ((x, y, z), g) in cols {
             // (deeper than the piece may sink past the least gap does not matter)
             let most = least.saturating_add(4 * n).min(FAR + 4 * n);
-            let g = self.drop_gap(x, y - 1, z, most);
-            if y - 1 - g >= floor && g < most {
+            if y - g >= floor && g < most {
                 least = least.min(g);
-                out.push((g, v3(x as f32 + 0.5, (y - 1 - g) as f32 + 0.5, z as f32 + 0.5) * VS));
+                out.push((g, v3(x as f32 + 0.5, (y - g) as f32 + 0.5, z as f32 + 0.5) * VS));
             }
         }
         out.sort_by_key(|e| e.0);
@@ -248,13 +264,14 @@ impl Game {
         }
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return out };
         for h in t.heaps() {
-            if h.more > h.vol * 0.02 && self.now - h.at > ENDS[HEAP].secs {
-                out.push(format!("mound {} at {:.1} {:.1} {:.1} still waits for its shape", h.id, h.x, h.y, h.z));
+            if h.more > h.vol * 0.02 && self.now - h.at > ENDS[HEAP].secs && self.now - h.fed > 2.0 {
+                out.push(format!("mound {} at {:.1} {:.1} {:.1} still waits for its shape, fed {:.1} s ago, shaped {:.1} s ago", h.id, h.x, h.y, h.z, self.now - h.fed, self.now - h.at));
             }
-            let n = self.overhang(&t, &h);
+            let n = Game::overhang(&self.world, &t, &h);
             // (of 144: a point or two is a crack in the ground)
-            if n > 2 {
-                out.push(format!("mound {} at {:.1} {:.1} {:.1} r {:.1} sticks out over nothing at {n} points", h.id, h.x, h.y, h.z, h.r));
+            // (one just shaped is looked at within half a second and drawn in)
+            if n > 2 && self.now - h.at > 1.0 {
+                out.push(format!("mound {} at {:.1} {:.1} {:.1} r {:.1} sticks out over nothing at {n} points, {:.1} s after it was shaped", h.id, h.x, h.y, h.z, h.r, self.now - h.at));
             }
         }
         out

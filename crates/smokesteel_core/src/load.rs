@@ -39,6 +39,9 @@ pub(crate) const LEAN_V: f32 = 2.5;
 const BUILT_WORK: usize = 6_000_000;
 /// Structures whose weights are kept.
 const KEEP: usize = 24;
+/// Bands weighed again and samples judged a tick by one check.
+const BANDS_PER_TICK: i32 = 16;
+const JUDGE_WORK: i32 = 600_000;
 
 /// A structure's weight, by height band: as built, and what is left of it.
 struct Frame {
@@ -65,6 +68,16 @@ struct Check {
     due: u64,
 }
 
+/// A check under way: how far it has come (a 600 m tower at once was 100 ms).
+struct Going {
+    c: Check,
+    /// Weighed up to this cell height.
+    at: i32,
+    /// Sections judged, and the one worst off so far.
+    judged: usize,
+    worst: Option<Verdict>,
+}
+
 /// A storey going: its bricks, most loaded first.
 struct Fall {
     bricks: Vec<[i32; 3]>,
@@ -80,6 +93,7 @@ struct Fall {
 pub struct Loads {
     frames: Vec<Frame>,
     checks: Vec<Check>,
+    going: Option<Going>,
     falls: Vec<Fall>,
     /// Highest share of its strength used, at the last check (F3).
     pub last_use: f32,
@@ -364,8 +378,12 @@ impl Loads {
             }
         }
     }
+    /// Is a storey going?
+    pub(crate) fn falling(&self) -> bool {
+        !self.falls.is_empty()
+    }
     pub fn busy(&self) -> bool {
-        !self.checks.is_empty() || !self.falls.is_empty()
+        !self.checks.is_empty() || self.going.is_some() || !self.falls.is_empty()
     }
 }
 
@@ -399,10 +417,13 @@ impl Game {
         }
         // (one already weighed first: with more than `KEEP` waiting, each weighing threw out the last one's before it was
         // judged, and none ever was)
+        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
+        if let Some(g) = self.loads.going.take() {
+            return self.go_on(&t, g);
+        }
         let l = &self.loads;
         let ready = |c: &Check| l.frames.iter().any(|f| Arc::ptr_eq(&f.s, &c.s));
         let Some(i) = l.checks.iter().position(|c| c.due <= tick && ready(c)).or_else(|| l.checks.iter().position(|c| c.due <= tick)) else { return };
-        let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
         let c = self.loads.checks.remove(i);
         let fi = match self.loads.frames.iter().position(|f| Arc::ptr_eq(&f.s, &c.s)) {
             Some(i) => i,
@@ -434,15 +455,47 @@ impl Game {
             self.loads.checks.push(Check { due: tick + 1, ..c });
             return;
         }
-        f.weigh(&self.world, &t, c.lo, c.hi);
+        let at = c.lo;
+        self.go_on(&t, Going { c, at, judged: 0, worst: None });
+    }
+
+    /// Carry a check on by a tick's work (all of it, unless the change reaches up a tall building).
+    fn go_on(&mut self, t: &Arc<Terrain>, mut g: Going) {
+        let Some(fi) = self.loads.frames.iter().position(|f| Arc::ptr_eq(&f.s, &g.c.s)) else { return };
+        let f = &mut self.loads.frames[fi];
+        if g.at <= g.c.hi {
+            let _t = crate::bodies::Tdbg::new("ld_weigh");
+            let to = (g.at + BANDS_PER_TICK * f.bh).min(g.c.hi);
+            f.weigh(&self.world, t, g.at, to);
+            let long = to < g.c.hi || g.at > g.c.lo;
+            g.at = to + 1;
+            if long {
+                self.loads.going = Some(g);
+                return;
+            }
+        }
+        let c = &g.c;
         // sections through the change, on every core; the one worst off gives way first
         let f = &self.loads.frames[fi];
         let gap = ((c.hi - c.lo) / LAYERS as i32).max(6);
         let ys: Vec<i32> = (0..).map(|k| c.lo + 1 + k * gap).take_while(|&y| y <= c.hi.max(c.lo + 1)).take(LAYERS + 1).filter(|&y| y > crate::world::Y_MIN && y < f.s.hi[1]).collect();
+        let tj = crate::bodies::Tdbg::new("ld_judge");
+        let ys = &ys[g.judged.min(ys.len())..];
+        let n = ((JUDGE_WORK / (f.nx * f.nz).max(1)) as usize).max(4).min(ys.len());
+        let more = n < ys.len();
+        let ys = &ys[..n];
         let mut vs: Vec<Verdict> = ys.iter().map(|_| Verdict::default()).collect();
-        let (w, tr) = (&self.world, &*t);
+        let (w, tr) = (&self.world, &**t);
         crate::pool::par_each(&mut vs, |k, v| *v = f.judge(w, tr, ys[k]));
-        let Some(v) = vs.into_iter().max_by(|a, b| (a.all, a.top).partial_cmp(&(b.all, b.top)).unwrap_or(std::cmp::Ordering::Equal)) else { return };
+        drop(tj);
+        let worst = g.worst.take().into_iter().chain(vs).max_by(|a, b| (a.all, a.top).partial_cmp(&(b.all, b.top)).unwrap_or(std::cmp::Ordering::Equal));
+        if more {
+            g.judged += n;
+            g.worst = worst;
+            self.loads.going = Some(g);
+            return;
+        }
+        let Some(v) = worst else { return };
         self.loads.last_use = v.top;
         if std::env::var_os("SMOKESTEEL_TDBG").is_some() {
             println!("LOAD {} y {}..{}: worst at {} uses {:.2} of its strength, {} samples fail, all {}", c.s.kind, c.lo, c.hi, v.y, v.top, v.fail.len(), v.all);
@@ -471,8 +524,10 @@ impl Game {
             // (already gone, and only waiting to break off: nothing more to take)
             let coarse = &mut self.coarse;
             let world = &self.world;
-            bricks.retain(|b| coarse.occ(world, &t, (0, *b)) & 1 != 0);
-            rest.retain(|b| coarse.occ(world, &t, (0, *b)) & 1 != 0);
+            let all: Vec<Blk> = bricks.iter().chain(&rest).map(|b| (0, *b)).collect();
+            let mut on = coarse.solids(world, t, &all).into_iter();
+            bricks.retain(|_| on.next().unwrap());
+            rest.retain(|_| on.next().unwrap());
             let n = bricks.len() + rest.len();
             if n == 0 {
                 return;
@@ -481,7 +536,7 @@ impl Game {
             let at = bricks.len() * 2 / 3;
             bricks.splice(at..at, rest);
             self.loads.collapses += 1;
-            self.loads.falls.push(Fall { bricks, at: 0, each: n.div_ceil(STAGES), next: tick, lean: v.lean, foot: (s.lo, s.hi) });
+            self.loads.falls.push(Fall { bricks, at: 0, each: n.div_ceil(STAGES), next: self.tick, lean: v.lean, foot: (s.lo, s.hi) });
         } else if self.chain_open() {
             // (past the deadline of a collapse what still bears stays: it crumbled on a few bricks a tick for ever)
             self.loads.crushed += bricks.len();
@@ -493,7 +548,11 @@ impl Game {
     /// hold) what they alone held breaks off leaning `lean`.
     fn crush(&mut self, bricks: Vec<[i32; 3]>, lean: V3, foot: ([i32; 3], [i32; 3]), last: bool, storey: &[[i32; 3]]) {
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
-        let bricks: Vec<Blk> = bricks.into_iter().filter(|b| self.coarse.occ(&self.world, &t, (0, *b)) & 1 != 0).map(|b| (0, b)).collect();
+        let _t = crate::bodies::Tdbg::new("ld_crush");
+        let bricks: Vec<Blk> = bricks.into_iter().map(|b| (0, b)).collect();
+        self.coarse.refresh(&self.world, &t);
+        let on = self.coarse.solids(&self.world, &t, &bricks);
+        let bricks: Vec<Blk> = bricks.into_iter().zip(on).filter(|e| e.1).map(|e| e.0).collect();
         // (the last of a storey already gone some other way: what stood on it is still to be asked about)
         if bricks.is_empty() && storey.is_empty() {
             return;

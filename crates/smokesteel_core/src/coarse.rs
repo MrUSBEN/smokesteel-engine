@@ -58,7 +58,7 @@ impl Hasher for Fx {
         self.write_u64(v as u64);
     }
 }
-type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 pub(crate) type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 
 
@@ -71,6 +71,8 @@ pub const MAX_L: u8 = 5;
 pub const NEAR: i32 = 2;
 /// Neighbours a waiting search (`Search`) looks at a tick, over all of them; one not known yet counts `SEARCH_NEW`.
 const SEARCH_WORK: usize = 9_000;
+/// And a support check's own search before it waits for the next ticks.
+const FIND_WORK: usize = 30_000;
 const SEARCH_NEW: usize = 24;
 /// And each building shape looked at to see what goes across a face.
 const SEARCH_LOOK: usize = 12;
@@ -133,6 +135,8 @@ impl Search {
 pub(crate) struct Waiting {
     s: Search,
     lean: V3,
+    /// The split bricks of the change it began at (`Coarse::find`).
+    fine: FxMap<[i32; 3], Fine>,
 }
 
 /// A brick near a change: its parts.
@@ -277,7 +281,13 @@ impl Coarse {
         drop(tsplit);
         let seeds: Vec<Node> = fine.iter().flat_map(|(k, f)| (0..f.parts.len()).map(move |p| Node { l: 0, k: *k, p: p as u16 })).collect();
         let near: Vec<([i32; 6], u8)> = near.into_iter().map(|b| (b, 0)).collect();
-        self.flood(w, t, &fine, &near, seeds)
+        // (one tick's work now; a big one carries on in the next ones, `Game::step_searches`: up to 38 ms at once)
+        let mut s = Search::new(near, seeds);
+        if self.search(w, t, &fine, &mut s, &mut { FIND_WORK }) {
+            return s.out;
+        }
+        self.searches.push_back(Waiting { s, lean: V3::ZERO, fine });
+        Vec::new()
     }
 
     /// Unsupported components around a hole of radius `rr` cells at cell `c` whose rim is blocks of level `lb`
@@ -344,7 +354,7 @@ impl Coarse {
     }
 
     /// Work out what the blocks in `list` hold, on every core, into the cache (`occ` asks one at a time).
-    fn warm(&mut self, w: &World, t: &Terrain, list: &[Blk]) {
+    pub(crate) fn warm(&mut self, w: &World, t: &Terrain, list: &[Blk]) {
         let known = |b: &Blk| self.cache.contains_key(b) || b.0 == 0 && w.mat.has_page(idx(b.1[0] * B, b.1[1] * B, b.1[2] * B));
         let mut miss: Vec<(Blk, u8, (i32, i32))> = list.iter().filter(|b| !known(b)).map(|b| (*b, 0, (0, 0))).collect();
         if miss.len() < 64 {
@@ -368,6 +378,36 @@ impl Coarse {
                 self.cols.insert([b.1[0], b.1[2]], g);
             }
         }
+    }
+
+    /// Does brick `b` hold anything? Read only, for many cores at once (what is not known yet is not kept).
+    fn holds(&self, w: &World, t: &Terrain, b: [i32; 3]) -> bool {
+        let known = self.cache.get(&(0, b)).filter(|_| !w.mat.has_page(idx(b[0] * B, b[1] * B, b[2] * B)));
+        let v = known.copied().unwrap_or_else(|| occ_brick(w, t, b, self.cols.get(&[b[0], b[2]]).copied().unwrap_or_else(|| ground(t, b))));
+        v & SOLID != 0
+    }
+
+    /// Which blocks in `list` hold anything, worked out on every core. (`warm` leaves out bricks with a page of their
+    /// own: after a storm those are most of a tower, and one by one they were 40-70 ms.)
+    pub(crate) fn solids(&mut self, w: &World, t: &Terrain, list: &[Blk]) -> Vec<bool> {
+        self.warm(w, t, list);
+        let (cache, cols, stored) = (&self.cache, &self.cols, &self.stored);
+        let mut out = vec![false; list.len()];
+        let mut parts: Vec<&mut [bool]> = out.chunks_mut(64).collect();
+        crate::pool::par_each(&mut parts, |q, p| {
+            for (o, b) in p.iter_mut().zip(&list[q * 64..]) {
+                let v = if b.0 > 0 {
+                    let kept = if stored[b.0 as usize].contains(&b.1) { SOLID } else { 0 };
+                    kept | cache.get(b).copied().unwrap_or_else(|| occ_block(t, *b))
+                } else if let Some(&v) = cache.get(b).filter(|_| !w.mat.has_page(idx(b.1[0] * B, b.1[1] * B, b.1[2] * B))) {
+                    v
+                } else {
+                    occ_brick(w, t, b.1, cols.get(&[b.1[0], b.1[2]]).copied().unwrap_or_else(|| ground(t, b.1)))
+                };
+                *o = v & SOLID != 0;
+            }
+        });
+        out
     }
 
     /// Drop caches the generator or the stored pages outdated.
@@ -500,15 +540,8 @@ impl Coarse {
         l > 0 && (self.stored[l as usize].contains(&k) || self.cut[l as usize].contains(&k) || self.shared(t, l, k))
     }
 
-    /// Flood from `seeds` over split bricks `fine` and blocks whose level follows the distance to `near` (boxes in
-    /// bricks, inclusive, each with the finest level used next to it).
-    fn flood(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, near: &[([i32; 6], u8)], seeds: Vec<Node>) -> Vec<Comp> {
-        let mut s = Search::new(near.to_vec(), seeds);
-        self.search(w, t, fine, &mut s, &mut usize::MAX.clone());
-        s.out
-    }
-
-    /// Carry search `s` on until it is through (true) or `work` neighbours were looked at. The world may change in
+    /// Flood from the seeds of `s` over split bricks `fine` and blocks whose level follows the distance to its `near`
+    /// (boxes in bricks, inclusive, each with the finest level used next to it). Carries `s` on until it is through (true) or `work` neighbours were looked at. The world may change in
     /// between: a change brings its own search, and what is gone by the end is left out by the caller.
     fn search(&mut self, w: &World, t: &Terrain, fine: &FxMap<[i32; 3], Fine>, s: &mut Search, work: &mut usize) -> bool {
         let _tf = crate::bodies::Tdbg::new("coarse_flood");
@@ -731,6 +764,57 @@ impl Coarse {
     }
 }
 
+/// The shapes of a structure inside a block (its corner and side, cells) laid onto a grid of `s`-cell cells whose
+/// corner is `lo`, in the structure's order; `gm` holds the grid cells `g0..g1` of it.
+fn raster_block(t: &Terrain, (o, nn): ([i32; 3], i32), lo: [i32; 3], s: i32, g0: [i32; 3], g1: [i32; 3], gm: &mut [u8]) {
+    let (w, d) = (g1[0] - g0[0], g1[2] - g0[2]);
+    let at = |x: i32, y: i32, z: i32| ((x - g0[0]) + w * ((z - g0[2]) + d * (y - g0[1]))) as usize;
+    let bh = [o[0] + nn, o[1] + nn, o[2] + nn];
+    for st in t.structures.overlapping(o, bh) {
+        for p in st.prims_in(o, bh) {
+            let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
+            let z = [p.hi[0].min(bh[0]), p.hi[1].min(bh[1]), p.hi[2].min(bh[2])];
+            if p.mat != 0 {
+                // a pane shows where it covers a grid cell's face by half or more: a wall keeps its windows on
+                // the piece, the edge of a slab touching a pane does not turn into glass
+                let glass = crate::material::material(p.mat).glass;
+                let half = |k: usize, g: i32| {
+                    let c = lo[k] + g * s;
+                    (p.hi[k].min(c + s) - p.lo[k].max(c)) * 2 >= s
+                };
+                let boxy = matches!(p.shape, crate::structures::Shape::Box);
+                // every grid cell the shape reaches
+                for y in ((a[1] - lo[1]) / s).max(g0[1])..=((z[1] - 1 - lo[1]) / s).min(g1[1] - 1) {
+                    for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
+                        for x in (a[0] - lo[0]) / s..=(z[0] - 1 - lo[0]) / s {
+                            // a pane thinner than the grid does not turn the slab it touches into glass (whole
+                            // towers fell as pale blue blocks of it, which nothing could break)
+                            let k = at(x, y, zz);
+                            if !boxy && !p.contains(lo[0] + x * s + s / 2, lo[1] + y * s + s / 2, lo[2] + zz * s + s / 2) {
+                                continue;
+                            }
+                            if gm[k] == 0 || !glass || (half(1, y) && (half(0, x) || half(2, zz))) {
+                                gm[k] = p.mat;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // an opening: grid cells it covers whole
+                let c0 = [0, 1, 2].map(|k| (a[k] - lo[k] + s - 1) / s);
+                let c1 = [0, 1, 2].map(|k| (z[k] - lo[k]) / s);
+                for y in c0[1].max(g0[1])..c1[1].min(g1[1]) {
+                    for zz in c0[2]..c1[2] {
+                        for x in c0[0]..c1[0] {
+                            gm[at(x, y, zz)] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Does block `b` lie wholly inside the sphere (`cc`, radius² `r2`, cells) and above the ground?
 fn walk_whole(t: &Terrain, cc: [i32; 3], r2: f32, b: Blk) -> bool {
     let n = side(b.0) * B;
@@ -896,17 +980,22 @@ pub const COARSE_FROM: usize = 3_000_000;
 /// Most grid cells a coarse piece's grid box holds: the scale grows until it fits.
 pub const COARSE_GRID: usize = 600_000;
 
-impl Coarse {
-    /// Nothing waits to be searched or to break off.
-    pub(crate) fn idle(&self) -> bool {
-        self.shells.is_empty() && self.searches.is_empty()
-    }
+/// A huge piece the world has lost already: made and broken up on the next tick (both in one were 20-25 ms).
+pub(crate) struct Lifted {
+    g: Grids,
+    lo: [i32; 3],
+    s: i32,
+    turn: V3,
+    tall: f32,
+    total: usize,
+    m0: u8,
 }
 
 impl Game {
     /// Break off what `Coarse::find` left unsupported: small components cell by cell (`detach_q`), huge ones as coarse
     /// pieces (`detach_coarse`).
     pub(crate) fn break_off(&mut self, comps: Vec<Comp>) {
+        let _t = crate::bodies::Tdbg::new("break_off");
         for c in comps {
             if c.bound() >= COARSE_FROM && self.outskirts.is_some() {
                 self.coarse_q.push_back(c);
@@ -920,16 +1009,20 @@ impl Game {
                 }
             }
         }
-        if !self.detach_q.is_empty() {
-            self.drain_detach();
-        }
-        self.drain_coarse(COARSE_WORK);
+        // (detaching them is the step's: `drain_detach`)
     }
 
     /// Huge components waiting to break off: one at least, then more while under `most` blocks this tick (a titan missile in a
     /// downtown cuts a dozen towers loose: 160 ms at once; they come away over the next ticks instead).
     pub(crate) fn drain_coarse(&mut self, most: usize) {
         let mut done = 0usize;
+        while let Some(l) = self.lifted.pop_front() {
+            done += COARSE_WORK / 2 + 1;
+            self.make_lifted(l);
+            if done > most {
+                return;
+            }
+        }
         while let Some(mut c) = self.coarse_q.pop_front() {
             // (another hole may have taken some of it meanwhile)
             if let Some(o) = self.outskirts.as_ref() {
@@ -1019,56 +1112,54 @@ impl Game {
             let (x, y, z) = xyz(p);
             [x.div_euclid(B), y.div_euclid(B), z.div_euclid(B)]
         }).collect();
-        for b in &c.blocks {
-            if b.0 == 0 && stored.contains(&b.1) {
-                continue;
-            }
+        let tp = crate::bodies::Tdbg::new("dr_prims");
+        // a block as big as a grid cell or bigger has its cells to itself: those are filled on every core, each into a
+        // grid of its own; smaller ones share cells and go in order after
+        let (own, shared): (Vec<Blk>, Vec<Blk>) = c.blocks.iter().filter(|b| !(b.0 == 0 && stored.contains(&b.1))).partition(|b| bx(b).1 % s == 0);
+        let span = |b: &Blk| {
             let (o, nn) = bx(b);
-            let bh = [o[0] + nn, o[1] + nn, o[2] + nn];
-            for st in t.structures.overlapping(o, bh) {
-                for p in st.prims_in(o, bh) {
-                    let a = [p.lo[0].max(o[0]), p.lo[1].max(o[1]), p.lo[2].max(o[2])];
-                    let z = [p.hi[0].min(bh[0]), p.hi[1].min(bh[1]), p.hi[2].min(bh[2])];
-                    if p.mat != 0 {
-                        // a pane shows where it covers a grid cell's face by half or more: a wall keeps its windows on
-                        // the piece, the edge of a slab touching a pane does not turn into glass
-                        let glass = crate::material::material(p.mat).glass;
-                        let half = |k: usize, g: i32| {
-                            let c = lo[k] + g * s;
-                            (p.hi[k].min(c + s) - p.lo[k].max(c)) * 2 >= s
-                        };
-                        let boxy = matches!(p.shape, crate::structures::Shape::Box);
-                        // every grid cell the shape reaches
-                        for y in (a[1] - lo[1]) / s..=(z[1] - 1 - lo[1]) / s {
-                            for zz in (a[2] - lo[2]) / s..=(z[2] - 1 - lo[2]) / s {
-                                for x in (a[0] - lo[0]) / s..=(z[0] - 1 - lo[0]) / s {
-                                    // a pane thinner than the grid does not turn the slab it touches into glass (whole
-                                    // towers fell as pale blue blocks of it, which nothing could break)
-                                    let k = (x + gw * (zz + gd * y)) as usize;
-                                    if !boxy && !p.contains(lo[0] + x * s + s / 2, lo[1] + y * s + s / 2, lo[2] + zz * s + s / 2) {
-                                        continue;
-                                    }
-                                    if g.gm[k] == 0 || !glass || (half(1, y) && (half(0, x) || half(2, zz))) {
-                                        g.gm[k] = p.mat;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // an opening: grid cells it covers whole
-                        let c0 = [0, 1, 2].map(|k| (a[k] - lo[k] + s - 1) / s);
-                        let c1 = [0, 1, 2].map(|k| (z[k] - lo[k]) / s);
-                        for y in c0[1]..c1[1] {
-                            for zz in c0[2]..c1[2] {
-                                for x in c0[0]..c1[0] {
-                                    g.gm[(x + gw * (zz + gd * y)) as usize] = 0;
-                                }
-                            }
-                        }
-                    }
+            ([0, 1, 2].map(|k| ((o[k] - lo[k]) / s).max(0)), [0, 1, 2].map(|k| ((o[k] + nn - lo[k]) / s).min([gw, gh, gd][k])))
+        };
+        let gm = &g.gm;
+        let mut subs: Vec<Vec<u8>> = vec![Vec::new(); own.len()];
+        crate::pool::par_each(&mut subs, |q, out| {
+            let (a, z) = span(&own[q]);
+            for y in a[1]..z[1] {
+                for zz in a[2]..z[2] {
+                    let r = (gw * (zz + gd * y)) as usize;
+                    out.extend_from_slice(&gm[r + a[0] as usize..r + z[0] as usize]);
+                }
+            }
+            raster_block(&t, bx(&own[q]), lo, s, a, z, out);
+        });
+        for (b, sub) in own.iter().zip(&subs) {
+            let (a, z) = span(b);
+            let w = (z[0] - a[0]).max(0) as usize;
+            let mut from = 0;
+            for y in a[1]..z[1] {
+                for zz in a[2]..z[2] {
+                    let r = (a[0] + gw * (zz + gd * y)) as usize;
+                    g.gm[r..r + w].copy_from_slice(&sub[from..from + w]);
+                    from += w;
                 }
             }
         }
+        // (a layer of the grid to a core, each taking the blocks in it in order)
+        let layer = (gw * gd).max(1) as usize;
+        let mut layers: Vec<&mut [u8]> = g.gm.chunks_mut(layer).collect();
+        if !shared.is_empty() {
+            crate::pool::par_each(&mut layers, |y, gm| {
+                let y = y as i32;
+                let (y0, y1) = (lo[1] + y * s, lo[1] + (y + 1) * s);
+                for b in &shared {
+                    let (o, nn) = bx(b);
+                    if o[1] < y1 && o[1] + nn > y0 {
+                        raster_block(&t, (o, nn), lo, s, [0, y, 0], [gw, y + 1, gd], gm);
+                    }
+                }
+            });
+        }
+        drop(tp);
         for &i in &c.cells {
             let m = self.world.mat[i];
             if m != 0 && m != 1 {
@@ -1101,11 +1192,18 @@ impl Game {
         if solid == 0 {
             return;
         }
-        // the piece, then broken on its grid by distance (far: a few huge blocks; near: smaller)
-        let f = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO, scale: s };
         // (a storey that gave way on one side: it turns about its foot, towards that side)
         let tall = (hi[1] - lo[1]) as f32 * VS * 0.5;
         let turn = c.lean * (1.0f32).min(crate::load::LEAN_V / (c.lean.len() * tall).max(1e-3));
+        let total = solid * (s * s * s) as usize;
+        self.lifted.push_back(Lifted { g, lo, s, turn, tall, total, m0 });
+    }
+
+    /// The piece itself, broken on its grid by distance (far: a few huge blocks; near: smaller).
+    fn make_lifted(&mut self, l: Lifted) {
+        let _t = crate::bodies::Tdbg::new("dc_make");
+        let Lifted { g, lo, s, turn, tall, total, m0 } = l;
+        let f = Frame { pos: V3::ZERO, q: Quat::IDENTITY, c: V3::ZERO, scale: s };
         let Some(id) = self.push_grid_body(g, [lo[0] / s, lo[1] / s, lo[2] / s], f, Some(turn * tall), Some(v3(turn.z, 0.0, -turn.x))) else { return };
         self.coarse_made += 1;
         let made = match self.body_index(id) {
@@ -1117,28 +1215,26 @@ impl Game {
             }
             None => Vec::new(),
         };
-        let total = solid * (s * s * s) as usize;
         self.finish_detach(made, total, m0);
     }
 
     /// Air cells below cell (x, y, z) down to the first solid one (at most `max`; past the world's floor too): bricks
     /// the block occupancy says are empty are skipped whole, the rest read cell by cell.
-    pub(crate) fn drop_gap(&mut self, x: i32, y: i32, z: i32, max: i32) -> i32 {
-        let t = self.outskirts.as_ref().map(|o| o.store.terrain.clone());
+    pub(crate) fn drop_gap(w: &World, coarse: &Coarse, t: Option<&Terrain>, (x, y, z): (i32, i32, i32), max: i32) -> i32 {
         let mut g = 0;
-        while g < max && y - g >= self.world.floor() {
+        while g < max && y - g >= w.floor() {
             let cy = y - g;
-            if let Some(t) = &t {
+            if let Some(t) = t {
                 let b = [x.div_euclid(B), cy.div_euclid(B), z.div_euclid(B)];
-                if self.coarse.occ(&self.world, t, (0, b)) & SOLID == 0 && t.heaps_in(b.map(|v| v * B), b.map(|v| v * B + B)).is_empty() {
+                if !coarse.holds(w, t, b) && t.heaps_in(b.map(|v| v * B), b.map(|v| v * B + B)).is_empty() {
                     g += cy - b[1] * B + 1;
                     continue;
                 }
             }
             // (read without making a page for every cell of a long fall)
-            let hit = match &t {
-                Some(t) => crate::rubble::solid(&self.world, t, (x, cy, z)),
-                None => self.world.solid(x, cy, z),
+            let hit = match t {
+                Some(t) => crate::rubble::solid(w, t, (x, cy, z)),
+                None => w.solid(x, cy, z),
             };
             if hit {
                 break;
@@ -1224,16 +1320,22 @@ impl Game {
         // what touches them, brick by brick
         let mut seeds = Vec::new();
         let mut seen: FxSet<[i32; 3]> = FxSet::default();
+        let mut asked: Vec<Blk> = Vec::new();
         for b in &set {
             for d in [[0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]] {
                 let k = [b[0] + d[0], b[1] + d[1], b[2] + d[2]];
-                if !set.contains(&k) && seen.insert(k) && self.coarse.occ(&self.world, t, (0, k)) & SOLID != 0 {
-                    seeds.push(Node { l: 0, k, p: 0 });
+                if !set.contains(&k) && seen.insert(k) {
+                    asked.push((0u8, k));
                 }
             }
         }
+        for (b, on) in asked.iter().zip(self.coarse.solids(&self.world, t, &asked)) {
+            if on {
+                seeds.push(Node { l: 0, k: b.1, p: 0 });
+            }
+        }
         let near = vec![([foot.0[0].div_euclid(B), lo[1].div_euclid(B), foot.0[2].div_euclid(B), (foot.1[0] - 1).div_euclid(B), (hi[1] - 1).div_euclid(B), (foot.1[2] - 1).div_euclid(B)], 0)];
-        self.coarse.searches.push_back(Waiting { s: Search::new(near, seeds), lean });
+        self.coarse.searches.push_back(Waiting { s: Search::new(near, seeds), lean, fine: FxMap::default() });
     }
 
     /// Blow a hole of radius `r` m at global point `c` through everything built (a mega missile, `BIG` rows with
@@ -1364,7 +1466,7 @@ impl Game {
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
         let _t = crate::bodies::Tdbg::new("vs_shell");
         let s = self.coarse.find_shell(&self.world, &t, c, rr, lb);
-        self.coarse.searches.push_back(Waiting { s, lean: V3::ZERO });
+        self.coarse.searches.push_back(Waiting { s, lean: V3::ZERO, fine: FxMap::default() });
     }
 
     /// Carry the waiting searches on by one tick's work, and break off what a finished one found.
@@ -1373,15 +1475,19 @@ impl Game {
         self.coarse.refresh(&self.world, &t);
         let mut work = SEARCH_WORK;
         while let Some(mut j) = self.coarse.searches.pop_front() {
-            if !self.coarse.search(&self.world, &t, &FxMap::default(), &mut j.s, &mut work) {
+            if !self.coarse.search(&self.world, &t, &j.fine, &mut j.s, &mut work) {
                 self.coarse.searches.push_front(j);
                 return;
             }
             let mut comps = std::mem::take(&mut j.s.out);
             // (what another change took meanwhile)
+            let _t = crate::bodies::Tdbg::new("ss_left");
             for c in &mut comps {
-                c.blocks.retain(|b| self.coarse.occ(&self.world, &t, *b) & SOLID != 0);
+                // (every hole empties the cache: a tower's blocks asked one by one were up to 230 ms)
+                let mut left = self.coarse.solids(&self.world, &t, &c.blocks).into_iter();
+                c.blocks.retain(|_| left.next().unwrap());
             }
+            drop(_t);
             comps.retain(|c| c.bound() > 0);
             if comps.is_empty() {
                 continue;
@@ -1392,6 +1498,7 @@ impl Game {
             self.coarse_q.extend(big);
             if !small.is_empty() {
                 self.break_off(small);
+                // (detached from the next tick on)
             }
             return;
         }

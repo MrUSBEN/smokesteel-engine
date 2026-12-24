@@ -2450,7 +2450,7 @@ impl Renderer {
         let _tl = smokesteel_core::bodies::Tdbg::new("lod_step");
         lod.near.clear();
         lod.near.extend(self.near_on.keys());
-        let done = lod.step(&mut os.store, cam, [game.cam_dir.x, game.cam_dir.y, game.cam_dir.z]);
+        let done = lod.step(&mut os.store, cam, [game.cam_dir.x, game.cam_dir.y, game.cam_dir.z], game.heavy);
         for c in std::mem::take(&mut lod.dropped) {
             self.lod_mesh.remove(&c);
             self.lod_old.remove(&c);

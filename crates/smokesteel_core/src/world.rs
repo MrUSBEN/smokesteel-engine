@@ -232,6 +232,15 @@ impl Layer {
         (full, flat, self.pages.len())
     }
 
+    /// Is the page of cell `i` at hand (stored, made before, or not made by a generator at all)?
+    pub fn at_hand(&self, i: usize) -> bool {
+        if !matches!(self.def, Def::Gen { .. }) || self.has_page(i) {
+            return true;
+        }
+        let k = page_key(i);
+        let si = shard_of(k);
+        self.gen.shards[si].lock().unwrap().contains_key(&k) || self.gen.flat[si].lock().unwrap().contains_key(&k)
+    }
     fn gen_page(&self, k: u64) -> Arc<[u8; PS3]> {
         let id = self.gen.id.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(p) = GEN_LAST.with(|l| {
@@ -1140,6 +1149,17 @@ impl World {
     #[inline]
     pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
         self.get(x, y, z) != 0
+    }
+    /// `solid` for effects: pages that would have to be made first come out of `makes`; with none left the cell counts
+    /// as air (the thousands of bits a charge throws made hundreds of pages in one tick, 15 ms).
+    pub fn solid_seen(&self, x: i32, y: i32, z: i32, makes: &mut u32) -> bool {
+        if in_bounds(x, y, z) && y >= self.floor() && !self.mat.at_hand(idx(x, y, z)) {
+            if *makes == 0 {
+                return false;
+            }
+            *makes -= 1;
+        }
+        self.solid(x, y, z)
     }
     /// Solid to fluids: a voxel, or a cell a loose body fills.
     #[inline]

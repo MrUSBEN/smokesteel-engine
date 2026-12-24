@@ -79,7 +79,6 @@ thread_local! {
 /// not take the pool from the main thread, whose loops would then run serially).
 pub fn serial_here() {
     SERIAL.with(|s| s.set(true));
-    behind();
 }
 
 /// This thread runs behind the frame's own from now on: with more threads awake than cores, a frame's chunk waited a

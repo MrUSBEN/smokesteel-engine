@@ -1514,6 +1514,10 @@ impl Ctx {
                     play_sum += play;
                     play_worst = play_worst.max(play);
                     play_slow += (play > 33.3) as u32;
+                    if play > 25.0 && std::env::var_os("SMOKESTEEL_TDBG").is_some() {
+                        let (sp, rp) = (self.r.stats.sync_parts, self.r.stats.record_parts);
+                        println!("SLOWFRAME {play:.1} (gpu wall {wall:.1}): step {:.1}, sync {:.1} {sp:.1?}, record {rp:.1?}", t_step * 1e3, (t_sync - t_step) * 1e3);
+                    }
                     wall_sum += wall;
                     wall_worst = wall_worst.max(wall);
                     up_sum += self.r.stats.upload_kb;

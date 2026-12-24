@@ -268,6 +268,7 @@ fn a_charge_at_the_foot_leaves_the_wall_above() {
     let (low, high) = (count(&g, 1.0, 3.0), count(&g, 10.0, 30.0));
     assert!(low > 0 && high > 0);
     g.explode_r(smokesteel_core::math::v3(x, y, z - 0.2), smokesteel_core::tools::RPG, 5.0, None);
+    g.run_blasts();
     assert!(count(&g, 1.0, 3.0) < low / 4, "a hole at the charge");
     let left = count(&g, 10.0, 30.0);
     assert!(left > high * 9 / 10, "the wall above stands: {left} of {high} cells");
@@ -303,6 +304,7 @@ fn a_blast_leaves_the_same_world_with_warm_or_cold_caches() {
         for _ in 0..12 {
             g.step(1.0 / 60.0);
         }
+        g.run_blasts();
         let after = read(&g);
         assert!(before.map_or(true, |b| b != after), "the blasts changed something");
         after
@@ -330,6 +332,12 @@ fn cut_storey(share: f32) -> (bool, f32) {
         lo[ot] = s.lo[ot] - 2 + k * (s.hi[ot] - s.lo[ot] + 4) / 4;
         hi[ot] = s.lo[ot] - 2 + (k + 1) * (s.hi[ot] - s.lo[ot] + 4) / 4;
         g.apply(0, Cmd::Edit(Op::Brush { shape: Shape::Box, mode: Mode::Carve, mat: 0, lo, hi }));
+    }
+    // the player watches: what falls far off behind them is brought to its end at once (`resolve_far_pieces`)
+    {
+        let c = [0, 1, 2].map(|a| (s.lo[a] + s.hi[a]) as f32 * 0.5 * VS);
+        let d = (c[0] - g.cam_pos.x, c[2] - g.cam_pos.z);
+        g.pl.yaw = (-d.0).atan2(-d.1);
     }
     let mut worst = 0.0f32;
     for i in 0..240 {

@@ -127,8 +127,10 @@ impl Game {
         let t0 = std::time::Instant::now();
         let mut split = [0.0f32; 4];
         self.chain_at = None;
-        self.heaps_out(g, k.crater_r.max(k.level_r).max(k.air_r));
+        { let _t = crate::bodies::Tdbg::new("be_heaps"); self.heaps_out(g, k.crater_r.max(k.level_r).max(k.air_r)); }
+        let tw = crate::bodies::Tdbg::new("be_weigh");
         let stood = self.weigh_ring(at.x, y, at.z, k.level_r.max(if k.air_r > g.y - y { k.air_r } else { 0.0 }));
+        drop(tw);
         if self.outskirts.is_some() && k.air_r > 0.0 {
             // the part of the sphere under the ground: a crater the size of its cut (first, so the support check after
             // the hole sees the ground that is left)
@@ -207,12 +209,20 @@ impl Game {
         self.flash.intensity = s.flash;
         let near = (1.0 - hdist(self.cam_pos, g) / k.push_r).max(0.0);
         self.trauma = (self.trauma + near).min(1.0);
+        // (what other big changes left to do waits for the next tick)
+        self.heavy |= self.outskirts.is_some();
     }
 
     /// What of `stood` a scar has just levelled comes down as rubble.
     fn spill_levelled(&mut self, stood: &[(V3, f32, u8)], at: V3) {
+        let _t = crate::bodies::Tdbg::new("be_spill");
         let Some(t) = self.outskirts.as_ref().map(|o| o.store.terrain.clone()) else { return };
-        let gone: Vec<_> = stood.iter().filter(|e| { let c = (e.0 + v3(0.01, 0.01, 0.01)).cell(); t.cell(c.0, c.1, c.2) == 0 }).copied().collect();
+        let mut parts: Vec<Vec<(V3, f32, u8)>> = vec![Vec::new(); stood.len().div_ceil(128)];
+        crate::pool::par_each(&mut parts, |q, out| {
+            let some = &stood[q * 128..(q * 128 + 128).min(stood.len())];
+            out.extend(some.iter().filter(|e| { let c = (e.0 + v3(0.01, 0.01, 0.01)).cell(); t.cell(c.0, c.1, c.2) == 0 }));
+        });
+        let gone = parts.concat();
         self.spill_parts(gone, at, 6.0);
     }
 
@@ -222,6 +232,7 @@ impl Game {
     /// Returns ms spent on the store, the columns, the cut, and the cells cut.
     pub(crate) fn apply_scar(&mut self, sc: Scar) -> [f32; 4] {
         use crate::store::{Chunk, SC};
+        let _t = crate::bodies::Tdbg::new("be_scar");
         let ta = std::time::Instant::now();
         let Some(os) = self.outskirts.as_mut() else { return [0.0; 4] };
         os.store.terrain.add_scar(sc);
@@ -246,13 +257,9 @@ impl Game {
                 os.store.saved.push(k);
             }
         }
-        if sc.ball.is_some() {
-            self.world.mat.regen_box(lo, hi);
-            self.world.shade.regen_box(lo, hi);
-        } else {
-            self.world.mat.regen();
-            self.world.shade.regen();
-        }
+        // (only what it reaches: a charge's crater threw out every page made so far, and the next ticks made them again)
+        self.world.mat.regen_box(lo, hi);
+        self.world.shade.regen_box(lo, hi);
         let tb = std::time::Instant::now();
         { let _t = crate::bodies::Tdbg::new("sc_cols"); self.cols.scar(&self.world, lo, hi); }
         let tc = std::time::Instant::now();
@@ -286,22 +293,25 @@ impl Game {
             let before = cut_n;
             let Ok(q) = cols_k.binary_search(&(x0, z0)) else { continue };
             let col = &cuts[q];
-            for z in z0..z0 + cs {
-                for x in x0..x0 + cs {
-                    let Some(cut) = col[((x - x0) + cs * (z - z0)) as usize] else { continue };
-                    let ya = ((cut.from / VS).ceil() as i32).max(y0);
-                    for y in ya..((cut.to / VS).floor() as i32).min(y0 + cs) {
-                        let i = crate::world::idx(x, y, z);
-                        if self.world.mat[i] == 0 {
-                            continue;
-                        }
-                        self.world.mat[i] = 0;
-                        self.world.shade[i] = 0;
-                        self.world.crack[i] = 0;
-                        self.world.burn[i] = 0;
-                        cut_n += 1;
+            // (straight in the page: looked up cell by cell this was most of a crater's 25 ms)
+            let mut out: Vec<usize> = Vec::new();
+            {
+                let page = self.world.mat.page(c).unwrap();
+                for k in 0..(cs * cs) as usize {
+                    let Some(cut) = col[k] else { continue };
+                    let ya = ((cut.from / VS).ceil() as i32).max(y0) - y0;
+                    let yb = ((cut.to / VS).floor() as i32).min(y0 + cs) - y0;
+                    out.extend((ya..yb).map(|y| k + (cs * cs * y) as usize).filter(|&q| page[q] != 0));
+                }
+            }
+            if !out.is_empty() {
+                for layer in [&mut self.world.mat, &mut self.world.shade, &mut self.world.crack, &mut self.world.burn] {
+                    if layer.has_page(c) {
+                        let p = layer.page_mut(c);
+                        out.iter().for_each(|&q| p[q] = 0);
                     }
                 }
+                cut_n += out.len();
             }
             if cut_n > before {
                 // the page's chunk and its neighbours (the two opposite corners mark both sides on every axis)
