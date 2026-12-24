@@ -203,6 +203,9 @@ impl Game {
         // for the next pass.
         // attention: far cells go to the resolve queue (charred and put out, a few thousand a tick, with a stand-in
         // plume), hidden ones burn fast-forwarded; only what is near and in view burns at its own pace
+        if !self.detail_on(crate::detail::FIRE_CELLS) {
+            self.fires_to_blocks(BLOCKS_PER_PASS);
+        }
         let eye = self.eye();
         if eye.big {
             self.fire_class_n += 1;
@@ -694,7 +697,7 @@ impl Game {
     }
 
     /// A burning world voxel whose fire clock ran out: charred black, out, and cooled under its ignition point.
-    fn put_out_world(&mut self, k: usize) {
+    pub(crate) fn put_out_world(&mut self, k: usize) {
         if self.fires.remove(&k).is_none() {
             return;
         }
@@ -772,7 +775,7 @@ impl Game {
                 continue;
             }
             // big burning pieces burn by zones (`burnzone`): one step per zone instead of per cell
-            if self.bodies[bi].zones.is_none() && self.bodies[bi].fire.len() > crate::burnzone::ZONE_ON {
+            if self.bodies[bi].zones.is_none() && (self.bodies[bi].fire.len() > crate::burnzone::ZONE_ON || !self.detail_on(crate::detail::FIRE_CELLS)) {
                 crate::burnzone::zone_body(&mut self.bodies[bi], amb);
             }
             if self.bodies[bi].zones.is_some() {

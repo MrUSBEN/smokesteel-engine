@@ -468,6 +468,20 @@ impl DbgView {
 
     fn systems_ui(&mut self, ui: &mut egui::Ui, g: &mut Game) {
         egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+            ui.label(RichText::new("Detail sims (what project.txt lists; here for this game only)").strong());
+            let now = self.project.asked.unwrap_or(g.detail());
+            let mut set = now;
+            for (i, d) in smokesteel_core::detail::DETAILS.iter().enumerate() {
+                let mut on = set >> i & 1 != 0;
+                if ui.checkbox(&mut on, d.name).on_hover_text(format!("{}\nOff: {}", d.desc, d.off)).changed() {
+                    set ^= 1 << i;
+                }
+            }
+            if set != now {
+                // (between steps: this draws a blend of two ticks)
+                self.project.asked = Some(set);
+            }
+            ui.separator();
             for s in probe::systems() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(s.name).strong());

@@ -224,6 +224,7 @@ impl State {
         let real = (now - self.last).as_secs_f32();
         let raw = real.min(0.05);
         self.last = now;
+        self.dbg.project.apply(&mut self.game);
         // fixed 60 Hz sim; frames between ticks draw a blend of the last two (`present.rs`)
         let mut alpha = 1.0;
         let mut ticks = 0;

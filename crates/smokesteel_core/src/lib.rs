@@ -59,6 +59,7 @@ pub mod moisture;
 pub mod nav;
 pub mod outskirts;
 pub mod radiation;
+pub mod detail;
 pub mod electric;
 pub mod hands;
 pub mod gasgun;

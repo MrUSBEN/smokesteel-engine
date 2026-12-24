@@ -21,6 +21,7 @@
 //!   shop | close | pause       open the shop / close it / pause
 //!   ui on|off                  draw the HUD or not
 //!   shadows on|off             toggle sun shadows
+//!   detail all|none|NAMES      run with these detail sims, the rest on the coarse core (names: core detail.rs)
 //!   shot FILE                  save a screenshot now
 //!   expect NAME OP V           QA check: a metric (see `metric`) compared with < <= > >= == != ; logs PASS/FAIL
 //!   soak S SEED                QA: S seconds of seeded random input, checks every second for broken state
@@ -166,6 +167,8 @@ impl Ctx {
             "zoned" => g.bodies.iter().filter(|b| b.zones.is_some()).count() as f64,
             "body_mass" => g.bodies.iter().map(|b| b.m).sum::<f32>() as f64,
             "hot" => g.heat.len() as f64,
+            // detail sims that are off and still hold something (must be 0 after a tick)
+            "detail_left" => g.detail_left().len() as f64,
             "money" => g.money as f64,
             "tick" => g.tick as f64,
             "wet" => g.weather.wet as f64,
@@ -449,6 +452,7 @@ impl Ctx {
             "outskirts" => {
                 // the big-world sandbox (all tools)
                 self.game = Game::new_outskirts(1);
+                self.dbg.project.apply(&mut self.game);
                 self.r.load_world(&mut self.game);
                 self.game.start(true);
                 self.step(DT);
@@ -1168,6 +1172,7 @@ impl Ctx {
                 match parts.get(1).copied() {
                     Some("reload") => {
                         let ch = self.dbg.project.poll(true);
+                        self.dbg.project.apply(&mut self.game);
                         self.log.push(format!("project reload: {:?}", ch));
                     }
                     Some("save") => {
@@ -1176,6 +1181,15 @@ impl Ctx {
                     _ => {}
                 }
                 self.log.push(format!("project {:?}: {}", self.dbg.project.root, self.dbg.project.msg));
+            }
+            // detail all|none|NAME[, NAME ...]: run with these detail sims (smokesteel_core::detail); the others hand over
+            "detail" => {
+                let (set, bad) = smokesteel_core::detail::parse(&parts[1..].join(" "));
+                if !bad.is_empty() || parts.len() < 2 {
+                    return Err(format!("detail: all, none or names of {} (not {bad:?})", smokesteel_core::detail::DETAILS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")));
+                }
+                self.game.set_detail(set);
+                self.log.push(format!("detail sims: {}", smokesteel_core::detail::names(set)));
             }
             "say" => self.debug.print(parts[1..].join(" ")),
             // debug layer (see dbgview): overlay FIELD|off, vectors ID|off, shapes ID..|off, slice x|y|z V|off,
@@ -1677,6 +1691,7 @@ pub fn main(args: &[String]) {
     r.load_world(&mut game);
     let egui = EguiPainter::new(&r.device, r.format);
     let mut c = Ctx { game, r, hud: Hud::new(), egui, ui: true, t: 0.0, log: Vec::new(), shots: 0, debug: crate::debug::Debug::new(), dbg: crate::dbgview::DbgView::new(), ed: crate::editor::Editor::default(), fails: 0, spam: None };
+    c.dbg.project.apply(&mut c.game);
     // no fade-in animations in still shots
     c.hud.ctx.style_mut(|s| s.animation_time = 0.0);
     c.log.push(format!("GPU {} · load {:?}", c.r.adapter_name, t0.elapsed()));

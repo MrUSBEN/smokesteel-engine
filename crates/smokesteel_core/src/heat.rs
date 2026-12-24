@@ -214,6 +214,13 @@ impl Game {
         if m == 0 || (!mt.melts() && mt.ignite <= 0.0) || mt.class & (class::LOOT | class::FIXED) != 0 {
             return Heated::Nothing;
         }
+        if !self.detail_on(crate::detail::HEAT) {
+            let burning = self.fires.contains_key(&k);
+            let Some(e) = self.heat_once(m, j, max, burning) else { return Heated::Nothing };
+            let r = self.set_cell_e(k, e);
+            self.heat.remove(&k);
+            return r;
+        }
         let lk = mt.therm.lk();
         let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
         let was = self.cell_e(k);
@@ -239,7 +246,7 @@ impl Game {
     pub fn add_heat_world(&mut self, k: usize, j: f32) -> Heated {
         let m = self.world.mat[k];
         let mt = material(m);
-        if m == 0 || mt.class & (class::LOOT | class::FIXED) != 0 {
+        if m == 0 || mt.class & (class::LOOT | class::FIXED) != 0 || !self.detail_on(crate::detail::HEAT) {
             return Heated::Nothing;
         }
         let e = self.cell_e(k) + j / mt.therm.c().max(1.0);
@@ -290,6 +297,13 @@ impl Game {
         if m == 0 || (!mt.melts() && mt.ignite <= 0.0) || mt.class & class::LOOT != 0 {
             return Heated::Nothing;
         }
+        if !self.detail_on(crate::detail::HEAT) {
+            let burning = b.fire.contains_key(&k);
+            let Some(e) = self.heat_once(m, j, max, burning) else { return Heated::Nothing };
+            let r = self.set_body_e(bi, k, e);
+            self.bodies[bi].heat.remove(&k);
+            return r;
+        }
         let lk = mt.therm.lk();
         let e_max = if mt.melts() && max >= mt.melt { max + lk } else { max };
         let was = b.heat.get(&k).copied().unwrap_or(amb);
@@ -315,7 +329,7 @@ impl Game {
         let b = &self.bodies[bi];
         let m = b.gm[k];
         let mt = material(m);
-        if m == 0 || mt.class & class::LOOT != 0 {
+        if m == 0 || mt.class & class::LOOT != 0 || !self.detail_on(crate::detail::HEAT) {
             return Heated::Nothing;
         }
         let e = b.heat.get(&k).copied().unwrap_or(self.ambient) + j / mt.therm.c().max(1.0);

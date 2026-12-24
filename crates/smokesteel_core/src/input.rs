@@ -26,6 +26,8 @@ pub enum Cmd {
     Edit(crate::edit::Op),
     Undo,
     Redo,
+    /// Run with these detail sims (`detail::DETAILS`, a bit each).
+    Detail(u32),
 }
 
 /// A command stamped with the tick it arrived in and who sent it.
@@ -70,12 +72,16 @@ impl Game {
             Cmd::Edit(op) => self.edit(op),
             Cmd::Undo => self.undo_edit(),
             Cmd::Redo => self.redo_edit(),
+            Cmd::Detail(set) => self.apply_detail(set),
         }
     }
 
     /// Start recording commands from this tick on.
     pub fn start_recording(&mut self) {
-        self.recording = Some(Recording { seed: self.seed, cmds: Vec::new() });
+        // (a fresh game runs every detail sim)
+        let set = self.detail();
+        let cmds = if set == crate::detail::ALL { Vec::new() } else { vec![Stamped { tick: self.tick, player: 0, cmd: Cmd::Detail(set) }] };
+        self.recording = Some(Recording { seed: self.seed, cmds });
     }
 
     pub fn stop_recording(&mut self) -> Option<Recording> {
@@ -126,6 +132,9 @@ impl Game {
         mix(q(self.pl.p.x));
         mix(q(self.pl.p.y));
         mix(q(self.pl.p.z));
+        if self.detail() != crate::detail::ALL {
+            mix(self.detail() as u64);
+        }
         h
     }
 }

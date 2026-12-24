@@ -114,7 +114,7 @@ impl Game {
     /// `react`, also returning how much agent the reactions used up (see `Reaction::uses`).
     pub fn react_use(&mut self, at: Cell, a: Agent, s: f32, dt: f32) -> (Heated, f32) {
         let mut used = 0.0;
-        if s <= 0.0 || self.is_frozen(crate::probe::sys::REACTIONS) {
+        if s <= 0.0 || self.is_frozen(crate::probe::sys::REACTIONS) || !self.detail_on(crate::detail::CHEMISTRY) {
             return (Heated::Nothing, used);
         }
         let (m, t, key) = match at {
@@ -172,6 +172,21 @@ impl Game {
             self.reacting.map.retain(|&(b, k), &mut (m, _)| if b == 0 { w.mat[k] == m } else { bodies.iter().any(|x| x.id + 1 == b && k < x.grid_len() && x.cell_at(k).0 == m) });
         }
         (out, used)
+    }
+
+    /// Cell `at`, partly reacted while it was `m`, goes the rest of the way at once (chemistry turned off).
+    pub(crate) fn react_end(&mut self, at: Cell, m: u8) {
+        let (now, t, key) = match at {
+            Cell::World(k) => (self.world.mat[k], self.cell_temp(k), (0, k)),
+            Cell::Body(bi, k) if k < self.bodies[bi].grid_len() => (self.bodies[bi].cell_at(k).0, self.body_temp(bi, k), (self.bodies[bi].id + 1, k)),
+            _ => return,
+        };
+        // (what reacted with it is not kept: the first row that could have)
+        let row = REACTIONS.iter().find(|r| material(m).chem & r.target != 0 && t >= r.min_t).copied();
+        if let Some(r) = row.filter(|_| now == m && m != 0) {
+            let roll = crate::world::hash(key.1 as i32, key.0 as i32, 77);
+            self.react_product(at, m, if roll < r.keep { r.product } else { Product::Gone });
+        }
     }
 
     fn cell_at(&self, at: Cell) -> crate::math::V3 {

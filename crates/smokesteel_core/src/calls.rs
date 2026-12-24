@@ -244,7 +244,9 @@ impl Game {
                     let mt = crate::material::material(self.world.mat[k]);
                     if mt.ignite > 0.0 && mt.fuel > 0.0 {
                         self.fires.insert(k, mt.fuel);
-                        self.heat.insert(k, mt.ignite);
+                        if self.detail_on(crate::detail::HEAT) {
+                            self.heat.insert(k, mt.ignite);
+                        }
                         lit += 1;
                     }
                 }

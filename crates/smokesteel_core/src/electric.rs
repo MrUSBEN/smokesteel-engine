@@ -107,6 +107,9 @@ impl Game {
 
     /// Note a voxel placed at world cell `k`: a new source, or something the network should take in.
     pub fn elec_note(&mut self, k: usize) {
+        if !self.detail_on(crate::detail::ELECTRICITY) {
+            return;
+        }
         let mt = material(self.world.mat[k]);
         if mt.volts != 0.0 && !self.elec.sources.contains(&k) {
             self.elec.sources.push(k);

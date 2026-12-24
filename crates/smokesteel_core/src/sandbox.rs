@@ -761,7 +761,7 @@ impl Game {
         // reactive fluids (acid) work on the loose bodies they touch whatever their temperature
         let mut reactive = [false; 32];
         let mut corrosive = [false; 32];
-        for r in crate::react::REACTIONS.iter() {
+        for r in crate::react::REACTIONS.iter().filter(|_| self.detail_on(crate::detail::CHEMISTRY)) {
             if let crate::react::Agent::Fluid(k) = r.agent {
                 reactive[k as usize & 31] = true;
                 if r.target & crate::material::chem::ORGANIC != 0 {
@@ -996,12 +996,16 @@ impl Game {
             }
             self.add_heat_world(k, q);
         }
+        // (no cell keeps a temperature without the heat sim)
+        let warm = self.detail_on(crate::detail::HEAT);
         for k in lit {
             let mt = material(self.world.mat[k]);
             if mt.ignite > 0.0 && !self.fires.contains_key(&k) {
                 self.fires.insert(k, mt.fuel);
-                let e = self.cell_e(k).max(mt.ignite);
-                self.heat.insert(k, e);
+                if warm {
+                    let e = self.cell_e(k).max(mt.ignite);
+                    self.heat.insert(k, e);
+                }
             }
         }
         for (bi, k) in lit_b {
@@ -1010,8 +1014,10 @@ impl Game {
             let mt = material(b.gm[k]);
             if mt.ignite > 0.0 && !b.fire.contains_key(&k) && b.gb[k] != crate::fire::ASH {
                 b.fire.insert(k, mt.fuel);
-                let e = b.heat.get(&k).copied().unwrap_or(amb).max(mt.ignite);
-                b.heat.insert(k, e);
+                if warm {
+                    let e = b.heat.get(&k).copied().unwrap_or(amb).max(mt.ignite);
+                    b.heat.insert(k, e);
+                }
             }
         }
         let mut split: Vec<u32> = Vec::new();
@@ -1169,7 +1175,7 @@ impl Game {
                     self.mark_cast(k);
                     // it keeps the heat it set with: a fresh casting is still hot (or a fresh ice block cold)
                     let t = self.water.temp_of(i);
-                    if (t - amb).abs() > 0.5 {
+                    if (t - amb).abs() > 0.5 && warm {
                         self.heat.insert(k, t.min(material(fd.freeze).melt));
                     }
                 }

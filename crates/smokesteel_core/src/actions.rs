@@ -381,7 +381,7 @@ impl Game {
             let (t0, t1) = (self.beam_watch.1, res.hot_t);
             self.beam_watch = (self.now, t1);
             let m = res.hot_m;
-            if t1 - t0 < 15.0 && t1 < crate::heat::goal_t(m) && self.now - self.beam_hint_t > 1.4 {
+            if t1 - t0 < 15.0 && t1 < crate::heat::goal_t(m) && self.detail_on(crate::detail::HEAT) && self.now - self.beam_hint_t > 1.4 {
                 self.beam_hint_t = self.now;
                 let mt = material(m);
                 self.set_hint(format!("{} holds at {:.0} °C — it sheds heat as fast as the {} gives it", mt.name, t1, low(tl.name)), HintKind::Plain);

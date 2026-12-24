@@ -3,3 +3,5 @@
 # prefabs/  saved voxel pieces from edit mode
 # levels/   generator settings + hand edits
 name = Smokesteel
+# detail sims this game uses (all | none | names; no line = none, the coarse core only). Edit while it runs.
+detail = chemistry, heat, soft, electricity, radiation, moisture, fire-cells, casting, gas, particles

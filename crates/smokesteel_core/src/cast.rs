@@ -35,7 +35,7 @@ impl Game {
     /// Remember world cell `k` as formed by a process just now.
     pub(crate) fn mark_cast(&mut self, k: usize) {
         let m = self.world.mat[k];
-        if m > 1 && material(m).class & class::GRAIN == 0 {
+        if m > 1 && material(m).class & class::GRAIN == 0 && self.detail_on(crate::detail::CASTING) {
             self.cast.insert(k, self.now);
         }
     }

@@ -244,7 +244,7 @@ impl Game {
     /// What has not ended as it should: a line for each (`unfinished` in headless scripts, F3).
     pub fn unfinished(&self) -> Vec<String> {
         let om = self.world_origin();
-        let mut out = Vec::new();
+        let mut out = self.detail_left();
         for i in 0..self.bodies.len() {
             let b = &self.bodies[i];
             let p = b.pos + om;

@@ -447,6 +447,7 @@ impl GasGrid {
         self.coarse.clear();
         self.known.clear();
         self.boxes.clear();
+        self.hot_ahead = None;
         self.active = false;
         self.total = [0.0; NGAS];
     }
@@ -582,6 +583,10 @@ impl Game {
             self.vapour_puffs(p, s, litres);
             return;
         }
+        if !self.detail_on(crate::detail::GAS) {
+            self.vapour_puffs(p, s, litres);
+            return;
+        }
         if self.gas_far(p, GAS_NEAR_M) {
             if s == gas::SMOKE {
                 self.far_smoke(p, litres, 1.0);
@@ -630,13 +635,13 @@ impl Game {
     }
 
     /// Soot or steam (`emit_gas`) as drifting puffs, one per `VAPOUR_PUFF_L` on average (effect stream).
-    fn vapour_puffs(&mut self, p: V3, s: u8, litres: f32) {
+    pub(crate) fn vapour_puffs(&mut self, p: V3, s: u8, litres: f32) {
         const VAPOUR_PUFF_L: f32 = 40.0;
         self.vapour_l += litres;
         while self.vapour_l > VAPOUR_PUFF_L {
             self.vapour_l -= VAPOUR_PUFF_L;
             let r = &mut self.fx.erng;
-            let c = if s == gas::STEAM { [0.86, 0.88, 0.9] } else { let g = 0.22 + r.f() * 0.06; [g, g * 0.97, g * 0.95] };
+            let c = if s == gas::STEAM { [0.86, 0.88, 0.9] } else if s == gas::SMOKE { let g = 0.22 + r.f() * 0.06; [g, g * 0.97, g * 0.95] } else { crate::fx::hex(GASES[s as usize].color) };
             let q = v3(p.x + r.r(0.05), p.y + 0.05, p.z + r.r(0.05));
             let v = v3(r.r(0.1), 0.25 + r.f() * 0.25, r.r(0.1));
             let life = 2.5 + r.f() * 2.0;
@@ -647,7 +652,7 @@ impl Game {
     /// Warm the air around `p` by `k` kelvin (a flame or hot surface heating the cell it is in).
     pub fn warm_air(&mut self, p: V3, k: f32) {
         let (x, y, z) = gcell(p);
-        if !self.gas.has(x, y, z) || k <= 0.0 || self.gas_far(p, GAS_NEAR_M) {
+        if !self.gas.has(x, y, z) || k <= 0.0 || self.gas_far(p, GAS_NEAR_M) || !self.detail_on(crate::detail::GAS) {
             return;
         }
         let i = gidx(x, y, z);
@@ -723,6 +728,10 @@ impl Game {
             }).collect();
             let now = self.now;
             self.rooms.step(tick, now, &boxes);
+        }
+        // (only the rooms' air without the grid)
+        if !self.detail_on(crate::detail::GAS) {
+            return;
         }
         self.step_coarse_warm(tick);
         if !self.gas.active {
@@ -1411,6 +1420,9 @@ impl Game {
 
     /// `kg` of water condensed out of gas cell (x, y, z): onto the solid voxels in it, else gone as mist.
     fn condense_into(&mut self, x: i32, y: i32, z: i32, kg: f32) {
+        if !self.detail_on(crate::detail::MOISTURE) {
+            return;
+        }
         // the gas cell's voxels read in one go; each that soaks takes its share directly (what one cannot hold goes
         // on through `soak`, which spreads it to its neighbours)
         let lo = [x * GC, y * GC, z * GC];

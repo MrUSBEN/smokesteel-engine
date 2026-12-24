@@ -45,9 +45,17 @@ pub struct Radiation {
 impl Game {
     /// Note a voxel placed or changed at world cell `k` that might be radioactive.
     pub fn rad_note(&mut self, k: usize) {
-        if material(self.world.mat[k]).activity > 0.0 && !self.rad.sources.contains(&k) {
+        if self.detail_on(crate::detail::RADIATION) && material(self.world.mat[k]).activity > 0.0 && !self.rad.sources.contains(&k) {
             self.rad.sources.push(k);
         }
+    }
+
+    /// Radiation turned off: no sources, no dose rate. Doses taken and how far each source has decayed stay.
+    pub(crate) fn end_radiation(&mut self) {
+        self.rad.sources.clear();
+        self.rad.clusters.clear();
+        self.rad.scanned = false;
+        self.rad.player_rate = 0.0;
     }
 
     /// Share of gamma rays that get from `a` to `b` through what is in between.

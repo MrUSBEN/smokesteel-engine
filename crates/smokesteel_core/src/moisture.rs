@@ -52,6 +52,9 @@ impl Game {
     /// Soak `kg` of water into world cell `k` and, past what it holds, its neighbours (up to a dozen cells). Returns
     /// what did not fit.
     pub fn soak(&mut self, k: usize, kg: f32) -> f32 {
+        if !self.detail_on(crate::detail::MOISTURE) {
+            return kg;
+        }
         let mut left = kg;
         let mut queue = vec![k];
         let mut seen = vec![k];
@@ -84,6 +87,9 @@ impl Game {
 
     /// Room left (kg) for water in cell `k` and the dozen cells it would wick into.
     pub fn soak_room(&self, k: usize) -> f32 {
+        if !self.detail_on(crate::detail::MOISTURE) {
+            return 0.0;
+        }
         let mut room = 0.0;
         let mut queue = vec![k];
         let mut qi = 0;

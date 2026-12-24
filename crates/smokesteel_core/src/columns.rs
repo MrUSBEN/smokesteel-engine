@@ -811,14 +811,15 @@ impl Columns {
     }
 
     /// Pour `vol` m³ of fluid `kind` at `p` (global m): it lands on the bed of the column under `p`.
-    pub fn add(&mut self, w: &World, p: V3, vol: f32, kind: u8, e: Option<f32>) {
+    /// Returns false if there is only wall (nothing poured).
+    pub fn add(&mut self, w: &World, p: V3, vol: f32, kind: u8, e: Option<f32>) -> bool {
         if vol <= 0.0 || !col_ok(kind) {
-            return;
+            return false;
         }
         let key = page_key(p.x, p.z);
         // water into open water is part of it
         if kind == crate::fluids::fluid::WATER && !self.map.contains_key(&key) && self.lake_level(p.x, p.z).is_some_and(|l| p.y < l + 0.3) {
-            return;
+            return true;
         }
         let i = self.make_now(w, key, p.y + 0.5);
         let fd = &FLUIDS[kind as usize];
@@ -827,7 +828,7 @@ impl Columns {
         let (ox, oz) = pg.origin();
         let ci = (((p.x - ox) / pg.s) as usize).min(pg.n - 1) + pg.n * (((p.z - oz) / pg.s) as usize).min(pg.n - 1);
         if pg.bed[ci] >= WALL {
-            return;
+            return false;
         }
         let a = pg.s * pg.s;
         let mut out = Events::default();
@@ -838,6 +839,7 @@ impl Columns {
         pg.ver = pg.ver.wrapping_add(1);
         self.ev.boiled.append(&mut out.boiled);
         self.freeze_q.append(&mut out.freeze);
+        true
     }
 
     /// Heat `mj` (MJ, − = cold) into the skin of the column under `p` (what a drop of another liquid traded with it):
@@ -2049,7 +2051,7 @@ impl crate::game::Game {
         /// Splash particles in flight at most over all blasts (a meteor shower on a lake: 100 blasts in 12 s). Most of
         /// the look is the drawn spray and ring (`Fx::spray`, `ripples`), not simulated water.
         const IN_FLIGHT: usize = 250;
-        if self.cols.pages.is_empty() && self.outskirts.is_none() {
+        if self.cols.pages.is_empty() && self.outskirts.is_none() || !self.detail_on(crate::detail::PARTICLES) {
             return;
         }
         let room = (crate::fluids::WMAX - crate::fluids::GRAIN_RESERVE).saturating_sub(self.water.n).min(IN_FLIGHT.saturating_sub(self.water.n));

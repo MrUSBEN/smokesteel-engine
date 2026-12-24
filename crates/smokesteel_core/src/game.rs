@@ -521,6 +521,12 @@ pub struct Game {
     pub(crate) melt_push: V3,
     /// Debug: systems held still (`probe::sys` bits) and the event log.
     pub frozen: u32,
+    /// Optional sims that run, a bit per `detail::DETAILS` row (`set_detail`).
+    pub(crate) detail: u32,
+    /// Fire cells off: when the last cell set alight was handed to its block (`fires_to_blocks`).
+    pub(crate) fires_clear: f32,
+    /// Which reading of the project's `detail` line this game runs (0: none yet; kept by the app).
+    pub detail_ver: u32,
     pub events: crate::probe::Events,
     /// Gases in the air (see `gas`) and water in solids (see `moisture`).
     pub gas: crate::gas::GasGrid,
@@ -785,6 +791,9 @@ impl Game {
             flame_aim_t: 1.0,
             melt_push: V3::ZERO,
             frozen: 0,
+            detail: crate::detail::ALL,
+            fires_clear: 0.0,
+            detail_ver: 0,
             cmd_log: None,
             edits: Default::default(),
             buildings: Vec::new(),
@@ -1308,6 +1317,7 @@ impl Game {
         { let _t = crate::bodies::Tdbg::new("ex_slicers"); self.update_slicers(dt); }
         { let _t = crate::bodies::Tdbg::new("ex_puffs"); self.update_puffs(dt); }
         self.prof.explosives = lap(&mut t);
+        use crate::detail;
         use crate::probe::sys;
         if !self.is_frozen(sys::BODIES) {
             self.update_bodies(dt);
@@ -1318,7 +1328,12 @@ impl Game {
         }
         self.prof.bodies = lap(&mut t);
         let mut th = std::time::Instant::now();
-        if !self.is_frozen(sys::THERMAL) {
+        if !self.detail_on(detail::HEAT) {
+            // (whatever still writes a temperature: nothing cools it)
+            if !self.heat.is_empty() {
+                self.heat.clear();
+            }
+        } else if !self.is_frozen(sys::THERMAL) {
             self.update_thermal(dt);
         }
         self.prof.therm = lap(&mut th);
@@ -1332,7 +1347,11 @@ impl Game {
         self.update_hinges(dt);
         let mut tw = std::time::Instant::now();
         if !self.is_frozen(sys::FLUIDS) {
-            self.update_water(dt);
+            if self.detail_on(detail::PARTICLES) {
+                self.update_water(dt);
+            } else {
+                self.update_drops(dt);
+            }
         }
         self.prof.wsolve = lap(&mut tw);
         let mut tc = std::time::Instant::now();
@@ -1342,11 +1361,11 @@ impl Game {
         self.prof.cols = lap(&mut tc);
         self.prof.water = lap(&mut t);
         let mut tw = std::time::Instant::now();
-        if !self.is_frozen(sys::FLUIDS) {
+        if !self.is_frozen(sys::FLUIDS) && self.detail_on(detail::PARTICLES) {
             self.settle_fluids(dt);
         }
         self.prof.wsettle = lap(&mut tw);
-        if !self.is_frozen(sys::CASTS) {
+        if !self.is_frozen(sys::CASTS) && self.detail_on(detail::CASTING) {
             self.update_casts(dt);
         }
         if !self.is_frozen(sys::SAND) {
@@ -1390,20 +1409,22 @@ impl Game {
         self.gas.ticked = false;
         if !self.is_frozen(sys::GAS) {
             self.update_gas(dt);
-            self.gas_haze(dt);
+            if self.detail_on(detail::GAS) {
+                self.gas_haze(dt);
+            }
         }
         self.prof.gas = lap(&mut tg);
-        if !self.is_frozen(sys::MOISTURE) {
+        if !self.is_frozen(sys::MOISTURE) && self.detail_on(detail::MOISTURE) {
             self.update_moisture(dt);
         }
-        if !self.is_frozen(sys::RADIATION) {
+        if !self.is_frozen(sys::RADIATION) && self.detail_on(detail::RADIATION) {
             self.update_radiation(dt);
         }
-        if !self.is_frozen(sys::ELECTRIC) {
+        if !self.is_frozen(sys::ELECTRIC) && self.detail_on(detail::ELECTRICITY) {
             self.update_electric(dt);
         }
         let _ = lap(&mut tg);
-        if !self.is_frozen(sys::SOFT) {
+        if !self.is_frozen(sys::SOFT) && self.detail_on(detail::SOFT) {
             self.update_softs(dt);
         }
         self.prof.softs = lap(&mut tg);

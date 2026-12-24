@@ -129,7 +129,7 @@ impl Game {
         }
         // gas: carried a cell downwind as fast as the jet goes
         let mut t = 0.1;
-        while t < len {
+        while t < len && self.detail_on(crate::detail::GAS) {
             let v = Self::jet_speed(v0, t);
             let frac = v * dt / GSIZE;
             let r = R0 + SPREAD * t;

@@ -49,10 +49,12 @@ pub struct SoftDef {
     pub tear: f32,
     /// Heat (J) a point takes from a flame before it burns through (0 = never: steel).
     pub burn_j: f32,
+    /// Material of the stiff piece it is with the soft sim off (`detail.rs`).
+    pub stiff: u8,
 }
 
 const fn s(name: &'static str, kind: SoftKind, color: u32, seg: f32, radius: f32, mass: f32) -> SoftDef {
-    SoftDef { name, kind, color, seg, radius, mass, stretch: 1.0, bend: 0.0, pressure: 0.0, damping: 0.05, friction: 0.5, tear: 0.0, burn_j: 0.0 }
+    SoftDef { name, kind, color, seg, radius, mass, stretch: 1.0, bend: 0.0, pressure: 0.0, damping: 0.05, friction: 0.5, tear: 0.0, burn_j: 0.0, stiff: crate::material::id::VELVET }
 }
 
 pub mod soft {
@@ -83,17 +85,17 @@ pub static SOFTS: crate::live::LiveTable<SoftDef, 7> = crate::live::LiveTable::n
     // hemp rope: light, limp, burns through
     SoftDef { bend: 0.02, burn_j: 2500.0, tear: 3.0, ..s("Rope", SoftKind::Strand, 0xb08a5a, 0.05, 0.022, 0.012) },
     // steel cable: heavier and a little springy; a flame only heats it
-    SoftDef { bend: 0.12, friction: 0.3, ..s("Steel cable", SoftKind::Strand, 0x8a9097, 0.05, 0.016, 0.03) },
+    SoftDef { bend: 0.12, friction: 0.3, stiff: crate::material::id::STEEL_BARS, ..s("Steel cable", SoftKind::Strand, 0x8a9097, 0.05, 0.016, 0.03) },
     // chain: heavy links, no stretch, no bend
-    SoftDef { friction: 0.35, damping: 0.03, ..s("Chain", SoftKind::Chain, 0x6a6e74, 0.06, 0.03, 0.09) },
+    SoftDef { friction: 0.35, damping: 0.03, stiff: crate::material::id::STEEL_BARS, ..s("Chain", SoftKind::Chain, 0x6a6e74, 0.06, 0.03, 0.09) },
     // heavy velvet curtain: drapes, burns, tears when pulled hard
     SoftDef { stretch: 0.95, bend: 0.04, damping: 0.4, friction: 0.7, tear: 3.0, burn_j: 600.0, ..s("Curtain", SoftKind::Sheet, 0x8a2a3a, 0.08, 0.008, 0.006) },
     // light flag cloth: wind lifts it
     SoftDef { stretch: 0.95, bend: 0.02, damping: 0.3, friction: 0.6, tear: 3.0, burn_j: 300.0, ..s("Flag", SoftKind::Sheet, 0x2a5fb0, 0.08, 0.006, 0.0015) },
     // rubber ball: firm shell, bounces, squashes a little
-    SoftDef { stretch: 0.9, pressure: 0.5, damping: 0.02, friction: 0.8, burn_j: 4000.0, ..s("Squishy ball", SoftKind::Blob, 0xd0342c, 0.07, 0.15, 0.02) },
+    SoftDef { stiff: crate::material::id::RUBBER, stretch: 0.9, pressure: 0.5, damping: 0.02, friction: 0.8, burn_j: 4000.0, ..s("Squishy ball", SoftKind::Blob, 0xd0342c, 0.07, 0.15, 0.02) },
     // jelly: soft shell, wobbles, slumps
-    SoftDef { stretch: 0.25, pressure: 0.08, damping: 0.6, friction: 0.9, burn_j: 1500.0, ..s("Jelly", SoftKind::Blob, 0x7fd15a, 0.06, 0.13, 0.02) },
+    SoftDef { stiff: crate::material::id::RUBBER, stretch: 0.25, pressure: 0.08, damping: 0.6, friction: 0.9, burn_j: 1500.0, ..s("Jelly", SoftKind::Blob, 0x7fd15a, 0.06, 0.13, 0.02) },
 ]);
 
 pub static KNOBS: [crate::live::Knob<SoftDef>; 8] = {
@@ -189,7 +191,12 @@ impl Game {
             return None;
         }
         let n = x.len();
-        self.softs.list.push(Soft { def, px: x.clone(), x, pin: vec![false; n], heat: vec![0.0; n], links, nu, nv, ties: Vec::new(), asleep: false });
+        let s = Soft { def, px: x.clone(), x, pin: vec![false; n], heat: vec![0.0; n], links, nu, nv, ties: Vec::new(), asleep: false };
+        if !self.detail_on(crate::detail::SOFT) {
+            self.stiffen(s);
+            return None;
+        }
+        self.softs.list.push(s);
         Some(self.softs.list.len() - 1)
     }
 
